@@ -126,7 +126,7 @@ export function applyEnvWebhook(
     return {
       ok: false,
       code: "webhook_secret_invalid",
-      message: `${WEBHOOK_SECRET_NAME} is a connector secret; the webhook is signed with a value, so set it with sky secret set ${env.name} ${WEBHOOK_SECRET_NAME}`,
+      message: `${WEBHOOK_SECRET_NAME} is a connector secret, and a webhook is signed with a stored value; set one with sky secret set ${env.name} ${WEBHOOK_SECRET_NAME}`,
     };
   }
   const secret = openEnvSecrets(tx, encryptionKey, env.id, [

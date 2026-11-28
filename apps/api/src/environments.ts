@@ -91,7 +91,7 @@ const EnvironmentPatch = z.strictObject({
   webhook: webhookInput.optional(),
 });
 
-/** What a request changes by itself without reprovisioning, so one may land while a run is active: each run reads them as it launches. */
+/** What a request changes by itself without reprovisioning, so one may land while a run is active: a run reads `refresh` as it launches, and the webhook as each event is delivered. */
 const liveFields = new Set(["refresh", "webhook"]);
 
 /** `null` returns the environment to following its `SKY_RUNTIME` secret. */
@@ -360,7 +360,7 @@ export function environmentRoutes(
               if (!env) return { kind: "not_found" } as const;
               // a run takes `refresh` into its env file at launch, so one already going keeps the script it
               // started with: a body carrying only `refresh` may land mid-run, and later launches take the new one.
-              // The webhook is read as each event is delivered, so it is as safe to change
+              // The webhook is read as each event is delivered, so it is as safe to change.
               const sent = [
                 ...Object.keys(patch),
                 ...(sentWebhook === undefined ? [] : ["webhook"]),
