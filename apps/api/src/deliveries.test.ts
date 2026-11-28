@@ -568,10 +568,9 @@ test("a connect failure naming an address is stored and served without it", asyn
   const { data } = (await (await getDeliveries(webhookIdOf())).json()) as Page;
   expect(data[0]?.lastError).toBe(stored?.lastError);
   expect(data[0]?.lastErrorKind).toBe("dns");
-  // the error alone: the row's timestamps carry seconds like ":53"
-  expect(JSON.stringify(data[0]?.lastError)).not.toMatch(
-    /203\.0\.113\.9|:53\b/,
-  );
+  // the row's timestamps carry seconds like ":53", so only the error text is checked for the port
+  expect(JSON.stringify(data)).not.toContain("203.0.113.9");
+  expect(data[0]?.lastError).not.toMatch(/:53\b/);
 });
 
 test("a redirect is a failed attempt, never followed", async () => {
