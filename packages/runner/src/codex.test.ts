@@ -363,6 +363,8 @@ const waiting = new Map();
 let nextId = 100;
 const ask = (method, params) => new Promise((resolve) => { const id = nextId++; waiting.set(id, resolve); send({ id, method, params }); });
 const note = (method, params) => send({ method, params });
+// the MCP startup statuses (one object or an array) the env var named holds, in order: FAKE_CODEX_MCP_STATUS as the thread opens or resumes, before the runner's handlers are set, and FAKE_CODEX_MCP_STATUS_LIVE once the turn has started
+const mcpStatus = (name) => { if (process.env[name]) for (const status of [].concat(JSON.parse(process.env[name]))) note("mcpServer/startupStatus/updated", status); };
 let cwd = process.cwd();
 const thread = "thr_1";
 const turn = "turn_1";
@@ -494,12 +496,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (m.id === undefined) return;
   switch (m.method) {
     case "initialize": return send({ id: m.id, result: { userAgent: "fake" } });
-    case "thread/start": cwd = m.params.cwd; if (process.env.FAKE_CODEX_MCP_STATUS) note("mcpServer/startupStatus/updated", JSON.parse(process.env.FAKE_CODEX_MCP_STATUS)); return send({ id: m.id, result: { thread: { id: thread } } });
+    case "thread/start": cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: { thread: { id: thread } } });
     case "thread/resume":
       if (m.params.threadId !== thread) return send({ id: m.id, error: { code: -32600, message: "no rollout found" } });
-      cwd = m.params.cwd; return send({ id: m.id, result: { thread: { id: thread } } });
+      cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: { thread: { id: thread } } });
     case "turn/start":
       send({ id: m.id, result: { turn: { id: turn, status: "inProgress", items: [] } } });
+      mcpStatus("FAKE_CODEX_MCP_STATUS_LIVE");
       setTimeout(() => scenarios[process.env.FAKE_CODEX_SCENARIO](), 10);
       return;
     case "turn/steer": return send({ id: m.id, result: { turnId: turn } });
@@ -1701,60 +1704,140 @@ describe("runCodexSession", () => {
       ]);
     });
 
-    test("a sky server that fails to start is a runner.warning, even when Codex reports it as the thread opens", async () => {
-      config.sessionEnv.FAKE_CODEX_MCP_STATUS = JSON.stringify({
-        name: "sky",
-        status: "failed",
-        error: "spawn node ENOENT",
-      });
-      expect(await withTools({ scenario: "command" })).toBe(0);
-      expect(ofType("runner.warning").map((e) => e.payload.message)).toEqual([
-        "the sky MCP server (sky_publish and sky_sync) failed to start, so this run can't publish or sync: spawn node ENOENT",
-      ]);
-    });
+    describe("a sky MCP server's startup status", () => {
+      // the warnings about the sky server, by content: the run's other warnings don't count
+      const skyWarnings = () =>
+        ofType("runner.warning")
+          .map((e) => e.payload.message)
+          .filter((message) => message.startsWith("the sky MCP server"));
+      const FAILED_TO_START =
+        "the sky MCP server (sky_publish and sky_sync) failed to start, so this run can't publish or sync";
+      const SENTINEL = `${FAILED_TO_START}: sentinel`;
+      const sentinel = { name: "sky", status: "failed", error: "sentinel" };
+      const statuses = (...list: object[]) => JSON.stringify(list);
 
-    test("a failure of another server named sky, in a run that serves no sky tools, is not this run's warning", async () => {
-      config.sessionEnv.FAKE_CODEX_MCP_STATUS = JSON.stringify({
-        name: "sky",
-        status: "failed",
-      });
-      expect(await withTools({ scenario: "command", connector: false })).toBe(
-        0,
-      );
-      expect(
-        ofType("runner.warning").some((e) =>
-          /sky MCP server/.test(e.payload.message),
-        ),
-      ).toBe(false);
-    });
-
-    test("the accept is only for a run that serves its own sky tools: with no connector a plugin's sky_publish waits for a person", async () => {
-      config.approvalPolicy = ["mcp__sky__sky_publish"];
-      decide = () => "deny";
-      config.sessionEnv.FAKE_CODEX_MCP = JSON.stringify({
-        calls: [
-          { id: "m1", server: "sky", tool: "sky_publish", arguments: {} },
+      test.each([
+        ["as the thread opens", "FAKE_CODEX_MCP_STATUS", undefined],
+        ["as the thread resumes", "FAKE_CODEX_MCP_STATUS", "thr_1"],
+        ["after the turn starts", "FAKE_CODEX_MCP_STATUS_LIVE", undefined],
+        [
+          "after the turn starts on a resumed thread",
+          "FAKE_CODEX_MCP_STATUS_LIVE",
+          "thr_1",
         ],
-        asks: [
-          {
-            serverName: "sky",
-            mode: "form",
-            message: "Allow the sky MCP server to run tool sky_publish?",
-            requestedSchema: { type: "object", properties: {} },
-            _meta: {
-              codex_approval_kind: "mcp_tool_call",
-              tool_name: "sky_publish",
-              tool_params: {},
+      ])(
+        "a sky server that fails to start is a runner.warning, reported %s",
+        async (_, variable, sessionId) => {
+          config.sessionId = sessionId;
+          config.sessionEnv[variable] = statuses({
+            name: "sky",
+            status: "failed",
+            error: "spawn node ENOENT",
+          });
+          expect(await withTools({ scenario: "command" })).toBe(0);
+          expect(skyWarnings()).toEqual([
+            `${FAILED_TO_START}: spawn node ENOENT`,
+          ]);
+        },
+      );
+
+      test.each([
+        [
+          "a failure with no error text",
+          { name: "sky", status: "failed" },
+          FAILED_TO_START,
+        ],
+        [
+          "a failure with a null error",
+          { name: "sky", status: "failed", error: null },
+          FAILED_TO_START,
+        ],
+        [
+          "a cancellation",
+          { name: "sky", status: "cancelled" },
+          "the sky MCP server (sky_publish and sky_sync) was cancelled, so this run can't publish or sync",
+        ],
+        [
+          "a cancellation with error text",
+          { name: "sky", status: "cancelled", error: "stopped" },
+          "the sky MCP server (sky_publish and sky_sync) was cancelled, so this run can't publish or sync: stopped",
+        ],
+      ])("%s is warned about, as it says", async (_, status, expected) => {
+        config.sessionEnv.FAKE_CODEX_MCP_STATUS_LIVE = statuses(status);
+        expect(await withTools({ scenario: "command" })).toBe(0);
+        expect(skyWarnings()).toEqual([expected]);
+      });
+
+      // each is followed by a sky failure, which warns: so the guard held against a status that was read
+      test.each([
+        ["sky starting", { name: "sky", status: "starting" }],
+        ["sky ready", { name: "sky", status: "ready" }],
+        [
+          "another server failing",
+          { name: "other", status: "failed", error: "boom" },
+        ],
+        [
+          "another server being cancelled",
+          { name: "other", status: "cancelled" },
+        ],
+      ])("%s is no warning", async (_, status) => {
+        config.sessionEnv.FAKE_CODEX_MCP_STATUS_LIVE = statuses(
+          status,
+          sentinel,
+        );
+        expect(await withTools({ scenario: "command" })).toBe(0);
+        expect(skyWarnings()).toEqual([SENTINEL]);
+      });
+
+      test.each([
+        ["as the thread opens", "FAKE_CODEX_MCP_STATUS"],
+        ["after the turn starts", "FAKE_CODEX_MCP_STATUS_LIVE"],
+      ])(
+        "a sky failure in a run with no connector, which serves no sky tools, is no warning, reported %s",
+        async (_, variable) => {
+          config.sessionEnv[variable] = statuses({
+            name: "sky",
+            status: "failed",
+            error: "from a plugin's sky server",
+          });
+          expect(
+            await withTools({ scenario: "command", connector: false }),
+          ).toBe(0);
+          expect(skyWarnings()).toEqual([]);
+        },
+      );
+    });
+
+    test.each(["sky_publish", "sky_sync"])(
+      "the accept is only for a run that serves its own sky tools: with no connector a plugin's %s waits for a person",
+      async (tool) => {
+        config.approvalPolicy = [`mcp__sky__${tool}`];
+        decide = () => "deny";
+        config.sessionEnv.FAKE_CODEX_MCP = JSON.stringify({
+          calls: [{ id: "m1", server: "sky", tool, arguments: {} }],
+          asks: [
+            {
+              serverName: "sky",
+              mode: "form",
+              message: `Allow the sky MCP server to run tool ${tool}?`,
+              requestedSchema: { type: "object", properties: {} },
+              _meta: {
+                codex_approval_kind: "mcp_tool_call",
+                tool_name: tool,
+                tool_params: {},
+              },
             },
-          },
-        ],
-      });
-      expect(await withTools({ scenario: "mcpAsks", connector: false })).toBe(
-        0,
-      );
-      expect(approvals()).toEqual(["mcp__sky__sky_publish"]);
-      expect(sent().find((m) => m.id === 100)?.result.action).toBe("decline");
-    });
+          ],
+        });
+        expect(
+          await withTools({ scenario: "mcpAsks", connector: false }),
+        ).toBe(0);
+        expect(approvals()).toEqual([`mcp__sky__${tool}`]);
+        expect(sent().find((m) => m.id === 100)?.result.action).toBe(
+          "decline",
+        );
+      },
+    );
 
     test("Codex's commands are told it is a Codex run, by a name that is no secret, and the instructions say to use the tools", async () => {
       expect(await withTools()).toBe(0);

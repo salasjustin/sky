@@ -266,31 +266,33 @@ describe("secret names the run's own channels use", () => {
     "SKY_TOOLS_SECRET",
     "SKY_BROKER_SOCKET",
     "SKY_BROKER_TOKEN",
-  ])(
-    "%s is refused as a stdio env var and as an http header's secret, with a warning, never written",
-    (name) => {
-      const result = codexMcpTables(
-        {
-          docs: { command: "docs", args: [], env: { [name]: name } },
-          web: { url: "https://x.test/", headers: { Authorization: name } },
+  ])("%s is refused wherever a server names it, never written", (name) => {
+    const why = "a secret name Sky's own publish and sync channels use";
+    const result = codexMcpTables(
+      {
+        // the env var's name and its secret's are the same string
+        same: { command: "docs", args: [], env: { [name]: name } },
+        // only the secret ref is reserved: the env var is named otherwise
+        ref: { command: "docs", args: [], env: { OTHER: name } },
+        // an http header's secret is reserved: the header is named otherwise
+        header: {
+          url: "https://x.test/",
+          headers: { Authorization: name },
         },
-        { [name]: "channel-value" },
-      );
-      expect(result.tables).toEqual([]);
-      expect(result.unresolved).toEqual([]);
-      expect(result.refused).toEqual([
-        {
-          server: "docs",
-          why: "a secret name Sky's own publish and sync channels use",
-        },
-        {
-          server: "web",
-          why: "a secret name Sky's own publish and sync channels use",
-        },
-      ]);
-      expect(codexRefusedWarning(result.refused)).not.toContain(
-        "channel-value",
-      );
-    },
-  );
+        // a server that holds none of them, to show the refusal is by name
+        fine: { command: "docs", args: [], env: { DOCS_KEY: "DOCS_KEY" } },
+      },
+      { [name]: "channel-value", DOCS_KEY: "docs-value" },
+    );
+    expect(result.refused).toEqual([
+      { server: "same", why },
+      { server: "ref", why },
+      { server: "header", why },
+    ]);
+    expect(result.unresolved).toEqual([]);
+    expect(result.tables).toHaveLength(1);
+    const written = result.tables.flat().join("\n");
+    expect(written).toContain('[mcp_servers."fine"]');
+    expect(written).not.toContain(name);
+  });
 });
