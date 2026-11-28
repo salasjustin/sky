@@ -1,11 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { SpritesClient } from "@fly/sprites";
 import {
+  agents,
   apiKeys,
   type Db,
   environments,
+  events,
   migrate,
   openDb,
+  runs,
+  webhookDeliveries,
   webhooks,
 } from "@sky/db";
 import type { ApiKeyId, EnvironmentId, WebhookId } from "@sky/shared";
@@ -13,6 +17,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { createApp } from "./app.js";
 import { applyEnvWebhook } from "./environment-webhook.js";
+import { mintId } from "./ids.js";
 import { spriteNameFor } from "./sprites.js";
 import { spritesToken, stubSprites, testConfig } from "./testing/sprites.js";
 
@@ -84,10 +89,81 @@ const spec = { url, format: "openbot" };
 const rows = () => db.select().from(webhooks).all();
 const stored = () =>
   db.select().from(environments).where(eq(environments.id, envId)).get();
+const row = (id: string) =>
+  db
+    .select()
+    .from(webhooks)
+    .where(eq(webhooks.id, id as WebhookId))
+    .get();
+
+const rivalKey = "key_rival" as ApiKeyId;
+/** A webhook another key made at `url` for this environment alone, unless `over` says otherwise. */
+function rivalWebhook(over: Partial<typeof webhooks.$inferInsert> = {}) {
+  if (!db.select().from(apiKeys).where(eq(apiKeys.id, rivalKey)).get()) {
+    db.insert(apiKeys)
+      .values({
+        id: rivalKey,
+        name: "rival",
+        keyHash: "0".repeat(64),
+        role: "runs",
+        environmentIds: [envId],
+      })
+      .run();
+  }
+  const id = mintId("whk");
+  db.insert(webhooks)
+    .values({
+      id,
+      url,
+      eventTypes: ["run.finished"],
+      format: "openbot",
+      environmentIds: [envId],
+      ownerKeyId: rivalKey,
+      secretCiphertext: randomBytes(32),
+      secretNonce: randomBytes(12),
+      secretKeyVersion: 1,
+      ...over,
+    })
+    .run();
+  return id;
+}
+
+/** An event of a finished run in this environment, with a delivery of it to `webhookId`. */
+function recordDelivery(webhookId: WebhookId) {
+  const agentId = mintId("agt");
+  const runId = mintId("run");
+  db.insert(agents)
+    .values({
+      id: agentId,
+      envId,
+      branch: `claude/${agentId}`,
+      status: "idle",
+    })
+    .run();
+  db.insert(runs).values({ id: runId, agentId, status: "finished" }).run();
+  const now = new Date().toISOString();
+  const event = db
+    .insert(events)
+    .values({ runId, ts: now, type: "run.finished", payload: {} })
+    .returning({ id: events.id })
+    .get();
+  db.insert(webhookDeliveries)
+    .values({
+      webhookId,
+      eventId: event.id,
+      status: "delivered",
+      attempts: 1,
+      nextAttemptAt: now,
+    })
+    .run();
+}
+
+const deleteEnv = () =>
+  app.request(`/v1/environments/${envId}`, { method: "DELETE", headers: auth });
 
 test("an apply creates the environment's one webhook with the five default events, and keeps its id on the row", async () => {
   readyEnv();
-  await setSecret();
+  const secret = await setSecret();
   const res = await patch({ webhook: spec });
   expect(res.status).toBe(200);
   const body = (await res.json()) as Record<string, unknown>;
@@ -111,6 +187,14 @@ test("an apply creates the environment's one webhook with the five default event
   // the secret is sealed, and nothing the API answers carries it
   expect(row?.secretCiphertext).not.toBeNull();
   expect(JSON.stringify(body)).not.toMatch(/secret/i);
+  expect(JSON.stringify(body)).not.toContain(secret);
+  for (const path of ["", `/${envId}`]) {
+    const read = await app.request(`/v1/environments${path}`, {
+      headers: auth,
+    });
+    expect(read.status).toBe(200);
+    expect(await read.text()).not.toContain(secret);
+  }
 });
 
 test("a second apply with no change is a no-op that keeps the same row", async () => {
@@ -187,7 +271,11 @@ test("a secret the format can't use fails the apply without quoting it", async (
   await setSecret(bad);
   const res = await patch({ webhook: spec });
   expect(res.status).toBe(400);
-  expect(await res.text()).not.toContain(bad.trim());
+  const text = await res.text();
+  expect((JSON.parse(text) as { error: { code: string } }).error.code).toBe(
+    "webhook_secret_invalid",
+  );
+  expect(text).not.toContain(bad.trim());
   expect(rows()).toEqual([]);
 });
 
@@ -214,11 +302,50 @@ test("deleting the environment deletes its webhook with it", async () => {
   readyEnv();
   await setSecret();
   await patch({ webhook: spec });
-  const res = await app.request(`/v1/environments/${envId}`, {
-    method: "DELETE",
-    headers: auth,
-  });
+  const res = await deleteEnv();
   expect(res.status).toBe(204);
+  expect(rows()).toEqual([]);
+});
+
+test("deleting the environment removes its webhook along with a delivery to it, and leaves other webhooks", async () => {
+  readyEnv();
+  await setSecret();
+  const created = (await (await patch({ webhook: spec })).json()) as {
+    webhook: { id: string };
+  };
+  const bystander = rivalWebhook({ environmentIds: null });
+  recordDelivery(created.webhook.id as WebhookId);
+  expect(db.select().from(webhookDeliveries).all()).toHaveLength(1);
+
+  const res = await deleteEnv();
+  expect(res.status).toBe(204);
+  expect(rows().map((r) => r.id)).toEqual([bystander]);
+  expect(db.select().from(webhookDeliveries).all()).toEqual([]);
+  expect(stored()).toBeUndefined();
+});
+
+test("another webhook filtering on the environment blocks its delete, and the environment's own webhook does not", async () => {
+  readyEnv();
+  await setSecret();
+  const created = (await (await patch({ webhook: spec })).json()) as {
+    webhook: { id: string };
+  };
+  const blocker = rivalWebhook({
+    url: "https://signal.example.com/v1/webhooks/elsewhere",
+  });
+
+  const blocked = await deleteEnv();
+  expect(blocked.status).toBe(409);
+  const { error } = (await blocked.json()) as { error: object };
+  expect(error).toMatchObject({
+    code: "webhooks_filter",
+    webhookIds: [blocker],
+  });
+  expect(stored()).toBeDefined();
+  expect(rows().map((r) => r.id)).toContain(created.webhook.id);
+
+  db.delete(webhooks).where(eq(webhooks.id, blocker)).run();
+  expect((await deleteEnv()).status).toBe(204);
   expect(rows()).toEqual([]);
 });
 
@@ -262,6 +389,46 @@ test("a webhook row someone else made for this environment and url is adopted, n
   ]);
   expect(stored()?.webhookId).toBe(id);
 });
+
+const lookalikes: [string, Partial<typeof webhooks.$inferInsert>][] = [
+  [
+    "a filter of several environments",
+    { environmentIds: [envId, "env_other" as EnvironmentId] },
+  ],
+  ["no filter, which is every environment", { environmentIds: null }],
+  [
+    "this environment alone at another url",
+    { url: "https://signal.example.com/v1/webhooks/elsewhere" },
+  ],
+];
+
+test.each(lookalikes)(
+  "an apply leaves another key's webhook with %s alone and makes its own",
+  async (_label, over) => {
+    readyEnv();
+    await setSecret();
+    const theirs = rivalWebhook(over);
+    const before = row(theirs);
+    expect(before?.ownerKeyId).toBe(rivalKey);
+
+    const res = await patch({ webhook: spec });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      webhookChange: string;
+      webhook: { id: string };
+    };
+    expect(body.webhookChange).toBe("created");
+    expect(body.webhook.id).not.toBe(theirs);
+    expect(row(theirs)).toEqual(before);
+    expect(rows()).toHaveLength(2);
+    expect(row(body.webhook.id)).toMatchObject({
+      url,
+      environmentIds: [envId],
+      ownerKeyId: null,
+    });
+    expect(stored()?.webhookId).toBe(body.webhook.id);
+  },
+);
 
 test("an issued key can't apply an environment, and a non-admin principal is refused another key's webhook by name", async () => {
   readyEnv();
