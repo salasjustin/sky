@@ -1758,11 +1758,25 @@ describe("runCodexSession", () => {
 
     test("Codex's commands are told it is a Codex run, by a name that is no secret, and the instructions say to use the tools", async () => {
       expect(await withTools()).toBe(0);
-      expect(spawned[0]?.env.SKY_CODEX_RUN).toBe("1");
+      expect(spawned[0]?.env.SKY_CODEX_RUN).toBe("tools");
       const instructions = sent().find((m) => m.method === "thread/start")
         .params.developerInstructions;
       expect(instructions).toContain("never a shell command");
       expect(instructions).toContain("runner.mjs publish");
+      const toml = readFileSync(
+        join(root, "codex-home", "config.toml"),
+        "utf8",
+      );
+      const exclude = toml.match(/^exclude = \[.*\]$/m)?.[0];
+      expect(exclude).toContain("SKY_TOOLS_SECRET");
+      expect(exclude).not.toContain("SKY_CODEX_RUN");
+    });
+
+    test("a Codex run with no connector tells its commands it has no tools", async () => {
+      expect(await withTools({ scenario: "command", connector: false })).toBe(
+        0,
+      );
+      expect(spawned[0]?.env.SKY_CODEX_RUN).toBe("none");
     });
 
     test("a base-profile server can't take the sky name", async () => {

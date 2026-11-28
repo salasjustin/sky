@@ -293,24 +293,88 @@ describe("publish and sync from a Codex command's shell", () => {
     return { code, stderr, stdout };
   };
 
-  test.each([
+  const ops = [
     ["publish", brokerPublishMain, ["--title", "T"]],
     ["sync", brokerSyncMain, []],
-  ] as const)(
-    "%s points to the tool and sends nothing",
+  ] as const;
+
+  const toolsMessage = (op: string) =>
+    `sky ${op}: on Codex runs, ${op} with the sky_${op} tool; runner.mjs ${op} works only in Claude Code runs. Nothing was sent.\n`;
+  const noConnectorMessage = (op: string) =>
+    `sky ${op}: this Codex run has no publish or sync: the environment has no GITHUB_CONNECTOR secret, so nothing can be published or synced from it. Set one with sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>. Nothing was sent.\n`;
+
+  // a real listener on the broker's path: the shell form must answer before it dials one
+  const listening = async () => {
+    const socketPath = join(dir, "b.sock");
+    let connections = 0;
+    const server = net.createServer((socket) => {
+      connections++;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    return {
+      socketPath,
+      connections: () => connections,
+      close: () =>
+        new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  };
+
+  test.each(ops)(
+    "%s on a Codex run with the tools points to its tool and sends nothing",
     async (op, main, argv) => {
-      const out = await run(main, [...argv], { [CODEX_RUN_ENV]: "1" });
-      expect(out.code).toBe(2);
-      expect(out.stdout).toBe("");
-      expect(out.stderr).toBe(
-        `sky ${op}: on Codex runs, publish with the sky_publish tool (and sync with sky_sync); runner.mjs ${op} works only in Claude Code runs. Nothing was sent.\n`,
-      );
+      const broker = await listening();
+      try {
+        const out = await run(main, [...argv], {
+          [CODEX_RUN_ENV]: "tools",
+          SKY_BROKER_SOCKET: broker.socketPath,
+        });
+        expect(out.code).toBe(2);
+        expect(out.stdout).toBe("");
+        expect(out.stderr).toBe(toolsMessage(op));
+        expect(broker.connections()).toBe(0);
+      } finally {
+        await broker.close();
+      }
     },
   );
 
-  test("outside a Codex run the shell form is as it was", async () => {
-    const out = await run(brokerPublishMain, ["--title", "T"], {});
-    expect(out.code).toBe(2);
-    expect(out.stderr).toContain("SKY_BROKER_SOCKET is not set");
-  });
+  test.each(ops)(
+    "%s on a Codex run with no connector names the secret that would give it the tools and sends nothing",
+    async (op, main, argv) => {
+      const broker = await listening();
+      try {
+        const out = await run(main, [...argv], {
+          [CODEX_RUN_ENV]: "none",
+          SKY_BROKER_SOCKET: broker.socketPath,
+        });
+        expect(out.code).toBe(2);
+        expect(out.stdout).toBe("");
+        expect(out.stderr).toBe(noConnectorMessage(op));
+        expect(broker.connections()).toBe(0);
+      } finally {
+        await broker.close();
+      }
+    },
+  );
+
+  test.each(ops)(
+    "%s reads an unknown run value as a run with the tools",
+    async (op, main, argv) => {
+      const out = await run(main, [...argv], { [CODEX_RUN_ENV]: "1" });
+      expect(out.code).toBe(2);
+      expect(out.stderr).toBe(toolsMessage(op));
+    },
+  );
+
+  test.each(ops)(
+    "%s outside a Codex run is the Claude Code shell form",
+    async (_op, main, argv) => {
+      for (const env of [{}, { [CODEX_RUN_ENV]: "" }]) {
+        const out = await run(main, [...argv], env);
+        expect(out.code).toBe(2);
+        expect(out.stderr).toContain("SKY_BROKER_SOCKET is not set");
+      }
+    },
+  );
 });

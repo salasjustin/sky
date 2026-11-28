@@ -8,16 +8,21 @@ import { readPublishArgs } from "./publish.js";
 import { SYNC_HELP, SYNC_USAGE, syncArgs } from "./sync.js";
 
 /**
- * Set to `1` in the env of a Codex run's commands: not a secret. `runner.mjs publish` and `sync` work only
- * in Claude Code runs, where the runner hands its commands a broker socket; a Codex run publishes with the
- * `sky_publish` and `sky_sync` tools, so the shell form says so instead of failing for want of a socket.
+ * Set in the env of a Codex run's commands, and not a secret: `tools` when the run serves the
+ * `sky_publish` and `sky_sync` tools, `none` when its environment has no connector to serve them with.
+ * `runner.mjs publish` and `sync` work only in Claude Code runs, where the runner hands its commands a
+ * broker socket, so on a Codex run the shell form says which of the two holds instead of failing for
+ * want of a socket. Any other non-empty value reads as `tools`.
  */
 export const CODEX_RUN_ENV = "SKY_CODEX_RUN";
 
-const codexShellForm = (op: "publish" | "sync", env: NodeJS.ProcessEnv) =>
-  env[CODEX_RUN_ENV]
-    ? `sky ${op}: on Codex runs, publish with the sky_publish tool (and sync with sky_sync); runner.mjs ${op} works only in Claude Code runs. Nothing was sent.\n`
-    : undefined;
+const codexShellForm = (op: "publish" | "sync", env: NodeJS.ProcessEnv) => {
+  const run = env[CODEX_RUN_ENV];
+  if (!run) return undefined;
+  if (run === "none")
+    return `sky ${op}: this Codex run has no publish or sync: the environment has no GITHUB_CONNECTOR secret, so nothing can be published or synced from it. Set one with sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>. Nothing was sent.\n`;
+  return `sky ${op}: on Codex runs, ${op} with the sky_${op} tool; runner.mjs ${op} works only in Claude Code runs. Nothing was sent.\n`;
+};
 
 type Io = {
   cwd: string;

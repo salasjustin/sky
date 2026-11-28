@@ -1019,8 +1019,9 @@ export async function runCodexSession(
       cwd,
       env: {
         ...childEnv,
-        // not a secret: the agent's shell form of publish and sync reads it to point at the tools
-        [CODEX_RUN_ENV]: "1",
+        // not a secret: the agent's shell form of publish and sync reads it to point at the tools, or,
+        // with no connector, at the secret that would give the run them
+        [CODEX_RUN_ENV]: toolsChannel ? "tools" : "none",
         ...toolsEnv,
         [CODEX_PROXY_TOKEN_ENV]: proxy.token,
         CODEX_HOME: codexHome,
