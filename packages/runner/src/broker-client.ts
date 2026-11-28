@@ -20,7 +20,7 @@ const codexShellForm = (op: "publish" | "sync", env: NodeJS.ProcessEnv) => {
   const run = env[CODEX_RUN_ENV];
   if (!run) return undefined;
   if (run === "none")
-    return `sky ${op}: this Codex run has no publish or sync: the environment has no GITHUB_CONNECTOR secret, so nothing can be published or synced from it. Set one with sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>. Nothing was sent.\n`;
+    return `sky ${op}: this Codex run can't publish or sync because its environment has no GITHUB_CONNECTOR secret. Set one with sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>. Nothing was sent.\n`;
   return `sky ${op}: on Codex runs, ${op} with the sky_${op} tool; runner.mjs ${op} works only in Claude Code runs. Nothing was sent.\n`;
 };
 

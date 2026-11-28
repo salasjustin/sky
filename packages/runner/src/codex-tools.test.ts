@@ -301,7 +301,7 @@ describe("publish and sync from a Codex command's shell", () => {
   const toolsMessage = (op: string) =>
     `sky ${op}: on Codex runs, ${op} with the sky_${op} tool; runner.mjs ${op} works only in Claude Code runs. Nothing was sent.\n`;
   const noConnectorMessage = (op: string) =>
-    `sky ${op}: this Codex run has no publish or sync: the environment has no GITHUB_CONNECTOR secret, so nothing can be published or synced from it. Set one with sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>. Nothing was sent.\n`;
+    `sky ${op}: this Codex run can't publish or sync because its environment has no GITHUB_CONNECTOR secret. Set one with sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>. Nothing was sent.\n`;
 
   // a real listener on the broker's path: the shell form must answer before it dials one
   const listening = async () => {

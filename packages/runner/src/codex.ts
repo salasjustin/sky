@@ -1538,8 +1538,9 @@ export async function runCodexSession(
         tool === undefined ? `mcp__${server}` : `mcp__${server}__${tool}`;
       // Sky's own publish and sync tools: the approval a person answers is the broker's, one per call,
       // showing what goes out, so Codex's ask is answered here, never by the environment's policy and
-      // never with a second inbox request. No base-profile server can hold the `sky` name
-      // (only when this run wrote and serves its own `sky` table: a plugin's `sky` server is its own)
+      // never with a second inbox request. Only in a run that wrote and serves its own `sky` table, which
+      // Codex ranks above a plugin's `sky` server; without one, a `sky` server is a plugin's and stays
+      // under the policy. No base-profile server can hold the `sky` name
       if (
         toolsChannel &&
         server === SKY_TOOLS_SERVER &&

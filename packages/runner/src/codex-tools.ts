@@ -23,7 +23,7 @@ import {
 
 export const PUBLISH_TOOL = "sky_publish";
 export const SYNC_TOOL = "sky_sync";
-/** The env vars Codex passes the server (`env_vars`), by name, and keeps out of its commands' env. */
+// defined in codex-mcp.ts, beside the names no base-profile server may take
 export { TOOLS_SECRET_ENV, TOOLS_SOCKET_ENV };
 
 export const toolsSocketIn = (dir: string) => join(dir, "tools.sock");
