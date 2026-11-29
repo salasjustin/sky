@@ -2,6 +2,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  copyFileSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -27,10 +28,14 @@ import {
 } from "./seal.js";
 import { kernelCanBeAsked, kernelGap } from "./testing/kernel.js";
 
-// the real `rmSync` unless a test makes one call fail
+// the real `rmSync` and `copyFileSync` unless a test makes one call fail or run something first
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, rmSync: vi.fn(actual.rmSync) };
+  return {
+    ...actual,
+    copyFileSync: vi.fn(actual.copyFileSync),
+    rmSync: vi.fn(actual.rmSync),
+  };
 });
 
 let dir: string;
@@ -576,6 +581,64 @@ describe("createSeal", () => {
         expect(second.notes).toEqual(["cached"]);
         chmodSync(first, 0o755);
         expect(readFileSync(first, "utf8")).toBe("version one");
+      });
+
+      test("a copy overwritten with as many bytes, its modification time put back, is replaced", () => {
+        const first = launch().binary as string;
+        const before = statSync(first, { bigint: true });
+        chmodSync(first, 0o755);
+        writeFileSync(first, "version two");
+        chmodSync(first, 0o111);
+        // `touch` sets nanoseconds, which `utimesSync`'s numbers can't, so only the change time differs
+        const ns = String(before.mtimeNs % 1_000_000_000n).padStart(9, "0");
+        const touched = spawnSync("touch", [
+          "-d",
+          `@${before.mtimeNs / 1_000_000_000n}.${ns}`,
+          first,
+        ]);
+        expect(touched.status).toBe(0);
+        const after = statSync(first, { bigint: true });
+        expect([after.ino, after.size, after.mtimeNs]).toEqual([
+          before.ino,
+          before.size,
+          before.mtimeNs,
+        ]);
+        expect(after.ctimeNs).not.toBe(before.ctimeNs);
+        expect(launch().notes).toEqual(["cached"]);
+        chmodSync(first, 0o755);
+        expect(readFileSync(first, "utf8")).toBe("version one");
+      });
+
+      test("a whole copy another launch put in place while this one was copying is reused, not removed", async () => {
+        const { copyFileSync: copyFile } =
+          await vi.importActual<typeof import("node:fs")>("node:fs");
+        let other: ReturnType<typeof launch> | undefined;
+        let otherInode: bigint | undefined;
+        vi.mocked(copyFileSync).mockImplementationOnce((from, to, mode) => {
+          other = launch();
+          otherInode = statSync(other.binary as string, { bigint: true }).ino;
+          copyFile(from, to, mode);
+        });
+        const mine = launch();
+        expect(other?.notes).toEqual(["cached"]);
+        expect(mine.notes).toEqual(["reused"]);
+        expect(mine.binary).toBe(other?.binary);
+        expect(statSync(mine.binary as string, { bigint: true }).ino).toBe(
+          otherInode,
+        );
+        expect(readdirSync(cache)).toEqual([expect.stringMatching(/^claude-/)]);
+      });
+
+      test("a staging directory a killed launch left is pruned once it is old, and a young one is not", () => {
+        launch();
+        const hourAgo = new Date(Date.now() - 2 * 3_600_000);
+        mkdirSync(join(cache, ".staging-old"));
+        utimesSync(join(cache, ".staging-old"), hourAgo, hourAgo);
+        mkdirSync(join(cache, ".staging-young"));
+        writeFileSync(binary, "version two");
+        launch();
+        const staging = readdirSync(cache).filter((n) => n.startsWith("."));
+        expect(staging).toEqual([".staging-young"]);
       });
 
       test("a copy with another link made to it is replaced", () => {

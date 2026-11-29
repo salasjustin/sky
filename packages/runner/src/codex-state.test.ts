@@ -103,11 +103,10 @@ describe("truncateLogsWal", () => {
 
   test("a large WAL with no live app server is truncated, and reported", async () => {
     const wal = seed();
-    expect(statSync(wal).size).toBeGreaterThan(1024);
+    const bytes = statSync(wal).size;
+    expect(bytes).toBeGreaterThan(1024);
     const done = await truncateLogsWal(home, () => 0, 1024);
-    expect(done).toEqual([
-      { file: "logs_2.sqlite", bytes: expect.any(Number) },
-    ]);
+    expect(done).toEqual([{ file: "logs_2.sqlite", bytes }]);
     expect(statSync(wal).size).toBe(0);
   });
 
