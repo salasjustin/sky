@@ -88,6 +88,7 @@ import {
   type GatewayProxyOptions,
   startGatewayProxy,
 } from "./codex-proxy.js";
+import { resetStaleBackfill } from "./codex-state.js";
 import {
   PUBLISH_TOOL,
   SYNC_TOOL,
@@ -115,6 +116,20 @@ import { commitAll, diffRollup, headSha } from "./worktree.js";
 
 /** The Codex version Sky installs on every sprite (`provision.ts`) and was tested against. */
 export const CODEX_VERSION = "0.172.0";
+/**
+ * How long `initialize` and `thread/resume` may take. A second app server in a Codex home whose state
+ * database is still being backfilled from the saved sessions waits on it (Codex logs "state db
+ * backfill is running ...; waiting up to 30s before retrying startup initialization"), and on a home
+ * with 8,000 saved sessions measured on 0.172.0 that is 85 s for the first server and over 190 s for
+ * a second one started with it (`e2e/codex-contention.mjs`); with the backfill done, 100 ms. Two of
+ * these, the refresh's budget (a quarter of the launch time left, `envRefreshBudgetMs`) and the plugin
+ * refresh (71 s) fit when the runner starts with at least 12.25 minutes of `LAUNCH_DEADLINE_MINUTES`
+ * left, which the API sets to what remains of its 15. `thread/start` has no saved session to read and
+ * keeps 60 s.
+ */
+export const CODEX_STARTUP_TIMEOUT_MS = 240_000;
+/** The wait after which a start still going is told to the owner, so a slow one isn't silence. */
+export const CODEX_SLOW_START_MS = 20_000;
 /** The model a Codex run uses when `SKY_CODEX_MODEL` names none, as the AI Gateway names it. */
 export const DEFAULT_CODEX_MODEL = "deepseek/deepseek-v4.1-flash-1017";
 /** The model provider Sky writes into Codex's config: the AI Gateway's Codex endpoint. */
@@ -253,6 +268,12 @@ export function codexConfigToml(
     ...mcpTables.flat(),
   ].join("\n");
 }
+
+/** A Codex request that went unanswered for its whole timeout, as against one Codex answered with an error. */
+export class CodexTimeoutError extends Error {}
+
+/** Codex's own error reply to a request, as against the process ending before it answered. */
+export class CodexErrorReply extends Error {}
 
 /**
  * A run's own settings, as `-c key=value` options for `codex app-server`, kept out of the shared
@@ -1041,6 +1062,11 @@ export async function runCodexSession(
       ...(toolsChannel ? [skyToolsTable(toolsCommand)] : []),
     ];
     writeCodexConfig(codexHome, codexConfigToml(tables));
+    // an earlier Codex that ended mid-backfill leaves a claim no later one gets past (see codex-state.ts)
+    for (const file of await resetStaleBackfill(codexHome))
+      warning(
+        `Codex's state database ${file} was left mid-backfill by a Codex that ended before finishing it; Sky reset it, so this run's Codex redoes the backfill, which can take a minute or more on a sandbox with many saved sessions`,
+      );
     // the seal's spawn ends the process with this signal; the run's own stop goes through the turn
     child = deps.seal.spawn({
       command: resolveCodexExecutable(bin),
@@ -1056,6 +1082,8 @@ export async function runCodexSession(
         "app-server",
       ],
       name: "Codex",
+      // the argv[0] `liveAppServers` (codex-state.ts) counts a live Codex by
+      program: "codex",
       // drained by the app server for the tail its exit error carries
       stderr: "pipe",
       cwd,
@@ -1072,6 +1100,19 @@ export async function runCodexSession(
     }) as ChildProcess;
     server = new AppServer(child, warning);
     const app = server;
+    // a request that Codex's own startup work holds up (see CODEX_STARTUP_TIMEOUT_MS) is told once past 20 s
+    const startupOptions = (method: string) => {
+      const startedAt = Date.now();
+      return {
+        timeoutMs: CODEX_STARTUP_TIMEOUT_MS,
+        signal: abortController.signal,
+        slowAfterMs: CODEX_SLOW_START_MS,
+        onSlow: () =>
+          warning(
+            `Codex is slow to start: ${method} has taken over ${Math.round((Date.now() - startedAt) / 1000)} s, likely filling its state database from the saved sessions or waiting while another Codex run on this sandbox fills it; waiting up to ${CODEX_STARTUP_TIMEOUT_MS / 1000} s`,
+          ),
+      };
+    };
     // a missing tool isn't silent: the agent would otherwise just not have publish or sync
     const reportMcpStatus = (params: unknown) => {
       const status = McpStatusNote.parse(params);
@@ -1095,7 +1136,7 @@ export async function runCodexSession(
         clientInfo: { name: "sky", title: "Sky", version: CODEX_VERSION },
         capabilities: { experimentalApi: true, requestAttestation: false },
       },
-      { timeoutMs: 60_000, signal: abortController.signal },
+      startupOptions("initialize"),
     );
     // Codex is past its exec, so what the kernel does with its `/proc` entries is settled
     const exposed = deps.seal.check();
@@ -1126,11 +1167,21 @@ export async function runCodexSession(
           .request(
             "thread/resume",
             { threadId: config.sessionId, ...threadParams },
-            { timeoutMs: 60_000, signal: abortController.signal },
+            startupOptions("thread/resume"),
           )
           .catch((error: unknown) => {
+            // only Codex's own reply says the thread isn't there; a stop, a silence or an exit says nothing of it
+            if (abortController.signal.aborted) throw error;
+            if (error instanceof CodexTimeoutError)
+              throw new Error(
+                `Codex didn't answer thread/resume for ${config.sessionId} within ${CODEX_STARTUP_TIMEOUT_MS / 1000} s; Codex never said whether the thread exists, so send the follow-up again`,
+              );
+            if (error instanceof CodexErrorReply)
+              throw new Error(
+                `Codex has no thread ${config.sessionId} to resume: ${messageOf(error)}`,
+              );
             throw new Error(
-              `Codex has no thread ${config.sessionId} to resume: ${messageOf(error)}`,
+              `Codex ended or failed during thread/resume for ${config.sessionId}: ${messageOf(error)}`,
             );
           })
       : await app.request("thread/start", threadParams, {
@@ -1919,15 +1970,23 @@ export class AppServer {
   request(
     method: string,
     params?: unknown,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    options: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      /** Called once if the call is still unanswered after `slowAfterMs`. */
+      slowAfterMs?: number;
+      onSlow?: () => void;
+    } = {},
   ): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolveCall, rejectCall) => {
       let timer: NodeJS.Timeout | undefined;
+      let slowTimer: NodeJS.Timeout | undefined;
       const onAbort = () =>
         settle(() => rejectCall(new Error(String(options.signal?.reason))));
       const settle = (fn: () => void) => {
         clearTimeout(timer);
+        clearTimeout(slowTimer);
         options.signal?.removeEventListener("abort", onAbort);
         this.pending.delete(id);
         fn();
@@ -1941,13 +2000,15 @@ export class AppServer {
           () =>
             settle(() =>
               rejectCall(
-                new Error(
+                new CodexTimeoutError(
                   `Codex didn't answer ${method} within ${options.timeoutMs} ms`,
                 ),
               ),
             ),
           options.timeoutMs,
         );
+      if (options.slowAfterMs && options.onSlow)
+        slowTimer = setTimeout(options.onSlow, options.slowAfterMs);
       if (options.signal?.aborted) return onAbort();
       options.signal?.addEventListener("abort", onAbort, { once: true });
       this.send({ id, method, ...(params !== undefined && { params }) });
@@ -1997,7 +2058,7 @@ export class AppServer {
       if (!call) return;
       if (message.error)
         call.reject(
-          new Error(
+          new CodexErrorReply(
             message.error.message ?? `error ${message.error.code ?? ""}`,
           ),
         );

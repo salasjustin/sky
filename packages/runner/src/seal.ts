@@ -184,6 +184,11 @@ export type Seal = {
 export type SealSpawnOptions = SpawnOptions & {
   /** The process's name in the seal's messages; Claude when absent. */
   name?: string;
+  /**
+   * The file name of the binary's copy, so the process's argv[0]; `claude` when absent. Not the
+   * basename of `command`: Claude's native install names its binary by version.
+   */
+  program?: string;
   /** Pipes the process's stderr for the caller to drain; dropped when absent. */
   stderr?: "pipe";
 };
@@ -261,6 +266,9 @@ export function createSeal(
     problem: programs.problem,
     spawn: (spawnOptions) => {
       if (programs.problem !== undefined) throw new Error(programs.problem);
+      const program = spawnOptions.program ?? "claude";
+      if (["", ".", ".."].includes(program) || program.includes("/"))
+        throw new Error(`not a file name for the binary's copy: "${program}"`);
       name = spawnOptions.name ?? "Claude";
       const copyDir = join(dir, `sky-claude-${randomUUID()}`);
       // before the copy: a signal can land while it is in flight
@@ -272,7 +280,7 @@ export function createSeal(
       try {
         ownDirectory(dir);
         mkdirSync(copyDir, { mode: 0o700 });
-        const binary = join(copyDir, "claude");
+        const binary = join(copyDir, program);
         copyFileSync(spawnOptions.command, binary, constants.COPYFILE_FICLONE);
         chmodSync(binary, 0o111);
         // setpriv's own exec leaves it the sprite's capabilities, which it drops for the next one: the
