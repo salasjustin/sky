@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { brokerPublishMain, brokerSyncMain } from "./broker-client.js";
@@ -101,7 +101,10 @@ async function main(): Promise<void> {
   // a Codex run's AI Gateway key leaves the env the same way, for the run's gateway proxy alone
   const codexEnv =
     config.runtime === "codex" ? withdrawCodexKey(process.env) : {};
-  const seal = createSeal();
+  // sealed copies of the agent's binaries are kept between runs (`seal.ts`), in a directory of this user's
+  const seal = createSeal(process.platform, {
+    cache: join(tmpdir(), `sky-sealed-${process.getuid?.() ?? 0}`),
+  });
   const claim = process.env.PROMPT_FILE
     ? claimRunLog(process.env.PROMPT_FILE)
     : undefined;

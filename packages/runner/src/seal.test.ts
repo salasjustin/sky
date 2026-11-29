@@ -2,13 +2,16 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -475,6 +478,119 @@ describe("createSeal", () => {
       expect(() => removeSealedCopiesNow()).not.toThrow();
       expect(readdirSync(join(dir, "b"))).toEqual([]);
       expect(readdirSync(join(dir, "a"))).toHaveLength(1);
+    });
+
+    describe("the cache of sealed copies", () => {
+      let cache: string;
+      beforeEach(() => {
+        cache = join(dir, "cache");
+        writeFileSync(binary, "version one");
+      });
+      const launch = (command = binary, program?: string) => {
+        const notes: string[] = [];
+        const argv: string[] = [];
+        const seal = sealOn(SANDBOX, {
+          dir: copies,
+          cache,
+          spawn: (_command, args) => {
+            argv.push(...args);
+            return fakeProcess();
+          },
+        });
+        seal.spawn({
+          command,
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+          note: (how) => notes.push(how),
+          ...(program && { program }),
+        });
+        // the binary `sh` execs is the argument before the caller's own
+        return { notes, binary: argv[argv.indexOf('exec "$0" "$@"') + 1] };
+      };
+
+      test("a second launch with the same binary copies nothing and execs the same file, untouched", () => {
+        const first = launch();
+        const before = statSync(first.binary as string, { bigint: true });
+        const second = launch();
+        const after = statSync(second.binary as string, { bigint: true });
+        expect(second.notes).toEqual(["reused"]);
+        expect(second.binary).toBe(first.binary);
+        expect([after.ino, after.ctimeNs]).toEqual([
+          before.ino,
+          before.ctimeNs,
+        ]);
+        expect(first.notes).toEqual(["cached"]);
+        expect(statSync(first.binary as string).mode & 0o7777).toBe(0o111);
+      });
+
+      test("no launch leaves a per-run copy, and none is removed when the process ends", () => {
+        const claude = fakeProcess();
+        const seal = sealOn(SANDBOX, {
+          dir: copies,
+          cache,
+          spawn: () => claude,
+        });
+        start(seal);
+        claude.emit("exit", 0);
+        expect(() => readdirSync(copies)).toThrow(/ENOENT/);
+        expect(readdirSync(cache)).toEqual([expect.stringMatching(/^claude-/)]);
+      });
+
+      test("a changed binary is copied again, and the old copy stays for the runs still on it", () => {
+        const first = launch();
+        writeFileSync(binary, "version two");
+        const second = launch();
+        expect(second.notes).toEqual(["cached"]);
+        expect(second.binary).not.toBe(first.binary);
+        expect(readdirSync(cache)).toHaveLength(2);
+      });
+
+      test("an older copy of the same program is pruned once it is old, and another program's is not", () => {
+        const old = launch().binary as string;
+        const other = launch(binary, "codex").binary as string;
+        const oldDir = join(old, "..");
+        const hourAgo = new Date(Date.now() - 2 * 3_600_000);
+        utimesSync(oldDir, hourAgo, hourAgo);
+        utimesSync(join(other, ".."), hourAgo, hourAgo);
+        writeFileSync(binary, "version two");
+        launch();
+        expect(() => statSync(oldDir)).toThrow(/ENOENT/);
+        expect(statSync(other).isFile()).toBe(true);
+      });
+
+      test("a copy whose mode was changed is replaced", () => {
+        const first = launch().binary as string;
+        chmodSync(first, 0o755);
+        const second = launch();
+        expect(second.notes).toEqual(["cached"]);
+        expect(statSync(first).mode & 0o7777).toBe(0o111);
+      });
+
+      test("a copy whose content was written over is replaced, mode put back or not", () => {
+        const first = launch().binary as string;
+        chmodSync(first, 0o755);
+        writeFileSync(first, "something else");
+        chmodSync(first, 0o111);
+        const second = launch();
+        expect(second.notes).toEqual(["cached"]);
+        chmodSync(first, 0o755);
+        expect(readFileSync(first, "utf8")).toBe("version one");
+      });
+
+      test("a copy with another link made to it is replaced", () => {
+        const first = launch().binary as string;
+        linkSync(first, join(dir, "alias"));
+        expect(launch().notes).toEqual(["cached"]);
+      });
+
+      test("a cache directory that is a symlink falls back to a copy for this run alone", () => {
+        const elsewhere = join(dir, "elsewhere");
+        mkdirSync(elsewhere);
+        symlinkSync(elsewhere, cache);
+        expect(launch().notes).toEqual(["copied"]);
+        expect(readdirSync(elsewhere)).toEqual([]);
+      });
     });
   });
 

@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 // Codex 0.172.0 fills its state database (`state_<n>.sqlite` in the Codex home) from the saved
@@ -10,6 +10,9 @@ import { join } from "node:path";
 // `initialize` (`e2e/codex-contention.mjs` with `SKY_CODEX_KILL_BACKFILL=1`). Resetting the status to
 // `pending` makes the next server redo the backfill from the rollout files, which are the sessions'
 // record.
+
+/** How long a state or logs database may make a launch wait for its lock before Sky leaves it to Codex. */
+const BUSY_TIMEOUT_MS = 3_000;
 
 /**
  * How many processes in `procRoot` are a Codex app server: an argv whose program is `codex` (the
@@ -55,14 +58,29 @@ export async function resetStaleBackfill(
   }
   const reset: string[] = [];
   for (const file of files) {
-    let db: InstanceType<typeof sqlite.DatabaseSync> | undefined;
+    const path = join(codexHome, file);
+    // read-only first: the database is opened to write only when a backfill is marked running
+    let running = false;
+    let reader: InstanceType<typeof sqlite.DatabaseSync> | undefined;
     try {
-      db = new sqlite.DatabaseSync(join(codexHome, file), { timeout: 5_000 });
-      const row = db
+      reader = new sqlite.DatabaseSync(path, {
+        readOnly: true,
+        timeout: BUSY_TIMEOUT_MS,
+      });
+      const row = reader
         .prepare("SELECT status FROM backfill_state WHERE id = 1")
         .get() as { status?: string } | undefined;
-      // checked last: a live server may be about to finish it
-      if (row?.status !== "running" || live() > 0) continue;
+      running = row?.status === "running";
+    } catch {
+      // no backfill_state table, or the file is busy: Codex's own handling stands
+    } finally {
+      reader?.close();
+    }
+    // checked last: a live server may be about to finish it
+    if (!running || live() > 0) continue;
+    let db: InstanceType<typeof sqlite.DatabaseSync> | undefined;
+    try {
+      db = new sqlite.DatabaseSync(path, { timeout: BUSY_TIMEOUT_MS });
       // a row a server finished since the SELECT is left as it is, and not reported
       const { changes } = db
         .prepare(
@@ -71,10 +89,70 @@ export async function resetStaleBackfill(
         .run();
       if (Number(changes) > 0) reset.push(file);
     } catch {
-      // no backfill_state table, or the file is busy: Codex's own handling stands
+      // the file is busy: Codex's own handling stands
     } finally {
       db?.close();
     }
   }
   return reset;
+}
+
+/** A write-ahead log smaller than this is left alone: truncating it saves nothing worth a launch's wait. */
+export const LOGS_WAL_TRUNCATE_BYTES = 64 * 1024 * 1024;
+
+// Codex 0.172.0 writes every log line of every run into `logs_<n>.sqlite` in its home, next to the state
+// database, and sets no `journal_size_limit` (`DEFAULT_JOURNAL_SIZE_LIMIT=-1`), so while any Codex holds
+// the database open its WAL only grows: one reached 767 MiB on a sandbox whose disk was already
+// saturated. No config key turns the logs database off, sets its level or caps its size (`sqlite_home`
+// moves it together with the state database, whose threads a resume needs), so Sky truncates the WAL at
+// launch, when no app server holds the database.
+
+/**
+ * Truncates each Codex logs database's write-ahead log of at least `minBytes` back to nothing, when no
+ * Codex app server is alive. Returns what it truncated; none when a server is live or a database is
+ * busy or unreadable, which Codex's own handling stands for.
+ */
+export async function truncateLogsWal(
+  codexHome: string,
+  live: () => number = liveAppServers,
+  minBytes = LOGS_WAL_TRUNCATE_BYTES,
+): Promise<{ file: string; bytes: number }[]> {
+  let files: string[];
+  try {
+    files = readdirSync(codexHome).filter((f) => /^logs_\d+\.sqlite$/.test(f));
+  } catch {
+    return [];
+  }
+  const big: { file: string; bytes: number }[] = [];
+  for (const file of files)
+    try {
+      const bytes = statSync(join(codexHome, `${file}-wal`)).size;
+      if (bytes >= minBytes) big.push({ file, bytes });
+    } catch {}
+  // checked after the sizes, which is the cheap test: a scan of /proc is not
+  if (big.length === 0 || live() > 0) return [];
+  let sqlite: typeof import("node:sqlite");
+  try {
+    sqlite = await import("node:sqlite");
+  } catch {
+    return [];
+  }
+  const truncated: { file: string; bytes: number }[] = [];
+  for (const entry of big) {
+    let db: InstanceType<typeof sqlite.DatabaseSync> | undefined;
+    try {
+      db = new sqlite.DatabaseSync(join(codexHome, entry.file), {
+        timeout: BUSY_TIMEOUT_MS,
+      });
+      // `busy` is 1 when a reader held the checkpoint back; the WAL is then left as it was
+      const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+        | { busy?: number }
+        | undefined;
+      if (row?.busy === 0) truncated.push(entry);
+    } catch {
+    } finally {
+      db?.close();
+    }
+  }
+  return truncated;
 }
