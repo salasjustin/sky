@@ -41,6 +41,18 @@ describe("resetStaleBackfill", () => {
     expect(statusOf()).toBe("running");
   });
 
+  test("a backfill a server finishes between the read and the reset is left complete, and not reported", async () => {
+    seed("running");
+    const finish = () => {
+      const db = new DatabaseSync(join(home, "state_5.sqlite"));
+      db.exec("UPDATE backfill_state SET status = 'complete'");
+      db.close();
+      return 0;
+    };
+    expect(await resetStaleBackfill(home, finish)).toEqual([]);
+    expect(statusOf()).toBe("complete");
+  });
+
   test("a complete backfill is left alone", async () => {
     seed("complete");
     expect(await resetStaleBackfill(home, () => 0)).toEqual([]);

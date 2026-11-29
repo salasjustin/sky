@@ -117,9 +117,13 @@ await new Promise(
 // n more saved sessions, copies of that one, and no state database: what Codex has to backfill
 const sessions = Number(process.env.SKY_CODEX_SESSIONS ?? 0);
 if (sessions > 0) {
-  const day = join(home, "sessions", "2026", "11", "29");
-  const file = readdirSync(day).find((f) => f.endsWith(".jsonl")) ?? "";
-  const body = readFileSync(join(day, file), "utf8");
+  // Codex files the saver's rollout under the date it ran
+  const saved = join(home, "sessions");
+  const file = readdirSync(saved, { recursive: true }).find((f) =>
+    /(^|\/)rollout-[^/]*\.jsonl$/.test(f),
+  );
+  if (!file) throw new Error(`no saved rollout under ${saved}`);
+  const body = readFileSync(join(saved, file), "utf8");
   for (let i = 0; i < sessions; i++) {
     const id = randomUUID();
     const d = String(1 + (i % 28)).padStart(2, "0");

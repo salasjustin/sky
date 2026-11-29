@@ -62,10 +62,13 @@ export async function resetStaleBackfill(
         .get() as { status?: string } | undefined;
       // checked last: a live server may be about to finish it
       if (row?.status !== "running" || live() > 0) continue;
-      db.prepare(
-        "UPDATE backfill_state SET status = 'pending' WHERE id = 1 AND status = 'running'",
-      ).run();
-      reset.push(file);
+      // a row a server finished since the SELECT is left as it is, and not reported
+      const { changes } = db
+        .prepare(
+          "UPDATE backfill_state SET status = 'pending' WHERE id = 1 AND status = 'running'",
+        )
+        .run();
+      if (Number(changes) > 0) reset.push(file);
     } catch {
       // no backfill_state table, or the file is busy: Codex's own handling stands
     } finally {
