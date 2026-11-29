@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +11,9 @@ import {
   openDb,
   previews,
   runs,
+  webhooks,
 } from "@sky/db";
-import type { AgentId, EnvironmentId } from "@sky/shared";
+import type { AgentId, EnvironmentId, WebhookId } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
@@ -257,6 +259,59 @@ test.each([
     );
   },
 );
+
+test("rebuild keeps the env's webhook, in the answer and on the row", async () => {
+  const envId = readyEnv();
+  const secret = await app.request(
+    `/v1/environments/${envId}/secrets/SKY_WEBHOOK_SECRET`,
+    {
+      method: "PUT",
+      headers: json,
+      // minted per run: a fixture never holds a secret's value
+      body: JSON.stringify({ value: randomBytes(18).toString("hex") }),
+    },
+  );
+  expect(secret.status).toBe(200);
+  const applied = await app.request(`/v1/environments/${envId}`, {
+    method: "PATCH",
+    headers: json,
+    body: JSON.stringify({
+      webhook: {
+        url: "https://signal.example.com/v1/webhooks/routine",
+        format: "openbot",
+        events: ["run.finished"],
+      },
+    }),
+  });
+  expect(applied.status).toBe(200);
+  const { webhook } = (await applied.json()) as {
+    webhook: { id: string };
+  };
+  expect(webhook).toEqual({
+    id: expect.stringMatching(/^whk_/),
+    url: "https://signal.example.com/v1/webhooks/routine",
+    format: "openbot",
+    events: ["run.finished"],
+  });
+
+  const res = await rebuild(envId);
+  expect(res.status).toBe(202);
+  expect(((await res.json()) as { webhook: unknown }).webhook).toEqual(webhook);
+  await settled(envId);
+
+  expect(
+    db.select().from(environments).where(eq(environments.id, envId)).get()
+      ?.webhookId,
+  ).toBe(webhook.id);
+  expect(
+    db
+      .select()
+      .from(webhooks)
+      .where(eq(webhooks.id, webhook.id as WebhookId))
+      .all(),
+  ).toMatchObject([{ id: webhook.id, environmentIds: [envId] }]);
+  expect(await getEnv(envId)).toMatchObject({ webhook });
+});
 
 test("rebuild is admin only, and 404 for an unknown env", async () => {
   const envId = readyEnv();
