@@ -94,7 +94,8 @@ describe("liveAppServers", () => {
   });
 
   test("a sealed Codex, started from a copy named codex in the seal's directory, counts; a claude-named copy does not", () => {
-    const sealed = "/home/sprite/.sky/creds/sky-claude-6f1c2d3e-0000-4000-8000-000000000001";
+    const sealed =
+      "/home/sprite/.sky/creds/sky-claude-6f1c2d3e-0000-4000-8000-000000000001";
     addProc("21", `${sealed}/codex`, "-c", "x=1", "app-server");
     addProc("22", `${sealed}/claude`, "-c", "x=1", "app-server");
     expect(liveAppServers(proc)).toBe(1);

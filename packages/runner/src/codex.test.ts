@@ -2067,7 +2067,9 @@ describe("runCodexSession", () => {
       config.sessionId = "thr_1";
       config.sessionEnv.FAKE_CODEX_RESUME_GATE = gate;
       const resumeWarnings = () =>
-        slowWarnings().filter((e) => e.payload.message.includes("thread/resume"));
+        slowWarnings().filter((e) =>
+          e.payload.message.includes("thread/resume"),
+        );
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         const done = run();
@@ -2611,7 +2613,10 @@ describe("AppServer", () => {
       const onSlow = vi.fn();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
-        await server.request("ping", undefined, { slowAfterMs: 20_000, onSlow });
+        await server.request("ping", undefined, {
+          slowAfterMs: 20_000,
+          onSlow,
+        });
         await vi.advanceTimersByTimeAsync(120_000);
         expect(onSlow).not.toHaveBeenCalled();
       } finally {
@@ -2627,7 +2632,9 @@ describe("AppServer", () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         // the kill below rejects the call; nobody awaits it
-        server.request("ping", undefined, { slowAfterMs: 20_000, onSlow }).catch(() => {});
+        server
+          .request("ping", undefined, { slowAfterMs: 20_000, onSlow })
+          .catch(() => {});
         await vi.advanceTimersByTimeAsync(19_999);
         expect(onSlow).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(1);

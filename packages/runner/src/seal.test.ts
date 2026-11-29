@@ -303,9 +303,7 @@ describe("createSeal", () => {
       "with program %s, execs a copy whose name ends in %s",
       (program, end) => {
         const [start] = startedOn(SANDBOX, program);
-        expect(start?.args[5]).toMatch(
-          new RegExp(`/sky-claude-[^/]+${end}$`),
-        );
+        expect(start?.args[5]).toMatch(new RegExp(`/sky-claude-[^/]+${end}$`));
       },
     );
 
