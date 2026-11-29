@@ -7,6 +7,23 @@ import {
 import { readPublishArgs } from "./publish.js";
 import { SYNC_HELP, SYNC_USAGE, syncArgs } from "./sync.js";
 
+/**
+ * Set in the env of a Codex run's commands, and not a secret: `tools` when the run serves the
+ * `sky_publish` and `sky_sync` tools, `none` when its environment has no connector to serve them with.
+ * `runner.mjs publish` and `sync` work only in Claude Code runs, where the runner hands its commands a
+ * broker socket, so on a Codex run the shell form says which of the two holds instead of failing for
+ * want of a socket. Any other non-empty value reads as `tools`.
+ */
+export const CODEX_RUN_ENV = "SKY_CODEX_RUN";
+
+const codexShellForm = (op: "publish" | "sync", env: NodeJS.ProcessEnv) => {
+  const run = env[CODEX_RUN_ENV];
+  if (!run) return undefined;
+  if (run === "none")
+    return `sky ${op}: this Codex run can't publish or sync because its environment has no GITHUB_CONNECTOR secret. Set one with sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>. Nothing was sent.\n`;
+  return `sky ${op}: on Codex runs, ${op} with the sky_${op} tool; runner.mjs ${op} works only in Claude Code runs. Nothing was sent.\n`;
+};
+
 type Io = {
   cwd: string;
   stdout: (s: string) => void;
@@ -93,6 +110,11 @@ export async function brokerPublishMain(
   env: NodeJS.ProcessEnv,
   io: Io,
 ): Promise<number> {
+  const onCodex = codexShellForm("publish", env);
+  if (onCodex) {
+    io.stderr(onCodex);
+    return 2;
+  }
   // a `--body @file` goes as its path: the runner reads it, and only from where it allows
   const args = await readPublishArgs(argv, io, { deferBodyFile: true });
   if ("code" in args) return args.code;
@@ -114,6 +136,11 @@ export async function brokerSyncMain(
   env: NodeJS.ProcessEnv,
   io: Io,
 ): Promise<number> {
+  const onCodex = codexShellForm("sync", env);
+  if (onCodex) {
+    io.stderr(onCodex);
+    return 2;
+  }
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.stdout(`usage: ${SYNC_USAGE}\n${SYNC_HELP}\n`);
     return 0;
