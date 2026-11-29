@@ -32,6 +32,7 @@ import {
   CODEX_BIN,
   CODEX_PROVIDER,
   CODEX_PROXY_TOKEN_ENV,
+  CODEX_STARTUP_TIMEOUT_MS,
   codexConfigToml,
   codexInstructions,
   codexRunOverrides,
@@ -586,9 +587,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return;
     }
     case "thread/start": cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: { thread: { id: thread } } });
-    case "thread/resume":
+    case "thread/resume": {
       if (m.params.threadId !== thread) return send({ id: m.id, error: { code: -32600, message: "no rollout found" } });
-      cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: { thread: { id: thread } } });
+      const answer = () => { cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); send({ id: m.id, result: { thread: { id: thread } } }); };
+      // FAKE_CODEX_RESUME_GATE names a file: the reply waits until it exists, as a Codex held up by its state database does
+      const gate = process.env.FAKE_CODEX_RESUME_GATE;
+      if (!gate) return answer();
+      const poll = setInterval(() => { if (!require("node:fs").existsSync(gate)) return; clearInterval(poll); answer(); }, 5);
+      return;
+    }
     case "turn/start":
       send({ id: m.id, result: { turn: { id: turn, status: "inProgress", items: [] } } });
       mcpStatus("FAKE_CODEX_MCP_STATUS_LIVE");
@@ -2015,6 +2022,118 @@ describe("runCodexSession", () => {
     expect(log.find((m) => m.method === "thread/resume")?.params.threadId).toBe(
       "thr_1",
     );
+  });
+
+  describe("a slow start", () => {
+    const slowWarnings = () =>
+      ofType("runner.warning").filter((e) =>
+        e.payload.message.includes("slow to start"),
+      );
+    // the runner's timers are fake, the fake Codex's are real: advance until `until` holds, then open the gate
+    const advanceUntil = (check: () => void) =>
+      vi.waitFor(
+        async () => {
+          await vi.advanceTimersByTimeAsync(5_000);
+          check();
+        },
+        { timeout: 20_000, interval: 20 },
+      );
+
+    test("initialize past 60 s but inside the cap starts the run, and says it was slow once", async () => {
+      const gate = join(root, "init-gate");
+      config.sessionEnv.FAKE_CODEX_INIT_GATE = gate;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        await advanceUntil(() => expect(slowWarnings()).toHaveLength(1));
+        // 65 s in, past the old 60 s cap
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(ofType("run.failed")).toEqual([]);
+        vi.useRealTimers();
+        writeFileSync(gate, "");
+        expect(await done).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(slowWarnings()).toHaveLength(1);
+      expect(slowWarnings()[0]?.payload.message).toContain("initialize");
+    });
+
+    test("thread/resume past 60 s but inside the cap starts the run", async () => {
+      const gate = join(root, "resume-gate");
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_GATE = gate;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        await advanceUntil(() =>
+          expect(slowWarnings().map((e) => e.payload.message)).toEqual([
+            expect.stringContaining("thread/resume"),
+          ]),
+        );
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(ofType("run.failed")).toEqual([]);
+        vi.useRealTimers();
+        writeFileSync(gate, "");
+        expect(await done).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test("a fast start posts no slow-start warning", async () => {
+      expect(await run()).toBe(0);
+      expect(slowWarnings()).toEqual([]);
+    });
+
+    test("thread/resume silent past the cap fails with the timeout, not 'has no thread'", async () => {
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_GATE = join(root, "never");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        await vi.waitFor(
+          async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ofType("run.failed")).toHaveLength(1);
+          },
+          { timeout: 20_000, interval: 20 },
+        );
+        vi.useRealTimers();
+        expect(await done).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+      const error = ofType("run.failed")[0]?.payload.error;
+      expect(error).toMatch(
+        new RegExp(
+          `didn't answer thread/resume for thr_1 within ${CODEX_STARTUP_TIMEOUT_MS / 1000} s`,
+        ),
+      );
+      expect(error).not.toMatch(/has no thread/);
+    });
+
+    test("initialize silent past the cap fails with the timeout", async () => {
+      config.sessionEnv.FAKE_CODEX_INIT_GATE = join(root, "never");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        await vi.waitFor(
+          async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ofType("run.failed")).toHaveLength(1);
+          },
+          { timeout: 20_000, interval: 20 },
+        );
+        vi.useRealTimers();
+        expect(await done).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(ofType("run.failed")[0]?.payload.error).toContain(
+        `didn't answer initialize within ${CODEX_STARTUP_TIMEOUT_MS} ms`,
+      );
+    });
   });
 
   test("a thread Codex doesn't have fails the run", async () => {
