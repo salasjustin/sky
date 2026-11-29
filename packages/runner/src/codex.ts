@@ -11,9 +11,11 @@
  * change (approval policy `untrusted`); the runner answers each from the environment's approval
  * policy, as it does for Claude Code, and opens a request for the person when the policy holds the
  * call. Codex's own sandbox is off (`danger-full-access`): the sprite is the sandbox, as it is for
- * Claude Code. The agent's `publish` and `sync` are tools the runner serves itself
- * (`sky_publish`, `sky_sync`), through the same broker and the same one approval, so the GitHub
- * connector never reaches the agent's commands.
+ * Claude Code. The agent's `publish` and `sync` are tools (`sky_publish`, `sky_sync`) of a stdio MCP
+ * server the runner writes into every run's `config.toml` (`codex-tools.ts`), first run or follow-up,
+ * so they follow the environment's connector on every run. The server forwards each call to the runner over a socket
+ * only it is told of, and the runner serves it through the same broker and the same one approval, so
+ * neither the GitHub connector nor a broker token reaches the agent's commands.
  *
  * The gateway key stays in the runner: Codex reaches the gateway through a proxy the runner starts
  * on the loopback interface for the run (`codex-proxy.ts`), with a token made for the run, so nothing
@@ -26,12 +28,15 @@
  * installs them under the run's Codex home. Their hooks run without Codex's per-hook trust, and get
  * Codex's env, proxy token included, so a hook can make model calls through the run while it lasts.
  *
- * Not carried over from the Claude Code session: the base profile's MCP servers, background tasks,
- * the default git identity and the outside-read gate. Codex runs the commands it counts as read-only
- * (`cat`, `ls`, `grep` and the like) without asking, wherever they read.
+ * The base profile's MCP servers are written into Codex's config by name only (the values stay in
+ * Codex's env), and each MCP tool call asks, so Sky's approval policy answers it as on Claude Code.
+ *
+ * Not carried over from the Claude Code session: background tasks, the default git identity and the
+ * outside-read gate. Codex runs the commands it counts as read-only (`cat`, `ls`, `grep` and the like)
+ * without asking, wherever they read.
  */
 import type { ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   mkdirSync,
   readdirSync,
@@ -44,6 +49,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { isDeepStrictEqual } from "node:util";
 import {
   type AutoApproved,
   type Decision,
@@ -65,20 +71,39 @@ import {
   BROKER_SOCKET_ENV,
   BROKER_TOKEN_ENV,
   type Broker,
+  type BrokerDeps,
   brokerSocketIn,
   startBroker,
 } from "./broker.js";
-import { askBroker } from "./broker-client.js";
+import { askBroker, CODEX_RUN_ENV } from "./broker-client.js";
+import {
+  codexMcpTables,
+  codexRefusedWarning,
+  codexUnresolvedWarning,
+  SKY_TOOLS_SERVER,
+  tomlString,
+} from "./codex-mcp.js";
 import {
   type GatewayProxy,
   type GatewayProxyOptions,
   startGatewayProxy,
 } from "./codex-proxy.js";
+import { resetStaleBackfill } from "./codex-state.js";
+import {
+  PUBLISH_TOOL,
+  SYNC_TOOL,
+  skyToolsTable,
+  startToolsChannel,
+  TOOLS_SECRET_ENV,
+  TOOLS_SOCKET_ENV,
+  type ToolReply,
+  toolsSocketIn,
+} from "./codex-tools.js";
 import { CODEX_KEY_ENV, type Config } from "./config.js";
-import { CONNECTOR_ENV, withoutConnector } from "./connector.js";
+import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
-import { policyOutcome } from "./policy.js";
+import { matchesPolicy, policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
 import type { Seal } from "./seal.js";
 import { scratchDirOf, withSessionGitConfig } from "./session.js";
@@ -91,6 +116,20 @@ import { commitAll, diffRollup, headSha } from "./worktree.js";
 
 /** The Codex version Sky installs on every sprite (`provision.ts`) and was tested against. */
 export const CODEX_VERSION = "0.172.0";
+/**
+ * How long `initialize` and `thread/resume` may take. A second app server in a Codex home whose state
+ * database is still being backfilled from the saved sessions waits on it (Codex logs "state db
+ * backfill is running ...; waiting up to 30s before retrying startup initialization"), and on a home
+ * with 8,000 saved sessions measured on 0.172.0 that is 85 s for the first server and over 190 s for
+ * a second one started with it (`e2e/codex-contention.mjs`); with the backfill done, 100 ms. Two of
+ * these, the refresh's budget (a quarter of the launch time left, `envRefreshBudgetMs`) and the plugin
+ * refresh (71 s) fit when the runner starts with at least 12.25 minutes of `LAUNCH_DEADLINE_MINUTES`
+ * left, which the API sets to what remains of its 15. `thread/start` has no saved session to read and
+ * keeps 60 s.
+ */
+export const CODEX_STARTUP_TIMEOUT_MS = 240_000;
+/** The wait after which a start still going is told to the owner, so a slow one isn't silence. */
+export const CODEX_SLOW_START_MS = 20_000;
 /** The model a Codex run uses when `SKY_CODEX_MODEL` names none, as the AI Gateway names it. */
 export const DEFAULT_CODEX_MODEL = "deepseek/deepseek-v4.1-flash-1017";
 /** The model provider Sky writes into Codex's config: the AI Gateway's Codex endpoint. */
@@ -98,9 +137,6 @@ export const CODEX_PROVIDER = "sky-gateway";
 export const GATEWAY_CODEX_URL = "https://ai-gateway.vercel.sh/codex/v1";
 /** Where `provision.ts` installs Codex; `SKY_CODEX_BIN` overrides it. */
 export const CODEX_BIN = "/opt/sky/node_modules/.bin/codex";
-
-const PUBLISH_TOOL = "sky_publish";
-const SYNC_TOOL = "sky_sync";
 
 const PLATFORM_PACKAGES: Record<string, { pkg: string; triple: string }> = {
   x64: {
@@ -193,17 +229,26 @@ export function missingCodexPluginWarnings(
 /** Where Codex finds the run's gateway proxy token: the name its provider's `env_key` gives. */
 export const CODEX_PROXY_TOKEN_ENV = "SKY_CODEX_GATEWAY_TOKEN";
 
+/** What Codex never inherits from the session's env (the runner sets the proxy token itself), and no base-profile server may name. */
+const CODEX_WITHHELD: readonly string[] = [
+  "SKY_CODEX_HOME",
+  "AGENT_TOKEN",
+  CODEX_KEY_ENV,
+  CODEX_PROXY_TOKEN_ENV,
+  ...CONNECTOR_VARS,
+];
+
 /**
- * Codex's `config.toml` for Sky's runs: the run's gateway proxy as the model provider, keyed by the
- * proxy's token, and every command given the whole env Codex starts with (the project's secrets
- * included, as Claude Code's commands get them) except that token. The gateway key itself never
- * reaches Codex (`codex-proxy.ts`). The runner leaves its event token and the GitHub connector out of
- * that env, and pins git's `core.fsmonitor` off in it. Each plugin in `plugins` is turned on; the
- * environment's setup installs it.
+ * Codex's `config.toml`, which every Codex run in the Codex home reads at thread start and resume, so
+ * it holds nothing of one run's own (`codexRunOverrides` carries that): Sky's gateway proxy as the
+ * model provider, keyed by the proxy token's env var, and every command given the whole env Codex
+ * starts with (the project's secrets included, as Claude Code's commands get them) except that token.
+ * The gateway key itself never reaches Codex (`codex-proxy.ts`). The runner leaves its event token
+ * and the GitHub connector out of that env, and pins git's `core.fsmonitor` off in it. `mcpTables`
+ * are the base profile's servers (`codexMcpTables`) and Sky's own (`skyToolsTable`).
  */
 export function codexConfigToml(
-  baseUrl: string,
-  plugins: readonly string[] = [],
+  mcpTables: readonly (readonly string[])[] = [],
 ): string {
   return [
     "# written by Sky's runner on every Codex run; edits here are replaced",
@@ -211,18 +256,63 @@ export function codexConfigToml(
     "",
     `[model_providers.${CODEX_PROVIDER}]`,
     'name = "Vercel AI Gateway"',
-    `base_url = "${baseUrl}"`,
     `env_key = "${CODEX_PROXY_TOKEN_ENV}"`,
     'wire_api = "responses"',
     "",
     "[shell_environment_policy]",
     'inherit = "all"',
     "ignore_default_excludes = true",
-    `exclude = ["${CODEX_PROXY_TOKEN_ENV}", "${CODEX_KEY_ENV}"]`,
+    // the tools channel's socket and secret are Codex's own, passed to the `sky` MCP server alone
+    `exclude = ["${CODEX_PROXY_TOKEN_ENV}", "${CODEX_KEY_ENV}", "${TOOLS_SOCKET_ENV}", "${TOOLS_SECRET_ENV}"]`,
     "",
-    // ids are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and `-` (`config.ts`)
-    ...plugins.flatMap((id) => [`[plugins."${id}"]`, "enabled = true", ""]),
+    ...mcpTables.flat(),
   ].join("\n");
+}
+
+/** A Codex request that went unanswered for its whole timeout, as against one Codex answered with an error. */
+export class CodexTimeoutError extends Error {}
+
+/** Codex's own error reply to a request, as against the process ending before it answered. */
+export class CodexErrorReply extends Error {}
+
+/**
+ * A run's own settings, as `-c key=value` options for `codex app-server`, kept out of the shared
+ * `config.toml`: the run's proxy address (its port is the kernel's pick), the plugins it turns on (the
+ * environment's setup installs them; ids are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and
+ * `-`, `config.ts`), the `sky` MCP server's tool timeout, and `disabledServers`, the file's
+ * base-profile servers whose secrets this run's env lacks, turned off. The options apply to every
+ * thread the process opens or resumes, and none is a secret: the proxy's token reaches Codex only as
+ * `SKY_CODEX_GATEWAY_TOKEN`.
+ */
+export function codexRunOverrides(run: {
+  baseUrl: string;
+  plugins: readonly string[];
+  toolTimeoutSec?: number;
+  disabledServers?: readonly string[];
+}): string[] {
+  const servers = [
+    ...(run.toolTimeoutSec === undefined
+      ? []
+      : [
+          `${SKY_TOOLS_SERVER}={tool_timeout_sec=${Math.max(60, Math.ceil(run.toolTimeoutSec))}}`,
+        ]),
+    ...(run.disabledServers ?? []).map(
+      (name) => `${tomlString(name)}={enabled=false}`,
+    ),
+  ];
+  const overrides = [
+    `model_providers.${CODEX_PROVIDER}.base_url=${tomlString(run.baseUrl)}`,
+    // one inline table: a dotted `-c` path keeps the quotes of a `"kru@kru"` key as part of the name
+    ...(run.plugins.length > 0
+      ? [
+          `plugins={${run.plugins.map((id) => `${tomlString(id)}={enabled=true}`).join(",")}}`,
+        ]
+      : []),
+    // one inline table: a later `mcp_servers=` replaces an earlier `mcp_servers.<name>.<key>=` whole,
+    // and the table merges into the file's key by key, so a turned-off server keeps its command or url
+    ...(servers.length > 0 ? [`mcp_servers={${servers.join(",")}}`] : []),
+  ];
+  return overrides.flatMap((override) => ["-c", override]);
 }
 
 /**
@@ -328,6 +418,7 @@ export function codexInstructions(options: {
           : []),
         `To publish your branch and open a pull request, commit your work, then call the \`${PUBLISH_TOOL}\` tool with a \`title\` and a \`body\` instead of \`git push\` or \`gh pr create\`. It sends the branch's commits to GitHub, opens a pull request into the base branch (or finds the open one), and returns its URL. Call it again after more commits to update the same pull request; add new commits rather than amending published ones. \`branch\` publishes to a GitHub branch of that name instead of your worktree's; pass the same one each time.`,
         `Call \`${SYNC_TOOL}\` when GitHub's default branch may have moved, when the person says they pushed to your branch, or when \`${PUBLISH_TOOL}\` refuses because GitHub's branch moved: it refreshes \`origin/<default>\` (up to ${DEFAULT_MAX_COMMITS} commits) and brings commits pushed to your GitHub branch into your worktree, rebasing your unpublished commits onto them. It refuses on uncommitted changes, a conflict or a merge commit, and then changes nothing. Pass the same \`branch\` you publish with.`,
+        `Publish and sync are these two tools on this runtime, never a shell command: don't run \`node /opt/sky/runner.mjs publish\` or \`sync\` (they work only in Claude Code runs and fail here).`,
         `Each of those two tools opens one approval for the person and waits for it, showing what goes out; a denied approval sends nothing. Don't commit or switch branches while one waits.`,
       ].join("\n"),
     );
@@ -348,55 +439,6 @@ export function codexInstructions(options: {
     );
   return parts.join("\n\n");
 }
-
-/** The tools the runner serves itself: the agent's `publish` and `sync`, through the broker. */
-const DYNAMIC_TOOLS = [
-  {
-    type: "function",
-    name: PUBLISH_TOOL,
-    description:
-      "Publish this worktree's branch to GitHub and open (or update) its pull request, after the person approves. Returns the pull request's URL.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        title: { type: "string", description: "The pull request's title." },
-        body: {
-          type: "string",
-          description: "The pull request's description, in Markdown.",
-        },
-        base: {
-          type: "string",
-          description:
-            "The branch to merge into; the default branch when absent.",
-        },
-        branch: {
-          type: "string",
-          description:
-            "A GitHub branch to publish to instead of the worktree's own.",
-        },
-      },
-      required: ["title"],
-      additionalProperties: false,
-    },
-  },
-  {
-    type: "function",
-    name: SYNC_TOOL,
-    description:
-      "Refresh origin/<default> from GitHub and bring commits pushed to your GitHub branch into the worktree, after the person approves.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        branch: {
-          type: "string",
-          description:
-            "The GitHub branch you publish to, if not the worktree's own.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-];
 
 const PublishArgs = z.object({
   title: z.string().min(1),
@@ -488,6 +530,11 @@ const TurnNote = z.looseObject({
     status: z.string(),
     error: TurnError.nullish(),
   }),
+});
+const McpStatusNote = z.looseObject({
+  name: z.string(),
+  status: z.string(),
+  error: z.string().nullish(),
 });
 const ErrorNote = z.looseObject({
   threadId: z.string().optional(),
@@ -593,6 +640,30 @@ const ApprovalParams = z.looseObject({
   cwd: z.string().nullish(),
   reason: z.string().nullish(),
 });
+const ElicitationParams = z.looseObject({
+  threadId: z.string(),
+  serverName: z.string(),
+  mode: z.string().nullish(),
+  message: z.string().nullish(),
+  url: z.string().nullish(),
+  requestedSchema: z.unknown().optional(),
+  _meta: z
+    .looseObject({
+      codex_approval_kind: z.unknown().optional(),
+      // the raw MCP tool name and the call's exact arguments, on Codex's own tool-call ask
+      tool_name: z.string().optional().catch(undefined),
+      tool_params: z.unknown().optional(),
+    })
+    .nullish(),
+});
+/** Whether a form asks for fields Sky can't fill in: anything but an absent or empty `properties`. */
+const asksForFields = (schema: unknown): boolean => {
+  if (schema == null) return false;
+  if (typeof schema !== "object") return true;
+  const { properties } = schema as { properties?: unknown };
+  if (properties == null) return false;
+  return typeof properties !== "object" || Object.keys(properties).length > 0;
+};
 const ToolCallParams = z.looseObject({
   threadId: z.string(),
   callId: z.string(),
@@ -646,6 +717,10 @@ export type CodexDeps = {
   seal: Seal;
   /** The Codex binary; `SKY_CODEX_BIN`, else `CODEX_BIN`. */
   bin?: string;
+  /** What Codex starts as the `sky` tools server: this runner's own bundle, `codex-tools`, when absent. */
+  toolsCommand?: { command: string; args: string[] };
+  /** What runs a publish or sync once approved; the broker's own unless a test stands in. */
+  brokerRuns?: Pick<BrokerDeps, "publishRun" | "syncRun">;
   /** How long a stopped turn gets to end before Codex is killed. */
   stopGraceMs?: number;
 };
@@ -872,6 +947,62 @@ export async function runCodexSession(
   let heartbeat: ReturnType<typeof createHeartbeat> | undefined;
   const startedAt = Date.now();
   const progress = { giveUp: abortController.signal };
+  let toolsChannel: { close: () => Promise<void> } | undefined;
+  // the socket and secret only the `sky` tools server is passed; never in the agent's commands' env
+  let toolsEnv: NodeJS.ProcessEnv = {};
+
+  /**
+   * One `sky_publish` or `sky_sync` call, from the `sky` MCP server's channel (or a dynamic tool call a
+   * thread started before the tools moved there still makes): the runner asks its own broker, which
+   * opens the one approval and does the sending, with a token issued for this call alone.
+   */
+  const callSkyTool = async (
+    tool: string,
+    rawArgs: unknown,
+  ): Promise<ToolReply> => {
+    if (tool !== PUBLISH_TOOL && tool !== SYNC_TOOL)
+      return { text: `No tool named ${tool} here.`, success: false };
+    if (!broker)
+      return {
+        text: `${tool} needs the environment's GitHub connector, which this run doesn't have: nothing was sent.`,
+        success: false,
+      };
+    const op = tool === PUBLISH_TOOL ? "publish" : "sync";
+    const parsed =
+      op === "publish"
+        ? PublishArgs.safeParse(rawArgs)
+        : SyncArgs.safeParse(rawArgs);
+    if (!parsed.success)
+      return {
+        text: `Invalid arguments: ${parsed.error.message}`,
+        success: false,
+      };
+    const callId = `tool_${randomUUID().replaceAll("-", "")}`;
+    const token = broker.issue(callId, op);
+    let out = "";
+    try {
+      const code = await askBroker(
+        `sky ${op}`,
+        { op, ...parsed.data },
+        {
+          [BROKER_SOCKET_ENV]: brokerSocketIn(scratch),
+          [BROKER_TOKEN_ENV]: token,
+        },
+        {
+          cwd,
+          stdout: (s) => {
+            out += s;
+          },
+          stderr: (s) => {
+            out += s;
+          },
+        },
+      );
+      return { text: out.trim() || "(no output)", success: code === 0 };
+    } finally {
+      broker.release(callId);
+    }
+  };
 
   try {
     mkdirSync(scratch, { recursive: true, mode: 0o700 });
@@ -883,11 +1014,21 @@ export async function runCodexSession(
         sealProblem: () => deps.seal.problem ?? deps.seal.check(),
         approve: approveBrokered,
         warn: warning,
+        ...deps.brokerRuns,
       });
-    }
-    if (Object.keys(config.mcpServers).length > 0)
+      const secret = randomBytes(32).toString("hex");
+      toolsChannel = await startToolsChannel({
+        socketPath: toolsSocketIn(scratch),
+        secret,
+        call: callSkyTool,
+      });
+      toolsEnv = {
+        [TOOLS_SOCKET_ENV]: toolsSocketIn(scratch),
+        [TOOLS_SECRET_ENV]: secret,
+      };
+    } else
       warning(
-        "this Codex run doesn't load the base profile's MCP servers; only Claude Code runs do",
+        `sky_publish and sky_sync are unavailable in this run: the environment has no ${CONNECTOR_ENV} secret, so nothing can be published or synced from it. Set one with sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>.`,
       );
     const key = deps.codexEnv[CODEX_KEY_ENV];
     if (!key) throw new Error(`${CODEX_KEY_ENV} is not set for this run`);
@@ -898,28 +1039,60 @@ export async function runCodexSession(
     });
     const codexHome = codexHomeOf(sessionEnv);
     const plugins = config.codexPlugins ?? [];
-    writeCodexConfig(codexHome, codexConfigToml(proxy.baseUrl, plugins));
     const bin = deps.bin ?? env.SKY_CODEX_BIN ?? CODEX_BIN;
     // Codex's env, which the agent's commands get whole and its hooks and MCP servers get no more than,
     // never holds the connector (the broker does the sending), the event token (the runner posts the
     // run's events) or the gateway key (the proxy holds it), and its git runs no fsmonitor
-    const {
-      SKY_CODEX_HOME: _home,
-      AGENT_TOKEN: _token,
-      [CODEX_KEY_ENV]: _key,
-      [CODEX_PROXY_TOKEN_ENV]: _proxyToken,
-      ...childEnv
-    } = withoutConnector(withSessionGitConfig(sessionEnv));
+    const childEnv = { ...withSessionGitConfig(sessionEnv) };
+    for (const name of CODEX_WITHHELD) delete childEnv[name];
+    // the base profile's servers by their secrets' names, never their values; one whose secret this
+    // run's env lacks stays in the shared file and is turned off on this run's Codex alone
+    const mcp = codexMcpTables(config.mcpServers, childEnv, CODEX_WITHHELD);
+    if (mcp.unresolved.length > 0)
+      warning(codexUnresolvedWarning(mcp.unresolved));
+    if (mcp.refused.length > 0) warning(codexRefusedWarning(mcp.refused));
+    // publish and sync are tools of the runner's own MCP server, written on every run so a resumed
+    // thread has them as a new one does; with no connector there is nothing to offer
+    const toolsCommand = deps.toolsCommand ?? {
+      command: process.execPath,
+      args: [process.argv[1] ?? "", "codex-tools"],
+    };
+    const tables = [
+      ...mcp.tables,
+      ...(toolsChannel ? [skyToolsTable(toolsCommand)] : []),
+    ];
+    writeCodexConfig(codexHome, codexConfigToml(tables));
+    // an earlier Codex that ended mid-backfill leaves a claim no later one gets past (see codex-state.ts)
+    for (const file of await resetStaleBackfill(codexHome))
+      warning(
+        `Codex's state database ${file} was left mid-backfill by a Codex that ended before finishing it; Sky reset it, so this run's Codex redoes the backfill, which can take a minute or more on a sandbox with many saved sessions`,
+      );
     // the seal's spawn ends the process with this signal; the run's own stop goes through the turn
     child = deps.seal.spawn({
       command: resolveCodexExecutable(bin),
-      args: ["app-server"],
+      args: [
+        ...codexRunOverrides({
+          baseUrl: proxy.baseUrl,
+          plugins,
+          ...(toolsChannel && {
+            toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
+          }),
+          disabledServers: mcp.unresolved.map((u) => u.server),
+        }),
+        "app-server",
+      ],
       name: "Codex",
+      // the argv[0] `liveAppServers` (codex-state.ts) counts a live Codex by
+      program: "codex",
       // drained by the app server for the tail its exit error carries
       stderr: "pipe",
       cwd,
       env: {
         ...childEnv,
+        // not a secret: the agent's shell form of publish and sync reads it to point at the tools, or,
+        // with no connector, at the secret that would give the run them
+        [CODEX_RUN_ENV]: toolsChannel ? "tools" : "none",
+        ...toolsEnv,
         [CODEX_PROXY_TOKEN_ENV]: proxy.token,
         CODEX_HOME: codexHome,
       },
@@ -927,13 +1100,43 @@ export async function runCodexSession(
     }) as ChildProcess;
     server = new AppServer(child, warning);
     const app = server;
+    // a request that Codex's own startup work holds up (see CODEX_STARTUP_TIMEOUT_MS) is told once past 20 s
+    const startupOptions = (method: string) => {
+      const startedAt = Date.now();
+      return {
+        timeoutMs: CODEX_STARTUP_TIMEOUT_MS,
+        signal: abortController.signal,
+        slowAfterMs: CODEX_SLOW_START_MS,
+        onSlow: () =>
+          warning(
+            `Codex is slow to start: ${method} has taken over ${Math.round((Date.now() - startedAt) / 1000)} s, likely filling its state database from the saved sessions or waiting while another Codex run on this sandbox fills it; waiting up to ${CODEX_STARTUP_TIMEOUT_MS / 1000} s`,
+          ),
+      };
+    };
+    // a missing tool isn't silent: the agent would otherwise just not have publish or sync
+    const reportMcpStatus = (params: unknown) => {
+      const status = McpStatusNote.parse(params);
+      if (
+        status.name === SKY_TOOLS_SERVER &&
+        toolsChannel &&
+        (status.status === "failed" || status.status === "cancelled")
+      )
+        warning(
+          `the sky MCP server (sky_publish and sky_sync) ${status.status === "failed" ? "failed to start" : "was cancelled"}, so this run can't publish or sync${status.error ? `: ${status.error}` : ""}`,
+        );
+    };
+    // Codex starts its MCP servers as the thread opens, before the run's handlers below are set
+    const early: unknown[] = [];
+    app.onNotification = (method, params) => {
+      if (method === "mcpServer/startupStatus/updated") early.push(params);
+    };
     await app.request(
       "initialize",
       {
         clientInfo: { name: "sky", title: "Sky", version: CODEX_VERSION },
         capabilities: { experimentalApi: true, requestAttestation: false },
       },
-      { timeoutMs: 60_000, signal: abortController.signal },
+      startupOptions("initialize"),
     );
     // Codex is past its exec, so what the kernel does with its `/proc` entries is settled
     const exposed = deps.seal.check();
@@ -964,21 +1167,27 @@ export async function runCodexSession(
           .request(
             "thread/resume",
             { threadId: config.sessionId, ...threadParams },
-            { timeoutMs: 60_000, signal: abortController.signal },
+            startupOptions("thread/resume"),
           )
           .catch((error: unknown) => {
+            // only Codex's own reply says the thread isn't there; a stop, a silence or an exit says nothing of it
+            if (abortController.signal.aborted) throw error;
+            if (error instanceof CodexTimeoutError)
+              throw new Error(
+                `Codex didn't answer thread/resume for ${config.sessionId} within ${CODEX_STARTUP_TIMEOUT_MS / 1000} s; Codex never said whether the thread exists, so send the follow-up again`,
+              );
+            if (error instanceof CodexErrorReply)
+              throw new Error(
+                `Codex has no thread ${config.sessionId} to resume: ${messageOf(error)}`,
+              );
             throw new Error(
-              `Codex has no thread ${config.sessionId} to resume: ${messageOf(error)}`,
+              `Codex ended or failed during thread/resume for ${config.sessionId}: ${messageOf(error)}`,
             );
           })
-      : await app.request(
-          "thread/start",
-          {
-            ...threadParams,
-            ...(broker && { dynamicTools: DYNAMIC_TOOLS }),
-          },
-          { timeoutMs: 60_000, signal: abortController.signal },
-        );
+      : await app.request("thread/start", threadParams, {
+          timeoutMs: 60_000,
+          signal: abortController.signal,
+        });
     const thread = z
       .object({ thread: z.looseObject({ id: z.string() }) })
       .parse(opened).thread.id;
@@ -1013,6 +1222,8 @@ export async function runCodexSession(
       asked: boolean;
       at: number;
       timer?: NodeJS.Timeout;
+      // an MCP tool call's own server, raw tool name and arguments, for matching Codex's ask to it
+      mcp?: { server: string; tool: string; arguments: unknown };
     };
     const calls = new Map<string, Call>();
     // file changes, by item, for their approval request: it names the item, not the change
@@ -1049,7 +1260,12 @@ export async function runCodexSession(
         progress,
       ).catch(() => {});
     };
-    const track = (itemId: string, name: string, input: unknown) => {
+    const track = (
+      itemId: string,
+      name: string,
+      input: unknown,
+      mcp?: Call["mcp"],
+    ) => {
       if (calls.has(itemId)) return;
       const call: Call = {
         name,
@@ -1057,6 +1273,7 @@ export async function runCodexSession(
         pre: false,
         asked: false,
         at: Date.now(),
+        ...(mcp && { mcp }),
       };
       calls.set(itemId, call);
       // no request comes for a call Codex runs unasked: one not asked about in 250 ms is let go
@@ -1175,7 +1392,12 @@ export async function runCodexSession(
         }
         case "mcpToolCall": {
           const mcp = McpItem.parse(note.item);
-          track(mcp.id, `mcp__${mcp.server}__${mcp.tool}`, mcp.arguments ?? {});
+          const args = mcp.arguments ?? {};
+          track(mcp.id, `mcp__${mcp.server}__${mcp.tool}`, args, {
+            server: mcp.server,
+            tool: mcp.tool,
+            arguments: args,
+          });
           if (!done) return;
           if (mcp.status === "completed")
             settle(
@@ -1357,6 +1579,115 @@ export async function runCodexSession(
       }
     };
 
+    /**
+     * An MCP server's request through Codex. Codex asks before every MCP tool call (the config's
+     * `prompt` mode), and that ask is the call's approval: the environment's policy answers as it does
+     * for the same `mcp__<server>__<tool>` call on a Claude Code run, running one it doesn't name and
+     * holding one it does for the person. A tool-call ask that matches no call in flight goes to the
+     * person, as does a server's own ask (a url shown in full); nothing is accepted unasked. A server's
+     * form with fields is declined: Sky has no way to fill them in.
+     */
+    const answerElicitation = async (
+      rpcId: string,
+      raw: unknown,
+    ): Promise<unknown> => {
+      const params = ElicitationParams.parse(raw);
+      const reply = (action: "accept" | "decline" | "cancel") => ({
+        action,
+        content: action === "accept" ? {} : null,
+        _meta: null,
+      });
+      if (params.threadId !== thread) return reply("decline");
+      const server = params.serverName;
+      const isUrl = params.mode === "url";
+      if (!isUrl && asksForFields(params.requestedSchema)) {
+        warning(
+          `the ${server} MCP server asked for a form with fields, which Sky can't fill in, so it was declined`,
+        );
+        return reply("decline");
+      }
+      const meta = params._meta;
+      const isToolCall =
+        !isUrl && meta?.codex_approval_kind === "mcp_tool_call";
+      const tool = isToolCall ? meta?.tool_name : undefined;
+      const toolParams = meta?.tool_params ?? {};
+      // Codex names no call id: the ask is for an unasked call with this exact server, tool and
+      // arguments, and identical ones are the same call to the policy, so the oldest is taken
+      const [itemId, tracked] =
+        (tool === undefined
+          ? undefined
+          : [...calls].find(
+              ([, call]) =>
+                !call.asked &&
+                call.mcp?.server === server &&
+                call.mcp.tool === tool &&
+                isDeepStrictEqual(call.mcp.arguments, toolParams),
+            )) ?? [];
+      if (tracked) {
+        tracked.asked = true;
+        clearTimeout(tracked.timer);
+      }
+      const toolName =
+        tool === undefined ? `mcp__${server}` : `mcp__${server}__${tool}`;
+      // Sky's own publish and sync tools: the approval a person answers is the broker's, one per call,
+      // showing what goes out, so Codex's ask is answered here, never by the environment's policy and
+      // never with a second inbox request. Only in a run that wrote and serves its own `sky` table, which
+      // Codex ranks above a plugin's `sky` server; without one, a `sky` server is a plugin's and stays
+      // under the policy. No base-profile server can hold the `sky` name
+      if (
+        toolsChannel &&
+        server === SKY_TOOLS_SERVER &&
+        (tool === PUBLISH_TOOL || tool === SYNC_TOOL)
+      ) {
+        if (itemId) emitPre(itemId);
+        return reply("accept");
+      }
+      if (
+        itemId &&
+        !matchesPolicy(config.approvalPolicy, toolName, toolParams)
+      ) {
+        emitPre(itemId);
+        return reply("accept");
+      }
+      const message = params.message ?? "";
+      const input = isToolCall
+        ? toolParams
+        : isUrl
+          ? { message, url: params.url ?? "" }
+          : { message };
+      const summary = isToolCall
+        ? toolName
+        : isUrl
+          ? `${message || toolName} ${params.url ?? ""}`
+          : message || toolName;
+      const withdraw = new AbortController();
+      pending.set(rpcId, withdraw);
+      try {
+        const decision = await decide(
+          {
+            kind: "approval",
+            toolName,
+            toolSummary: bound(summary),
+            toolInput: JSON.stringify(input).slice(0, TOOL_INPUT_POST_MAX),
+          },
+          AbortSignal.any([abortController.signal, withdraw.signal]),
+        );
+        if (decision?.decision === "approve") {
+          if (itemId) emitPre(itemId);
+          return reply("accept");
+        }
+        if (decision?.decision === "deny" && decision.reason)
+          setTimeout(
+            () =>
+              tellReason(`The person denied ${toolName}: ${decision.reason}`),
+            0,
+          );
+        return reply(decision ? "decline" : "cancel");
+      } finally {
+        pending.delete(rpcId);
+      }
+    };
+
     const answerQuestion = async (raw: unknown): Promise<unknown> => {
       const ask = UserInputParams.parse(raw);
       const prompt = ask.questions
@@ -1377,51 +1708,14 @@ export async function runCodexSession(
       };
     };
 
-    /** The agent's `sky_publish` or `sky_sync`: the runner asks its own broker, which opens the approval and does the sending. */
+    /** A dynamic tool call, which only a thread started before the tools moved to the `sky` server still makes. */
     const runTool = async (raw: unknown): Promise<unknown> => {
       const call = ToolCallParams.parse(raw);
-      const reply = (text: string, success: boolean) => ({
-        contentItems: [{ type: "inputText", text: text || "(no output)" }],
-        success,
-      });
-      if (call.tool !== PUBLISH_TOOL && call.tool !== SYNC_TOOL)
-        return reply(`No tool named ${call.tool} here.`, false);
-      if (!broker)
-        return reply(
-          `${call.tool} needs the environment's GitHub connector, which this run doesn't have: nothing was sent.`,
-          false,
-        );
-      const op = call.tool === PUBLISH_TOOL ? "publish" : "sync";
-      const parsed =
-        op === "publish"
-          ? PublishArgs.safeParse(call.arguments)
-          : SyncArgs.safeParse(call.arguments);
-      if (!parsed.success)
-        return reply(`Invalid arguments: ${parsed.error.message}`, false);
-      const token = broker.issue(call.callId, op);
-      let out = "";
-      try {
-        const code = await askBroker(
-          `sky ${op}`,
-          { op, ...parsed.data },
-          {
-            [BROKER_SOCKET_ENV]: brokerSocketIn(scratch),
-            [BROKER_TOKEN_ENV]: token,
-          },
-          {
-            cwd,
-            stdout: (s) => {
-              out += s;
-            },
-            stderr: (s) => {
-              out += s;
-            },
-          },
-        );
-        return reply(out.trim(), code === 0);
-      } finally {
-        broker.release(call.callId);
-      }
+      const reply = await callSkyTool(call.tool, call.arguments);
+      return {
+        contentItems: [{ type: "inputText", text: reply.text }],
+        success: reply.success,
+      };
     };
 
     app.onNotification = (method, params) => {
@@ -1468,6 +1762,9 @@ export async function runCodexSession(
             }
             return;
           }
+          case "mcpServer/startupStatus/updated":
+            reportMcpStatus(params);
+            return;
           case "serverRequest/resolved": {
             const id = (params as { requestId?: unknown } | undefined)
               ?.requestId;
@@ -1481,6 +1778,7 @@ export async function runCodexSession(
         );
       }
     };
+    for (const params of early.splice(0)) reportMcpStatus(params);
     app.onRequest = async (id, method, params) => {
       switch (method) {
         case "item/commandExecution/requestApproval":
@@ -1491,7 +1789,7 @@ export async function runCodexSession(
         case "item/tool/call":
           return runTool(params);
         case "mcpServer/elicitation/request":
-          return { action: "decline", content: null, _meta: null };
+          return answerElicitation(id, params);
         case "item/permissions/requestApproval":
           // the sandbox is already off: there is nothing more to grant
           return { permissions: {}, scope: "turn" };
@@ -1567,6 +1865,7 @@ export async function runCodexSession(
   } finally {
     deps.signal.removeEventListener("abort", forward);
     heartbeat?.stop();
+    await toolsChannel?.close().catch(() => {});
     await broker?.close().catch(() => {});
     await server?.close();
     // after Codex: its last model call may still be streaming until it exits
@@ -1671,15 +1970,23 @@ export class AppServer {
   request(
     method: string,
     params?: unknown,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    options: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      /** Called once if the call is still unanswered after `slowAfterMs`. */
+      slowAfterMs?: number;
+      onSlow?: () => void;
+    } = {},
   ): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolveCall, rejectCall) => {
       let timer: NodeJS.Timeout | undefined;
+      let slowTimer: NodeJS.Timeout | undefined;
       const onAbort = () =>
         settle(() => rejectCall(new Error(String(options.signal?.reason))));
       const settle = (fn: () => void) => {
         clearTimeout(timer);
+        clearTimeout(slowTimer);
         options.signal?.removeEventListener("abort", onAbort);
         this.pending.delete(id);
         fn();
@@ -1693,13 +2000,15 @@ export class AppServer {
           () =>
             settle(() =>
               rejectCall(
-                new Error(
+                new CodexTimeoutError(
                   `Codex didn't answer ${method} within ${options.timeoutMs} ms`,
                 ),
               ),
             ),
           options.timeoutMs,
         );
+      if (options.slowAfterMs && options.onSlow)
+        slowTimer = setTimeout(options.onSlow, options.slowAfterMs);
       if (options.signal?.aborted) return onAbort();
       options.signal?.addEventListener("abort", onAbort, { once: true });
       this.send({ id, method, ...(params !== undefined && { params }) });
@@ -1749,7 +2058,7 @@ export class AppServer {
       if (!call) return;
       if (message.error)
         call.reject(
-          new Error(
+          new CodexErrorReply(
             message.error.message ?? `error ${message.error.code ?? ""}`,
           ),
         );

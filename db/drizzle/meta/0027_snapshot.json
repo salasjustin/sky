@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "21d5870f-14fe-421d-b49c-bf7040dc7f4a",
+  "id": "77b71173-e888-4392-9ab8-a79ea255de82",
   "prevId": "07de7d29-2467-4de7-b78b-f69cc08f7306",
   "tables": {
     "agents": {
@@ -66,13 +66,6 @@
         },
         "remote_branch": {
           "name": "remote_branch",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "rebuilt_at": {
-          "name": "rebuilt_at",
           "type": "text",
           "primaryKey": false,
           "notNull": false,
@@ -447,22 +440,8 @@
           "notNull": false,
           "autoincrement": false
         },
-        "health": {
-          "name": "health",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "health_error": {
-          "name": "health_error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "health_at": {
-          "name": "health_at",
+        "webhook_id": {
+          "name": "webhook_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false,
@@ -498,7 +477,17 @@
           "isUnique": true
         }
       },
-      "foreignKeys": {},
+      "foreignKeys": {
+        "environments_webhook_id_webhooks_id_fk": {
+          "name": "environments_webhook_id_webhooks_id_fk",
+          "tableFrom": "environments",
+          "tableTo": "webhooks",
+          "columnsFrom": ["webhook_id"],
+          "columnsTo": ["id"],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "checkConstraints": {

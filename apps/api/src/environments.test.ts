@@ -180,6 +180,7 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     claudePool: null,
     claudeFallback: "api-key",
     runtime: null,
+    webhook: null,
     failure: null,
     health: null,
     createdAt: expect.stringMatching(

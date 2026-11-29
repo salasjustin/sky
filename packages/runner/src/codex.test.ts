@@ -11,15 +11,31 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import type { Decision, RequestId, RunnerEventPost } from "@sky/shared";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { build } from "esbuild";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from "vitest";
+import type { BrokerDeps } from "./broker.js";
 import {
   AppServer,
+  CODEX_BIN,
   CODEX_PROVIDER,
+  CODEX_PROXY_TOKEN_ENV,
+  CODEX_STARTUP_TIMEOUT_MS,
   codexConfigToml,
   codexInstructions,
+  codexRunOverrides,
   DEFAULT_CODEX_MODEL,
   gatewayUnavailable,
   missingCodexPluginWarnings,
@@ -29,7 +45,10 @@ import {
   unwrapShell,
   withdrawCodexKey,
 } from "./codex.js";
+import { codexMcpTables } from "./codex-mcp.js";
+import { skyToolsTable } from "./codex-tools.js";
 import { type Config, loadConfig } from "./config.js";
+import { CONNECTOR_ENV } from "./connector.js";
 import type { PostEvent } from "./events.js";
 import { runEnvRefresh } from "./refresh.js";
 import type { AwaitDecision } from "./requests.js";
@@ -170,27 +189,101 @@ describe("toolCallOf", () => {
 });
 
 describe("codexConfigToml", () => {
-  test("routes the model through the run's proxy and keeps its token out of commands", () => {
-    const toml = codexConfigToml("http://127.0.0.1:4100/codex/v1");
+  test("names the proxy provider by its token's env var, holds no address, and keeps the token out of commands", () => {
+    const toml = codexConfigToml();
     expect(toml).toContain(`model_provider = "${CODEX_PROVIDER}"`);
-    expect(toml).toContain('base_url = "http://127.0.0.1:4100/codex/v1"');
+    expect(toml).not.toContain("base_url");
     expect(toml).toContain('env_key = "SKY_CODEX_GATEWAY_TOKEN"');
     expect(toml).toContain('wire_api = "responses"');
     expect(toml).toContain(
-      'exclude = ["SKY_CODEX_GATEWAY_TOKEN", "AI_GATEWAY_API_KEY"]',
+      'exclude = ["SKY_CODEX_GATEWAY_TOKEN", "AI_GATEWAY_API_KEY", "SKY_TOOLS_SOCKET", "SKY_TOOLS_SECRET"]',
     );
     // the project's own secrets reach its commands, as Claude Code's do
     expect(toml).toContain("ignore_default_excludes = true");
     expect(toml).not.toContain("[plugins.");
   });
 
-  test("turns on each plugin it is given", () => {
-    const toml = codexConfigToml("http://127.0.0.1:1/v1", [
-      "kru@kru",
-      "tools@acme",
+  test("holds nothing that differs between runs, in the tables it is given either", () => {
+    // the secrets are missing from the env, as a run that turns the servers off has them
+    const profile = codexMcpTables(
+      {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+        docs: {
+          command: "npx",
+          args: ["-y", "docs-mcp"],
+          env: { DOCS_KEY: "DOCS_KEY" },
+        },
+      },
+      {},
+    ).tables;
+    const toml = codexConfigToml([
+      ...profile,
+      skyToolsTable({
+        command: "/usr/bin/node",
+        args: ["/opt/sky/runner.mjs", "codex-tools"],
+      }),
     ]);
-    expect(toml).toContain('[plugins."kru@kru"]\nenabled = true\n');
-    expect(toml).toContain('[plugins."tools@acme"]\nenabled = true\n');
+    // the tables are in the file, so the absences below read them
+    expect(toml).toContain('[mcp_servers."doop"]');
+    expect(toml).toContain('[mcp_servers."docs"]');
+    expect(toml).toContain("[mcp_servers.sky]");
+    expect(toml).not.toContain("127.0.0.1");
+    expect(toml).not.toContain("base_url");
+    expect(toml).not.toContain("plugins");
+    expect(toml).not.toContain("tool_timeout_sec");
+    expect(toml).not.toMatch(/\benabled\b/);
+  });
+});
+
+describe("codexRunOverrides", () => {
+  test("gives the run's own Codex its proxy address, plugins and tool timeout", () => {
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: ["kru@kru", "tools@acme"],
+        toolTimeoutSec: 900.5,
+      }),
+    ).toEqual([
+      "-c",
+      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:4100/codex/v1"`,
+      "-c",
+      'plugins={"kru@kru"={enabled=true},"tools@acme"={enabled=true}}',
+      "-c",
+      "mcp_servers={sky={tool_timeout_sec=901}}",
+    ]);
+  });
+
+  test("turns off the servers it names in the same mcp_servers table as the tool timeout", () => {
+    const args = codexRunOverrides({
+      baseUrl: "http://127.0.0.1:4100/codex/v1",
+      plugins: [],
+      toolTimeoutSec: 10,
+      disabledServers: ["doop", "notes"],
+    });
+    // a second mcp_servers option would replace the first whole, so there is one
+    expect(args.filter((arg) => arg.startsWith("mcp_servers"))).toEqual([
+      'mcp_servers={sky={tool_timeout_sec=60},"doop"={enabled=false},"notes"={enabled=false}}',
+    ]);
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: [],
+        disabledServers: ["doop"],
+      }).at(-1),
+    ).toBe('mcp_servers={"doop"={enabled=false}}');
+  });
+
+  test("gives no mcp_servers option when there is nothing to override", () => {
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: [],
+        disabledServers: [],
+      }).some((arg) => arg.includes("mcp_servers")),
+    ).toBe(false);
   });
 });
 
@@ -343,12 +436,14 @@ const { appendFileSync, writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const { join } = require("node:path");
 const log = (entry) => appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify(entry) + "\\n");
-log({ env: { key: process.env.AI_GATEWAY_API_KEY ?? null, gatewayToken: process.env.SKY_CODEX_GATEWAY_TOKEN ? "set" : null, home: process.env.CODEX_HOME, connector: process.env.GITHUB_CONNECTOR ?? null, token: process.env.AGENT_TOKEN ?? null, lastGitConfig: process.env["GIT_CONFIG_KEY_" + (process.env.GIT_CONFIG_COUNT - 1)] + "=" + process.env["GIT_CONFIG_VALUE_" + (process.env.GIT_CONFIG_COUNT - 1)] }, marker: require("node:fs").existsSync(join(process.env.CODEX_HOME ?? "", "plugins", "marker")) });
+log({ env: { key: process.env.AI_GATEWAY_API_KEY ?? null, gatewayToken: process.env.SKY_CODEX_GATEWAY_TOKEN ? "set" : null, home: process.env.CODEX_HOME, connector: process.env.GITHUB_CONNECTOR ?? null, token: process.env.AGENT_TOKEN ?? null, lastGitConfig: process.env["GIT_CONFIG_KEY_" + (process.env.GIT_CONFIG_COUNT - 1)] + "=" + process.env["GIT_CONFIG_VALUE_" + (process.env.GIT_CONFIG_COUNT - 1)], doopKey: process.env.DOOP_KEY, toolsSocket: process.env.SKY_TOOLS_SOCKET ?? null, toolsSecret: process.env.SKY_TOOLS_SECRET ?? null }, marker: require("node:fs").existsSync(join(process.env.CODEX_HOME ?? "", "plugins", "marker")) });
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
 const waiting = new Map();
 let nextId = 100;
 const ask = (method, params) => new Promise((resolve) => { const id = nextId++; waiting.set(id, resolve); send({ id, method, params }); });
 const note = (method, params) => send({ method, params });
+// the MCP startup statuses (one object or an array) the env var named holds, in order: FAKE_CODEX_MCP_STATUS as the thread opens or resumes, before the runner's handlers are set, and FAKE_CODEX_MCP_STATUS_LIVE once the turn has started
+const mcpStatus = (name) => { if (process.env[name]) for (const status of [].concat(JSON.parse(process.env[name]))) note("mcpServer/startupStatus/updated", status); };
 let cwd = process.cwd();
 const thread = "thr_1";
 const turn = "turn_1";
@@ -392,6 +487,69 @@ const scenarios = {
     usage(10, 1);
     finish("completed");
   },
+  // an MCP tool call: Codex asks for its approval as an elicitation, as its prompt mode does
+  async mcp() {
+    const item = (status) => ({ type: "mcpToolCall", id: "mcp_1", server: "doop", tool: "draw", status, arguments: { shape: "box" }, result: null, error: null, durationMs: 5 });
+    note("item/started", { threadId: thread, turnId: turn, startedAtMs: Date.now(), item: item("inProgress") });
+    const answer = await ask("mcpServer/elicitation/request", { threadId: thread, turnId: turn, serverName: "doop", mode: "form", message: "Allow the doop MCP server to run tool draw?", requestedSchema: { type: "object", properties: {} }, _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "draw", tool_params: { shape: "box" } } });
+    const accepted = answer.action === "accept";
+    note("item/completed", { threadId: thread, turnId: turn, completedAtMs: Date.now(), item: item(accepted ? "completed" : "failed") });
+    note("item/completed", { threadId: thread, turnId: turn, completedAtMs: Date.now(), item: { type: "agentMessage", id: "msg_3", text: accepted ? "drew" : "not drawn" } });
+    usage(10, 1);
+    finish("completed");
+  },
+  // a server's own request for input, no tool call behind it
+  async elicit() {
+    const answer = await ask("mcpServer/elicitation/request", { threadId: thread, turnId: turn, serverName: "doop", mode: "form", message: "Which canvas?", requestedSchema: { type: "object", properties: {} } });
+    note("item/completed", { threadId: thread, turnId: turn, completedAtMs: Date.now(), item: { type: "agentMessage", id: "msg_4", text: answer.action } });
+    usage(10, 1);
+    finish("completed");
+  },
+  // FAKE_CODEX_MCP's calls start, then its asks go out together (once FAKE_CODEX_GATE exists, when set),
+  // and each call completes once every ask is answered
+  async mcpAsks() {
+    const { calls, asks } = JSON.parse(process.env.FAKE_CODEX_MCP);
+    const item = (call, status) => ({ type: "mcpToolCall", id: call.id, server: call.server, tool: call.tool, status, arguments: call.arguments ?? null, result: null, error: null, durationMs: 5 });
+    for (const call of calls) note("item/started", { threadId: thread, turnId: turn, startedAtMs: Date.now(), item: item(call, "inProgress") });
+    const gate = process.env.FAKE_CODEX_GATE;
+    if (gate) await new Promise((go) => { const poll = setInterval(() => { if (require("node:fs").existsSync(gate)) { clearInterval(poll); go(); } }, 5); });
+    await Promise.all(asks.map((a) => ask("mcpServer/elicitation/request", { threadId: thread, turnId: turn, ...a })));
+    for (const call of calls) note("item/completed", { threadId: thread, turnId: turn, completedAtMs: Date.now(), item: item(call, "completed") });
+    usage(10, 1);
+    // the turn outlasts a denial's steer, as the command scenario's does
+    setTimeout(() => finish("completed"), 50);
+  },
+  // Codex as a client of the MCP servers its config.toml names: starts the sky server as Codex does (its
+  // env_vars from Codex's own env, nothing else of it), lists its tools, and makes FAKE_CODEX_SKY_CALLS
+  async skyTools() {
+    const toml = require("node:fs").readFileSync(join(process.env.CODEX_HOME, "config.toml"), "utf8");
+    const table = toml.match(/\\[mcp_servers\\.sky\\]\\n([\\s\\S]*?)(?:\\n\\[|$)/)?.[1];
+    if (!table) { log({ mcp: null }); usage(1, 1); return finish("completed"); }
+    const field = (name) => JSON.parse(table.match(new RegExp("^" + name + " = (.*)$", "m"))[1]);
+    const envVars = field("env_vars");
+    const env = { PATH: process.env.PATH };
+    for (const name of envVars) if (process.env[name] !== undefined) env[name] = process.env[name];
+    const server = require("node:child_process").spawn(field("command"), field("args"), { env, stdio: ["pipe", "pipe", "inherit"] });
+    const open = new Map();
+    let mid = 1;
+    createInterface({ input: server.stdout }).on("line", (l) => { const r = JSON.parse(l); open.get(r.id)?.(r); });
+    const rpc = (method, params) => new Promise((res) => { const id = mid++; open.set(id, res); server.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\\n"); });
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+    server.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\\n");
+    const tools = (await rpc("tools/list", {})).result.tools;
+    const replies = [];
+    for (const c of JSON.parse(process.env.FAKE_CODEX_SKY_CALLS ?? "[]")) {
+      const item = (status) => ({ type: "mcpToolCall", id: "sky_" + replies.length, server: "sky", tool: c.tool, status, arguments: c.arguments, result: null, error: null, durationMs: 5 });
+      note("item/started", { threadId: thread, turnId: turn, startedAtMs: Date.now(), item: item("inProgress") });
+      const reply = (await rpc("tools/call", { name: c.tool, arguments: c.arguments })).result;
+      replies.push(reply);
+      note("item/completed", { threadId: thread, turnId: turn, completedAtMs: Date.now(), item: item(reply.isError ? "failed" : "completed") });
+    }
+    log({ mcp: { tools: tools.map((t) => t.name), schemas: tools, replies, envVars } });
+    server.stdin.end();
+    usage(10, 1);
+    setTimeout(() => finish("completed"), 50);
+  },
   async publish() {
     const reply = await ask("item/tool/call", { threadId: thread, turnId: turn, callId: "call_1", namespace: null, tool: "sky_publish", arguments: { title: "T" } });
     note("item/completed", { threadId: thread, turnId: turn, completedAtMs: Date.now(), item: { type: "agentMessage", id: "msg_2", text: reply.contentItems[0].text } });
@@ -416,17 +574,43 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (m.method === undefined) { const resolve = waiting.get(m.id); waiting.delete(m.id); resolve?.(m.result ?? m.error); return; }
   if (m.id === undefined) return;
   switch (m.method) {
-    case "initialize": return send({ id: m.id, result: { userAgent: "fake" } });
-    case "thread/start": cwd = m.params.cwd; return send({ id: m.id, result: { thread: { id: thread } } });
-    case "thread/resume":
+    case "initialize": {
+      // FAKE_CODEX_INIT_GATE names a file: the reply waits until it exists, then logs the config.toml Codex reads by then
+      const gate = process.env.FAKE_CODEX_INIT_GATE;
+      if (!gate) return send({ id: m.id, result: { userAgent: "fake" } });
+      const poll = setInterval(() => {
+        if (!require("node:fs").existsSync(gate)) return;
+        clearInterval(poll);
+        log({ gatedRead: require("node:fs").readFileSync(join(process.env.CODEX_HOME, "config.toml"), "utf8") });
+        send({ id: m.id, result: { userAgent: "fake" } });
+      }, 5);
+      return;
+    }
+    case "thread/start": cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: { thread: { id: thread } } });
+    case "thread/resume": {
       if (m.params.threadId !== thread) return send({ id: m.id, error: { code: -32600, message: "no rollout found" } });
-      cwd = m.params.cwd; return send({ id: m.id, result: { thread: { id: thread } } });
+      const answer = () => { cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); send({ id: m.id, result: { thread: { id: thread } } }); };
+      // FAKE_CODEX_RESUME_EXIT: the process dies on the request, as a Codex that crashed mid-resume
+      if (process.env.FAKE_CODEX_RESUME_EXIT) process.exit(3);
+      // FAKE_CODEX_RESUME_GATE names a file: the reply waits until it exists, as a Codex held up by its state database does
+      const gate = process.env.FAKE_CODEX_RESUME_GATE;
+      if (!gate) return answer();
+      const poll = setInterval(() => { if (!require("node:fs").existsSync(gate)) return; clearInterval(poll); answer(); }, 5);
+      return;
+    }
     case "turn/start":
       send({ id: m.id, result: { turn: { id: turn, status: "inProgress", items: [] } } });
+      mcpStatus("FAKE_CODEX_MCP_STATUS_LIVE");
       setTimeout(() => scenarios[process.env.FAKE_CODEX_SCENARIO](), 10);
       return;
     case "turn/steer": return send({ id: m.id, result: { turnId: turn } });
-    case "turn/interrupt": send({ id: m.id, result: {} }); return finish("interrupted");
+    case "turn/interrupt": {
+      send({ id: m.id, result: {} });
+      // the runner answers an open ask only after it sends the interrupt: the turn ends once every open ask is answered (500 ms at most), so the log holds the replies
+      const until = Date.now() + 500;
+      const poll = setInterval(() => { if (waiting.size === 0 || Date.now() > until) { clearInterval(poll); finish("interrupted"); } }, 5);
+      return;
+    }
     default: return send({ id: m.id, error: { code: -32601, message: "unknown " + m.method } });
   }
 });
@@ -446,7 +630,7 @@ describe("runCodexSession", () => {
   let seal: Seal;
   let decide: (request: {
     toolName?: string;
-  }) => Decision["decision"] | "deny-with-reason";
+  }) => Decision["decision"] | "deny-with-reason" | "nobody";
 
   beforeEach(() => {
     vi.stubEnv("GITHUB_CONNECTOR", undefined);
@@ -536,6 +720,7 @@ describe("runCodexSession", () => {
     const request =
       waiting?.type === "run.waiting" ? waiting.payload.request : undefined;
     const verdict = decide(request && "toolName" in request ? request : {});
+    if (verdict === "nobody") return { kind: "expired" };
     if (verdict === "deny-with-reason")
       return {
         kind: "decided",
@@ -631,9 +816,21 @@ describe("runCodexSession", () => {
       // the event token stays with the runner, and the commands' git runs no fsmonitor
       token: null,
       lastGitConfig: "core.fsmonitor=false",
+      // no connector, so no tools channel
+      toolsSocket: null,
+      toolsSecret: null,
     });
     const toml = readFileSync(join(root, "codex-home", "config.toml"), "utf8");
-    expect(toml).toMatch(/base_url = "http:\/\/127\.0\.0\.1:\d+\/codex\/v1"/);
+    expect(toml).not.toContain("127.0.0.1");
+    expect(spawned[0]?.args).toEqual([
+      "-c",
+      expect.stringMatching(
+        new RegExp(
+          `^model_providers\\.${CODEX_PROVIDER}\\.base_url="http://127\\.0\\.0\\.1:\\d+/codex/v1"$`,
+        ),
+      ),
+      "app-server",
+    ]);
     expect(toml).not.toContain("gw-key");
 
     expect(ofType("run.started")[0]?.payload.sessionId).toBe("thr_1");
@@ -697,6 +894,609 @@ describe("runCodexSession", () => {
     );
   });
 
+  describe("MCP tool calls", () => {
+    const answerOf = () => sent().find((m) => m.id === 100 && m.result)?.result;
+
+    test("one the policy doesn't name runs without asking, as on a Claude Code run", async () => {
+      config.approvalPolicy = ["Bash", "Edit", "Write"];
+      expect(await run(undefined, "mcp")).toBe(0);
+      expect(ofType("run.waiting")).toEqual([]);
+      expect(answerOf()).toMatchObject({ action: "accept" });
+      expect(ofType("claude.PreToolUse")[0]?.payload).toMatchObject({
+        toolName: "mcp__doop__draw",
+        toolUseId: "mcp_1",
+      });
+    });
+
+    test("one the policy names waits for the person, and a denial declines it", async () => {
+      config.approvalPolicy = ["mcp__doop__draw"];
+      decide = () => "deny";
+      expect(await run(undefined, "mcp")).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+        expect.objectContaining({
+          kind: "approval",
+          toolName: "mcp__doop__draw",
+          toolInput: JSON.stringify({ shape: "box" }),
+        }),
+      ]);
+      expect(answerOf()).toMatchObject({ action: "decline" });
+    });
+
+    test("one the policy names runs once the person approves it", async () => {
+      config.approvalPolicy = ["mcp__doop__draw"];
+      decide = () => "approve";
+      expect(await run(undefined, "mcp")).toBe(0);
+      expect(ofType("run.waiting")).toHaveLength(1);
+      expect(answerOf()).toMatchObject({ action: "accept" });
+    });
+
+    test("a server's own request for input goes to the person, never accepted unasked", async () => {
+      config.approvalPolicy = [];
+      decide = () => "deny";
+      expect(await run(undefined, "elicit")).toBe(0);
+      expect(ofType("run.waiting")).toHaveLength(1);
+      expect(answerOf()).toMatchObject({ action: "decline" });
+    });
+
+    type McpCall = {
+      id: string;
+      server: string;
+      tool: string;
+      arguments?: unknown;
+    };
+    // Codex's own ask before a tool call, as its prompt mode sends it
+    const toolAsk = (serverName: string, tool: string, params: unknown) => ({
+      serverName,
+      mode: "form",
+      message: `Allow the ${serverName} MCP server to run tool ${tool}?`,
+      requestedSchema: { type: "object", properties: {} },
+      _meta: {
+        codex_approval_kind: "mcp_tool_call",
+        tool_name: tool,
+        tool_params: params,
+      },
+    });
+    const mcpAsks = (calls: McpCall[], asks: object[]) => {
+      config.sessionEnv.FAKE_CODEX_MCP = JSON.stringify({ calls, asks });
+      return run(undefined, "mcpAsks");
+    };
+    // the reply to the n-th ask the fake sent
+    const answerAt = (n: number) =>
+      sent().find((m) => m.id === 100 + n && m.result)?.result;
+    const waitingFor = () =>
+      ofType("run.waiting").map((e) => e.payload.request);
+
+    test.each([
+      ["draw first", ["draw", "erase"]],
+      ["erase first", ["erase", "draw"]],
+    ] as const)(
+      "two calls to one server, asked %s: each ask is answered for its own tool",
+      async (_, order) => {
+        config.approvalPolicy = ["mcp__doop__draw"];
+        decide = () => "deny";
+        const args = { draw: { shape: "box" }, erase: { all: true } };
+        expect(
+          await mcpAsks(
+            [
+              {
+                id: "mcp_draw",
+                server: "doop",
+                tool: "draw",
+                arguments: args.draw,
+              },
+              {
+                id: "mcp_erase",
+                server: "doop",
+                tool: "erase",
+                arguments: args.erase,
+              },
+            ],
+            order.map((tool) => toolAsk("doop", tool, args[tool])),
+          ),
+        ).toBe(0);
+        expect(order.map((_tool, n) => answerAt(n)?.action)).toEqual(
+          order.map((tool) => (tool === "draw" ? "decline" : "accept")),
+        );
+        expect(waitingFor()).toEqual([
+          expect.objectContaining({
+            toolName: "mcp__doop__draw",
+            toolInput: JSON.stringify(args.draw),
+          }),
+        ]);
+      },
+    );
+
+    test("an ask is matched to the call with its exact arguments, not the oldest of the tool", async () => {
+      config.approvalPolicy = ["mcp__doop__draw"];
+      decide = () => "approve";
+      expect(
+        await mcpAsks(
+          [
+            {
+              id: "mcp_1",
+              server: "doop",
+              tool: "draw",
+              arguments: { shape: "box" },
+            },
+            {
+              id: "mcp_2",
+              server: "doop",
+              tool: "draw",
+              arguments: { shape: "circle", size: 2 },
+            },
+          ],
+          // key order is Codex's, not the item's
+          [toolAsk("doop", "draw", { size: 2, shape: "circle" })],
+        ),
+      ).toBe(0);
+      expect(waitingFor()).toEqual([
+        expect.objectContaining({
+          toolName: "mcp__doop__draw",
+          toolInput: JSON.stringify({ size: 2, shape: "circle" }),
+        }),
+      ]);
+      expect(answerAt(0)).toMatchObject({ action: "accept" });
+    });
+
+    test("an ask from server a is never matched to a call of server a__b", async () => {
+      config.approvalPolicy = [];
+      decide = () => "deny";
+      expect(
+        await mcpAsks(
+          [{ id: "mcp_1", server: "a__b", tool: "draw", arguments: {} }],
+          [toolAsk("a", "draw", {})],
+        ),
+      ).toBe(0);
+      expect(waitingFor()).toEqual([
+        expect.objectContaining({ toolName: "mcp__a__draw" }),
+      ]);
+      expect(answerAt(0)).toMatchObject({ action: "decline" });
+    });
+
+    test("a tool-call ask matching no call in flight goes to the person, never accepted unasked", async () => {
+      config.approvalPolicy = [];
+      decide = () => "deny";
+      expect(
+        await mcpAsks([], [toolAsk("doop", "draw", { shape: "box" })]),
+      ).toBe(0);
+      expect(waitingFor()).toEqual([
+        expect.objectContaining({
+          toolName: "mcp__doop__draw",
+          toolInput: JSON.stringify({ shape: "box" }),
+        }),
+      ]);
+      expect(answerAt(0)).toMatchObject({ action: "decline" });
+    });
+
+    test("an ask of another kind goes to the person and leaves the call in flight for its own ask", async () => {
+      config.approvalPolicy = [];
+      decide = () => "approve";
+      expect(
+        await mcpAsks(
+          [
+            {
+              id: "mcp_1",
+              server: "doop",
+              tool: "draw",
+              arguments: { shape: "box" },
+            },
+          ],
+          [
+            {
+              serverName: "doop",
+              mode: "form",
+              message: "Pick a canvas",
+              requestedSchema: { type: "object", properties: {} },
+              _meta: {
+                codex_approval_kind: "something_else",
+                tool_name: "draw",
+                tool_params: { shape: "box" },
+              },
+            },
+            toolAsk("doop", "draw", { shape: "box" }),
+          ],
+        ),
+      ).toBe(0);
+      expect(waitingFor()).toEqual([
+        expect.objectContaining({
+          toolName: "mcp__doop",
+          toolSummary: "Pick a canvas",
+        }),
+      ]);
+      expect(answerAt(0)).toMatchObject({ action: "accept" });
+      expect(answerAt(1)).toMatchObject({ action: "accept" });
+    });
+
+    test("an ask naming a tool but no approval kind goes to the person and leaves the call in flight for its own ask", async () => {
+      config.approvalPolicy = [];
+      decide = () => "approve";
+      expect(
+        await mcpAsks(
+          [
+            {
+              id: "mcp_1",
+              server: "doop",
+              tool: "draw",
+              arguments: { shape: "box" },
+            },
+          ],
+          [
+            {
+              serverName: "doop",
+              mode: "form",
+              message: "Pick a canvas",
+              requestedSchema: { type: "object", properties: {} },
+              _meta: { tool_name: "draw", tool_params: { shape: "box" } },
+            },
+            toolAsk("doop", "draw", { shape: "box" }),
+          ],
+        ),
+      ).toBe(0);
+      expect(waitingFor()).toEqual([
+        expect.objectContaining({
+          toolName: "mcp__doop",
+          toolSummary: "Pick a canvas",
+        }),
+      ]);
+      expect(answerAt(0)).toMatchObject({ action: "accept" });
+      expect(answerAt(1)).toMatchObject({ action: "accept" });
+    });
+
+    describe("a tool-call ask with no tool_params", () => {
+      // JSON.stringify drops the undefined key, so the fake sends the ask without it
+      const noParams = toolAsk("doop", "draw", undefined);
+      const draw = { id: "mcp_1", server: "doop", tool: "draw" };
+
+      test("matches a call with no arguments and runs it when the policy doesn't name the tool", async () => {
+        config.approvalPolicy = [];
+        decide = () => "deny";
+        expect(await mcpAsks([draw], [noParams])).toBe(0);
+        expect(waitingFor()).toEqual([]);
+        expect(answerAt(0)).toMatchObject({ action: "accept" });
+      });
+
+      test("goes to the person when the policy names the tool, and a denial declines it", async () => {
+        config.approvalPolicy = ["mcp__doop__draw"];
+        decide = () => "deny";
+        expect(await mcpAsks([draw], [noParams])).toBe(0);
+        expect(waitingFor()).toEqual([
+          expect.objectContaining({
+            toolName: "mcp__doop__draw",
+            toolInput: "{}",
+          }),
+        ]);
+        expect(answerAt(0)).toMatchObject({ action: "decline" });
+      });
+
+      test("is not matched to a call that has arguments, so it goes to the person", async () => {
+        config.approvalPolicy = [];
+        decide = () => "deny";
+        expect(
+          await mcpAsks([{ ...draw, arguments: { shape: "box" } }], [noParams]),
+        ).toBe(0);
+        expect(waitingFor()).toEqual([
+          expect.objectContaining({
+            toolName: "mcp__doop__draw",
+            toolInput: "{}",
+          }),
+        ]);
+        expect(answerAt(0)).toMatchObject({ action: "decline" });
+      });
+    });
+
+    test.each([
+      ["a denial declines it", "deny", "decline"],
+      ["an approval accepts it", "approve", "accept"],
+    ] as const)(
+      "a form ask with no requestedSchema goes to the person, and %s",
+      async (_, decision, action) => {
+        config.approvalPolicy = [];
+        decide = () => decision;
+        expect(
+          await mcpAsks(
+            [],
+            [{ serverName: "doop", mode: "form", message: "Pick a canvas" }],
+          ),
+        ).toBe(0);
+        expect(waitingFor()).toEqual([
+          expect.objectContaining({
+            toolName: "mcp__doop",
+            toolSummary: "Pick a canvas",
+          }),
+        ]);
+        expect(answerAt(0)).toMatchObject({ action });
+        expect(
+          ofType("runner.warning").filter((e) =>
+            e.payload.message.includes("form"),
+          ),
+        ).toEqual([]);
+      },
+    );
+
+    test("a url ask shows the person its url", async () => {
+      config.approvalPolicy = [];
+      decide = () => "approve";
+      const url = "https://doop.example/auth?state=1";
+      expect(
+        await mcpAsks(
+          [],
+          [
+            {
+              serverName: "doop",
+              mode: "url",
+              message: "Sign in to doop",
+              url,
+              elicitationId: "el_1",
+            },
+          ],
+        ),
+      ).toBe(0);
+      expect(waitingFor()).toEqual([
+        expect.objectContaining({
+          toolName: "mcp__doop",
+          toolSummary: expect.stringContaining(url),
+          toolInput: expect.stringContaining(url),
+        }),
+      ]);
+      expect(answerAt(0)).toMatchObject({ action: "accept" });
+    });
+
+    test("a form with fields is declined unasked, with a warning naming the server", async () => {
+      config.approvalPolicy = [];
+      decide = () => "approve";
+      expect(
+        await mcpAsks(
+          [],
+          [
+            {
+              serverName: "doop",
+              mode: "form",
+              message: "Which canvas?",
+              requestedSchema: {
+                type: "object",
+                properties: { canvas: { type: "string" } },
+              },
+            },
+          ],
+        ),
+      ).toBe(0);
+      expect(waitingFor()).toEqual([]);
+      expect(answerAt(0)).toMatchObject({ action: "decline" });
+      expect(
+        ofType("runner.warning")
+          .map((e) => e.payload.message)
+          .filter((m) => m.includes("form")),
+      ).toEqual([expect.stringContaining("doop")]);
+    });
+
+    test("an ask that lands after the call was let go still gets the policy's answer", async () => {
+      config.approvalPolicy = [];
+      decide = () => "deny";
+      const gate = join(root, "gate");
+      config.sessionEnv.FAKE_CODEX_GATE = gate;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = mcpAsks(
+          [
+            {
+              id: "mcp_1",
+              server: "doop",
+              tool: "draw",
+              arguments: { shape: "box" },
+            },
+          ],
+          [toolAsk("doop", "draw", { shape: "box" })],
+        );
+        // the 250 ms let-go fires on fake time; the ask waits on the gate until it has
+        await vi.waitFor(
+          async () => {
+            await vi.advanceTimersByTimeAsync(100);
+            expect(
+              ofType("claude.PreToolUse").map((e) => e.payload.toolUseId),
+            ).toEqual(["mcp_1"]);
+          },
+          { timeout: 10_000, interval: 20 },
+        );
+        vi.useRealTimers();
+        writeFileSync(gate, "");
+        expect(await done).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(waitingFor()).toEqual([]);
+      expect(answerAt(0)).toMatchObject({ action: "accept" });
+    });
+
+    test("the base profile's servers are written by name, and no secret value reaches the file", async () => {
+      config.mcpServers = {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+      };
+      config.sessionEnv.DOOP_KEY = "fake-secret-value";
+      expect(await run()).toBe(0);
+      const toml = readFileSync(
+        join(root, "codex-home", "config.toml"),
+        "utf8",
+      );
+      expect(toml).toContain('[mcp_servers."doop"]');
+      expect(toml).toContain(
+        'env_http_headers = { "Authorization" = "DOOP_KEY" }',
+      );
+      expect(toml).not.toContain("fake-secret-value");
+    });
+
+    const unresolvedWarning = (named: string) =>
+      `base-profile MCP server${named.includes(";") ? "s" : ""} not passed to this session, secret not set in this run: ${named}. Set each named secret on the environment with sky secret set.`;
+    const mcpWarnings = () =>
+      ofType("runner.warning")
+        .map((e) => e.payload.message)
+        .filter((m) => m.includes("MCP server"));
+
+    test("a server whose secret the run lacks is turned off for this run alone and named once in a warning", async () => {
+      config.mcpServers = {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+      };
+      expect(await run()).toBe(0);
+      const toml = readFileSync(
+        join(root, "codex-home", "config.toml"),
+        "utf8",
+      );
+      expect(toml).toContain('[mcp_servers."doop"]');
+      expect(spawned[0]?.args).toContain(
+        'mcp_servers={"doop"={enabled=false}}',
+      );
+      // the Claude Code run's wording, that the session still loads the server from elsewhere, isn't Codex's
+      expect(mcpWarnings()).toEqual([unresolvedWarning("doop (DOOP_KEY)")]);
+    });
+
+    test("a run missing a server's secret writes the same file as one holding it", async () => {
+      config.mcpServers = {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+      };
+      const file = join(root, "codex-home", "config.toml");
+      config.sessionEnv.DOOP_KEY = "fake-secret-value";
+      expect(await run()).toBe(0);
+      const holding = readFileSync(file, "utf8");
+      expect(
+        spawned[0]?.args.some((arg) => arg.startsWith("mcp_servers")),
+      ).toBe(false);
+      delete config.sessionEnv.DOOP_KEY;
+      events.length = 0;
+      config.sessionId = "thr_1";
+      expect(await run()).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe(holding);
+      expect(spawned[1]?.args).toContain(
+        'mcp_servers={"doop"={enabled=false}}',
+      );
+      expect(spawned[1]?.args.join(" ")).not.toContain("fake-secret-value");
+    });
+
+    test("a secret's value reaches Codex's env and nothing posted or written", async () => {
+      config.mcpServers = {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+        notes: {
+          url: "https://notes.example/mcp",
+          headers: { Authorization: "NOTES_KEY" },
+        },
+      };
+      config.sessionEnv.DOOP_KEY = "fake-secret-value";
+      expect(await run()).toBe(0);
+      // the check below can only fail if the value was there to leak
+      expect(sent()[0].env.doopKey).toBe("fake-secret-value");
+      // a warning is posted, so a leak through its text would be seen
+      expect(mcpWarnings()).toEqual([unresolvedWarning("notes (NOTES_KEY)")]);
+      expect(JSON.stringify(events)).not.toContain("fake-secret-value");
+      expect(
+        readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
+      ).not.toContain("fake-secret-value");
+    });
+
+    test("a secret named as the event token, the connector or the gateway token is never Codex's to hold, so its server is refused", async () => {
+      const url = "https://doop.example/mcp";
+      config.mcpServers = {
+        events: { url, headers: { Authorization: "AGENT_TOKEN" } },
+        github: { url, headers: { Authorization: CONNECTOR_ENV } },
+        gateway: { url, headers: { Authorization: CODEX_PROXY_TOKEN_ENV } },
+        kept: { url, headers: { Authorization: "DOOP_KEY" } },
+      };
+      config.sessionEnv.AGENT_TOKEN = "event-token-value";
+      config.sessionEnv[CONNECTOR_ENV] = "connector-id";
+      config.sessionEnv[CODEX_PROXY_TOKEN_ENV] = "gateway-token-value";
+      config.sessionEnv.DOOP_KEY = "fake-secret-value";
+      expect(await run()).toBe(0);
+      const toml = readFileSync(
+        join(root, "codex-home", "config.toml"),
+        "utf8",
+      );
+      // the one resolvable server is written, so the others' absence is the runner's choice
+      expect(toml).toContain('[mcp_servers."kept"]');
+      expect(toml.match(/mcp_servers\./g)).toHaveLength(1);
+      // the gateway token's name is in the file for the provider's own env_key, but under no server
+      expect(toml.match(/env_http_headers/g)).toHaveLength(1);
+      expect(toml).not.toContain("AGENT_TOKEN");
+      expect(toml).not.toContain(CONNECTOR_ENV);
+      expect(mcpWarnings()).toEqual([
+        "base-profile MCP servers not passed to this session, unsafe or unsupported for Codex: events (a secret Sky keeps from Codex's servers); github (a secret Sky keeps from Codex's servers); gateway (a secret Sky keeps from Codex's servers).",
+      ]);
+      // every server in the file is the run's to use: nothing to turn off
+      expect(spawned[0]?.args.join(" ")).not.toContain("mcp_servers");
+    });
+
+    test("a denial with a reason declines the held call and tells the model why", async () => {
+      config.approvalPolicy = ["mcp__doop__draw"];
+      decide = () => "deny-with-reason";
+      expect(
+        await mcpAsks(
+          [
+            {
+              id: "mcp_1",
+              server: "doop",
+              tool: "draw",
+              arguments: { shape: "box" },
+            },
+          ],
+          [toolAsk("doop", "draw", { shape: "box" })],
+        ),
+      ).toBe(0);
+      expect(answerAt(0)).toMatchObject({ action: "decline" });
+      expect(
+        sent().find((m) => m.method === "turn/steer")?.params.input[0].text,
+      ).toBe("The person denied mcp__doop__draw: not that file");
+    });
+
+    test("a held call nobody decides is cancelled, not declined", async () => {
+      config.approvalPolicy = ["mcp__doop__draw"];
+      decide = () => "nobody";
+      await mcpAsks(
+        [
+          {
+            id: "mcp_1",
+            server: "doop",
+            tool: "draw",
+            arguments: { shape: "box" },
+          },
+        ],
+        [toolAsk("doop", "draw", { shape: "box" })],
+      );
+      expect(answerAt(0)).toMatchObject({ action: "cancel" });
+      expect(sent().some((m) => m.method === "turn/steer")).toBe(false);
+    });
+
+    test("an ask from another thread is declined without reaching the person", async () => {
+      config.approvalPolicy = ["mcp__doop__draw"];
+      decide = () => "approve";
+      const own = toolAsk("doop", "draw", { shape: "box" });
+      expect(
+        await mcpAsks(
+          [
+            {
+              id: "mcp_1",
+              server: "doop",
+              tool: "draw",
+              arguments: { shape: "box" },
+            },
+          ],
+          [{ ...own, threadId: "thr_other" }, own],
+        ),
+      ).toBe(0);
+      expect(answerAt(0)).toMatchObject({ action: "decline" });
+      // the same ask on this run's thread is held and approved, so the other thread's wasn't skipped by policy
+      expect(waitingFor()).toHaveLength(1);
+      expect(answerAt(1)).toMatchObject({ action: "accept" });
+    });
+  });
+
   test("a file change is held as the policy holds Write, with its diff shown", async () => {
     expect(await run(undefined, "change")).toBe(0);
     const request = ofType("run.waiting")[0]?.payload.request;
@@ -743,6 +1543,479 @@ describe("runCodexSession", () => {
     expect(reply.contentItems[0].text).toMatch(/GitHub connector/);
   });
 
+  describe("sky_publish and sky_sync as the sky MCP server's tools", () => {
+    // the runner's own `codex-tools` command, bundled as the sprite's runner.mjs is, so Codex's stand-in
+    // starts the very server a run does
+    let toolsDir: string;
+    let toolsCommand: { command: string; args: string[] };
+    beforeAll(async () => {
+      toolsDir = mkdtempSync(join(tmpdir(), "runner-codex-tools-"));
+      const entry = join(toolsDir, "entry.ts");
+      const source = join(
+        dirname(fileURLToPath(import.meta.url)),
+        "codex-tools.ts",
+      );
+      writeFileSync(
+        entry,
+        `import { codexToolsMain } from ${JSON.stringify(source)};\nprocess.exitCode = await codexToolsMain([], process.env, { stdout: (s) => process.stdout.write(s) });\n`,
+      );
+      const outfile = join(toolsDir, "tools.mjs");
+      await build({
+        entryPoints: [entry],
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        outfile,
+        logLevel: "silent",
+      });
+      toolsCommand = { command: process.execPath, args: [outfile] };
+    });
+    afterAll(() => rmSync(toolsDir, { recursive: true, force: true }));
+
+    const plan = {
+      localBranch: "claude/agt_1",
+      branch: "claude/agt_1",
+      base: "main",
+      head: "a".repeat(40),
+      mergeBase: "b".repeat(40),
+      commits: [{ sha: "a".repeat(40), subject: "Add a" }],
+      files: [{ path: "a.txt", added: 1, removed: 0 }],
+    };
+    let publishRun: ReturnType<
+      typeof vi.fn<NonNullable<BrokerDeps["publishRun"]>>
+    >;
+    let syncRun: ReturnType<typeof vi.fn<NonNullable<BrokerDeps["syncRun"]>>>;
+    beforeEach(() => {
+      publishRun = vi.fn(async (_values, _env, io, hooks) => {
+        await hooks?.review?.(plan as never);
+        io.stdout("https://github.com/o/r/pull/9\n");
+        return 0;
+      });
+      syncRun = vi.fn(async (_argv, _env, io) => {
+        io.stdout("origin/main is already at GitHub's tip; nothing moved.\n");
+        return 0;
+      });
+    });
+
+    const CALLS: { tool: string; arguments: Record<string, string> }[] = [
+      { tool: "sky_publish", arguments: { title: "T", body: "B" } },
+      { tool: "sky_sync", arguments: {} },
+    ];
+    const withTools = (
+      options: {
+        connector?: boolean;
+        signal?: AbortSignal;
+        scenario?: string;
+      } = {},
+    ) => {
+      config.sessionEnv.FAKE_CODEX_SCENARIO = options.scenario ?? "skyTools";
+      config.sessionEnv.FAKE_CODEX_SKY_CALLS = JSON.stringify(CALLS);
+      return runCodexSession(config, {
+        post,
+        awaitDecision,
+        signal: options.signal ?? new AbortController().signal,
+        warn: () => {},
+        codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+        ...(options.connector !== false && {
+          connector: { GITHUB_CONNECTOR: "connector-secret" },
+        }),
+        seal,
+        bin,
+        stopGraceMs: 2_000,
+        toolsCommand,
+        brokerRuns: { publishRun, syncRun },
+      });
+    };
+    const mcpLog = () => sent().find((m) => "mcp" in m)?.mcp;
+    const approvals = () =>
+      ofType("run.waiting").map((e) =>
+        "toolName" in e.payload.request ? e.payload.request.toolName : "",
+      );
+
+    test.each([
+      ["a first run", undefined],
+      ["a follow-up on a resumed thread", "thr_1"],
+    ])(
+      "%s lists both tools and each call opens exactly one approval",
+      async (_, sessionId) => {
+        config.sessionId = sessionId;
+        expect(await withTools()).toBe(0);
+        const log = sent();
+        const opened = log.find((m) =>
+          ["thread/start", "thread/resume"].includes(m.method),
+        );
+        expect(opened.method).toBe(
+          sessionId ? "thread/resume" : "thread/start",
+        );
+        // the tools are the server's alone: Codex isn't offered a second copy
+        expect(opened.params.dynamicTools).toBeUndefined();
+        const { tools, replies } = mcpLog();
+        expect(tools).toEqual(["sky_publish", "sky_sync"]);
+        expect(replies).toEqual([
+          {
+            content: [{ type: "text", text: "https://github.com/o/r/pull/9" }],
+            isError: false,
+          },
+          {
+            content: [
+              {
+                type: "text",
+                text: "origin/main is already at GitHub's tip; nothing moved.",
+              },
+            ],
+            isError: false,
+          },
+        ]);
+        // one inbox approval per call, the broker's: Codex's own ask never reaches the person
+        expect(approvals()).toEqual(["Publish", "Sync"]);
+        expect(publishRun).toHaveBeenCalledOnce();
+        expect(publishRun.mock.calls[0]?.[0]).toMatchObject({
+          title: "T",
+          body: "B",
+        });
+        expect(syncRun).toHaveBeenCalledOnce();
+        expect(
+          ofType("claude.PreToolUse").map((e) => e.payload.toolName),
+        ).toEqual(["mcp__sky__sky_publish", "mcp__sky__sky_sync"]);
+        const toml = readFileSync(
+          join(root, "codex-home", "config.toml"),
+          "utf8",
+        );
+        expect(toml).toContain("[mcp_servers.sky]");
+        expect(toml).toContain(
+          'env_vars = ["SKY_TOOLS_SOCKET","SKY_TOOLS_SECRET"]',
+        );
+        expect(toml).toContain('default_tools_approval_mode = "approve"');
+      },
+    );
+
+    test("a call is approved with a token issued for it alone: the same tool can be called again", async () => {
+      CALLS.push({ tool: "sky_publish", arguments: { title: "T2" } });
+      try {
+        expect(await withTools()).toBe(0);
+      } finally {
+        CALLS.pop();
+      }
+      expect(
+        mcpLog().replies.map((r: { isError: boolean }) => r.isError),
+      ).toEqual([false, false, false]);
+      expect(publishRun).toHaveBeenCalledTimes(2);
+      expect(approvals()).toEqual(["Publish", "Sync", "Publish"]);
+    });
+
+    test("a denial declines the call with the person's reason and sends nothing", async () => {
+      decide = () => "deny-with-reason";
+      expect(await withTools()).toBe(0);
+      const { replies } = mcpLog();
+      expect(replies.map((r: { isError: boolean }) => r.isError)).toEqual([
+        true,
+        true,
+      ]);
+      expect(replies[0].content[0].text).toContain(
+        "not that file; nothing was sent",
+      );
+      expect(syncRun).not.toHaveBeenCalled();
+      expect(approvals()).toEqual(["Publish", "Sync"]);
+    });
+
+    test("no command sees the socket, the secret or a token: config.toml holds names only and keeps both out of commands' env", async () => {
+      expect(await withTools()).toBe(0);
+      const toml = readFileSync(
+        join(root, "codex-home", "config.toml"),
+        "utf8",
+      );
+      const held = sent()[0].env;
+      // Codex's own env holds them, to pass to the sky server by name
+      expect(held.toolsSecret).toMatch(/^[0-9a-f]{64}$/);
+      expect(held.toolsSocket).toMatch(/tools\.sock$/);
+      expect(toml).not.toContain(held.toolsSecret);
+      expect(toml).not.toContain(held.toolsSocket);
+      // the policy for every command: the whole env but these
+      expect(toml).toMatch(
+        /exclude = \[[^\]]*"SKY_TOOLS_SOCKET"[^\]]*"SKY_TOOLS_SECRET"[^\]]*\]/,
+      );
+      expect(toml).not.toContain("connector-secret");
+      expect(held.connector).toBeNull();
+      expect(held.token).toBeNull();
+      // the server saw exactly the two names it is passed, and nothing of the broker's
+      expect(mcpLog().envVars).toEqual([
+        "SKY_TOOLS_SOCKET",
+        "SKY_TOOLS_SECRET",
+      ]);
+      expect(toml).not.toContain("SKY_BROKER");
+      expect(JSON.stringify(events)).not.toContain(held.toolsSecret);
+    });
+
+    test("an environment that gains the connector after its first run publishes on the next follow-up", async () => {
+      expect(await withTools({ connector: false })).toBe(0);
+      expect(mcpLog()).toBeNull();
+      expect(
+        readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
+      ).not.toContain("mcp_servers.sky");
+      rmSync(logFile);
+      events.length = 0;
+      config.sessionId = "thr_1";
+      expect(await withTools()).toBe(0);
+      expect(mcpLog().tools).toEqual(["sky_publish", "sky_sync"]);
+      expect(publishRun).toHaveBeenCalledOnce();
+    });
+
+    test("a run with no connector warns at launch that publish and sync are unavailable, and offers neither", async () => {
+      expect(await withTools({ connector: false })).toBe(0);
+      expect(mcpLog()).toBeNull();
+      const warnings = ofType("runner.warning").map((e) => e.payload.message);
+      expect(warnings).toEqual([
+        expect.stringMatching(
+          /^sky_publish and sky_sync are unavailable in this run: the environment has no GITHUB_CONNECTOR secret/,
+        ),
+      ]);
+      expect(approvals()).toEqual([]);
+    });
+
+    test("Codex's own ask for a sky tool is never the policy's to answer or a second inbox request, even when the policy names the tool", async () => {
+      config.approvalPolicy = ["mcp__sky__sky_publish", "mcp__sky__sky_sync"];
+      const ask = (tool: string, params: object) => ({
+        serverName: "sky",
+        mode: "form",
+        message: `Allow the sky MCP server to run tool ${tool}?`,
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          codex_approval_kind: "mcp_tool_call",
+          tool_name: tool,
+          tool_params: params,
+        },
+      });
+      config.sessionEnv.FAKE_CODEX_MCP = JSON.stringify({
+        calls: [
+          {
+            id: "m1",
+            server: "sky",
+            tool: "sky_publish",
+            arguments: { title: "T" },
+          },
+          { id: "m2", server: "sky", tool: "sky_sync", arguments: {} },
+        ],
+        asks: [ask("sky_publish", { title: "T" }), ask("sky_sync", {})],
+      });
+      expect(await withTools({ scenario: "mcpAsks" })).toBe(0);
+      expect(approvals()).toEqual([]);
+      const answers = sent().filter((m) => m.id === 100 || m.id === 101);
+      expect(answers.map((m) => m.result.action)).toEqual(["accept", "accept"]);
+    });
+
+    test("the auto-accept is only for server sky's publish and sync: another server's sky_publish and sky's other tools still wait for a person", async () => {
+      config.approvalPolicy = [
+        "mcp__other__sky_publish",
+        "mcp__sky__sky_other",
+      ];
+      decide = () => "deny";
+      const ask = (server: string, tool: string) => ({
+        serverName: server,
+        mode: "form",
+        message: `Allow the ${server} MCP server to run tool ${tool}?`,
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          codex_approval_kind: "mcp_tool_call",
+          tool_name: tool,
+          tool_params: {},
+        },
+      });
+      config.sessionEnv.FAKE_CODEX_MCP = JSON.stringify({
+        calls: [
+          { id: "m1", server: "other", tool: "sky_publish", arguments: {} },
+          { id: "m2", server: "sky", tool: "sky_other", arguments: {} },
+        ],
+        asks: [ask("other", "sky_publish"), ask("sky", "sky_other")],
+      });
+      expect(await withTools({ scenario: "mcpAsks" })).toBe(0);
+      expect(approvals()).toEqual([
+        "mcp__other__sky_publish",
+        "mcp__sky__sky_other",
+      ]);
+      const answers = sent().filter((m) => m.id === 100 || m.id === 101);
+      expect(answers.map((m) => m.result.action)).toEqual([
+        "decline",
+        "decline",
+      ]);
+    });
+
+    describe("a sky MCP server's startup status", () => {
+      // the warnings about the sky server, by content: the run's other warnings don't count
+      const skyWarnings = () =>
+        ofType("runner.warning")
+          .map((e) => e.payload.message)
+          .filter((message) => message.startsWith("the sky MCP server"));
+      const FAILED_TO_START =
+        "the sky MCP server (sky_publish and sky_sync) failed to start, so this run can't publish or sync";
+      const SENTINEL = `${FAILED_TO_START}: sentinel`;
+      const sentinel = { name: "sky", status: "failed", error: "sentinel" };
+      const statuses = (...list: object[]) => JSON.stringify(list);
+
+      test.each([
+        ["as the thread opens", "FAKE_CODEX_MCP_STATUS", undefined],
+        ["as the thread resumes", "FAKE_CODEX_MCP_STATUS", "thr_1"],
+        ["after the turn starts", "FAKE_CODEX_MCP_STATUS_LIVE", undefined],
+        [
+          "after the turn starts on a resumed thread",
+          "FAKE_CODEX_MCP_STATUS_LIVE",
+          "thr_1",
+        ],
+      ])(
+        "a sky server that fails to start is a runner.warning, reported %s",
+        async (_, variable, sessionId) => {
+          config.sessionId = sessionId;
+          config.sessionEnv[variable] = statuses({
+            name: "sky",
+            status: "failed",
+            error: "spawn node ENOENT",
+          });
+          expect(await withTools({ scenario: "command" })).toBe(0);
+          expect(skyWarnings()).toEqual([
+            `${FAILED_TO_START}: spawn node ENOENT`,
+          ]);
+        },
+      );
+
+      test.each([
+        [
+          "a failure with no error text",
+          { name: "sky", status: "failed" },
+          FAILED_TO_START,
+        ],
+        [
+          "a failure with a null error",
+          { name: "sky", status: "failed", error: null },
+          FAILED_TO_START,
+        ],
+        [
+          "a cancellation",
+          { name: "sky", status: "cancelled" },
+          "the sky MCP server (sky_publish and sky_sync) was cancelled, so this run can't publish or sync",
+        ],
+        [
+          "a cancellation with error text",
+          { name: "sky", status: "cancelled", error: "stopped" },
+          "the sky MCP server (sky_publish and sky_sync) was cancelled, so this run can't publish or sync: stopped",
+        ],
+      ])("%s is warned about, as it says", async (_, status, expected) => {
+        config.sessionEnv.FAKE_CODEX_MCP_STATUS_LIVE = statuses(status);
+        expect(await withTools({ scenario: "command" })).toBe(0);
+        expect(skyWarnings()).toEqual([expected]);
+      });
+
+      // each is followed by a sky failure, which warns: so the guard held against a status that was read
+      test.each([
+        ["sky starting", { name: "sky", status: "starting" }],
+        ["sky ready", { name: "sky", status: "ready" }],
+        [
+          "another server failing",
+          { name: "other", status: "failed", error: "boom" },
+        ],
+        [
+          "another server being cancelled",
+          { name: "other", status: "cancelled" },
+        ],
+      ])("%s is no warning", async (_, status) => {
+        config.sessionEnv.FAKE_CODEX_MCP_STATUS_LIVE = statuses(
+          status,
+          sentinel,
+        );
+        expect(await withTools({ scenario: "command" })).toBe(0);
+        expect(skyWarnings()).toEqual([SENTINEL]);
+      });
+
+      test.each([
+        ["as the thread opens", "FAKE_CODEX_MCP_STATUS"],
+        ["after the turn starts", "FAKE_CODEX_MCP_STATUS_LIVE"],
+      ])(
+        "a sky failure in a run with no connector, which serves no sky tools, is no warning, reported %s",
+        async (_, variable) => {
+          config.sessionEnv[variable] = statuses({
+            name: "sky",
+            status: "failed",
+            error: "from a plugin's sky server",
+          });
+          expect(
+            await withTools({ scenario: "command", connector: false }),
+          ).toBe(0);
+          expect(skyWarnings()).toEqual([]);
+        },
+      );
+    });
+
+    test.each(["sky_publish", "sky_sync"])(
+      "the accept is only for a run that serves its own sky tools: with no connector a plugin's %s waits for a person",
+      async (tool) => {
+        config.approvalPolicy = [`mcp__sky__${tool}`];
+        decide = () => "deny";
+        config.sessionEnv.FAKE_CODEX_MCP = JSON.stringify({
+          calls: [{ id: "m1", server: "sky", tool, arguments: {} }],
+          asks: [
+            {
+              serverName: "sky",
+              mode: "form",
+              message: `Allow the sky MCP server to run tool ${tool}?`,
+              requestedSchema: { type: "object", properties: {} },
+              _meta: {
+                codex_approval_kind: "mcp_tool_call",
+                tool_name: tool,
+                tool_params: {},
+              },
+            },
+          ],
+        });
+        expect(await withTools({ scenario: "mcpAsks", connector: false })).toBe(
+          0,
+        );
+        expect(approvals()).toEqual([`mcp__sky__${tool}`]);
+        expect(sent().find((m) => m.id === 100)?.result.action).toBe("decline");
+      },
+    );
+
+    test("Codex's commands are told it is a Codex run, by a name that is no secret, and the instructions say to use the tools", async () => {
+      expect(await withTools()).toBe(0);
+      expect(spawned[0]?.env.SKY_CODEX_RUN).toBe("tools");
+      const instructions = sent().find((m) => m.method === "thread/start")
+        .params.developerInstructions;
+      expect(instructions).toContain("never a shell command");
+      expect(instructions).toContain("runner.mjs publish");
+      const toml = readFileSync(
+        join(root, "codex-home", "config.toml"),
+        "utf8",
+      );
+      const exclude = toml.match(/^exclude = \[.*\]$/m)?.[0];
+      expect(exclude).toContain("SKY_TOOLS_SECRET");
+      expect(exclude).not.toContain("SKY_CODEX_RUN");
+    });
+
+    test("a Codex run with no connector tells its commands it has no tools", async () => {
+      expect(await withTools({ scenario: "command", connector: false })).toBe(
+        0,
+      );
+      expect(spawned[0]?.env.SKY_CODEX_RUN).toBe("none");
+    });
+
+    test("a base-profile server can't take the sky name", async () => {
+      config.mcpServers = {
+        sky: { type: "http", url: "https://mcp.test/", headers: {} },
+      } as Config["mcpServers"];
+      expect(await withTools()).toBe(0);
+      expect(
+        ofType("runner.warning").some((e) =>
+          /sky \(its name, which Sky's own publish and sync tools hold\)/.test(
+            e.payload.message,
+          ),
+        ),
+      ).toBe(true);
+      const toml = readFileSync(
+        join(root, "codex-home", "config.toml"),
+        "utf8",
+      );
+      expect(toml.match(/\[mcp_servers\.sky\]/g)).toHaveLength(1);
+      expect(toml).not.toContain("mcp.test");
+    });
+  });
+
   test("resumes the session's thread", async () => {
     config.sessionId = "thr_1";
     expect(await run()).toBe(0);
@@ -751,6 +2024,154 @@ describe("runCodexSession", () => {
     expect(log.find((m) => m.method === "thread/resume")?.params.threadId).toBe(
       "thr_1",
     );
+  });
+
+  // each test spawns a real Codex stand-in and waits on fake time, so the default 5 s is too tight under load
+  describe("a slow start", { timeout: 15_000 }, () => {
+    const slowWarnings = () =>
+      ofType("runner.warning").filter((e) =>
+        e.payload.message.includes("slow to start"),
+      );
+    // the runner's timers are fake, the fake Codex's are real: advance until `check` holds, then open the gate
+    const advanceUntil = (check: () => void) =>
+      vi.waitFor(
+        async () => {
+          await vi.advanceTimersByTimeAsync(5_000);
+          check();
+        },
+        { timeout: 10_000, interval: 20 },
+      );
+
+    test("initialize past 60 s but inside the cap starts the run, and says it was slow once", async () => {
+      const gate = join(root, "init-gate");
+      config.sessionEnv.FAKE_CODEX_INIT_GATE = gate;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        await advanceUntil(() => expect(slowWarnings()).toHaveLength(1));
+        // 65 s in, past the old 60 s cap
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(ofType("run.failed")).toEqual([]);
+        vi.useRealTimers();
+        writeFileSync(gate, "");
+        expect(await done).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(slowWarnings()).toHaveLength(1);
+      expect(slowWarnings()[0]?.payload.message).toContain("initialize");
+    });
+
+    test("thread/resume past 60 s but inside the cap starts the run", async () => {
+      const gate = join(root, "resume-gate");
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_GATE = gate;
+      const resumeWarnings = () =>
+        slowWarnings().filter((e) =>
+          e.payload.message.includes("thread/resume"),
+        );
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        // the clock stays put until the resume request is out, so initialize's own warning can't fire first
+        await vi.waitFor(
+          () =>
+            expect(sent().some((m) => m.method === "thread/resume")).toBe(true),
+          { timeout: 10_000, interval: 20 },
+        );
+        await advanceUntil(() => expect(resumeWarnings()).toHaveLength(1));
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(resumeWarnings()).toHaveLength(1);
+        expect(ofType("run.failed")).toEqual([]);
+        vi.useRealTimers();
+        writeFileSync(gate, "");
+        expect(await done).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test("a fast start posts no slow-start warning", async () => {
+      expect(await run()).toBe(0);
+      expect(slowWarnings()).toEqual([]);
+    });
+
+    test("thread/resume silent past the cap fails with the timeout, not 'has no thread'", async () => {
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_GATE = join(root, "never");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        await vi.waitFor(
+          async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ofType("run.failed")).toHaveLength(1);
+          },
+          { timeout: 10_000, interval: 20 },
+        );
+        vi.useRealTimers();
+        expect(await done).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+      const error = ofType("run.failed")[0]?.payload.error;
+      expect(error).toMatch(
+        new RegExp(
+          `didn't answer thread/resume for thr_1 within ${CODEX_STARTUP_TIMEOUT_MS / 1000} s`,
+        ),
+      );
+      expect(error).not.toMatch(/has no thread/);
+    });
+
+    test("a stop during a thread/resume that never answers fails the run as a stop, not as a missing thread or a timeout", async () => {
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_GATE = join(root, "never");
+      const stop = new AbortController();
+      const ended = run(stop.signal);
+      await vi.waitFor(
+        () =>
+          expect(sent().some((m) => m.method === "thread/resume")).toBe(true),
+        { timeout: 10_000, interval: 20 },
+      );
+      stop.abort("SIGTERM");
+      expect(await ended).toBe(1);
+      const error = ofType("run.failed")[0]?.payload.error;
+      expect(error).toEqual(expect.any(String));
+      expect(error).not.toMatch(/has no thread/);
+      expect(error).not.toMatch(/didn't answer thread\/resume/);
+      expect(error).not.toMatch(/ended or failed during thread\/resume/);
+    });
+
+    test("a Codex that exits during thread/resume fails the run as ended, not as a missing thread", async () => {
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_EXIT = "1";
+      expect(await run()).toBe(1);
+      const error = ofType("run.failed")[0]?.payload.error;
+      expect(error).toMatch(/ended or failed during thread\/resume for thr_1/);
+      expect(error).not.toMatch(/has no thread/);
+    });
+
+    test("initialize silent past the cap fails with the timeout", async () => {
+      config.sessionEnv.FAKE_CODEX_INIT_GATE = join(root, "never");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const done = run();
+        await vi.waitFor(
+          async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ofType("run.failed")).toHaveLength(1);
+          },
+          { timeout: 10_000, interval: 20 },
+        );
+        vi.useRealTimers();
+        expect(await done).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(ofType("run.failed")[0]?.payload.error).toContain(
+        `didn't answer initialize within ${CODEX_STARTUP_TIMEOUT_MS} ms`,
+      );
+    });
   });
 
   test("a thread Codex doesn't have fails the run", async () => {
@@ -869,11 +2290,113 @@ describe("runCodexSession", () => {
     expect(spawned).toHaveLength(1);
     expect(spawned[0]).toMatchObject({
       command: realpathSync(bin),
-      args: ["app-server"],
+      program: "codex",
+      args: ["-c", expect.stringContaining("base_url="), "app-server"],
       cwd: join(root, "worktrees", "agt_1"),
     });
     expect(spawned[0]?.env.AI_GATEWAY_API_KEY).toBeUndefined();
     expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("two runs sharing one Codex home are given their own proxy address and token, and the shared file holds neither, though the second wrote it before the first's Codex read it", async () => {
+    const proxies = [41001, 41002].map((port, i) => ({
+      baseUrl: `http://127.0.0.1:${port}/codex/v1`,
+      token: String(i + 1).repeat(64),
+    }));
+    const runWith = (
+      n: number,
+      options: { resume?: string; env?: Record<string, string> } = {},
+    ) =>
+      runCodexSession(
+        {
+          ...config,
+          agentId: `agt_${n}`,
+          runId: `run_${n}`,
+          sessionId: options.resume,
+          sessionEnv: { ...config.sessionEnv, ...options.env },
+        },
+        {
+          post,
+          awaitDecision,
+          signal: new AbortController().signal,
+          warn: () => {},
+          codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+          startProxy: async () => ({
+            ...(proxies[n - 1] as (typeof proxies)[number]),
+            close: async () => {},
+          }),
+          seal,
+          bin,
+          stopGraceMs: 2_000,
+        },
+      );
+    const file = join(root, "codex-home", "config.toml");
+    // the first run's Codex holds its initialize reply until the second run has spawned its own, which
+    // is after the second wrote the file: what the first's Codex reads is the second's write
+    const gate = join(root, "second-has-spawned");
+    const spawnOne = seal.spawn;
+    let second: Promise<number> | undefined;
+    seal = {
+      ...seal,
+      spawn: (options) => {
+        if (!second) second = runWith(2);
+        const child = spawnOne(options);
+        if (spawned.length === 2) writeFileSync(gate, "");
+        return child;
+      },
+    };
+    expect(await runWith(1, { env: { FAKE_CODEX_INIT_GATE: gate } })).toBe(0);
+    expect(await second).toBe(0);
+    expect(spawned).toHaveLength(2);
+    // each Codex is given its own proxy's address, as an option of its own process, and its own token
+    proxies.forEach((proxy, i) => {
+      expect(spawned[i]?.args).toEqual([
+        "-c",
+        `model_providers.${CODEX_PROVIDER}.base_url="${proxy.baseUrl}"`,
+        "app-server",
+      ]);
+      expect(spawned[i]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe(proxy.token);
+    });
+    const afterBoth = readFileSync(file, "utf8");
+    expect(afterBoth).not.toMatch(/127\.0\.0\.1|4100/);
+    expect(sent().find((m) => "gatedRead" in m)?.gatedRead).toBe(afterBoth);
+    // a follow-up resuming a session is given its address the same way and writes the same file
+    expect(await runWith(1, { resume: "thr_1" })).toBe(0);
+    expect(spawned).toHaveLength(3);
+    expect(spawned[2]?.args).toEqual(spawned[0]?.args);
+    expect(spawned[2]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe(proxies[0]?.token);
+    expect(readFileSync(file, "utf8")).toBe(afterBoth);
+    // the tokens are in no command line and no file
+    for (const { token } of proxies) {
+      expect(spawned.flatMap((o) => o.args).join(" ")).not.toContain(token);
+      expect(afterBoth).not.toContain(token);
+    }
+  });
+
+  test("with the tools channel, the run's Codex is given the sky tool's timeout: the longest approval wait plus ten minutes", async () => {
+    config.waitTimeoutMs = 120_000;
+    const ran = await runCodexSession(config, {
+      post,
+      awaitDecision,
+      signal: new AbortController().signal,
+      warn: () => {},
+      codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+      connector: { GITHUB_CONNECTOR: "connector-secret" },
+      seal,
+      bin,
+      stopGraceMs: 2_000,
+    });
+    expect(ran).toBe(0);
+    expect(spawned[0]?.args).toEqual([
+      "-c",
+      expect.stringContaining("base_url="),
+      "-c",
+      "mcp_servers={sky={tool_timeout_sec=720}}",
+      "app-server",
+    ]);
+    const toml = readFileSync(join(root, "codex-home", "config.toml"), "utf8");
+    expect(toml).toContain("[mcp_servers.sky]");
+    expect(toml).not.toContain("tool_timeout_sec");
   });
 
   test("the run's proxy gets the key, and closes when the run ends", async () => {
@@ -907,18 +2430,22 @@ describe("runCodexSession", () => {
       key: "gw-key",
     });
     expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe("t".repeat(64));
+    expect(spawned[0]?.args).toContain(
+      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:9/codex/v1"`,
+    );
     expect(
       readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
-    ).toContain('base_url = "http://127.0.0.1:9/codex/v1"');
+    ).not.toContain("127.0.0.1");
     expect(closed).toBe(true);
   });
 
   test("named plugins are turned on and their hooks run without Codex's trust prompt", async () => {
     config.codexPlugins = ["kru@kru"];
     expect(await run()).toBe(0);
+    expect(spawned[0]?.args).toContain('plugins={"kru@kru"={enabled=true}}');
     expect(
       readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
-    ).toContain('[plugins."kru@kru"]\nenabled = true\n');
+    ).not.toContain("plugins.");
     const start = sent().find((m) => m.method === "thread/start");
     expect(start.params.config).toEqual({ bypass_hook_trust: true });
   });
@@ -1069,6 +2596,58 @@ describe("resolveCodexExecutable", () => {
 });
 
 describe("AppServer", () => {
+  describe("the slow-call timer", () => {
+    const answering = () =>
+      spawn(
+        process.execPath,
+        [
+          "-e",
+          `require("node:readline").createInterface({ input: process.stdin }).on("line", (l) => console.log(JSON.stringify({ id: JSON.parse(l).id, result: {} })));`,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+
+    test("a call answered before slowAfterMs never reports slow, however far the clock moves on", async () => {
+      const child = answering();
+      const server = new AppServer(child, () => {});
+      const onSlow = vi.fn();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await server.request("ping", undefined, {
+          slowAfterMs: 20_000,
+          onSlow,
+        });
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(onSlow).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        child.kill("SIGKILL");
+      }
+    });
+
+    test("an unanswered call reports slow once", async () => {
+      const child = spawn("sleep", ["30"], { stdio: ["pipe", "pipe", "pipe"] });
+      const server = new AppServer(child, () => {});
+      const onSlow = vi.fn();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        // the kill below rejects the call; nobody awaits it
+        server
+          .request("ping", undefined, { slowAfterMs: 20_000, onSlow })
+          .catch(() => {});
+        await vi.advanceTimersByTimeAsync(19_999);
+        expect(onSlow).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(onSlow).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(onSlow).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        child.kill("SIGKILL");
+      }
+    });
+  });
+
   test("a write that fails after Codex died ends the process's wait, not the runner", async () => {
     const child = spawn("sleep", ["30"], { stdio: ["pipe", "pipe", "pipe"] });
     const server = new AppServer(child, () => {});
@@ -1137,4 +2716,143 @@ describe("a Codex plugin the run turns on but the Codex home doesn't hold", () =
       "codex plugin x@y is not installed in /srv/codex; the session runs without it",
     ]);
   });
+});
+
+type CodexConfigRead = {
+  model_providers: Record<string, { base_url?: string }>;
+  plugins?: Record<string, unknown>;
+  mcp_servers?: Record<string, Record<string, unknown>>;
+};
+
+// the installed Codex reads the shared file and applies a run's `-c` options over it
+const installedCodex = process.env.SKY_CODEX_BIN ?? CODEX_BIN;
+describe.skipIf(!existsSync(installedCodex))("codex -c app-server", () => {
+  // the `config` of a `config/read` answered by an app-server started with `overrides`; a failure says
+  // what Codex printed rather than leaving the wait to time out
+  const readConfig = (home: string, overrides: string[]) =>
+    new Promise<CodexConfigRead>((resolve, reject) => {
+      const child = spawn(installedCodex, [...overrides, "app-server"], {
+        env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stderr = "";
+      const unread: string[] = [];
+      let done = false;
+      const settle = (outcome: () => void) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        child.kill();
+        outcome();
+      };
+      const fail = (why: string) =>
+        settle(() =>
+          reject(
+            new Error(
+              `${why}\nstderr: ${stderr.slice(-2000)}\nstdout that wasn't JSON: ${unread.join(" | ").slice(-2000)}`,
+            ),
+          ),
+        );
+      const timer = setTimeout(
+        () => fail("no config/read reply in 30s"),
+        30_000,
+      );
+      child.on("error", (error) =>
+        fail(`could not start ${installedCodex}: ${error.message}`),
+      );
+      child.on("exit", (code, signal) =>
+        fail(`codex app-server exited (${code ?? signal}) before it replied`),
+      );
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      let buffered = "";
+      child.stdout.on("data", (chunk) => {
+        buffered += chunk;
+        for (
+          let at = buffered.indexOf("\n");
+          at >= 0;
+          at = buffered.indexOf("\n")
+        ) {
+          const line = buffered.slice(0, at);
+          buffered = buffered.slice(at + 1);
+          let message: { id?: number; result?: unknown; error?: unknown };
+          try {
+            message = JSON.parse(line);
+          } catch {
+            unread.push(line);
+            continue;
+          }
+          if (message.error)
+            fail(
+              `request ${message.id} failed: ${JSON.stringify(message.error)}`,
+            );
+          else if (message.id === 1) {
+            child.stdin.write('{"method":"initialized"}\n');
+            child.stdin.write(
+              '{"id":2,"method":"config/read","params":{"includeLayers":false}}\n',
+            );
+          } else if (message.id === 2)
+            settle(() =>
+              resolve((message.result as { config: CodexConfigRead }).config),
+            );
+        }
+      });
+      child.stdin.write(
+        '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"1"},"capabilities":{"experimentalApi":true}}}\n',
+      );
+    });
+
+  test("the run's overrides are the effective provider address, plugins, sky tool timeout and disabled servers, over the shared file's tables", async () => {
+    const home = mkdtempSync(join(tmpdir(), "runner-codex-cfg-"));
+    try {
+      const profile = codexMcpTables(
+        {
+          doop: {
+            url: "https://doop.example/mcp",
+            headers: { Authorization: "DOOP_KEY" },
+          },
+          docs: { command: "npx", args: ["-y", "docs-mcp"], env: {} },
+        },
+        {},
+      ).tables;
+      writeFileSync(
+        join(home, "config.toml"),
+        codexConfigToml([
+          ...profile,
+          skyToolsTable({
+            command: process.execPath,
+            args: ["/opt/sky/runner.mjs", "codex-tools"],
+          }),
+        ]),
+      );
+      const config = await readConfig(
+        home,
+        codexRunOverrides({
+          baseUrl: "http://127.0.0.1:45678/codex/v1",
+          plugins: ["kru@kru"],
+          toolTimeoutSec: 900,
+          disabledServers: ["doop"],
+        }),
+      );
+      expect(config.model_providers[CODEX_PROVIDER]?.base_url).toBe(
+        "http://127.0.0.1:45678/codex/v1",
+      );
+      expect(config.plugins).toMatchObject({ "kru@kru": { enabled: true } });
+      // the one mcp_servers option merges into the file's tables key by key
+      expect(config.mcp_servers?.sky).toMatchObject({
+        command: process.execPath,
+        args: ["/opt/sky/runner.mjs", "codex-tools"],
+        tool_timeout_sec: 900,
+      });
+      expect(config.mcp_servers?.doop).toMatchObject({
+        url: "https://doop.example/mcp",
+        enabled: false,
+      });
+      expect(config.mcp_servers?.docs).toMatchObject({ command: "npx" });
+      expect(config.mcp_servers?.docs?.enabled).not.toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
