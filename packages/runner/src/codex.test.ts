@@ -29,10 +29,12 @@ import {
 import type { BrokerDeps } from "./broker.js";
 import {
   AppServer,
+  CODEX_BIN,
   CODEX_PROVIDER,
   CODEX_PROXY_TOKEN_ENV,
   codexConfigToml,
   codexInstructions,
+  codexRunOverrides,
   DEFAULT_CODEX_MODEL,
   gatewayUnavailable,
   missingCodexPluginWarnings,
@@ -42,6 +44,8 @@ import {
   unwrapShell,
   withdrawCodexKey,
 } from "./codex.js";
+import { codexMcpTables } from "./codex-mcp.js";
+import { skyToolsTable } from "./codex-tools.js";
 import { type Config, loadConfig } from "./config.js";
 import { CONNECTOR_ENV } from "./connector.js";
 import type { PostEvent } from "./events.js";
@@ -184,10 +188,10 @@ describe("toolCallOf", () => {
 });
 
 describe("codexConfigToml", () => {
-  test("routes the model through the run's proxy and keeps its token out of commands", () => {
-    const toml = codexConfigToml("http://127.0.0.1:4100/codex/v1");
+  test("names the proxy provider by its token's env var, holds no address, and keeps the token out of commands", () => {
+    const toml = codexConfigToml();
     expect(toml).toContain(`model_provider = "${CODEX_PROVIDER}"`);
-    expect(toml).toContain('base_url = "http://127.0.0.1:4100/codex/v1"');
+    expect(toml).not.toContain("base_url");
     expect(toml).toContain('env_key = "SKY_CODEX_GATEWAY_TOKEN"');
     expect(toml).toContain('wire_api = "responses"');
     expect(toml).toContain(
@@ -198,13 +202,87 @@ describe("codexConfigToml", () => {
     expect(toml).not.toContain("[plugins.");
   });
 
-  test("turns on each plugin it is given", () => {
-    const toml = codexConfigToml("http://127.0.0.1:1/v1", [
-      "kru@kru",
-      "tools@acme",
+  test("holds nothing that differs between runs, in the tables it is given either", () => {
+    // the secrets are missing from the env, as a run that turns the servers off has them
+    const profile = codexMcpTables(
+      {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+        docs: {
+          command: "npx",
+          args: ["-y", "docs-mcp"],
+          env: { DOCS_KEY: "DOCS_KEY" },
+        },
+      },
+      {},
+    ).tables;
+    const toml = codexConfigToml([
+      ...profile,
+      skyToolsTable({
+        command: "/usr/bin/node",
+        args: ["/opt/sky/runner.mjs", "codex-tools"],
+      }),
     ]);
-    expect(toml).toContain('[plugins."kru@kru"]\nenabled = true\n');
-    expect(toml).toContain('[plugins."tools@acme"]\nenabled = true\n');
+    // the tables are in the file, so the absences below read them
+    expect(toml).toContain('[mcp_servers."doop"]');
+    expect(toml).toContain('[mcp_servers."docs"]');
+    expect(toml).toContain("[mcp_servers.sky]");
+    expect(toml).not.toContain("127.0.0.1");
+    expect(toml).not.toContain("base_url");
+    expect(toml).not.toContain("plugins");
+    expect(toml).not.toContain("tool_timeout_sec");
+    expect(toml).not.toMatch(/\benabled\b/);
+  });
+});
+
+describe("codexRunOverrides", () => {
+  test("gives the run's own Codex its proxy address, plugins and tool timeout", () => {
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: ["kru@kru", "tools@acme"],
+        toolTimeoutSec: 900.5,
+      }),
+    ).toEqual([
+      "-c",
+      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:4100/codex/v1"`,
+      "-c",
+      'plugins={"kru@kru"={enabled=true},"tools@acme"={enabled=true}}',
+      "-c",
+      "mcp_servers={sky={tool_timeout_sec=901}}",
+    ]);
+  });
+
+  test("turns off the servers it names in the same mcp_servers table as the tool timeout", () => {
+    const args = codexRunOverrides({
+      baseUrl: "http://127.0.0.1:4100/codex/v1",
+      plugins: [],
+      toolTimeoutSec: 10,
+      disabledServers: ["doop", "notes"],
+    });
+    // a second mcp_servers option would replace the first whole, so there is one
+    expect(args.filter((arg) => arg.startsWith("mcp_servers"))).toEqual([
+      'mcp_servers={sky={tool_timeout_sec=60},"doop"={enabled=false},"notes"={enabled=false}}',
+    ]);
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: [],
+        disabledServers: ["doop"],
+      }).at(-1),
+    ).toBe('mcp_servers={"doop"={enabled=false}}');
+  });
+
+  test("gives no mcp_servers option when there is nothing to override", () => {
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: [],
+        disabledServers: [],
+      }).some((arg) => arg.includes("mcp_servers")),
+    ).toBe(false);
   });
 });
 
@@ -495,7 +573,18 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (m.method === undefined) { const resolve = waiting.get(m.id); waiting.delete(m.id); resolve?.(m.result ?? m.error); return; }
   if (m.id === undefined) return;
   switch (m.method) {
-    case "initialize": return send({ id: m.id, result: { userAgent: "fake" } });
+    case "initialize": {
+      // FAKE_CODEX_INIT_GATE names a file: the reply waits until it exists, then logs the config.toml Codex reads by then
+      const gate = process.env.FAKE_CODEX_INIT_GATE;
+      if (!gate) return send({ id: m.id, result: { userAgent: "fake" } });
+      const poll = setInterval(() => {
+        if (!require("node:fs").existsSync(gate)) return;
+        clearInterval(poll);
+        log({ gatedRead: require("node:fs").readFileSync(join(process.env.CODEX_HOME, "config.toml"), "utf8") });
+        send({ id: m.id, result: { userAgent: "fake" } });
+      }, 5);
+      return;
+    }
     case "thread/start": cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: { thread: { id: thread } } });
     case "thread/resume":
       if (m.params.threadId !== thread) return send({ id: m.id, error: { code: -32600, message: "no rollout found" } });
@@ -723,7 +812,16 @@ describe("runCodexSession", () => {
       toolsSecret: null,
     });
     const toml = readFileSync(join(root, "codex-home", "config.toml"), "utf8");
-    expect(toml).toMatch(/base_url = "http:\/\/127\.0\.0\.1:\d+\/codex\/v1"/);
+    expect(toml).not.toContain("127.0.0.1");
+    expect(spawned[0]?.args).toEqual([
+      "-c",
+      expect.stringMatching(
+        new RegExp(
+          `^model_providers\\.${CODEX_PROVIDER}\\.base_url="http://127\\.0\\.0\\.1:\\d+/codex/v1"$`,
+        ),
+      ),
+      "app-server",
+    ]);
     expect(toml).not.toContain("gw-key");
 
     expect(ofType("run.started")[0]?.payload.sessionId).toBe("thr_1");
@@ -1227,7 +1325,7 @@ describe("runCodexSession", () => {
         .map((e) => e.payload.message)
         .filter((m) => m.includes("MCP server"));
 
-    test("a server whose secret the run lacks is left out of the file and named once in a warning", async () => {
+    test("a server whose secret the run lacks is turned off for this run alone and named once in a warning", async () => {
       config.mcpServers = {
         doop: {
           url: "https://doop.example/mcp",
@@ -1239,9 +1337,37 @@ describe("runCodexSession", () => {
         join(root, "codex-home", "config.toml"),
         "utf8",
       );
-      expect(toml).not.toContain("mcp_servers");
+      expect(toml).toContain('[mcp_servers."doop"]');
+      expect(spawned[0]?.args).toContain(
+        'mcp_servers={"doop"={enabled=false}}',
+      );
       // the Claude Code run's wording, that the session still loads the server from elsewhere, isn't Codex's
       expect(mcpWarnings()).toEqual([unresolvedWarning("doop (DOOP_KEY)")]);
+    });
+
+    test("a run missing a server's secret writes the same file as one holding it", async () => {
+      config.mcpServers = {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+      };
+      const file = join(root, "codex-home", "config.toml");
+      config.sessionEnv.DOOP_KEY = "fake-secret-value";
+      expect(await run()).toBe(0);
+      const holding = readFileSync(file, "utf8");
+      expect(
+        spawned[0]?.args.some((arg) => arg.startsWith("mcp_servers")),
+      ).toBe(false);
+      delete config.sessionEnv.DOOP_KEY;
+      events.length = 0;
+      config.sessionId = "thr_1";
+      expect(await run()).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe(holding);
+      expect(spawned[1]?.args).toContain(
+        'mcp_servers={"doop"={enabled=false}}',
+      );
+      expect(spawned[1]?.args.join(" ")).not.toContain("fake-secret-value");
     });
 
     test("a secret's value reaches Codex's env and nothing posted or written", async () => {
@@ -1267,7 +1393,7 @@ describe("runCodexSession", () => {
       ).not.toContain("fake-secret-value");
     });
 
-    test("a secret named as the event token, the connector or the gateway token is never Codex's to hold, so its server is left out", async () => {
+    test("a secret named as the event token, the connector or the gateway token is never Codex's to hold, so its server is refused", async () => {
       const url = "https://doop.example/mcp";
       config.mcpServers = {
         events: { url, headers: { Authorization: "AGENT_TOKEN" } },
@@ -1292,10 +1418,10 @@ describe("runCodexSession", () => {
       expect(toml).not.toContain("AGENT_TOKEN");
       expect(toml).not.toContain(CONNECTOR_ENV);
       expect(mcpWarnings()).toEqual([
-        unresolvedWarning(
-          `events (AGENT_TOKEN); github (${CONNECTOR_ENV}); gateway (${CODEX_PROXY_TOKEN_ENV})`,
-        ),
+        "base-profile MCP servers not passed to this session, unsafe or unsupported for Codex: events (a secret Sky keeps from Codex's servers); github (a secret Sky keeps from Codex's servers); gateway (a secret Sky keeps from Codex's servers).",
       ]);
+      // every server in the file is the run's to use: nothing to turn off
+      expect(spawned[0]?.args.join(" ")).not.toContain("mcp_servers");
     });
 
     test("a denial with a reason declines the held call and tells the model why", async () => {
@@ -2007,11 +2133,112 @@ describe("runCodexSession", () => {
     expect(spawned).toHaveLength(1);
     expect(spawned[0]).toMatchObject({
       command: realpathSync(bin),
-      args: ["app-server"],
+      args: ["-c", expect.stringContaining("base_url="), "app-server"],
       cwd: join(root, "worktrees", "agt_1"),
     });
     expect(spawned[0]?.env.AI_GATEWAY_API_KEY).toBeUndefined();
     expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("two runs sharing one Codex home are given their own proxy address and token, and the shared file holds neither, though the second wrote it before the first's Codex read it", async () => {
+    const proxies = [41001, 41002].map((port, i) => ({
+      baseUrl: `http://127.0.0.1:${port}/codex/v1`,
+      token: String(i + 1).repeat(64),
+    }));
+    const runWith = (
+      n: number,
+      options: { resume?: string; env?: Record<string, string> } = {},
+    ) =>
+      runCodexSession(
+        {
+          ...config,
+          agentId: `agt_${n}`,
+          runId: `run_${n}`,
+          sessionId: options.resume,
+          sessionEnv: { ...config.sessionEnv, ...options.env },
+        },
+        {
+          post,
+          awaitDecision,
+          signal: new AbortController().signal,
+          warn: () => {},
+          codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+          startProxy: async () => ({
+            ...(proxies[n - 1] as (typeof proxies)[number]),
+            close: async () => {},
+          }),
+          seal,
+          bin,
+          stopGraceMs: 2_000,
+        },
+      );
+    const file = join(root, "codex-home", "config.toml");
+    // the first run's Codex holds its initialize reply until the second run has spawned its own, which
+    // is after the second wrote the file: what the first's Codex reads is the second's write
+    const gate = join(root, "second-has-spawned");
+    const spawnOne = seal.spawn;
+    let second: Promise<number> | undefined;
+    seal = {
+      ...seal,
+      spawn: (options) => {
+        if (!second) second = runWith(2);
+        const child = spawnOne(options);
+        if (spawned.length === 2) writeFileSync(gate, "");
+        return child;
+      },
+    };
+    expect(await runWith(1, { env: { FAKE_CODEX_INIT_GATE: gate } })).toBe(0);
+    expect(await second).toBe(0);
+    expect(spawned).toHaveLength(2);
+    // each Codex is given its own proxy's address, as an option of its own process, and its own token
+    proxies.forEach((proxy, i) => {
+      expect(spawned[i]?.args).toEqual([
+        "-c",
+        `model_providers.${CODEX_PROVIDER}.base_url="${proxy.baseUrl}"`,
+        "app-server",
+      ]);
+      expect(spawned[i]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe(proxy.token);
+    });
+    const afterBoth = readFileSync(file, "utf8");
+    expect(afterBoth).not.toMatch(/127\.0\.0\.1|4100/);
+    expect(sent().find((m) => "gatedRead" in m)?.gatedRead).toBe(afterBoth);
+    // a follow-up resuming a session is given its address the same way and writes the same file
+    expect(await runWith(1, { resume: "thr_1" })).toBe(0);
+    expect(spawned).toHaveLength(3);
+    expect(spawned[2]?.args).toEqual(spawned[0]?.args);
+    expect(spawned[2]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe(proxies[0]?.token);
+    expect(readFileSync(file, "utf8")).toBe(afterBoth);
+    // the tokens are in no command line and no file
+    for (const { token } of proxies) {
+      expect(spawned.flatMap((o) => o.args).join(" ")).not.toContain(token);
+      expect(afterBoth).not.toContain(token);
+    }
+  });
+
+  test("with the tools channel, the run's Codex is given the sky tool's timeout: the longest approval wait plus ten minutes", async () => {
+    config.waitTimeoutMs = 120_000;
+    const ran = await runCodexSession(config, {
+      post,
+      awaitDecision,
+      signal: new AbortController().signal,
+      warn: () => {},
+      codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+      connector: { GITHUB_CONNECTOR: "connector-secret" },
+      seal,
+      bin,
+      stopGraceMs: 2_000,
+    });
+    expect(ran).toBe(0);
+    expect(spawned[0]?.args).toEqual([
+      "-c",
+      expect.stringContaining("base_url="),
+      "-c",
+      "mcp_servers={sky={tool_timeout_sec=720}}",
+      "app-server",
+    ]);
+    const toml = readFileSync(join(root, "codex-home", "config.toml"), "utf8");
+    expect(toml).toContain("[mcp_servers.sky]");
+    expect(toml).not.toContain("tool_timeout_sec");
   });
 
   test("the run's proxy gets the key, and closes when the run ends", async () => {
@@ -2045,18 +2272,22 @@ describe("runCodexSession", () => {
       key: "gw-key",
     });
     expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe("t".repeat(64));
+    expect(spawned[0]?.args).toContain(
+      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:9/codex/v1"`,
+    );
     expect(
       readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
-    ).toContain('base_url = "http://127.0.0.1:9/codex/v1"');
+    ).not.toContain("127.0.0.1");
     expect(closed).toBe(true);
   });
 
   test("named plugins are turned on and their hooks run without Codex's trust prompt", async () => {
     config.codexPlugins = ["kru@kru"];
     expect(await run()).toBe(0);
+    expect(spawned[0]?.args).toContain('plugins={"kru@kru"={enabled=true}}');
     expect(
       readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
-    ).toContain('[plugins."kru@kru"]\nenabled = true\n');
+    ).not.toContain("plugins.");
     const start = sent().find((m) => m.method === "thread/start");
     expect(start.params.config).toEqual({ bypass_hook_trust: true });
   });
@@ -2275,4 +2506,143 @@ describe("a Codex plugin the run turns on but the Codex home doesn't hold", () =
       "codex plugin x@y is not installed in /srv/codex; the session runs without it",
     ]);
   });
+});
+
+type CodexConfigRead = {
+  model_providers: Record<string, { base_url?: string }>;
+  plugins?: Record<string, unknown>;
+  mcp_servers?: Record<string, Record<string, unknown>>;
+};
+
+// the installed Codex reads the shared file and applies a run's `-c` options over it
+const installedCodex = process.env.SKY_CODEX_BIN ?? CODEX_BIN;
+describe.skipIf(!existsSync(installedCodex))("codex -c app-server", () => {
+  // the `config` of a `config/read` answered by an app-server started with `overrides`; a failure says
+  // what Codex printed rather than leaving the wait to time out
+  const readConfig = (home: string, overrides: string[]) =>
+    new Promise<CodexConfigRead>((resolve, reject) => {
+      const child = spawn(installedCodex, [...overrides, "app-server"], {
+        env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stderr = "";
+      const unread: string[] = [];
+      let done = false;
+      const settle = (outcome: () => void) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        child.kill();
+        outcome();
+      };
+      const fail = (why: string) =>
+        settle(() =>
+          reject(
+            new Error(
+              `${why}\nstderr: ${stderr.slice(-2000)}\nstdout that wasn't JSON: ${unread.join(" | ").slice(-2000)}`,
+            ),
+          ),
+        );
+      const timer = setTimeout(
+        () => fail("no config/read reply in 30s"),
+        30_000,
+      );
+      child.on("error", (error) =>
+        fail(`could not start ${installedCodex}: ${error.message}`),
+      );
+      child.on("exit", (code, signal) =>
+        fail(`codex app-server exited (${code ?? signal}) before it replied`),
+      );
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      let buffered = "";
+      child.stdout.on("data", (chunk) => {
+        buffered += chunk;
+        for (
+          let at = buffered.indexOf("\n");
+          at >= 0;
+          at = buffered.indexOf("\n")
+        ) {
+          const line = buffered.slice(0, at);
+          buffered = buffered.slice(at + 1);
+          let message: { id?: number; result?: unknown; error?: unknown };
+          try {
+            message = JSON.parse(line);
+          } catch {
+            unread.push(line);
+            continue;
+          }
+          if (message.error)
+            fail(
+              `request ${message.id} failed: ${JSON.stringify(message.error)}`,
+            );
+          else if (message.id === 1) {
+            child.stdin.write('{"method":"initialized"}\n');
+            child.stdin.write(
+              '{"id":2,"method":"config/read","params":{"includeLayers":false}}\n',
+            );
+          } else if (message.id === 2)
+            settle(() =>
+              resolve((message.result as { config: CodexConfigRead }).config),
+            );
+        }
+      });
+      child.stdin.write(
+        '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"1"},"capabilities":{"experimentalApi":true}}}\n',
+      );
+    });
+
+  test("the run's overrides are the effective provider address, plugins, sky tool timeout and disabled servers, over the shared file's tables", async () => {
+    const home = mkdtempSync(join(tmpdir(), "runner-codex-cfg-"));
+    try {
+      const profile = codexMcpTables(
+        {
+          doop: {
+            url: "https://doop.example/mcp",
+            headers: { Authorization: "DOOP_KEY" },
+          },
+          docs: { command: "npx", args: ["-y", "docs-mcp"], env: {} },
+        },
+        {},
+      ).tables;
+      writeFileSync(
+        join(home, "config.toml"),
+        codexConfigToml([
+          ...profile,
+          skyToolsTable({
+            command: process.execPath,
+            args: ["/opt/sky/runner.mjs", "codex-tools"],
+          }),
+        ]),
+      );
+      const config = await readConfig(
+        home,
+        codexRunOverrides({
+          baseUrl: "http://127.0.0.1:45678/codex/v1",
+          plugins: ["kru@kru"],
+          toolTimeoutSec: 900,
+          disabledServers: ["doop"],
+        }),
+      );
+      expect(config.model_providers[CODEX_PROVIDER]?.base_url).toBe(
+        "http://127.0.0.1:45678/codex/v1",
+      );
+      expect(config.plugins).toMatchObject({ "kru@kru": { enabled: true } });
+      // the one mcp_servers option merges into the file's tables key by key
+      expect(config.mcp_servers?.sky).toMatchObject({
+        command: process.execPath,
+        args: ["/opt/sky/runner.mjs", "codex-tools"],
+        tool_timeout_sec: 900,
+      });
+      expect(config.mcp_servers?.doop).toMatchObject({
+        url: "https://doop.example/mcp",
+        enabled: false,
+      });
+      expect(config.mcp_servers?.docs).toMatchObject({ command: "npx" });
+      expect(config.mcp_servers?.docs?.enabled).not.toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

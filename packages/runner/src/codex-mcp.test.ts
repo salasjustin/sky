@@ -24,11 +24,7 @@ const stdio: BaseProfileMcpServer = {
 };
 const env = { DOOP_KEY: SECRET, TEAM_ID: `${SECRET}-team`, DOCS_KEY: SECRET };
 const write = (profile: Record<string, BaseProfileMcpServer>) =>
-  codexConfigToml(
-    "http://127.0.0.1:1/v1",
-    [],
-    codexMcpTables(profile, env).tables,
-  );
+  codexConfigToml(codexMcpTables(profile, env).tables);
 
 /** Python's tomllib stands in for a TOML parser, which the repo has none of; where it's missing off CI, only the text checks run. */
 const python = (() => {
@@ -142,12 +138,16 @@ describe("codexMcpTables", () => {
     expect(toml).not.toContain("env_vars");
   });
 
-  test("a server whose secret the run lacks is left out and named, with the secret's name only", () => {
+  test("a server whose secret the run lacks is still written, and named with the secret's name only", () => {
     const result = codexMcpTables(
       { doop: http, docs: stdio },
       { DOCS_KEY: "x" },
     );
-    expect(result.tables).toHaveLength(1);
+    // the same tables as a run holding every secret writes: the file is shared by every run
+    expect(result.tables).toEqual(
+      codexMcpTables({ doop: http, docs: stdio }, env).tables,
+    );
+    expect(result.tables).toHaveLength(2);
     expect(result.unresolved).toEqual([
       { server: "doop", secrets: ["DOOP_KEY", "TEAM_ID"] },
     ]);
@@ -219,11 +219,25 @@ describe("codexMcpTables", () => {
     expect(codexRefusedWarning(result.refused)).toContain("not passed");
   });
 
+  test("a server naming a secret no Codex is given is refused, whatever the env holds", () => {
+    const result = codexMcpTables(
+      {
+        gateway: { url: "https://x.test/", headers: { Authorization: "HELD" } },
+        docs: stdio,
+      },
+      { HELD: "held-value", ...env },
+      ["HELD"],
+    );
+    expect(result.refused).toEqual([
+      { server: "gateway", why: "a secret Sky keeps from Codex's servers" },
+    ]);
+    expect(result.unresolved).toEqual([]);
+    expect(result.tables.flat().join("\n")).not.toContain("HELD");
+  });
+
   test("no servers means no mcp_servers table", () => {
     expect(write({})).not.toContain("mcp_servers");
-    expect(codexConfigToml("http://127.0.0.1:1/v1")).not.toContain(
-      "mcp_servers",
-    );
+    expect(codexConfigToml()).not.toContain("mcp_servers");
   });
 });
 
