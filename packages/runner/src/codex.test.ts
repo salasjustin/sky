@@ -1829,13 +1829,11 @@ describe("runCodexSession", () => {
             },
           ],
         });
-        expect(
-          await withTools({ scenario: "mcpAsks", connector: false }),
-        ).toBe(0);
-        expect(approvals()).toEqual([`mcp__sky__${tool}`]);
-        expect(sent().find((m) => m.id === 100)?.result.action).toBe(
-          "decline",
+        expect(await withTools({ scenario: "mcpAsks", connector: false })).toBe(
+          0,
         );
+        expect(approvals()).toEqual([`mcp__sky__${tool}`]);
+        expect(sent().find((m) => m.id === 100)?.result.action).toBe("decline");
       },
     );
 
