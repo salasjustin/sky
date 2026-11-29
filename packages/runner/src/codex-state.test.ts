@@ -70,18 +70,33 @@ describe("resetStaleBackfill", () => {
 });
 
 describe("liveAppServers", () => {
+  let proc: string;
+  beforeEach(() => {
+    proc = mkdtempSync(join(tmpdir(), "fake-proc-"));
+  });
+  afterEach(() => rmSync(proc, { recursive: true, force: true }));
+
+  const addProc = (pid: string, ...argv: string[]) => {
+    mkdirSync(join(proc, pid));
+    writeFileSync(join(proc, pid, "cmdline"), `${argv.join("\0")}\0`);
+  };
+
   test("counts the codex processes running app-server", () => {
-    const proc = mkdtempSync(join(tmpdir(), "fake-proc-"));
-    const process = (pid: string, ...argv: string[]) => {
-      mkdirSync(join(proc, pid));
-      writeFileSync(join(proc, pid, "cmdline"), `${argv.join("\0")}\0`);
-    };
-    process("11", "/opt/sky/vendor/bin/codex", "-c", "x=1", "app-server");
-    process("12", "/opt/sky/vendor/bin/codex", "exec", "hi");
-    process("13", "/usr/bin/vim", "app-server");
-    process("14", "codex", "app-server");
-    mkdirSync(join(proc, "self"));
+    addProc("11", "/opt/sky/vendor/bin/codex", "-c", "x=1", "app-server");
+    addProc("12", "/opt/sky/vendor/bin/codex", "exec", "hi");
+    addProc("13", "/usr/bin/vim", "app-server");
+    addProc("14", "codex", "app-server");
+    // a non-numeric entry that would match if the pid filter let it through
+    addProc("self", "codex", "app-server");
+    // a process that exited between the listing and the read
+    mkdirSync(join(proc, "15"));
     expect(liveAppServers(proc)).toBe(2);
-    rmSync(proc, { recursive: true, force: true });
+  });
+
+  test("a sealed Codex, started from a copy named codex in the seal's directory, counts; a claude-named copy does not", () => {
+    const sealed = "/home/sprite/.sky/creds/sky-claude-6f1c2d3e-0000-4000-8000-000000000001";
+    addProc("21", `${sealed}/codex`, "-c", "x=1", "app-server");
+    addProc("22", `${sealed}/claude`, "-c", "x=1", "app-server");
+    expect(liveAppServers(proc)).toBe(1);
   });
 });

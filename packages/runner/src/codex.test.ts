@@ -590,6 +590,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "thread/resume": {
       if (m.params.threadId !== thread) return send({ id: m.id, error: { code: -32600, message: "no rollout found" } });
       const answer = () => { cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); send({ id: m.id, result: { thread: { id: thread } } }); };
+      // FAKE_CODEX_RESUME_EXIT: the process dies on the request, as a Codex that crashed mid-resume
+      if (process.env.FAKE_CODEX_RESUME_EXIT) process.exit(3);
       // FAKE_CODEX_RESUME_GATE names a file: the reply waits until it exists, as a Codex held up by its state database does
       const gate = process.env.FAKE_CODEX_RESUME_GATE;
       if (!gate) return answer();
@@ -2024,7 +2026,8 @@ describe("runCodexSession", () => {
     );
   });
 
-  describe("a slow start", () => {
+  // each test spawns a real Codex stand-in and waits on fake time, so the default 5 s is too tight under load
+  describe("a slow start", { timeout: 15_000 }, () => {
     const slowWarnings = () =>
       ofType("runner.warning").filter((e) =>
         e.payload.message.includes("slow to start"),
@@ -2036,7 +2039,7 @@ describe("runCodexSession", () => {
           await vi.advanceTimersByTimeAsync(5_000);
           check();
         },
-        { timeout: 20_000, interval: 20 },
+        { timeout: 10_000, interval: 20 },
       );
 
     test("initialize past 60 s but inside the cap starts the run, and says it was slow once", async () => {
@@ -2063,15 +2066,20 @@ describe("runCodexSession", () => {
       const gate = join(root, "resume-gate");
       config.sessionId = "thr_1";
       config.sessionEnv.FAKE_CODEX_RESUME_GATE = gate;
+      const resumeWarnings = () =>
+        slowWarnings().filter((e) => e.payload.message.includes("thread/resume"));
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         const done = run();
-        await advanceUntil(() =>
-          expect(slowWarnings().map((e) => e.payload.message)).toEqual([
-            expect.stringContaining("thread/resume"),
-          ]),
+        // the clock stays put until the resume request is out, so initialize's own warning can't fire first
+        await vi.waitFor(
+          () =>
+            expect(sent().some((m) => m.method === "thread/resume")).toBe(true),
+          { timeout: 10_000, interval: 20 },
         );
+        await advanceUntil(() => expect(resumeWarnings()).toHaveLength(1));
         await vi.advanceTimersByTimeAsync(60_000);
+        expect(resumeWarnings()).toHaveLength(1);
         expect(ofType("run.failed")).toEqual([]);
         vi.useRealTimers();
         writeFileSync(gate, "");
@@ -2097,7 +2105,7 @@ describe("runCodexSession", () => {
             await vi.advanceTimersByTimeAsync(30_000);
             expect(ofType("run.failed")).toHaveLength(1);
           },
-          { timeout: 20_000, interval: 20 },
+          { timeout: 10_000, interval: 20 },
         );
         vi.useRealTimers();
         expect(await done).toBe(1);
@@ -2113,6 +2121,34 @@ describe("runCodexSession", () => {
       expect(error).not.toMatch(/has no thread/);
     });
 
+    test("a stop during a thread/resume that never answers fails the run as a stop, not as a missing thread or a timeout", async () => {
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_GATE = join(root, "never");
+      const stop = new AbortController();
+      const ended = run(stop.signal);
+      await vi.waitFor(
+        () =>
+          expect(sent().some((m) => m.method === "thread/resume")).toBe(true),
+        { timeout: 10_000, interval: 20 },
+      );
+      stop.abort("SIGTERM");
+      expect(await ended).toBe(1);
+      const error = ofType("run.failed")[0]?.payload.error;
+      expect(error).toEqual(expect.any(String));
+      expect(error).not.toMatch(/has no thread/);
+      expect(error).not.toMatch(/didn't answer thread\/resume/);
+      expect(error).not.toMatch(/ended or failed during thread\/resume/);
+    });
+
+    test("a Codex that exits during thread/resume fails the run as ended, not as a missing thread", async () => {
+      config.sessionId = "thr_1";
+      config.sessionEnv.FAKE_CODEX_RESUME_EXIT = "1";
+      expect(await run()).toBe(1);
+      const error = ofType("run.failed")[0]?.payload.error;
+      expect(error).toMatch(/ended or failed during thread\/resume for thr_1/);
+      expect(error).not.toMatch(/has no thread/);
+    });
+
     test("initialize silent past the cap fails with the timeout", async () => {
       config.sessionEnv.FAKE_CODEX_INIT_GATE = join(root, "never");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -2123,7 +2159,7 @@ describe("runCodexSession", () => {
             await vi.advanceTimersByTimeAsync(30_000);
             expect(ofType("run.failed")).toHaveLength(1);
           },
-          { timeout: 20_000, interval: 20 },
+          { timeout: 10_000, interval: 20 },
         );
         vi.useRealTimers();
         expect(await done).toBe(1);
@@ -2558,6 +2594,53 @@ describe("resolveCodexExecutable", () => {
 });
 
 describe("AppServer", () => {
+  describe("the slow-call timer", () => {
+    const answering = () =>
+      spawn(
+        process.execPath,
+        [
+          "-e",
+          `require("node:readline").createInterface({ input: process.stdin }).on("line", (l) => console.log(JSON.stringify({ id: JSON.parse(l).id, result: {} })));`,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+
+    test("a call answered before slowAfterMs never reports slow, however far the clock moves on", async () => {
+      const child = answering();
+      const server = new AppServer(child, () => {});
+      const onSlow = vi.fn();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await server.request("ping", undefined, { slowAfterMs: 20_000, onSlow });
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(onSlow).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        child.kill("SIGKILL");
+      }
+    });
+
+    test("an unanswered call reports slow once", async () => {
+      const child = spawn("sleep", ["30"], { stdio: ["pipe", "pipe", "pipe"] });
+      const server = new AppServer(child, () => {});
+      const onSlow = vi.fn();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        // the kill below rejects the call; nobody awaits it
+        server.request("ping", undefined, { slowAfterMs: 20_000, onSlow }).catch(() => {});
+        await vi.advanceTimersByTimeAsync(19_999);
+        expect(onSlow).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(onSlow).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(onSlow).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        child.kill("SIGKILL");
+      }
+    });
+  });
+
   test("a write that fails after Codex died ends the process's wait, not the runner", async () => {
     const child = spawn("sleep", ["30"], { stdio: ["pipe", "pipe", "pipe"] });
     const server = new AppServer(child, () => {});
