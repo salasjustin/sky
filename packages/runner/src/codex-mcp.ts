@@ -102,7 +102,10 @@ export function codexMcpTables(
       continue;
     }
     if (Object.values(refs).some((secret) => withheld.includes(secret))) {
-      refused.push({ server: name, why: "a secret Sky keeps from Codex's servers" });
+      refused.push({
+        server: name,
+        why: "a secret Sky keeps from Codex's servers",
+      });
       continue;
     }
     if (

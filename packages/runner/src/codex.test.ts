@@ -1338,7 +1338,9 @@ describe("runCodexSession", () => {
         "utf8",
       );
       expect(toml).toContain('[mcp_servers."doop"]');
-      expect(spawned[0]?.args).toContain('mcp_servers={"doop"={enabled=false}}');
+      expect(spawned[0]?.args).toContain(
+        'mcp_servers={"doop"={enabled=false}}',
+      );
       // the Claude Code run's wording, that the session still loads the server from elsewhere, isn't Codex's
       expect(mcpWarnings()).toEqual([unresolvedWarning("doop (DOOP_KEY)")]);
     });
@@ -1362,7 +1364,9 @@ describe("runCodexSession", () => {
       config.sessionId = "thr_1";
       expect(await run()).toBe(0);
       expect(readFileSync(file, "utf8")).toBe(holding);
-      expect(spawned[1]?.args).toContain('mcp_servers={"doop"={enabled=false}}');
+      expect(spawned[1]?.args).toContain(
+        'mcp_servers={"doop"={enabled=false}}',
+      );
       expect(spawned[1]?.args.join(" ")).not.toContain("fake-secret-value");
     });
 
@@ -2539,7 +2543,10 @@ describe.skipIf(!existsSync(installedCodex))("codex -c app-server", () => {
             ),
           ),
         );
-      const timer = setTimeout(() => fail("no config/read reply in 30s"), 30_000);
+      const timer = setTimeout(
+        () => fail("no config/read reply in 30s"),
+        30_000,
+      );
       child.on("error", (error) =>
         fail(`could not start ${installedCodex}: ${error.message}`),
       );
@@ -2567,7 +2574,9 @@ describe.skipIf(!existsSync(installedCodex))("codex -c app-server", () => {
             continue;
           }
           if (message.error)
-            fail(`request ${message.id} failed: ${JSON.stringify(message.error)}`);
+            fail(
+              `request ${message.id} failed: ${JSON.stringify(message.error)}`,
+            );
           else if (message.id === 1) {
             child.stdin.write('{"method":"initialized"}\n');
             child.stdin.write(
