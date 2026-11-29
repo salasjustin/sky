@@ -1,19 +1,20 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-/**
- * Codex 0.172.0 fills its state database (`state_<n>.sqlite` in the Codex home) from the saved
- * sessions once, marking `backfill_state` `running` while it does and `complete` after. A server
- * killed in between (a run's seal ends Codex with SIGKILL, and the first server on a home with
- * thousands of sessions runs the backfill for over a minute) leaves `running` behind, and Codex has
- * no lease on it: every later app server logs "state db backfill is running ... waiting up to 30s",
- * fails with "timed out waiting for state db backfill ... (status: running)" and never answers
- * `initialize` (`e2e/codex-contention.mjs` with `SKY_CODEX_KILL_BACKFILL=1`). Resetting the status to
- * `pending` makes the next server redo the backfill from the rollout files, which are the sessions'
- * record.
- */
+// Codex 0.172.0 fills its state database (`state_<n>.sqlite` in the Codex home) from the saved
+// sessions once, marking `backfill_state` `running` while it does and `complete` after. A server
+// killed in between (a run's seal ends Codex with SIGKILL, and the first server on a home with
+// thousands of sessions runs the backfill for over a minute) leaves `running` behind, and Codex has
+// no lease on it: every later app server logs "state db backfill is running ... waiting up to 30s",
+// fails with "timed out waiting for state db backfill ... (status: running)" and never answers
+// `initialize` (`e2e/codex-contention.mjs` with `SKY_CODEX_KILL_BACKFILL=1`). Resetting the status to
+// `pending` makes the next server redo the backfill from the rollout files, which are the sessions'
+// record.
 
-/** The processes in `procRoot` that are a Codex app server: an argv whose program is `codex` and which has `app-server`. */
+/**
+ * How many processes in `procRoot` are a Codex app server: an argv whose program is `codex` (the
+ * seal's copy of the binary is named so) and which has `app-server`.
+ */
 export function liveAppServers(procRoot = "/proc"): number {
   let live = 0;
   for (const entry of readdirSync(procRoot)) {

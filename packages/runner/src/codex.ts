@@ -122,8 +122,10 @@ export const CODEX_VERSION = "0.172.0";
  * backfill is running ...; waiting up to 30s before retrying startup initialization"), and on a home
  * with 8,000 saved sessions measured on 0.172.0 that is 85 s for the first server and over 190 s for
  * a second one started with it (`e2e/codex-contention.mjs`); with the backfill done, 100 ms. Two of
- * these, the refresh's budget (at most 300 s, `refresh.ts`) and the plugin refresh (71 s) still fit the
- * launch deadline's 15 minutes by default. `thread/start` has no saved session to read and keeps 60 s.
+ * these, the refresh's budget (a quarter of the launch time left, `envRefreshBudgetMs`) and the plugin
+ * refresh (71 s) fit when the runner starts with at least 12.25 minutes of `LAUNCH_DEADLINE_MINUTES`
+ * left, which the API sets to what remains of its 15. `thread/start` has no saved session to read and
+ * keeps 60 s.
  */
 export const CODEX_STARTUP_TIMEOUT_MS = 240_000;
 /** The wait after which a start still going is told to the owner, so a slow one isn't silence. */
@@ -1060,10 +1062,10 @@ export async function runCodexSession(
       ...(toolsChannel ? [skyToolsTable(toolsCommand)] : []),
     ];
     writeCodexConfig(codexHome, codexConfigToml(tables));
-    // an earlier Codex killed mid-backfill leaves a claim no later one gets past (see codex-state.ts)
+    // an earlier Codex that ended mid-backfill leaves a claim no later one gets past (see codex-state.ts)
     for (const file of await resetStaleBackfill(codexHome))
       warning(
-        `Codex's state database ${file} was left mid-backfill by a Codex that was killed; reset it so this run's Codex can redo the backfill, which can take a minute or more on a sandbox with many saved sessions`,
+        `Codex's state database ${file} was left mid-backfill by a Codex that ended before finishing it; Sky reset it, so this run's Codex redoes the backfill, which can take a minute or more on a sandbox with many saved sessions`,
       );
     // the seal's spawn ends the process with this signal; the run's own stop goes through the turn
     child = deps.seal.spawn({
@@ -1107,7 +1109,7 @@ export async function runCodexSession(
         slowAfterMs: CODEX_SLOW_START_MS,
         onSlow: () =>
           warning(
-            `Codex is slow to start: ${method} has taken over ${Math.round((Date.now() - startedAt) / 1000)} s, likely waiting on its state database while another Codex run on this sandbox is live; waiting up to ${CODEX_STARTUP_TIMEOUT_MS / 1000} s`,
+            `Codex is slow to start: ${method} has taken over ${Math.round((Date.now() - startedAt) / 1000)} s, likely filling its state database from the saved sessions or waiting while another Codex run on this sandbox fills it; waiting up to ${CODEX_STARTUP_TIMEOUT_MS / 1000} s`,
           ),
       };
     };
@@ -1168,7 +1170,7 @@ export async function runCodexSession(
             startupOptions("thread/resume"),
           )
           .catch((error: unknown) => {
-            // only Codex's own reply says the thread isn't there; a silence, or a stop, says nothing of it
+            // only Codex's own reply says the thread isn't there; a stop, a silence or an exit says nothing of it
             if (abortController.signal.aborted) throw error;
             if (error instanceof CodexTimeoutError)
               throw new Error(

@@ -1,13 +1,15 @@
-// SKY-208: how long does a second `codex app-server` take to `initialize` and `thread/resume` while
-// another one is live in the same Codex home? No model, no network: the threads are opened and saved
-// without a turn.
+// How long does a second `codex app-server` take to `initialize` and `thread/resume` while another
+// one is live in the same Codex home? No model, no network: the threads are opened and saved without
+// a turn.
 //
 //   SKY_CODEX_BIN=/opt/sky/node_modules/.bin/codex node packages/runner/e2e/codex-contention.mjs
 //
 // Prints one JSON line per measurement and the second server's stderr lines that mention the state
 // database. `SKY_CODEX_SESSIONS=n` first fills the home with n saved sessions and drops the state
-// database, so the servers start where a backfill is due (8000 measured 85 s on 0.172.0). Exits 0 with "skipped" when SKY_CODEX_BIN names no executable. `SKY_CODEX_SERVERS=n` sets
-// how many extra servers run at once (default 1).
+// database, so the servers start where a backfill is due (8000 measured 85 s on 0.172.0). With it,
+// `SKY_CODEX_KILL_BACKFILL=1` first SIGKILLs a server mid-backfill. `SKY_CODEX_SERVERS=n` sets how
+// many extra servers run at once (default 1). Exits 0 with "skipped" when SKY_CODEX_BIN names no
+// executable.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {

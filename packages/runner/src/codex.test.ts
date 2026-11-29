@@ -2032,7 +2032,7 @@ describe("runCodexSession", () => {
       ofType("runner.warning").filter((e) =>
         e.payload.message.includes("slow to start"),
       );
-    // the runner's timers are fake, the fake Codex's are real: advance until `until` holds, then open the gate
+    // the runner's timers are fake, the fake Codex's are real: advance until `check` holds, then open the gate
     const advanceUntil = (check: () => void) =>
       vi.waitFor(
         async () => {
