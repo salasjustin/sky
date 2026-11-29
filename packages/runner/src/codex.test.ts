@@ -29,10 +29,12 @@ import {
 import type { BrokerDeps } from "./broker.js";
 import {
   AppServer,
+  CODEX_BIN,
   CODEX_PROVIDER,
   CODEX_PROXY_TOKEN_ENV,
   codexConfigToml,
   codexInstructions,
+  codexRunOverrides,
   DEFAULT_CODEX_MODEL,
   gatewayUnavailable,
   missingCodexPluginWarnings,
@@ -185,9 +187,9 @@ describe("toolCallOf", () => {
 
 describe("codexConfigToml", () => {
   test("routes the model through the run's proxy and keeps its token out of commands", () => {
-    const toml = codexConfigToml("http://127.0.0.1:4100/codex/v1");
+    const toml = codexConfigToml();
     expect(toml).toContain(`model_provider = "${CODEX_PROVIDER}"`);
-    expect(toml).toContain('base_url = "http://127.0.0.1:4100/codex/v1"');
+    expect(toml).not.toContain("base_url");
     expect(toml).toContain('env_key = "SKY_CODEX_GATEWAY_TOKEN"');
     expect(toml).toContain('wire_api = "responses"');
     expect(toml).toContain(
@@ -198,13 +200,30 @@ describe("codexConfigToml", () => {
     expect(toml).not.toContain("[plugins.");
   });
 
-  test("turns on each plugin it is given", () => {
-    const toml = codexConfigToml("http://127.0.0.1:1/v1", [
-      "kru@kru",
-      "tools@acme",
+  test("holds nothing that differs between runs", () => {
+    const toml = codexConfigToml();
+    expect(toml).not.toContain("127.0.0.1");
+    expect(toml).not.toContain("[plugins.");
+    expect(toml).not.toContain("tool_timeout_sec");
+  });
+});
+
+describe("codexRunOverrides", () => {
+  test("gives the run's own Codex its proxy address, plugins and tool timeout", () => {
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: ["kru@kru", "tools@acme"],
+        toolTimeoutSec: 900.5,
+      }),
+    ).toEqual([
+      "-c",
+      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:4100/codex/v1"`,
+      "-c",
+      'plugins={"kru@kru"={enabled=true},"tools@acme"={enabled=true}}',
+      "-c",
+      "mcp_servers.sky.tool_timeout_sec=901",
     ]);
-    expect(toml).toContain('[plugins."kru@kru"]\nenabled = true\n');
-    expect(toml).toContain('[plugins."tools@acme"]\nenabled = true\n');
   });
 });
 
@@ -723,7 +742,14 @@ describe("runCodexSession", () => {
       toolsSecret: null,
     });
     const toml = readFileSync(join(root, "codex-home", "config.toml"), "utf8");
-    expect(toml).toMatch(/base_url = "http:\/\/127\.0\.0\.1:\d+\/codex\/v1"/);
+    expect(toml).not.toContain("127.0.0.1");
+    expect(spawned[0]?.args).toEqual([
+      "-c",
+      expect.stringMatching(
+        /^model_providers\.[\w-]+\.base_url="http:\/\/127\.0\.0\.1:\d+\/codex\/v1"$/,
+      ),
+      "app-server",
+    ]);
     expect(toml).not.toContain("gw-key");
 
     expect(ofType("run.started")[0]?.payload.sessionId).toBe("thr_1");
@@ -2007,11 +2033,77 @@ describe("runCodexSession", () => {
     expect(spawned).toHaveLength(1);
     expect(spawned[0]).toMatchObject({
       command: realpathSync(bin),
-      args: ["app-server"],
+      args: ["-c", expect.stringContaining("base_url="), "app-server"],
       cwd: join(root, "worktrees", "agt_1"),
     });
     expect(spawned[0]?.env.AI_GATEWAY_API_KEY).toBeUndefined();
     expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("two runs sharing one Codex home each reach their own proxy with their own token, and the shared file names neither", async () => {
+    const proxies = [41001, 41002].map((port, i) => ({
+      baseUrl: `http://127.0.0.1:${port}/codex/v1`,
+      token: String(i + 1).repeat(64),
+    }));
+    const runWith = (n: number, resume?: string) =>
+      runCodexSession(
+        {
+          ...config,
+          agentId: `agt_${n}`,
+          runId: `run_${n}`,
+          sessionId: resume,
+          sessionEnv: { ...config.sessionEnv },
+        },
+        {
+          post,
+          awaitDecision,
+          signal: new AbortController().signal,
+          warn: () => {},
+          codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+          startProxy: async () => ({
+            ...(proxies[n - 1] as (typeof proxies)[number]),
+            close: async () => {},
+          }),
+          seal,
+          bin,
+          stopGraceMs: 2_000,
+        },
+      );
+    const file = join(root, "codex-home", "config.toml");
+    // the second run writes the file before the first run's Codex has read it
+    let seen: string | undefined;
+    const spawnFirst = seal.spawn;
+    let second: Promise<number> | undefined;
+    seal = {
+      ...seal,
+      spawn: (options) => {
+        if (!second) {
+          second = runWith(2);
+          seen = "pending";
+        }
+        return spawnFirst(options);
+      },
+    };
+    expect(await runWith(1)).toBe(0);
+    expect(await second).toBe(0);
+    expect(seen).toBe("pending");
+    expect(spawned).toHaveLength(2);
+    const addresses = spawned.map((o) =>
+      o.args.find((a) => a.includes("base_url=")),
+    );
+    expect(addresses.sort()).toEqual(
+      proxies
+        .map((p) => `model_providers.${CODEX_PROVIDER}.base_url="${p.baseUrl}"`)
+        .sort(),
+    );
+    expect(spawned.map((o) => o.env.SKY_CODEX_GATEWAY_TOKEN).sort()).toEqual(
+      proxies.map((p) => p.token).sort(),
+    );
+    const afterFirst = readFileSync(file, "utf8");
+    expect(afterFirst).not.toMatch(/127\.0\.0\.1|4100/);
+    // a follow-up resuming a session writes the same file
+    await runWith(1, "thr_1");
+    expect(readFileSync(file, "utf8")).toBe(afterFirst);
   });
 
   test("the run's proxy gets the key, and closes when the run ends", async () => {
@@ -2045,18 +2137,22 @@ describe("runCodexSession", () => {
       key: "gw-key",
     });
     expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe("t".repeat(64));
+    expect(spawned[0]?.args).toContain(
+      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:9/codex/v1"`,
+    );
     expect(
       readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
-    ).toContain('base_url = "http://127.0.0.1:9/codex/v1"');
+    ).not.toContain("127.0.0.1");
     expect(closed).toBe(true);
   });
 
   test("named plugins are turned on and their hooks run without Codex's trust prompt", async () => {
     config.codexPlugins = ["kru@kru"];
     expect(await run()).toBe(0);
+    expect(spawned[0]?.args).toContain('plugins={"kru@kru"={enabled=true}}');
     expect(
       readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
-    ).toContain('[plugins."kru@kru"]\nenabled = true\n');
+    ).not.toContain("plugins.");
     const start = sent().find((m) => m.method === "thread/start");
     expect(start.params.config).toEqual({ bypass_hook_trust: true });
   });
@@ -2275,4 +2371,62 @@ describe("a Codex plugin the run turns on but the Codex home doesn't hold", () =
       "codex plugin x@y is not installed in /srv/codex; the session runs without it",
     ]);
   });
+});
+
+// the installed Codex applies `-c` to the model provider of an app-server whose home file names none
+const installedCodex = process.env.SKY_CODEX_BIN ?? CODEX_BIN;
+describe.skipIf(!existsSync(installedCodex))("codex -c app-server", () => {
+  test("the run's base_url override is the effective provider address", async () => {
+    const home = mkdtempSync(join(tmpdir(), "runner-codex-cfg-"));
+    try {
+      writeFileSync(join(home, "config.toml"), codexConfigToml());
+      const run = { baseUrl: "http://127.0.0.1:45678/codex/v1", plugins: [] };
+      const child = spawn(
+        installedCodex,
+        [...codexRunOverrides(run), "app-server"],
+        {
+          env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home },
+          stdio: ["pipe", "pipe", "ignore"],
+        },
+      );
+      const answer = await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("no reply")), 30_000);
+        let buffered = "";
+        child.stdout.on("data", (chunk) => {
+          buffered += chunk;
+          for (
+            let at = buffered.indexOf("\n");
+            at >= 0;
+            at = buffered.indexOf("\n")
+          ) {
+            const message = JSON.parse(buffered.slice(0, at));
+            buffered = buffered.slice(at + 1);
+            if (message.id === 1) {
+              child.stdin.write('{"method":"initialized"}\n');
+              child.stdin.write(
+                '{"id":2,"method":"config/read","params":{"includeLayers":false}}\n',
+              );
+            }
+            if (message.id === 2) {
+              clearTimeout(timer);
+              resolve(message.result);
+            }
+          }
+        });
+        child.stdin.write(
+          '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"1"},"capabilities":{"experimentalApi":true}}}\n',
+        );
+      }).finally(() => child.kill());
+      const providers = (
+        answer as {
+          config: { model_providers: Record<string, { base_url: string }> };
+        }
+      ).config.model_providers;
+      expect(providers[CODEX_PROVIDER]?.base_url).toBe(
+        "http://127.0.0.1:45678/codex/v1",
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

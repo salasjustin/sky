@@ -24,11 +24,7 @@ const stdio: BaseProfileMcpServer = {
 };
 const env = { DOOP_KEY: SECRET, TEAM_ID: `${SECRET}-team`, DOCS_KEY: SECRET };
 const write = (profile: Record<string, BaseProfileMcpServer>) =>
-  codexConfigToml(
-    "http://127.0.0.1:1/v1",
-    [],
-    codexMcpTables(profile, env).tables,
-  );
+  codexConfigToml(codexMcpTables(profile, env).tables);
 
 /** Python's tomllib stands in for a TOML parser, which the repo has none of; where it's missing off CI, only the text checks run. */
 const python = (() => {
@@ -221,9 +217,7 @@ describe("codexMcpTables", () => {
 
   test("no servers means no mcp_servers table", () => {
     expect(write({})).not.toContain("mcp_servers");
-    expect(codexConfigToml("http://127.0.0.1:1/v1")).not.toContain(
-      "mcp_servers",
-    );
+    expect(codexConfigToml()).not.toContain("mcp_servers");
   });
 });
 

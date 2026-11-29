@@ -81,6 +81,7 @@ import {
   codexRefusedWarning,
   codexUnresolvedWarning,
   SKY_TOOLS_SERVER,
+  tomlString,
 } from "./codex-mcp.js";
 import {
   type GatewayProxy,
@@ -222,8 +223,6 @@ export const CODEX_PROXY_TOKEN_ENV = "SKY_CODEX_GATEWAY_TOKEN";
  * environment's setup installs it. `mcpTables` are the base profile's servers (`codexMcpTables`).
  */
 export function codexConfigToml(
-  baseUrl: string,
-  plugins: readonly string[] = [],
   mcpTables: readonly (readonly string[])[] = [],
 ): string {
   return [
@@ -232,7 +231,6 @@ export function codexConfigToml(
     "",
     `[model_providers.${CODEX_PROVIDER}]`,
     'name = "Vercel AI Gateway"',
-    `base_url = "${baseUrl}"`,
     `env_key = "${CODEX_PROXY_TOKEN_ENV}"`,
     'wire_api = "responses"',
     "",
@@ -242,10 +240,37 @@ export function codexConfigToml(
     // the tools channel's socket and secret are Codex's own, passed to the `sky` MCP server alone
     `exclude = ["${CODEX_PROXY_TOKEN_ENV}", "${CODEX_KEY_ENV}", "${TOOLS_SOCKET_ENV}", "${TOOLS_SECRET_ENV}"]`,
     "",
-    // ids are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and `-` (`config.ts`)
-    ...plugins.flatMap((id) => [`[plugins."${id}"]`, "enabled = true", ""]),
     ...mcpTables.flat(),
   ].join("\n");
+}
+
+/**
+ * What differs between runs, as `-c key=value` options for `codex app-server`: the run's proxy address
+ * (its port is the kernel's pick), the plugins it turns on (the environment's setup installs them; ids
+ * are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and `-`, `config.ts`) and the `sky` MCP
+ * server's tool timeout. The options apply to every thread the process opens or resumes, and none is a
+ * secret: the proxy's token reaches Codex only as `SKY_CODEX_GATEWAY_TOKEN`.
+ */
+export function codexRunOverrides(run: {
+  baseUrl: string;
+  plugins: readonly string[];
+  toolTimeoutSec?: number;
+}): string[] {
+  const overrides = [
+    `model_providers.${CODEX_PROVIDER}.base_url=${tomlString(run.baseUrl)}`,
+    // one inline table: a dotted `-c` path keeps the quotes of a `"kru@kru"` key as part of the name
+    ...(run.plugins.length > 0
+      ? [
+          `plugins={${run.plugins.map((id) => `${tomlString(id)}={enabled=true}`).join(",")}}`,
+        ]
+      : []),
+    ...(run.toolTimeoutSec === undefined
+      ? []
+      : [
+          `mcp_servers.${SKY_TOOLS_SERVER}.tool_timeout_sec=${Math.max(60, Math.ceil(run.toolTimeoutSec))}`,
+        ]),
+  ];
+  return overrides.flatMap((override) => ["-c", override]);
 }
 
 /**
@@ -996,23 +1021,22 @@ export async function runCodexSession(
     };
     const tables = [
       ...mcp.tables,
-      ...(toolsChannel
-        ? [
-            skyToolsTable({
-              ...toolsCommand,
-              toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
-            }),
-          ]
-        : []),
+      ...(toolsChannel ? [skyToolsTable(toolsCommand)] : []),
     ];
-    writeCodexConfig(
-      codexHome,
-      codexConfigToml(proxy.baseUrl, plugins, tables),
-    );
+    writeCodexConfig(codexHome, codexConfigToml(tables));
     // the seal's spawn ends the process with this signal; the run's own stop goes through the turn
     child = deps.seal.spawn({
       command: resolveCodexExecutable(bin),
-      args: ["app-server"],
+      args: [
+        ...codexRunOverrides({
+          baseUrl: proxy.baseUrl,
+          plugins,
+          ...(toolsChannel && {
+            toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
+          }),
+        }),
+        "app-server",
+      ],
       name: "Codex",
       // drained by the app server for the tail its exit error carries
       stderr: "pipe",

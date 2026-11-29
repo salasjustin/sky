@@ -16,7 +16,7 @@ import {
   brokerSyncMain,
   CODEX_RUN_ENV,
 } from "./broker-client.js";
-import { CODEX_BIN, codexConfigToml } from "./codex.js";
+import { CODEX_BIN, codexConfigToml, codexRunOverrides } from "./codex.js";
 import { codexMcpTables } from "./codex-mcp.js";
 import {
   codexToolsMain,
@@ -248,12 +248,8 @@ describe.skipIf(!existsSync(codex))("codex mcp list", () => {
     const table = skyToolsTable({
       command: process.execPath,
       args: ["/opt/sky/runner.mjs", "codex-tools"],
-      toolTimeoutSec: 900,
     });
-    writeFileSync(
-      join(home, "config.toml"),
-      codexConfigToml("http://127.0.0.1:1/v1", [], [table]),
-    );
+    writeFileSync(join(home, "config.toml"), codexConfigToml([table]));
     const listed = execFileSync(codex, ["mcp", "list"], {
       env: { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home },
       encoding: "utf8",
@@ -264,10 +260,23 @@ describe.skipIf(!existsSync(codex))("codex mcp list", () => {
     expect(listed).toContain("enabled");
     expect(listed).toContain(`${TOOLS_SOCKET_ENV}=*****`);
     expect(listed).toContain(`${TOOLS_SECRET_ENV}=*****`);
-    const got = execFileSync(codex, ["mcp", "get", "sky"], {
-      env: { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home },
-      encoding: "utf8",
-    });
+    const got = execFileSync(
+      codex,
+      [
+        ...codexRunOverrides({
+          baseUrl: "http://127.0.0.1:1/v1",
+          plugins: [],
+          toolTimeoutSec: 900,
+        }),
+        "mcp",
+        "get",
+        "sky",
+      ],
+      {
+        env: { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home },
+        encoding: "utf8",
+      },
+    );
     expect(got).toContain("tool_timeout_sec: 900");
     expect(got).toContain("default_tools_approval_mode: approve");
   }, 60_000);
