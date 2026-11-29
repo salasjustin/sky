@@ -214,7 +214,8 @@ function intact(dir: string, program: string, sha: string): boolean {
  * The path of a sealed copy of `source` in `cache`, made once for each content: named for the sha-256
  * of the binary, so a changed binary is a new copy, and exec'd in place by every launch after, which
  * writes nothing. A copy that fails `intact` (its mode, owner or inode changed, or another link was
- * made) is replaced. Older entries of the same program go an hour after they were made.
+ * made) is replaced, unless another launch put a whole one there first. Older entries of the same
+ * program go an hour after they were made.
  */
 function cachedCopy(
   cache: string,
@@ -237,13 +238,13 @@ function cachedCopy(
       JSON.stringify({ sha, fingerprint: fingerprint(staged) }),
       { mode: 0o600 },
     );
-    rmSync(dir, { recursive: true, force: true });
     try {
       renameSync(staging, dir);
-    } catch (error) {
-      // another launch made it first; its copy stands if it is whole
-      if (!intact(dir, program, sha)) throw error;
-      return { path, made: false };
+    } catch {
+      // an entry is already there: another launch's whole copy stands, since it may be exec'ing it
+      if (intact(dir, program, sha)) return { path, made: false };
+      rmSync(dir, { recursive: true, force: true });
+      renameSync(staging, dir);
     }
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -256,7 +257,10 @@ function pruneOlder(cache: string, program: string, keep: string): void {
   try {
     for (const name of readdirSync(cache)) {
       const old = join(cache, name);
-      if (old === keep || !name.startsWith(`${program}-`)) continue;
+      // a staging dir this old is a killed launch's; a young one may still be filling
+      const prunable =
+        name.startsWith(`${program}-`) || name.startsWith(".staging-");
+      if (old === keep || !prunable) continue;
       if (Date.now() - lstatSync(old).mtimeMs > PRUNE_AFTER_MS)
         rmSync(old, { recursive: true, force: true });
     }
