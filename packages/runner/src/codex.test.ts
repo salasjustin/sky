@@ -2252,6 +2252,7 @@ describe("runCodexSession", () => {
     expect(spawned).toHaveLength(1);
     expect(spawned[0]).toMatchObject({
       command: realpathSync(bin),
+      program: "codex",
       args: ["-c", expect.stringContaining("base_url="), "app-server"],
       cwd: join(root, "worktrees", "agt_1"),
     });

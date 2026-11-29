@@ -1077,6 +1077,8 @@ export async function runCodexSession(
         "app-server",
       ],
       name: "Codex",
+      // the argv[0] `liveAppServers` (codex-state.ts) counts a live Codex by
+      program: "codex",
       // drained by the app server for the tail its exit error carries
       stderr: "pipe",
       cwd,

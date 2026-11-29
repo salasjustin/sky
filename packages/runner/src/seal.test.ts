@@ -243,7 +243,10 @@ describe("createSeal", () => {
 
   describe("starting Claude", () => {
     /** The command and argv the seal starts Claude with, on `host`; nothing is run. */
-    const startedOn = (host: Record<string, Entry | undefined>) => {
+    const startedOn = (
+      host: Record<string, Entry | undefined>,
+      program?: string,
+    ) => {
       const started: { command: string; args: readonly string[] }[] = [];
       const seal = sealOn(host, {
         dir,
@@ -263,6 +266,7 @@ describe("createSeal", () => {
         args: ["--print"],
         env: { PATH: "/home/sprite/.local/bin:/usr/bin" },
         signal: new AbortController().signal,
+        ...(program !== undefined && { program }),
       });
       return started;
     };
@@ -290,6 +294,29 @@ describe("createSeal", () => {
       expect(start?.command).toBe("/bin/setpriv");
       expect(start?.args[2]).toBe("/usr/bin/sh");
     });
+
+    // the shell execs the copy as "$0", so its file name is the process's argv[0]
+    test.each([
+      [undefined, "/claude"],
+      ["codex", "/codex"],
+    ])(
+      "with program %s, execs a copy whose name ends in %s",
+      (program, end) => {
+        const [start] = startedOn(SANDBOX, program);
+        expect(start?.args[5]).toMatch(
+          new RegExp(`/sky-claude-[^/]+${end}$`),
+        );
+      },
+    );
+
+    test.each(["", "bin/codex", "..", "."])(
+      'refuses "%s" as the copy\'s file name',
+      (program) => {
+        expect(() => startedOn(SANDBOX, program)).toThrow(
+          /not a file name for the binary's copy/,
+        );
+      },
+    );
   });
 
   test("before Claude is started, its process can't be vouched for", () => {
