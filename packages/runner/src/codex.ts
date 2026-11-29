@@ -267,6 +267,12 @@ export function codexConfigToml(
   ].join("\n");
 }
 
+/** A Codex request that went unanswered for its whole timeout, as against one Codex answered with an error. */
+export class CodexTimeoutError extends Error {}
+
+/** Codex's own error reply to a request, as against the process ending before it answered. */
+export class CodexErrorReply extends Error {}
+
 /**
  * A run's own settings, as `-c key=value` options for `codex app-server`, kept out of the shared
  * `config.toml`: the run's proxy address (its port is the kernel's pick), the plugins it turns on (the
@@ -276,9 +282,6 @@ export function codexConfigToml(
  * thread the process opens or resumes, and none is a secret: the proxy's token reaches Codex only as
  * `SKY_CODEX_GATEWAY_TOKEN`.
  */
-/** A Codex request that went unanswered for its whole timeout, as against one Codex answered with an error. */
-export class CodexTimeoutError extends Error {}
-
 export function codexRunOverrides(run: {
   baseUrl: string;
   plugins: readonly string[];
@@ -1166,13 +1169,17 @@ export async function runCodexSession(
           )
           .catch((error: unknown) => {
             // only Codex's own reply says the thread isn't there; a silence, or a stop, says nothing of it
+            if (abortController.signal.aborted) throw error;
             if (error instanceof CodexTimeoutError)
               throw new Error(
                 `Codex didn't answer thread/resume for ${config.sessionId} within ${CODEX_STARTUP_TIMEOUT_MS / 1000} s; Codex never said whether the thread exists, so send the follow-up again`,
               );
-            if (abortController.signal.aborted) throw error;
+            if (error instanceof CodexErrorReply)
+              throw new Error(
+                `Codex has no thread ${config.sessionId} to resume: ${messageOf(error)}`,
+              );
             throw new Error(
-              `Codex has no thread ${config.sessionId} to resume: ${messageOf(error)}`,
+              `Codex ended or failed during thread/resume for ${config.sessionId}: ${messageOf(error)}`,
             );
           })
       : await app.request("thread/start", threadParams, {
@@ -2049,7 +2056,7 @@ export class AppServer {
       if (!call) return;
       if (message.error)
         call.reject(
-          new Error(
+          new CodexErrorReply(
             message.error.message ?? `error ${message.error.code ?? ""}`,
           ),
         );
