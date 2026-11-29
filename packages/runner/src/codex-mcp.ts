@@ -50,15 +50,19 @@ export const tomlString = (value: string): string =>
  * through (`env_vars`). Every server asks per tool call (`default_tools_approval_mode = "prompt"`),
  * so Sky's approval policy sees each call, as it does on Claude Code runs.
  *
- * A server whose secret isn't in `env` is left out and named in `unresolved`, as `sessionMcpServers`
- * does. One that can't be written safely is left out and named in `refused`: a name or url holding a
- * quote, backslash, control character or lone surrogate, a command or arg holding a lone surrogate
- * (the rest is escaped), or a stdio server whose env var is passed under another name than its
- * secret's (Codex's `env_vars` can't rename).
+ * The tables depend on `profile` and `withheld` alone, never on `env`, so every run of a profile
+ * writes the same file: a server whose secret isn't in `env` is still written, and named in
+ * `unresolved` for the run to turn off on its own Codex (`codexRunOverrides`). One that can't be
+ * written safely is left out and named in `refused`: a name or url holding a quote, backslash,
+ * control character or lone surrogate, a command or arg holding a lone surrogate (the rest is
+ * escaped), a stdio server whose env var is passed under another name than its secret's (Codex's
+ * `env_vars` can't rename), or a server naming a secret in `withheld`, which Sky keeps from Codex's
+ * servers.
  */
 export function codexMcpTables(
   profile: Record<string, BaseProfileMcpServer>,
   env: NodeJS.ProcessEnv,
+  withheld: readonly string[] = [],
 ): {
   tables: string[][];
   unresolved: { server: string; secrets: string[] }[];
@@ -97,6 +101,10 @@ export function codexMcpTables(
       });
       continue;
     }
+    if (Object.values(refs).some((secret) => withheld.includes(secret))) {
+      refused.push({ server: name, why: "a secret Sky keeps from Codex's servers" });
+      continue;
+    }
     if (
       isStdio &&
       [server.command, ...server.args].some((part) => LONE_SURROGATE.test(part))
@@ -117,10 +125,7 @@ export function codexMcpTables(
     const absent = [
       ...new Set(Object.values(refs).filter((secret) => !env[secret])),
     ];
-    if (absent.length > 0) {
-      unresolved.push({ server: name, secrets: absent });
-      continue;
-    }
+    if (absent.length > 0) unresolved.push({ server: name, secrets: absent });
     const head = [`[mcp_servers."${name}"]`];
     tables.push([
       ...head,
@@ -151,13 +156,13 @@ export function codexMcpTables(
   return { tables, unresolved, refused };
 }
 
-/** The warning for servers left out of Codex's config because a secret they name isn't in the run's env: names only. */
+/** The warning for servers turned off for this run because a secret they name isn't in its env: names only. */
 export const codexUnresolvedWarning = (
   unresolved: { server: string; secrets: string[] }[],
 ): string =>
   `base-profile MCP server${unresolved.length === 1 ? "" : "s"} not passed to this session, secret not set in this run: ${unresolved.map((u) => `${u.server} (${u.secrets.join(", ")})`).join("; ")}. Set each named secret on the environment with sky secret set.`;
 
-/** The warning for servers left out of Codex's config because one of their names, their url, command or args can't be written safely. */
+/** The warning for servers left out of Codex's config because they can't be written safely or name what Codex can't be given (`refused`). */
 export const codexRefusedWarning = (
   refused: { server: string; why: string }[],
 ): string =>

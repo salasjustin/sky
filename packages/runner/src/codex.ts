@@ -99,7 +99,7 @@ import {
   toolsSocketIn,
 } from "./codex-tools.js";
 import { CODEX_KEY_ENV, type Config } from "./config.js";
-import { CONNECTOR_ENV, withoutConnector } from "./connector.js";
+import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
 import { matchesPolicy, policyOutcome } from "./policy.js";
@@ -214,13 +214,23 @@ export function missingCodexPluginWarnings(
 /** Where Codex finds the run's gateway proxy token: the name its provider's `env_key` gives. */
 export const CODEX_PROXY_TOKEN_ENV = "SKY_CODEX_GATEWAY_TOKEN";
 
+/** What Codex never inherits from the session's env (the runner sets the proxy token itself), and no base-profile server may name. */
+const CODEX_WITHHELD: readonly string[] = [
+  "SKY_CODEX_HOME",
+  "AGENT_TOKEN",
+  CODEX_KEY_ENV,
+  CODEX_PROXY_TOKEN_ENV,
+  ...CONNECTOR_VARS,
+];
+
 /**
- * Codex's `config.toml` for Sky's runs: the run's gateway proxy as the model provider, keyed by the
- * proxy's token, and every command given the whole env Codex starts with (the project's secrets
- * included, as Claude Code's commands get them) except that token. The gateway key itself never
- * reaches Codex (`codex-proxy.ts`). The runner leaves its event token and the GitHub connector out of
- * that env, and pins git's `core.fsmonitor` off in it. Each plugin in `plugins` is turned on; the
- * environment's setup installs it. `mcpTables` are the base profile's servers (`codexMcpTables`).
+ * Codex's `config.toml`, which every Codex run in the Codex home reads at thread start and resume, so
+ * it holds nothing of one run's own (`codexRunOverrides` carries that): Sky's gateway proxy as the
+ * model provider, keyed by the proxy token's env var, and every command given the whole env Codex
+ * starts with (the project's secrets included, as Claude Code's commands get them) except that token.
+ * The gateway key itself never reaches Codex (`codex-proxy.ts`). The runner leaves its event token
+ * and the GitHub connector out of that env, and pins git's `core.fsmonitor` off in it. `mcpTables`
+ * are the base profile's servers (`codexMcpTables`) and Sky's own (`skyToolsTable`).
  */
 export function codexConfigToml(
   mcpTables: readonly (readonly string[])[] = [],
@@ -245,17 +255,30 @@ export function codexConfigToml(
 }
 
 /**
- * What differs between runs, as `-c key=value` options for `codex app-server`: the run's proxy address
- * (its port is the kernel's pick), the plugins it turns on (the environment's setup installs them; ids
- * are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and `-`, `config.ts`) and the `sky` MCP
- * server's tool timeout. The options apply to every thread the process opens or resumes, and none is a
- * secret: the proxy's token reaches Codex only as `SKY_CODEX_GATEWAY_TOKEN`.
+ * A run's own settings, as `-c key=value` options for `codex app-server`, kept out of the shared
+ * `config.toml`: the run's proxy address (its port is the kernel's pick), the plugins it turns on (the
+ * environment's setup installs them; ids are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and
+ * `-`, `config.ts`), the `sky` MCP server's tool timeout, and `disabledServers`, the file's
+ * base-profile servers whose secrets this run's env lacks, turned off. The options apply to every
+ * thread the process opens or resumes, and none is a secret: the proxy's token reaches Codex only as
+ * `SKY_CODEX_GATEWAY_TOKEN`.
  */
 export function codexRunOverrides(run: {
   baseUrl: string;
   plugins: readonly string[];
   toolTimeoutSec?: number;
+  disabledServers?: readonly string[];
 }): string[] {
+  const servers = [
+    ...(run.toolTimeoutSec === undefined
+      ? []
+      : [
+          `${SKY_TOOLS_SERVER}={tool_timeout_sec=${Math.max(60, Math.ceil(run.toolTimeoutSec))}}`,
+        ]),
+    ...(run.disabledServers ?? []).map(
+      (name) => `${tomlString(name)}={enabled=false}`,
+    ),
+  ];
   const overrides = [
     `model_providers.${CODEX_PROVIDER}.base_url=${tomlString(run.baseUrl)}`,
     // one inline table: a dotted `-c` path keeps the quotes of a `"kru@kru"` key as part of the name
@@ -264,11 +287,9 @@ export function codexRunOverrides(run: {
           `plugins={${run.plugins.map((id) => `${tomlString(id)}={enabled=true}`).join(",")}}`,
         ]
       : []),
-    ...(run.toolTimeoutSec === undefined
-      ? []
-      : [
-          `mcp_servers.${SKY_TOOLS_SERVER}.tool_timeout_sec=${Math.max(60, Math.ceil(run.toolTimeoutSec))}`,
-        ]),
+    // one inline table: a later `mcp_servers=` replaces an earlier `mcp_servers.<name>.<key>=` whole,
+    // and the table merges into the file's key by key, so a turned-off server keeps its command or url
+    ...(servers.length > 0 ? [`mcp_servers={${servers.join(",")}}`] : []),
   ];
   return overrides.flatMap((override) => ["-c", override]);
 }
@@ -1001,15 +1022,11 @@ export async function runCodexSession(
     // Codex's env, which the agent's commands get whole and its hooks and MCP servers get no more than,
     // never holds the connector (the broker does the sending), the event token (the runner posts the
     // run's events) or the gateway key (the proxy holds it), and its git runs no fsmonitor
-    const {
-      SKY_CODEX_HOME: _home,
-      AGENT_TOKEN: _token,
-      [CODEX_KEY_ENV]: _key,
-      [CODEX_PROXY_TOKEN_ENV]: _proxyToken,
-      ...childEnv
-    } = withoutConnector(withSessionGitConfig(sessionEnv));
-    // the base profile's servers, by the names of the secrets Codex's env holds; never their values
-    const mcp = codexMcpTables(config.mcpServers, childEnv);
+    const childEnv = { ...withSessionGitConfig(sessionEnv) };
+    for (const name of CODEX_WITHHELD) delete childEnv[name];
+    // the base profile's servers by their secrets' names, never their values; one whose secret this
+    // run's env lacks stays in the shared file and is turned off on this run's Codex alone
+    const mcp = codexMcpTables(config.mcpServers, childEnv, CODEX_WITHHELD);
     if (mcp.unresolved.length > 0)
       warning(codexUnresolvedWarning(mcp.unresolved));
     if (mcp.refused.length > 0) warning(codexRefusedWarning(mcp.refused));
@@ -1034,6 +1051,7 @@ export async function runCodexSession(
           ...(toolsChannel && {
             toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
           }),
+          disabledServers: mcp.unresolved.map((u) => u.server),
         }),
         "app-server",
       ],

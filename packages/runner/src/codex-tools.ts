@@ -81,7 +81,7 @@ export type ToolReply = { text: string; success: boolean };
  * The `[mcp_servers.sky]` table for `config.toml`: names only. Codex starts `command args`, passing the
  * two env vars it holds under these names. The tools ask nothing of Codex (`approve`): the approval a
  * person answers is the broker's, one per call, showing what goes out. The tool timeout outlasts the
- * longest wait for that approval; it differs between runs, so it rides on the run's own Codex
+ * longest wait for that approval; it is a run's setting, so it rides on the run's own Codex
  * (`codexRunOverrides`) rather than in the shared file.
  */
 export function skyToolsTable(options: {

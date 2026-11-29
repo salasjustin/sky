@@ -222,8 +222,38 @@ describe("codexRunOverrides", () => {
       "-c",
       'plugins={"kru@kru"={enabled=true},"tools@acme"={enabled=true}}',
       "-c",
-      "mcp_servers.sky.tool_timeout_sec=901",
+      "mcp_servers={sky={tool_timeout_sec=901}}",
     ]);
+  });
+
+  test("turns off the servers it names in the same mcp_servers table as the tool timeout", () => {
+    const args = codexRunOverrides({
+      baseUrl: "http://127.0.0.1:4100/codex/v1",
+      plugins: [],
+      toolTimeoutSec: 10,
+      disabledServers: ["doop", "notes"],
+    });
+    // a second mcp_servers option would replace the first whole, so there is one
+    expect(args.filter((arg) => arg.startsWith("mcp_servers"))).toEqual([
+      'mcp_servers={sky={tool_timeout_sec=60},"doop"={enabled=false},"notes"={enabled=false}}',
+    ]);
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: [],
+        disabledServers: ["doop"],
+      }).at(-1),
+    ).toBe('mcp_servers={"doop"={enabled=false}}');
+  });
+
+  test("gives no mcp_servers option when there is nothing to override", () => {
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: [],
+        disabledServers: [],
+      }).some((arg) => arg.includes("mcp_servers")),
+    ).toBe(false);
   });
 });
 
@@ -1253,7 +1283,7 @@ describe("runCodexSession", () => {
         .map((e) => e.payload.message)
         .filter((m) => m.includes("MCP server"));
 
-    test("a server whose secret the run lacks is left out of the file and named once in a warning", async () => {
+    test("a server whose secret the run lacks is turned off for this run alone and named once in a warning", async () => {
       config.mcpServers = {
         doop: {
           url: "https://doop.example/mcp",
@@ -1265,9 +1295,33 @@ describe("runCodexSession", () => {
         join(root, "codex-home", "config.toml"),
         "utf8",
       );
-      expect(toml).not.toContain("mcp_servers");
+      expect(toml).toContain('[mcp_servers."doop"]');
+      expect(spawned[0]?.args).toContain('mcp_servers={"doop"={enabled=false}}');
       // the Claude Code run's wording, that the session still loads the server from elsewhere, isn't Codex's
       expect(mcpWarnings()).toEqual([unresolvedWarning("doop (DOOP_KEY)")]);
+    });
+
+    test("a run missing a server's secret writes the same file as one holding it", async () => {
+      config.mcpServers = {
+        doop: {
+          url: "https://doop.example/mcp",
+          headers: { Authorization: "DOOP_KEY" },
+        },
+      };
+      const file = join(root, "codex-home", "config.toml");
+      config.sessionEnv.DOOP_KEY = "fake-secret-value";
+      expect(await run()).toBe(0);
+      const holding = readFileSync(file, "utf8");
+      expect(
+        spawned[0]?.args.some((arg) => arg.startsWith("mcp_servers")),
+      ).toBe(false);
+      delete config.sessionEnv.DOOP_KEY;
+      events.length = 0;
+      config.sessionId = "thr_1";
+      expect(await run()).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe(holding);
+      expect(spawned[1]?.args).toContain('mcp_servers={"doop"={enabled=false}}');
+      expect(spawned[1]?.args.join(" ")).not.toContain("fake-secret-value");
     });
 
     test("a secret's value reaches Codex's env and nothing posted or written", async () => {
@@ -1293,7 +1347,7 @@ describe("runCodexSession", () => {
       ).not.toContain("fake-secret-value");
     });
 
-    test("a secret named as the event token, the connector or the gateway token is never Codex's to hold, so its server is left out", async () => {
+    test("a secret named as the event token, the connector or the gateway token is never Codex's to hold, so its server is refused", async () => {
       const url = "https://doop.example/mcp";
       config.mcpServers = {
         events: { url, headers: { Authorization: "AGENT_TOKEN" } },
@@ -1318,10 +1372,10 @@ describe("runCodexSession", () => {
       expect(toml).not.toContain("AGENT_TOKEN");
       expect(toml).not.toContain(CONNECTOR_ENV);
       expect(mcpWarnings()).toEqual([
-        unresolvedWarning(
-          `events (AGENT_TOKEN); github (${CONNECTOR_ENV}); gateway (${CODEX_PROXY_TOKEN_ENV})`,
-        ),
+        "base-profile MCP servers not passed to this session, unsafe or unsupported for Codex: events (a secret Sky keeps from Codex's servers); github (a secret Sky keeps from Codex's servers); gateway (a secret Sky keeps from Codex's servers).",
       ]);
+      // every server in the file is the run's to use: nothing to turn off
+      expect(spawned[0]?.args.join(" ")).not.toContain("mcp_servers");
     });
 
     test("a denial with a reason declines the held call and tells the model why", async () => {
