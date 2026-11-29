@@ -173,7 +173,7 @@ function hashFile(path: string): string {
   return hash.digest("hex");
 }
 
-/** What the kernel keeps of a file that user code can't set back: an inode's change time moves on every write, chmod and link. */
+/** A file's inode, size, times and link count: its change time moves on every write, chmod and link, and user code can't set it back. */
 const fingerprint = (path: string) => {
   const info = statSync(path, { bigint: true });
   return [info.ino, info.size, info.mtimeNs, info.ctimeNs, info.nlink]
@@ -186,6 +186,9 @@ const fingerprint = (path: string) => {
  * whose inode is the one recorded when the copy was made. The copy can't be read back (mode 0111 is
  * the point, and the runner's own capabilities may not read around it), so it is the inode's change
  * time that says no write, `chmod` or extra link has touched it since: user code can't set that back.
+ * The content is not hashed again, and the record sits beside the copy, in a directory the repo's
+ * commands (this same user) can write: one that replaces the copy and rewrites `meta.json` to match
+ * passes. So this catches a copy changed by accident, not one planted on purpose.
  */
 function intact(dir: string, program: string, sha: string): boolean {
   try {
@@ -214,8 +217,8 @@ function intact(dir: string, program: string, sha: string): boolean {
  * The path of a sealed copy of `source` in `cache`, made once for each content: named for the sha-256
  * of the binary, so a changed binary is a new copy, and exec'd in place by every launch after, which
  * writes nothing. A copy that fails `intact` (its mode, owner or inode changed, or another link was
- * made) is replaced, unless another launch put a whole one there first. Older entries of the same
- * program go an hour after they were made.
+ * made) is replaced, unless another launch put a whole one there first. Making an entry prunes the
+ * same program's other entries, and staging directories a killed launch left, that are an hour old.
  */
 function cachedCopy(
   cache: string,

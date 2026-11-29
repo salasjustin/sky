@@ -11,7 +11,7 @@ import { join } from "node:path";
 // `pending` makes the next server redo the backfill from the rollout files, which are the sessions'
 // record.
 
-/** How long a state or logs database may make a launch wait for its lock before Sky leaves it to Codex. */
+/** How long a state or logs database may make a launch wait for a lock before Sky leaves it to Codex; the I/O of a checkpoint once it holds the lock is not bounded by it. */
 const BUSY_TIMEOUT_MS = 3_000;
 
 /**
@@ -105,12 +105,12 @@ export const LOGS_WAL_TRUNCATE_BYTES = 64 * 1024 * 1024;
 // the database open its WAL only grows: one reached 767 MiB on a sandbox whose disk was already
 // saturated. No config key turns the logs database off, sets its level or caps its size (`sqlite_home`
 // moves it together with the state database, whose threads a resume needs), so Sky truncates the WAL at
-// launch, when no app server holds the database.
+// launch, when no app server holds the database; while one does, the WAL is left to grow.
 
 /**
  * Truncates each Codex logs database's write-ahead log of at least `minBytes` back to nothing, when no
- * Codex app server is alive. Returns what it truncated; none when a server is live or a database is
- * busy or unreadable, which Codex's own handling stands for.
+ * Codex app server is alive. Returns what it truncated: none when a server is live, and not a database
+ * that is busy or unreadable, which is left to Codex's own handling.
  */
 export async function truncateLogsWal(
   codexHome: string,
@@ -144,7 +144,7 @@ export async function truncateLogsWal(
       db = new sqlite.DatabaseSync(join(codexHome, entry.file), {
         timeout: BUSY_TIMEOUT_MS,
       });
-      // `busy` is 1 when a reader held the checkpoint back; the WAL is then left as it was
+      // `busy` is 1 when a lock held the checkpoint back; the WAL is then not reset, though part of it may be written back
       const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
         | { busy?: number }
         | undefined;
