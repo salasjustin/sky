@@ -574,7 +574,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (m.id === undefined) return;
   switch (m.method) {
     case "initialize": {
-      // FAKE_CODEX_INIT_GATE holds the reply until that file exists, then logs the config.toml Codex reads by then
+      // FAKE_CODEX_INIT_GATE names a file: the reply waits until it exists, then logs the config.toml Codex reads by then
       const gate = process.env.FAKE_CODEX_INIT_GATE;
       if (!gate) return send({ id: m.id, result: { userAgent: "fake" } });
       const poll = setInterval(() => {
