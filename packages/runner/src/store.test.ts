@@ -949,7 +949,9 @@ describe("a pull's time budget", () => {
     expect(local("bulk/119.md")).toBe("bulk 119\n");
   });
 
-  test("a pull is given its deadline by the run, and the lock wait is bounded by it", { timeout: 15_000 }, async () => {
+  test("a pull is given its deadline by the run, and the lock wait is bounded by it", {
+    timeout: 15_000,
+  }, async () => {
     mkdirSync(home, { recursive: true });
     const held = join(root, "held");
     const script = join(root, "hold.sh");

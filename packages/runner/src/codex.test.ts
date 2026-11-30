@@ -2366,7 +2366,9 @@ describe("runCodexSession", () => {
       const seen = watched();
       const host = logsDirHost();
       const inner = host.statfs as NonNullable<LogsDirHost["statfs"]>;
-      host.statfs = (path) => ({ ...inner(path), free: LOGS_TMPFS_MIN_FREE_BYTES - 1,
+      host.statfs = (path) => ({
+        ...inner(path),
+        free: LOGS_TMPFS_MIN_FREE_BYTES - 1,
       });
       const withHost = (signal = new AbortController().signal) =>
         runCodexSession(config, {
