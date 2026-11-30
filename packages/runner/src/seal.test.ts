@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -28,12 +29,13 @@ import {
 } from "./seal.js";
 import { kernelCanBeAsked, kernelGap } from "./testing/kernel.js";
 
-// the real `rmSync` and `copyFileSync` unless a test makes one call fail or run something first
+// the real `rmSync`, `copyFileSync` and `openSync` unless a test makes one call fail or run something first
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
     ...actual,
     copyFileSync: vi.fn(actual.copyFileSync),
+    openSync: vi.fn(actual.openSync),
     rmSync: vi.fn(actual.rmSync),
   };
 });
@@ -514,6 +516,23 @@ describe("createSeal", () => {
         return { notes, binary: argv[argv.indexOf('exec "$0" "$@"') + 1] };
       };
 
+      // change times can come from the kernel's coarse clock: wait for it to tick past `after`'s, or a
+      // write this quick keeps the change time the earlier one had
+      const waitForClockPast = (after: bigint) => {
+        const probe = join(dir, ".clock-probe");
+        for (const deadline = Date.now() + 2_000; Date.now() < deadline; ) {
+          writeFileSync(probe, "");
+          if (statSync(probe, { bigint: true }).ctimeNs > after) break;
+        }
+        rmSync(probe, { force: true });
+      };
+      const rewrite = (content: string) => {
+        waitForClockPast(statSync(binary, { bigint: true }).ctimeNs);
+        writeFileSync(binary, content);
+      };
+      const sourceOpens = () =>
+        vi.mocked(openSync).mock.calls.filter(([path]) => path === binary);
+
       test("a second launch with the same binary copies nothing and execs the same file, untouched", () => {
         const first = launch();
         const before = statSync(first.binary as string, { bigint: true });
@@ -544,7 +563,7 @@ describe("createSeal", () => {
 
       test("a changed binary is copied again, and the old copy stays for the runs still on it", () => {
         const first = launch();
-        writeFileSync(binary, "version two");
+        rewrite("version two");
         const second = launch();
         expect(second.notes).toEqual(["cached"]);
         expect(second.binary).not.toBe(first.binary);
@@ -558,10 +577,107 @@ describe("createSeal", () => {
         const hourAgo = new Date(Date.now() - 2 * 3_600_000);
         utimesSync(oldDir, hourAgo, hourAgo);
         utimesSync(join(other, ".."), hourAgo, hourAgo);
-        writeFileSync(binary, "version two");
+        rewrite("version two");
         launch();
         expect(() => statSync(oldDir)).toThrow(/ENOENT/);
         expect(statSync(other).isFile()).toBe(true);
+      });
+
+      test("a launch whose source is unchanged reads none of it, however many follow", () => {
+        launch();
+        expect(sourceOpens()).toHaveLength(1);
+        vi.mocked(openSync).mockClear();
+        for (let i = 0; i < 3; i++) expect(launch().notes).toEqual(["reused"]);
+        expect(sourceOpens()).toEqual([]);
+        expect(readdirSync(cache)).toHaveLength(1);
+      });
+
+      test("a source replaced by a file with the same content is hashed once, then reused without a read", () => {
+        const first = launch();
+        const copy = join(dir, "claude-binary-copy");
+        writeFileSync(copy, "version one");
+        vi.mocked(openSync).mockClear();
+        // a new inode: its stamp is new, so it is hashed, and finds the entry its content made
+        const second = launch(copy);
+        expect(second.notes).toEqual(["reused"]);
+        expect(second.binary).toBe(first.binary);
+        expect(
+          vi.mocked(openSync).mock.calls.filter(([path]) => path === copy),
+        ).toHaveLength(1);
+        vi.mocked(openSync).mockClear();
+        expect(launch(copy).notes).toEqual(["reused"]);
+        expect(launch().notes).toEqual(["reused"]);
+        expect(vi.mocked(openSync)).not.toHaveBeenCalledWith(copy, "r");
+        expect(sourceOpens()).toEqual([]);
+        expect(readdirSync(cache)).toHaveLength(1);
+      });
+
+      test("a source written to in place, its size and modification time kept, is hashed and copied again", () => {
+        const first = launch();
+        const before = statSync(binary, { bigint: true });
+        waitForClockPast(before.ctimeNs);
+        writeFileSync(binary, "version two");
+        const ns = String(before.mtimeNs % 1_000_000_000n).padStart(9, "0");
+        expect(
+          spawnSync("touch", [
+            "-d",
+            `@${before.mtimeNs / 1_000_000_000n}.${ns}`,
+            binary,
+          ]).status,
+        ).toBe(0);
+        const after = statSync(binary, { bigint: true });
+        expect([after.ino, after.size, after.mtimeNs]).toEqual([
+          before.ino,
+          before.size,
+          before.mtimeNs,
+        ]);
+        expect(after.ctimeNs).not.toBe(before.ctimeNs);
+        vi.mocked(openSync).mockClear();
+        const second = launch();
+        expect(second.notes).toEqual(["cached"]);
+        expect(second.binary).not.toBe(first.binary);
+        expect(sourceOpens()).toHaveLength(1);
+      });
+
+      test("a source replaced by another file is hashed and copied again", () => {
+        const first = launch();
+        // a freed inode number can be handed straight to the new file, so the clock has to tick too
+        waitForClockPast(statSync(binary, { bigint: true }).ctimeNs);
+        rmSync(binary);
+        writeFileSync(binary, "version two");
+        vi.mocked(openSync).mockClear();
+        const second = launch();
+        expect(second.notes).toEqual(["cached"]);
+        expect(second.binary).not.toBe(first.binary);
+        expect(sourceOpens()).toHaveLength(1);
+      });
+
+      test("a tampered copy is replaced even when its source is unchanged, and the source is not read for it", () => {
+        const first = launch().binary as string;
+        chmodSync(first, 0o755);
+        writeFileSync(first, "something else");
+        chmodSync(first, 0o111);
+        vi.mocked(openSync).mockClear();
+        const second = launch();
+        expect(second.notes).toEqual(["cached"]);
+        // the next launch finds the made-again copy by the source's stamp
+        vi.mocked(openSync).mockClear();
+        expect(launch().notes).toEqual(["reused"]);
+        expect(sourceOpens()).toEqual([]);
+        chmodSync(first, 0o755);
+        expect(readFileSync(first, "utf8")).toBe("version one");
+      });
+
+      test("the entry records the source's stamp beside its sha", () => {
+        const copy = launch().binary as string;
+        const meta = JSON.parse(
+          readFileSync(join(copy, "..", "meta.json"), "utf8"),
+        ) as { sha: string; sources: string[] };
+        const info = statSync(binary, { bigint: true });
+        expect(meta.sources).toEqual([
+          [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":"),
+        ]);
+        expect(meta.sha).toMatch(/^[0-9a-f]{64}$/);
       });
 
       test("a copy whose mode was changed is replaced", () => {
@@ -643,7 +759,7 @@ describe("createSeal", () => {
         mkdirSync(join(cache, ".staging-old"));
         utimesSync(join(cache, ".staging-old"), hourAgo, hourAgo);
         mkdirSync(join(cache, ".staging-young"));
-        writeFileSync(binary, "version two");
+        rewrite("version two");
         launch();
         const staging = readdirSync(cache).filter((n) => n.startsWith("."));
         expect(staging).toEqual([".staging-young"]);

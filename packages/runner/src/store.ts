@@ -39,6 +39,10 @@ const PUSH_ATTEMPTS = 4;
 // blob downloads in flight at once through the connector gateway during a pull
 export const BLOB_FETCH_CONCURRENCY = 8;
 export const PROGRESS_EVERY = 100;
+/** How long a run's start waits on its store pull before it goes on with the store as it is. */
+export const STORE_PULL_BUDGET_MS = 60_000;
+/** What `store-sync pull` exits with when it stopped at its `--deadline`, which is not a failure of the sync. */
+export const PULL_BUDGET_EXIT = 3;
 // `git hash-object -t tree /dev/null`
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 // our lock stays out of the store, with whatever the layout keeps local to the sprite
@@ -49,6 +53,16 @@ export const messageOf = (error: unknown) =>
 
 /** The store's remote moved between the pull and the push. */
 class PushRaced extends Error {}
+
+/** A pull ran out of its time before it had fetched every blob; nothing it fetched is merged or its refs moved. */
+class PullBudgetReached extends Error {
+  constructor(
+    readonly left: number,
+    readonly total: number,
+  ) {
+    super(`${left} of ${total} blobs not yet fetched`);
+  }
+}
 
 const GIT_CONFIG = [
   "-c",
@@ -168,6 +182,8 @@ type StoreOptions = {
   message: string;
   /** Gets a line (no trailing newline) as a pull downloads blobs and on each retried GitHub call. */
   progress?: Progress;
+  /** An epoch time in ms past which a pull stops fetching blobs (`PullBudgetReached`); no limit when absent. */
+  deadline?: number;
 };
 
 export type Progress = (line: string) => void;
@@ -262,6 +278,7 @@ async function pull(
   home: string,
   message: string,
   progress: Progress = () => {},
+  deadline?: number,
 ): Promise<{ sha: string; branch: string }> {
   await anchor(g);
   await commitLocal(g, message);
@@ -283,7 +300,7 @@ async function pull(
   const blobs = listing.tree.filter((item) => item.type === "blob");
   const lines = blobs.map((item) => `${item.mode} ${item.sha}\t${item.path}\0`);
   try {
-    await fetchMissing(g, call, blobs, progress);
+    await fetchMissing(g, call, blobs, progress, undefined, deadline);
     const env = { GIT_INDEX_FILE: index };
     await rm(index, { force: true });
     // -z takes each path literally; without it a path starting with `"` would be unquoted
@@ -327,7 +344,9 @@ export async function missingObjects(
 
 /**
  * Downloads every blob of `items` the object store lacks, `BLOB_FETCH_CONCURRENCY` at a time, and checks
- * each one hashes to the sha GitHub listed it under.
+ * each one hashes to the sha GitHub listed it under. Past `deadline` no new download starts, those in
+ * flight finish, and this throws `PullBudgetReached`: the blobs are only objects in the store's git, which
+ * no ref names yet, so what was fetched is kept for the next pull and nothing else has changed.
  */
 export async function fetchMissing(
   g: ReturnType<typeof git>,
@@ -335,6 +354,7 @@ export async function fetchMissing(
   items: TreeItem[],
   progress: Progress,
   label = "store sync",
+  deadline?: number,
 ): Promise<void> {
   const listed = [...new Set(items.map((item) => item.sha))];
   const missing = await missingObjects(g, listed);
@@ -342,14 +362,26 @@ export async function fetchMissing(
   const total = missing.length;
   progress(`${label}: fetching ${total} of ${listed.length} blobs`);
   let fetched = 0;
-  await eachLimited(missing, BLOB_FETCH_CONCURRENCY, async (sha) => {
-    const blob = await call<{ content: string }>("GET", `/git/blobs/${sha}`);
-    const written = await writeBlob(g, Buffer.from(blob.content, "base64"));
-    if (written !== sha) throw new Error(`blob ${sha} arrived as ${written}`);
-    fetched++;
-    if (fetched % PROGRESS_EVERY === 0 || fetched === total)
-      progress(`${label}: fetched ${fetched}/${total} blobs`);
-  });
+  let stopped = false;
+  try {
+    await eachLimited(missing, BLOB_FETCH_CONCURRENCY, async (sha) => {
+      if (deadline !== undefined && Date.now() >= deadline) {
+        stopped = true;
+        throw new PullBudgetReached(total - fetched, total);
+      }
+      const blob = await call<{ content: string }>("GET", `/git/blobs/${sha}`);
+      const written = await writeBlob(g, Buffer.from(blob.content, "base64"));
+      if (written !== sha) throw new Error(`blob ${sha} arrived as ${written}`);
+      fetched++;
+      if (fetched % PROGRESS_EVERY === 0 || fetched === total)
+        progress(`${label}: fetched ${fetched}/${total} blobs`);
+    });
+  } catch (error) {
+    // the downloads in flight when the first task stopped have landed by now: count them
+    if (stopped && error instanceof PullBudgetReached)
+      throw new PullBudgetReached(total - fetched, total);
+    throw error;
+  }
 }
 
 /**
@@ -568,6 +600,7 @@ export async function pullStore(options: StoreOptions): Promise<void> {
     options.home,
     options.message,
     options.progress,
+    options.deadline,
   );
 }
 
@@ -627,14 +660,20 @@ export function underLock(
   waitS = LOCK_WAIT_S,
   /** Where the connector comes from: the runner holds it outside its own env, and the locked child is handed it. */
   env: NodeJS.ProcessEnv = process.env,
+  /** An epoch time in ms the sync is to stop at: the wait for the lock ends there too, and the locked child is told it. */
+  deadline?: number,
 ): Promise<number> {
+  const waitedS =
+    deadline === undefined
+      ? waitS
+      : Math.min(waitS, Math.max(1, Math.ceil((deadline - Date.now()) / 1000)));
   return new Promise((resolve) => {
     const child = spawn(
       "flock",
       [
         "-x",
         "-w",
-        String(waitS),
+        String(waitedS),
         "-E",
         String(LOCK_TIMED_OUT),
         join(home, LOCK_FILE),
@@ -642,6 +681,7 @@ export function underLock(
         "store-sync",
         mode,
         "--locked",
+        ...(deadline === undefined ? [] : [`--deadline=${deadline}`]),
       ],
       {
         stdio: ["ignore", "pipe", "pipe"],
@@ -657,7 +697,7 @@ export function underLock(
     child.on("close", (code) => {
       if (code !== LOCK_TIMED_OUT) return resolve(code ?? 1);
       io.stderr(
-        `store sync: ${mode} skipped: another sync held the store's lock for over ${waitS}s\n`,
+        `store sync: ${mode} skipped: another sync held the store's lock for over ${waitedS}s\n`,
       );
       resolve(1);
     });
@@ -676,14 +716,23 @@ export async function storeSyncMain(
 ): Promise<number> {
   let positionals: string[];
   let locked: boolean;
+  let deadline: number | undefined;
   try {
     const parsed = parseArgs({
       args: argv,
       allowPositionals: true,
-      options: { locked: { type: "boolean" } },
+      options: {
+        locked: { type: "boolean" },
+        deadline: { type: "string" },
+      },
     });
     positionals = parsed.positionals;
     locked = parsed.values.locked ?? false;
+    if (parsed.values.deadline !== undefined) {
+      deadline = Number(parsed.values.deadline);
+      if (!Number.isFinite(deadline))
+        throw new Error("--deadline is an epoch time in milliseconds");
+    }
   } catch (error) {
     io.stderr(`store sync: ${messageOf(error)}\nusage: ${STORE_SYNC_USAGE}\n`);
     return 2;
@@ -716,7 +765,7 @@ export async function storeSyncMain(
   const home = resolveStoreHome(env, layout);
   if (!locked) {
     await mkdir(home, { recursive: true });
-    return underLock(home, mode, io, undefined, undefined, env);
+    return underLock(home, mode, io, undefined, undefined, env, deadline);
   }
   const options: StoreOptions = {
     home,
@@ -728,6 +777,7 @@ export async function storeSyncMain(
       ? `agent ${env.AGENT_ID ?? "?"} run ${env.RUN_ID}`
       : "sky: sync the store",
     progress: (line) => io.stderr(`${line}\n`),
+    ...(mode === "pull" && deadline !== undefined && { deadline }),
   };
   try {
     if (mode === "pull") {
@@ -738,26 +788,70 @@ export async function storeSyncMain(
     }
     return 0;
   } catch (error) {
+    if (error instanceof PullBudgetReached) {
+      io.stderr(
+        `store sync: pull stopped at its time budget: ${error.message}\n`,
+      );
+      return PULL_BUDGET_EXIT;
+    }
     io.stderr(`store sync: ${mode} failed: ${messageOf(error)}\n`);
     return 1;
   }
 }
 
-/** Syncs for a run: a failure is logged through `warn`, never thrown, so it can't fail the run. */
+export type QuietSync = {
+  /** How long a pull may take, lock wait included; past it the run goes on with the store as it is. No limit when absent. */
+  budgetMs?: number;
+  /** Told the one message of a pull that stopped at its budget, for the run's events; `warn` has it too. */
+  report?: (message: string) => void;
+  /** Runs the sync; `storeSyncMain` unless a test stands in. */
+  sync?: typeof storeSyncMain;
+};
+
+/**
+ * Syncs for a run: a failure is logged through `warn`, never thrown, so it can't fail the run. A pull
+ * that ran out of its `budgetMs` is one warning, never a failure, naming the time and the blobs left.
+ */
 export async function syncStoreQuietly(
   mode: Mode,
   env: NodeJS.ProcessEnv,
   warn: (line: string) => void,
+  options: QuietSync = {},
 ): Promise<void> {
+  const { budgetMs, report, sync = storeSyncMain } = options;
+  const started = Date.now();
+  const bounded = mode === "pull" ? budgetMs : undefined;
   let stderr = "";
   try {
-    const code = await storeSyncMain([mode], env, {
-      stdout: () => {},
-      stderr: (s) => {
-        stderr += s;
+    const code = await sync(
+      [
+        mode,
+        ...(bounded === undefined ? [] : [`--deadline=${started + bounded}`]),
+      ],
+      env,
+      {
+        stdout: () => {},
+        stderr: (s) => {
+          stderr += s;
+        },
       },
-    });
+    );
     if (code !== 0) {
+      if (bounded !== undefined) {
+        const waited = Math.round((Date.now() - started) / 1000);
+        const why =
+          code === PULL_BUDGET_EXIT
+            ? /(\d+ of \d+ blobs not yet fetched)/.exec(stderr)?.[1]
+            : /another sync held the store's lock/.test(stderr)
+              ? "no blobs fetched, as another sync held the store's lock"
+              : undefined;
+        if (why !== undefined) {
+          const message = `store sync: pull stopped after ${waited} s, its ${Math.round(bounded / 1000)} s budget, with ${why}; the run goes on with the store as it is`;
+          warn(`runner: ${message}`);
+          report?.(message);
+          return;
+        }
+      }
       // the locked child's output arrives as lines of its own, some already `runner: `-prefixed (its
       // warning about hiding itself): each is logged under one prefix, never two, never none
       const lines = stderr

@@ -181,6 +181,32 @@ const fingerprint = (path: string) => {
     .join(":");
 };
 
+type Meta = { sha?: string; fingerprint?: string; sources?: string[] };
+
+/** The source binaries' stamps one entry remembers; the oldest is dropped past this. */
+const SOURCES_KEPT = 8;
+
+/**
+ * A source binary's (device, inode, size, modification and change time in ns), which says the file is the
+ * one a launch already hashed without reading it. A replaced file has a new inode; a write, `chmod` or
+ * link moves the change time, which user code can't set back (only the clock can, and it is root's).
+ * Following links: a link pointed elsewhere is another inode.
+ */
+const sourceStamp = (path: string) => {
+  const info = statSync(path, { bigint: true });
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs]
+    .map(String)
+    .join(":");
+};
+
+const readMeta = (dir: string): Meta | undefined => {
+  try {
+    return JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as Meta;
+  } catch {
+    return undefined;
+  }
+};
+
 /**
  * Whether `dir` still holds the sealed copy made for `sha`: a regular file of this user at mode 0111,
  * whose inode is the one recorded when the copy was made. The copy can't be read back (mode 0111 is
@@ -203,22 +229,65 @@ function intact(dir: string, program: string, sha: string): boolean {
       info.nlink !== 1
     )
       return false;
-    const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as {
-      sha?: string;
-      fingerprint?: string;
-    };
-    return meta.sha === sha && meta.fingerprint === fingerprint(file);
+    const meta = readMeta(dir);
+    return meta?.sha === sha && meta.fingerprint === fingerprint(file);
   } catch {
     return false;
   }
 }
 
+/** The intact entry that was made from a source with this stamp, found without reading the source. */
+function entryForSource(
+  cache: string,
+  program: string,
+  stamp: string,
+): string | undefined {
+  try {
+    for (const name of readdirSync(cache)) {
+      if (!name.startsWith(`${program}-`)) continue;
+      const dir = join(cache, name);
+      const meta = readMeta(dir);
+      if (
+        meta?.sha !== undefined &&
+        name === `${program}-${meta.sha}` &&
+        meta.sources?.includes(stamp) &&
+        intact(dir, program, meta.sha)
+      )
+        return dir;
+    }
+  } catch {}
+  return undefined;
+}
+
+/** Adds `stamp` to the entry's record, written whole so a launch beside this one never reads half of it. */
+function rememberSource(dir: string, stamp: string): void {
+  try {
+    const meta = readMeta(dir);
+    if (!meta || meta.sources?.includes(stamp)) return;
+    const sources = [...(meta.sources ?? []), stamp].slice(-SOURCES_KEPT);
+    const tmp = join(dir, `meta.json.${randomUUID()}`);
+    writeFileSync(tmp, JSON.stringify({ ...meta, sources }), { mode: 0o600 });
+    renameSync(tmp, join(dir, "meta.json"));
+  } catch {}
+}
+
+/** `stamp` if the source still has it: a binary that changed while it was hashed and copied is not one to remember. */
+const unchanged = (source: string, stamp: string) => {
+  try {
+    return sourceStamp(source) === stamp ? [stamp] : [];
+  } catch {
+    return [];
+  }
+};
+
 /**
  * The path of a sealed copy of `source` in `cache`, made once for each content: named for the sha-256
  * of the binary, so a changed binary is a new copy, and exec'd in place by every launch after, which
- * writes nothing. A copy that fails `intact` (its mode, owner or inode changed, or another link was
- * made) is replaced, unless another launch put a whole one there first. Making an entry prunes the
- * same program's other entries, and staging directories a killed launch left, that are an hour old.
+ * writes nothing. An entry remembers the stamps of the source files it was made from, so a launch whose
+ * source still has one reads none of that 300 MiB: the source is hashed only when its stamp is new. A
+ * copy that fails `intact` (its mode, owner or inode changed, or another link was made) is replaced,
+ * unless another launch put a whole one there first. Making an entry prunes the same program's other
+ * entries, and staging directories a killed launch left, that are an hour old.
  */
 function cachedCopy(
   cache: string,
@@ -226,10 +295,16 @@ function cachedCopy(
   program: string,
 ): { path: string; made: boolean } {
   ownDirectory(cache);
+  const stamp = sourceStamp(source);
+  const known = entryForSource(cache, program, stamp);
+  if (known) return { path: join(known, program), made: false };
   const sha = hashFile(source);
   const dir = join(cache, `${program}-${sha}`);
   const path = join(dir, program);
-  if (intact(dir, program, sha)) return { path, made: false };
+  if (intact(dir, program, sha)) {
+    for (const same of unchanged(source, stamp)) rememberSource(dir, same);
+    return { path, made: false };
+  }
   const staging = join(cache, `.staging-${randomUUID()}`);
   try {
     mkdirSync(staging, { mode: 0o700 });
@@ -238,7 +313,11 @@ function cachedCopy(
     chmodSync(staged, CACHE_MODE);
     writeFileSync(
       join(staging, "meta.json"),
-      JSON.stringify({ sha, fingerprint: fingerprint(staged) }),
+      JSON.stringify({
+        sha,
+        fingerprint: fingerprint(staged),
+        sources: unchanged(source, stamp),
+      }),
       { mode: 0o600 },
     );
     try {

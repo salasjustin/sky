@@ -4,9 +4,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -27,6 +29,7 @@ import {
   vi,
 } from "vitest";
 import type { BrokerDeps } from "./broker.js";
+import { credentialDir } from "./claude-auth.js";
 import {
   AppServer,
   CODEX_BIN,
@@ -46,6 +49,7 @@ import {
   withdrawCodexKey,
 } from "./codex.js";
 import { codexMcpTables } from "./codex-mcp.js";
+import type { LogsDirHost } from "./codex-state.js";
 import { skyToolsTable } from "./codex-tools.js";
 import { type Config, loadConfig } from "./config.js";
 import { CONNECTOR_ENV } from "./connector.js";
@@ -274,6 +278,26 @@ describe("codexRunOverrides", () => {
         disabledServers: ["doop"],
       }).at(-1),
     ).toBe('mcp_servers={"doop"={enabled=false}}');
+  });
+
+  test("gives the run's Codex one log_dir option, and none when the run has no directory for it", () => {
+    const args = codexRunOverrides({
+      baseUrl: "http://127.0.0.1:4100/codex/v1",
+      plugins: ["kru@kru"],
+      toolTimeoutSec: 10,
+      logDir: "/dev/shm/sky-runner-1/codex-logs-run_1",
+    });
+    expect(args.filter((arg) => arg.startsWith("log_dir"))).toEqual([
+      'log_dir="/dev/shm/sky-runner-1/codex-logs-run_1"',
+    ]);
+    // each override is its own `-c`, so the existing ones are as they were
+    expect(args.filter((arg) => arg === "-c")).toHaveLength(4);
+    expect(
+      codexRunOverrides({
+        baseUrl: "http://127.0.0.1:4100/codex/v1",
+        plugins: [],
+      }).some((arg) => arg.includes("log_dir")),
+    ).toBe(false);
   });
 
   test("gives no mcp_servers option when there is nothing to override", () => {
@@ -708,6 +732,11 @@ describe("runCodexSession", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // a tmpfs of its own with room, so no run of these tests writes to the host's /dev/shm
+  const logsDirHost = (): LogsDirHost => ({
+    shm: join(root, "shm"),
+    statfs: () => ({ type: 0x01021994, free: 4 * 1024 ** 3 }),
+  });
   const post: PostEvent = async (event) => {
     events.push(event);
   };
@@ -741,6 +770,7 @@ describe("runCodexSession", () => {
       seal,
       bin,
       stopGraceMs: 2_000,
+      logsDirHost: logsDirHost(),
     });
   };
   const sent = () =>
@@ -829,6 +859,8 @@ describe("runCodexSession", () => {
           `^model_providers\\.${CODEX_PROVIDER}\\.base_url="http://127\\.0\\.0\\.1:\\d+/codex/v1"$`,
         ),
       ),
+      "-c",
+      expect.stringMatching(/^log_dir="[^"]*codex-logs-run_\d"$/),
       "app-server",
     ]);
     expect(toml).not.toContain("gw-key");
@@ -2283,6 +2315,89 @@ describe("runCodexSession", () => {
     );
   });
 
+  describe("the run's Codex logs directory", () => {
+    // what the directory the run's `log_dir` names looked like when Codex was started in it
+    const watched = () => {
+      const seen: { dir: string; mode: number; uid: number }[] = [];
+      const inner = seal.spawn;
+      seal = {
+        ...seal,
+        spawn: (options) => {
+          for (const arg of options.args)
+            if (arg.startsWith("log_dir=")) {
+              const dir = JSON.parse(arg.slice("log_dir=".length)) as string;
+              const info = statSync(dir);
+              seen.push({ dir, mode: info.mode & 0o7777, uid: info.uid });
+            }
+          return inner(options);
+        },
+      };
+      return seen;
+    };
+
+    test("is on tmpfs when there is room: one log_dir option, a 0700 directory of the runner's user, removed once the run ends", async () => {
+      const seen = watched();
+      expect(await run()).toBe(0);
+      const logDirs = spawned.flatMap((o) =>
+        o.args.filter((a) => a.startsWith("log_dir=")),
+      );
+      expect(logDirs).toHaveLength(1);
+      expect(seen).toEqual([
+        {
+          dir: join(
+            root,
+            "shm",
+            `sky-runner-${process.pid}`,
+            "codex-logs-run_1",
+          ),
+          mode: 0o700,
+          uid: process.getuid?.() ?? seen[0]?.uid,
+        },
+      ]);
+      expect(existsSync(seen[0]?.dir as string)).toBe(false);
+      // nothing of the run's is left in the tmpfs
+      expect(readdirSync(join(root, "shm"))).toEqual([]);
+    });
+
+    test("is beside the runner's other files when the tmpfs lacks room, and removed too", async () => {
+      const seen = watched();
+      const host = logsDirHost();
+      const inner = host.statfs as NonNullable<LogsDirHost["statfs"]>;
+      host.statfs = (path) => ({ ...inner(path), free: 511 * 1024 ** 2 });
+      const withHost = (signal = new AbortController().signal) =>
+        runCodexSession(config, {
+          post,
+          awaitDecision,
+          signal,
+          warn: () => {},
+          codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+          seal,
+          bin,
+          stopGraceMs: 2_000,
+          logsDirHost: host,
+        });
+      expect(await withHost()).toBe(0);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.dir).toBe(join(credentialDir(), "codex-logs-run_1"));
+      expect(seen[0]?.mode).toBe(0o700);
+      expect(existsSync(seen[0]?.dir as string)).toBe(false);
+      expect(existsSync(join(root, "shm"))).toBe(false);
+    });
+
+    test("is removed when the run is stopped", async () => {
+      const seen = watched();
+      const stop = new AbortController();
+      const running = run(stop.signal, "hang");
+      for (const until = Date.now() + 10_000; seen.length === 0; ) {
+        if (Date.now() > until) throw new Error("Codex never started");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      stop.abort();
+      await running;
+      expect(existsSync(seen[0]?.dir as string)).toBe(false);
+    });
+  });
+
   test("Codex starts through the seal, from its own binary, with the proxy's token and not the key", async () => {
     // a key a base profile's session env put back is dropped too
     config.sessionEnv.AI_GATEWAY_API_KEY = "gw-key";
@@ -2291,7 +2406,13 @@ describe("runCodexSession", () => {
     expect(spawned[0]).toMatchObject({
       command: realpathSync(bin),
       program: "codex",
-      args: ["-c", expect.stringContaining("base_url="), "app-server"],
+      args: [
+        "-c",
+        expect.stringContaining("base_url="),
+        "-c",
+        expect.stringMatching(/^log_dir="[^"]*codex-logs-run_\d"$/),
+        "app-server",
+      ],
       cwd: join(root, "worktrees", "agt_1"),
     });
     expect(spawned[0]?.env.AI_GATEWAY_API_KEY).toBeUndefined();
@@ -2353,6 +2474,8 @@ describe("runCodexSession", () => {
       expect(spawned[i]?.args).toEqual([
         "-c",
         `model_providers.${CODEX_PROVIDER}.base_url="${proxy.baseUrl}"`,
+        "-c",
+        expect.stringMatching(/^log_dir="[^"]*codex-logs-run_\d"$/),
         "app-server",
       ]);
       expect(spawned[i]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe(proxy.token);
@@ -2392,6 +2515,8 @@ describe("runCodexSession", () => {
       expect.stringContaining("base_url="),
       "-c",
       "mcp_servers={sky={tool_timeout_sec=720}}",
+      "-c",
+      expect.stringMatching(/^log_dir="[^"]*codex-logs-run_\d"$/),
       "app-server",
     ]);
     const toml = readFileSync(join(root, "codex-home", "config.toml"), "utf8");
