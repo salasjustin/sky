@@ -39,7 +39,7 @@ const PUSH_ATTEMPTS = 4;
 // blob downloads in flight at once through the connector gateway during a pull
 export const BLOB_FETCH_CONCURRENCY = 8;
 export const PROGRESS_EVERY = 100;
-/** How long a run's start waits on its store pull before it goes on with the store as it is. */
+/** How long a run's store pull may wait for the lock and fetch blobs before the run goes on with the store as it is; the git steps around the fetch aren't bounded. */
 export const STORE_PULL_BUDGET_MS = 60_000;
 /** What `store-sync pull` exits with when it stopped at its `--deadline`, which is not a failure of the sync. */
 export const PULL_BUDGET_EXIT = 3;
@@ -54,7 +54,7 @@ export const messageOf = (error: unknown) =>
 /** The store's remote moved between the pull and the push. */
 class PushRaced extends Error {}
 
-/** A pull ran out of its time before it had fetched every blob; nothing it fetched is merged or its refs moved. */
+/** A pull ran out of its time before it had fetched every blob; nothing it fetched is merged, and `refs/sky/synced` and `sky.remoteSha` stay where they were. */
 class PullBudgetReached extends Error {
   constructor(
     readonly left: number,
@@ -346,7 +346,7 @@ export async function missingObjects(
  * Downloads every blob of `items` the object store lacks, `BLOB_FETCH_CONCURRENCY` at a time, and checks
  * each one hashes to the sha GitHub listed it under. Past `deadline` no new download starts, those in
  * flight finish, and this throws `PullBudgetReached`: the blobs are only objects in the store's git, which
- * no ref names yet, so what was fetched is kept for the next pull and nothing else has changed.
+ * no ref names yet, so what was fetched is kept for the next pull.
  */
 export async function fetchMissing(
   g: ReturnType<typeof git>,
@@ -800,7 +800,7 @@ export async function storeSyncMain(
 }
 
 export type QuietSync = {
-  /** How long a pull may take, lock wait included; past it the run goes on with the store as it is. No limit when absent. */
+  /** How long a pull may wait for the lock and fetch blobs; past it the run goes on with the store as it is. No limit when absent. */
   budgetMs?: number;
   /** Told the one message of a pull that stopped at its budget, for the run's events; `warn` has it too. */
   report?: (message: string) => void;

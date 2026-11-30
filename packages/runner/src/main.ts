@@ -135,7 +135,7 @@ async function main(): Promise<void> {
   // a runner killed outright (SIGKILL, the OOM killer) left its credential files and its copy of
   // Claude's binary behind
   sweepCredentialFiles(processAlive);
-  // its tmpfs directories too: a Codex run's logs directory is in memory, which no reboot of a sprite clears
+  // its tmpfs directories too: a Codex run's logs directory there is memory until it is removed
   sweepCredentialFiles(processAlive, SHM_ROOT);
   // an earlier runner may have left its run's token in Claude Code's credential file, where any later
   // run's commands can read it; removed before this run starts any. A failure is a warning, not the run's

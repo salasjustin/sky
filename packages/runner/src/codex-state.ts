@@ -115,8 +115,9 @@ export const LOGS_WAL_TRUNCATE_BYTES = 64 * 1024 * 1024;
 // saturated. No config key turns the logs database off, sets its level or caps its size, and
 // `sqlite_home` moves it together with the state database, whose threads a resume needs. `log_dir` moves
 // the logs database alone (see `runLogsDir`), which is what each run's Codex gets. The shared home's
-// own database is still opened by every Codex that started before that, and Sky truncates its WAL at
-// launch, when no app server holds it; while one does, the WAL is left to grow.
+// own database is still written by every Codex that started before that, and opened by every Codex to
+// prune it; Sky truncates its WAL at launch, when no app server holds it; while one does, the WAL is left
+// to grow.
 
 /**
  * Truncates each Codex logs database's write-ahead log of at least `minBytes` back to nothing, when no
@@ -170,7 +171,7 @@ export async function truncateLogsWal(
 
 /** The tmpfs a run's logs database prefers: Linux's shared memory, which no disk backs. */
 export const SHM_ROOT = "/dev/shm";
-/** A tmpfs with less than this free isn't given a run's logs database: Codex's own budget for it is 64 MiB, and its WAL and the room the rest of the sandbox needs come on top. */
+/** A tmpfs with less than this free isn't given a run's logs database: Codex prunes each thread's rows to 10 MiB as it writes and the whole database to 64 MiB on a sweep every 30 minutes, and its WAL and the room the rest of the sandbox needs come on top. */
 export const LOGS_TMPFS_MIN_FREE_BYTES = 512 * 1024 * 1024;
 // statfs(2)'s f_type of tmpfs (linux/magic.h TMPFS_MAGIC)
 const TMPFS_MAGIC = 0x01021994;

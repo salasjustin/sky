@@ -189,7 +189,8 @@ const SOURCES_KEPT = 8;
 /**
  * A source binary's (device, inode, size, modification and change time in ns), which says the file is the
  * one a launch already hashed without reading it. A replaced file has a new inode; a write, `chmod` or
- * link moves the change time, which user code can't set back (only the clock can, and it is root's).
+ * link moves the change time, which user code can't set back (only the clock can, and it is root's). A
+ * same-size write within one tick of the kernel's coarse clock that keeps the mtime would go unseen.
  * Following links: a link pointed elsewhere is another inode.
  */
 const sourceStamp = (path: string) => {

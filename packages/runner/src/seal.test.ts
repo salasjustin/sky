@@ -597,7 +597,7 @@ describe("createSeal", () => {
         expect(readdirSync(cache)).toHaveLength(1);
       });
 
-      test("a source replaced by a file with the same content is hashed once, then reused without a read", () => {
+      test("another source file with the same content is hashed once, then both are reused without a read", () => {
         const first = launch();
         const copy = join(dir, "claude-binary-copy");
         writeFileSync(copy, "version one");
