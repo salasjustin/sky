@@ -586,6 +586,14 @@ describe("createSeal", () => {
       test("a copy overwritten with as many bytes, its modification time put back, is replaced", () => {
         const first = launch().binary as string;
         const before = statSync(first, { bigint: true });
+        // change times come from the kernel's coarse clock: wait for it to tick past the copy's, or an
+        // overwrite this quick keeps the copy's change time
+        const probe = join(first, "..", "..", ".clock-probe");
+        for (const deadline = Date.now() + 2_000; Date.now() < deadline; ) {
+          writeFileSync(probe, "");
+          if (statSync(probe, { bigint: true }).ctimeNs > before.ctimeNs) break;
+        }
+        rmSync(probe, { force: true });
         chmodSync(first, 0o755);
         writeFileSync(first, "version two");
         chmodSync(first, 0o111);
