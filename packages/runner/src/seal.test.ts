@@ -520,11 +520,16 @@ describe("createSeal", () => {
       // write this quick keeps the change time the earlier one had
       const waitForClockPast = (after: bigint) => {
         const probe = join(dir, ".clock-probe");
-        for (const deadline = Date.now() + 2_000; Date.now() < deadline; ) {
-          writeFileSync(probe, "");
-          if (statSync(probe, { bigint: true }).ctimeNs > after) break;
+        try {
+          for (const deadline = Date.now() + 2_000; ; ) {
+            writeFileSync(probe, "");
+            if (statSync(probe, { bigint: true }).ctimeNs > after) return;
+            if (Date.now() >= deadline)
+              throw new Error("the change-time clock did not tick within 2 s");
+          }
+        } finally {
+          rmSync(probe, { force: true });
         }
-        rmSync(probe, { force: true });
       };
       const rewrite = (content: string) => {
         waitForClockPast(statSync(binary, { bigint: true }).ctimeNs);
@@ -652,7 +657,7 @@ describe("createSeal", () => {
         expect(sourceOpens()).toHaveLength(1);
       });
 
-      test("a tampered copy is replaced even when its source is unchanged, and the source is not read for it", () => {
+      test("a tampered copy is replaced even when its source is unchanged, and the source is hashed once for it", () => {
         const first = launch().binary as string;
         chmodSync(first, 0o755);
         writeFileSync(first, "something else");
@@ -660,6 +665,7 @@ describe("createSeal", () => {
         vi.mocked(openSync).mockClear();
         const second = launch();
         expect(second.notes).toEqual(["cached"]);
+        expect(sourceOpens()).toHaveLength(1);
         // the next launch finds the made-again copy by the source's stamp
         vi.mocked(openSync).mockClear();
         expect(launch().notes).toEqual(["reused"]);
@@ -678,6 +684,57 @@ describe("createSeal", () => {
           [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":"),
         ]);
         expect(meta.sha).toMatch(/^[0-9a-f]{64}$/);
+      });
+
+      test("a source that changed while it was copied is not remembered by its first stamp, so the next launch hashes it", async () => {
+        const { copyFileSync: copyFile } =
+          await vi.importActual<typeof import("node:fs")>("node:fs");
+        vi.mocked(copyFileSync).mockImplementationOnce((from, to, mode) => {
+          copyFile(from, to, mode);
+          // the same bytes, a new change time: the stamp taken before the copy is no longer the source's
+          rewrite("version one");
+        });
+        const first = launch();
+        expect(first.notes).toEqual(["cached"]);
+        const metaFile = join(first.binary as string, "..", "meta.json");
+        expect(
+          (JSON.parse(readFileSync(metaFile, "utf8")) as { sources: string[] })
+            .sources,
+        ).toEqual([]);
+        // the source now at rest is hashed once and its stamp kept
+        vi.mocked(openSync).mockClear();
+        expect(launch().notes).toEqual(["reused"]);
+        expect(sourceOpens()).toHaveLength(1);
+        vi.mocked(openSync).mockClear();
+        expect(launch().notes).toEqual(["reused"]);
+        expect(sourceOpens()).toEqual([]);
+      });
+
+      test("an entry made before stamps were recorded is reused after one hash of the source, which then stays unread", () => {
+        const copy = launch().binary as string;
+        const metaFile = join(copy, "..", "meta.json");
+        const { sha, fingerprint } = JSON.parse(
+          readFileSync(metaFile, "utf8"),
+        ) as { sha: string; fingerprint: string };
+        writeFileSync(metaFile, JSON.stringify({ sha, fingerprint }));
+        vi.mocked(openSync).mockClear();
+        const second = launch();
+        expect(second.notes).toEqual(["reused"]);
+        expect(second.binary).toBe(copy);
+        expect(sourceOpens()).toHaveLength(1);
+        const info = statSync(binary, { bigint: true });
+        expect(JSON.parse(readFileSync(metaFile, "utf8"))).toEqual({
+          sha,
+          fingerprint,
+          sources: [
+            [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(
+              ":",
+            ),
+          ],
+        });
+        vi.mocked(openSync).mockClear();
+        expect(launch().notes).toEqual(["reused"]);
+        expect(sourceOpens()).toEqual([]);
       });
 
       test("a copy whose mode was changed is replaced", () => {

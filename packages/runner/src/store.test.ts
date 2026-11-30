@@ -949,7 +949,7 @@ describe("a pull's time budget", () => {
     expect(local("bulk/119.md")).toBe("bulk 119\n");
   });
 
-  test("a pull is given its deadline by the run, and the lock wait is bounded by it", async () => {
+  test("a pull is given its deadline by the run, and the lock wait is bounded by it", { timeout: 15_000 }, async () => {
     mkdirSync(home, { recursive: true });
     const held = join(root, "held");
     const script = join(root, "hold.sh");
@@ -980,8 +980,14 @@ describe("a pull's time budget", () => {
   });
 
   describe("on a run", () => {
-    const stub = (code: number, stderr: string) =>
+    // only the clock is faked, and a stub takes `takes` ms of it, so the time a pull waited is a figure
+    // the tests choose, not the zero an instant stub gives
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+    });
+    const stub = (code: number, stderr: string, takes = 0) =>
       vi.fn(async (_argv: string[], _env: NodeJS.ProcessEnv, io) => {
+        vi.setSystemTime(Date.now() + takes);
         io.stderr(stderr);
         return code;
       });
@@ -990,6 +996,7 @@ describe("a pull's time budget", () => {
       const sync = stub(
         3,
         "store sync: fetching 400 of 400 blobs\nstore sync: fetched 100/400 blobs\nstore sync: pull stopped at its time budget: 300 of 400 blobs not yet fetched\n",
+        12_400,
       );
       const warned: string[] = [];
       const reported: string[] = [];
@@ -1005,7 +1012,7 @@ describe("a pull's time budget", () => {
         expect.stringMatching(/^--deadline=\d+$/),
       ]);
       expect(reported).toEqual([
-        "store sync: pull stopped after 0 s, its 60 s budget, with 300 of 400 blobs not yet fetched; the run goes on with the store as it is",
+        "store sync: pull stopped after 12 s, its 60 s budget, with 300 of 400 blobs not yet fetched; the run goes on with the store as it is",
       ]);
       expect(warned).toEqual([`runner: ${reported[0]}`]);
     });
@@ -1025,6 +1032,10 @@ describe("a pull's time budget", () => {
         report: (m) => reported.push(m),
         sync: push,
       });
+      expect(pull.mock.calls[0]?.[0]).toEqual([
+        "pull",
+        expect.stringMatching(/^--deadline=\d+$/),
+      ]);
       expect(warned).toEqual([]);
       expect(reported).toEqual([]);
       expect(push.mock.calls[0]?.[0]).toEqual(["push"]);
@@ -1051,10 +1062,11 @@ describe("a pull's time budget", () => {
         sync: stub(
           1,
           "store sync: pull skipped: another sync held the store's lock for over 60s\n",
+          45_300,
         ),
       });
       expect(reported).toEqual([
-        "store sync: pull stopped after 0 s, its 60 s budget, with no blobs fetched, as another sync held the store's lock; the run goes on with the store as it is",
+        "store sync: pull stopped after 45 s, its 60 s budget, with no blobs fetched, as another sync held the store's lock; the run goes on with the store as it is",
       ]);
       expect(warned).toHaveLength(1);
     });

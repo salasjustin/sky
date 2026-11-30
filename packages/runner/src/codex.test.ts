@@ -49,7 +49,7 @@ import {
   withdrawCodexKey,
 } from "./codex.js";
 import { codexMcpTables } from "./codex-mcp.js";
-import type { LogsDirHost } from "./codex-state.js";
+import { LOGS_TMPFS_MIN_FREE_BYTES, type LogsDirHost } from "./codex-state.js";
 import { skyToolsTable } from "./codex-tools.js";
 import { type Config, loadConfig } from "./config.js";
 import { CONNECTOR_ENV } from "./connector.js";
@@ -803,6 +803,7 @@ describe("runCodexSession", () => {
         seal,
         bin,
         stopGraceMs: 2_000,
+        logsDirHost: logsDirHost(),
         envRefresh: record,
       }),
     ).toBe(0);
@@ -1654,6 +1655,7 @@ describe("runCodexSession", () => {
         seal,
         bin,
         stopGraceMs: 2_000,
+        logsDirHost: logsDirHost(),
         toolsCommand,
         brokerRuns: { publishRun, syncRun },
       });
@@ -2283,6 +2285,7 @@ describe("runCodexSession", () => {
         seal,
         bin,
         stopGraceMs: 2_000,
+        logsDirHost: logsDirHost(),
       },
     );
     expect(ran).toBe(1);
@@ -2363,7 +2366,8 @@ describe("runCodexSession", () => {
       const seen = watched();
       const host = logsDirHost();
       const inner = host.statfs as NonNullable<LogsDirHost["statfs"]>;
-      host.statfs = (path) => ({ ...inner(path), free: 511 * 1024 ** 2 });
+      host.statfs = (path) => ({ ...inner(path), free: LOGS_TMPFS_MIN_FREE_BYTES - 1,
+      });
       const withHost = (signal = new AbortController().signal) =>
         runCodexSession(config, {
           post,
@@ -2395,6 +2399,38 @@ describe("runCodexSession", () => {
       stop.abort();
       await running;
       expect(existsSync(seen[0]?.dir as string)).toBe(false);
+    });
+
+    test("is removed when the run fails", async () => {
+      const seen = watched();
+      config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
+        "context window exceeded",
+        "contextWindowExceeded",
+      );
+      expect(await run(undefined, "failingWith")).toBe(1);
+      expect(seen).toHaveLength(1);
+      expect(existsSync(seen[0]?.dir as string)).toBe(false);
+      expect(readdirSync(join(root, "shm"))).toEqual([]);
+    });
+
+    test("is removed when Codex can't be started in it", async () => {
+      let made: string | undefined;
+      let existed = false;
+      seal = {
+        ...seal,
+        spawn: (options) => {
+          const arg = options.args.find((a) => a.startsWith("log_dir="));
+          made = JSON.parse((arg as string).slice("log_dir=".length));
+          // asserted after the run: a throw in here is the session's, which it catches
+          existed = existsSync(made as string);
+          throw new Error("exec failed");
+        },
+      };
+      expect(await run()).toBe(1);
+      expect(made).toBeDefined();
+      expect(existed).toBe(true);
+      expect(existsSync(made as string)).toBe(false);
+      expect(readdirSync(join(root, "shm"))).toEqual([]);
     });
   });
 
@@ -2449,6 +2485,7 @@ describe("runCodexSession", () => {
           seal,
           bin,
           stopGraceMs: 2_000,
+          logsDirHost: logsDirHost(),
         },
       );
     const file = join(root, "codex-home", "config.toml");
@@ -2508,6 +2545,7 @@ describe("runCodexSession", () => {
       seal,
       bin,
       stopGraceMs: 2_000,
+      logsDirHost: logsDirHost(),
     });
     expect(ran).toBe(0);
     expect(spawned[0]?.args).toEqual([
@@ -2548,6 +2586,7 @@ describe("runCodexSession", () => {
       seal,
       bin,
       stopGraceMs: 2_000,
+      logsDirHost: logsDirHost(),
     });
     expect(ran).toBe(0);
     expect(given).toEqual({
@@ -2648,6 +2687,7 @@ describe("runCodexSession", () => {
         seal,
         bin,
         stopGraceMs: 2_000,
+        logsDirHost: logsDirHost(),
       });
     config.sessionEnv.FAKE_CODEX_SCENARIO = "publish";
     expect(await connected(new AbortController().signal)).toBe(0);
