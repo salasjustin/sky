@@ -3,15 +3,23 @@ import {
   type SpawnOptions as ChildSpawnOptions,
   spawn as spawnChild,
 } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   constants,
   copyFileSync,
+  lstatSync,
   mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import type {
@@ -147,6 +155,121 @@ function rootOnlyProgram(
   return undefined;
 }
 
+const CACHE_MODE = 0o111;
+/** An older entry of the same program is pruned only once it is this old, so a launch still starting from it isn't cut off. */
+const PRUNE_AFTER_MS = 60 * 60_000;
+
+/** The sha-256 of a file's content, read in chunks so a 300 MiB binary is never held whole. */
+function hashFile(path: string): string {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(1 << 20);
+  const fd = openSync(path, "r");
+  try {
+    for (let n = readSync(fd, chunk); n > 0; n = readSync(fd, chunk))
+      hash.update(chunk.subarray(0, n));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+/** A file's inode, size, times and link count: its change time moves on every write, chmod and link, and user code can't set it back. */
+const fingerprint = (path: string) => {
+  const info = statSync(path, { bigint: true });
+  return [info.ino, info.size, info.mtimeNs, info.ctimeNs, info.nlink]
+    .map(String)
+    .join(":");
+};
+
+/**
+ * Whether `dir` still holds the sealed copy made for `sha`: a regular file of this user at mode 0111,
+ * whose inode is the one recorded when the copy was made. The copy can't be read back (mode 0111 is
+ * the point, and the runner's own capabilities may not read around it), so it is the inode's change
+ * time that says no write, `chmod` or extra link has touched it since: user code can't set that back.
+ * The content is not hashed again, and the record sits beside the copy, in a directory the repo's
+ * commands (this same user) can write: one that replaces the copy and rewrites `meta.json` to match
+ * passes. So this catches a copy changed by accident, not one planted on purpose.
+ */
+function intact(dir: string, program: string, sha: string): boolean {
+  try {
+    const dirInfo = lstatSync(dir);
+    const file = join(dir, program);
+    const info = lstatSync(file);
+    if (
+      !dirInfo.isDirectory() ||
+      !info.isFile() ||
+      info.uid !== (process.geteuid?.() ?? info.uid) ||
+      (info.mode & 0o7777) !== CACHE_MODE ||
+      info.nlink !== 1
+    )
+      return false;
+    const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) as {
+      sha?: string;
+      fingerprint?: string;
+    };
+    return meta.sha === sha && meta.fingerprint === fingerprint(file);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The path of a sealed copy of `source` in `cache`, made once for each content: named for the sha-256
+ * of the binary, so a changed binary is a new copy, and exec'd in place by every launch after, which
+ * writes nothing. A copy that fails `intact` (its mode, owner or inode changed, or another link was
+ * made) is replaced, unless another launch put a whole one there first. Making an entry prunes the
+ * same program's other entries, and staging directories a killed launch left, that are an hour old.
+ */
+function cachedCopy(
+  cache: string,
+  source: string,
+  program: string,
+): { path: string; made: boolean } {
+  ownDirectory(cache);
+  const sha = hashFile(source);
+  const dir = join(cache, `${program}-${sha}`);
+  const path = join(dir, program);
+  if (intact(dir, program, sha)) return { path, made: false };
+  const staging = join(cache, `.staging-${randomUUID()}`);
+  try {
+    mkdirSync(staging, { mode: 0o700 });
+    const staged = join(staging, program);
+    copyFileSync(source, staged, constants.COPYFILE_FICLONE);
+    chmodSync(staged, CACHE_MODE);
+    writeFileSync(
+      join(staging, "meta.json"),
+      JSON.stringify({ sha, fingerprint: fingerprint(staged) }),
+      { mode: 0o600 },
+    );
+    try {
+      renameSync(staging, dir);
+    } catch {
+      // an entry is already there: another launch's whole copy stands, since it may be exec'ing it
+      if (intact(dir, program, sha)) return { path, made: false };
+      rmSync(dir, { recursive: true, force: true });
+      renameSync(staging, dir);
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  pruneOlder(cache, program, dir);
+  return { path, made: true };
+}
+
+function pruneOlder(cache: string, program: string, keep: string): void {
+  try {
+    for (const name of readdirSync(cache)) {
+      const old = join(cache, name);
+      // a staging dir this old is a killed launch's; a young one may still be filling
+      const prunable =
+        name.startsWith(`${program}-`) || name.startsWith(".staging-");
+      if (old === keep || !prunable) continue;
+      if (Date.now() - lstatSync(old).mtimeMs > PRUNE_AFTER_MS)
+        rmSync(old, { recursive: true, force: true });
+    }
+  } catch {}
+}
+
 // the directories of the copies of Claude's binary that haven't been deleted yet
 const copies = new Set<string>();
 
@@ -191,6 +314,8 @@ export type SealSpawnOptions = SpawnOptions & {
   program?: string;
   /** Pipes the process's stderr for the caller to drain; dropped when absent. */
   stderr?: "pipe";
+  /** Told how the binary was made ready: reused from the seal's cache, or copied (to the cache, or for this run alone). */
+  note?: (how: "reused" | "cached" | "copied") => void;
 };
 
 export type SealOptions = {
@@ -199,6 +324,11 @@ export type SealOptions = {
    * absent.
    */
   dir?: string;
+  /**
+   * A directory of sealed copies kept between runs, one per binary content: a launch whose binary
+   * is already there starts from it, and copies nothing. Each launch copies its own when absent.
+   */
+  cache?: string;
   /** Steps the runner out of its commands' reach; the real one when absent. */
   hideRunner?: () => string | undefined;
   /** The host's files; the real ones when absent. */
@@ -270,19 +400,42 @@ export function createSeal(
       if (["", ".", ".."].includes(program) || program.includes("/"))
         throw new Error(`not a file name for the binary's copy: "${program}"`);
       name = spawnOptions.name ?? "Claude";
+      let kept: string | undefined;
+      if (options.cache)
+        try {
+          const cached = cachedCopy(
+            options.cache,
+            spawnOptions.command,
+            program,
+          );
+          kept = cached.path;
+          spawnOptions.note?.(cached.made ? "cached" : "reused");
+        } catch {
+          // a cache that can't be made or read is no reason to fail the run: this launch copies its own
+        }
       const copyDir = join(dir, `sky-claude-${randomUUID()}`);
+      const perRun = kept === undefined;
       // before the copy: a signal can land while it is in flight
-      copies.add(copyDir);
+      if (perRun) copies.add(copyDir);
       const remove = () => {
+        if (!perRun) return;
         copies.delete(copyDir);
         rmSync(copyDir, { recursive: true, force: true });
       };
       try {
-        ownDirectory(dir);
-        mkdirSync(copyDir, { mode: 0o700 });
-        const binary = join(copyDir, program);
-        copyFileSync(spawnOptions.command, binary, constants.COPYFILE_FICLONE);
-        chmodSync(binary, 0o111);
+        let binary = kept;
+        if (perRun) {
+          ownDirectory(dir);
+          mkdirSync(copyDir, { mode: 0o700 });
+          binary = join(copyDir, program);
+          copyFileSync(
+            spawnOptions.command,
+            binary,
+            constants.COPYFILE_FICLONE,
+          );
+          chmodSync(binary, 0o111);
+          spawnOptions.note?.("copied");
+        }
         // setpriv's own exec leaves it the sprite's capabilities, which it drops for the next one: the
         // shell, which runs the unreadable binary without them
         claude = spawn(
@@ -293,7 +446,7 @@ export function createSeal(
             programs.sh,
             "-c",
             'exec "$0" "$@"',
-            binary,
+            binary as string,
             ...spawnOptions.args,
           ],
           {

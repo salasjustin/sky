@@ -1,9 +1,19 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { liveAppServers, resetStaleBackfill } from "./codex-state.js";
+import {
+  liveAppServers,
+  resetStaleBackfill,
+  truncateLogsWal,
+} from "./codex-state.js";
 
 describe("resetStaleBackfill", () => {
   let home: string;
@@ -64,6 +74,60 @@ describe("resetStaleBackfill", () => {
     new DatabaseSync(join(home, "state_5.sqlite")).close();
     expect(await resetStaleBackfill(home, () => 0)).toEqual([]);
     expect(await resetStaleBackfill(join(home, "missing"), () => 0)).toEqual(
+      [],
+    );
+  });
+});
+
+describe("truncateLogsWal", () => {
+  let home: string;
+  let open: DatabaseSync | undefined;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "codex-logs-"));
+  });
+  afterEach(() => {
+    open?.close();
+    open = undefined;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // a logs database whose WAL has grown, as one a Codex held open does: autocheckpoint off
+  const seed = (file = "logs_2.sqlite") => {
+    open = new DatabaseSync(join(home, file));
+    open.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");
+    open.exec("CREATE TABLE logs (body TEXT)");
+    const insert = open.prepare("INSERT INTO logs VALUES (?)");
+    for (let i = 0; i < 50; i++) insert.run("x".repeat(4096));
+    return join(home, `${file}-wal`);
+  };
+
+  test("a large WAL with no live app server is truncated, and reported", async () => {
+    const wal = seed();
+    const bytes = statSync(wal).size;
+    expect(bytes).toBeGreaterThan(1024);
+    const done = await truncateLogsWal(home, () => 0, 1024);
+    expect(done).toEqual([{ file: "logs_2.sqlite", bytes }]);
+    expect(statSync(wal).size).toBe(0);
+  });
+
+  test("a WAL is left to a live app server", async () => {
+    const wal = seed();
+    const before = statSync(wal).size;
+    expect(await truncateLogsWal(home, () => 1, 1024)).toEqual([]);
+    expect(statSync(wal).size).toBe(before);
+  });
+
+  test("a WAL under the threshold is left alone without looking for live servers", async () => {
+    seed();
+    const live = () => {
+      throw new Error("scanned /proc for nothing");
+    };
+    expect(await truncateLogsWal(home, live)).toEqual([]);
+  });
+
+  test("no logs database, or no Codex home, truncates nothing", async () => {
+    expect(await truncateLogsWal(home, () => 0, 1)).toEqual([]);
+    expect(await truncateLogsWal(join(home, "missing"), () => 0, 1)).toEqual(
       [],
     );
   });

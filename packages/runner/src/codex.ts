@@ -88,7 +88,7 @@ import {
   type GatewayProxyOptions,
   startGatewayProxy,
 } from "./codex-proxy.js";
-import { resetStaleBackfill } from "./codex-state.js";
+import { resetStaleBackfill, truncateLogsWal } from "./codex-state.js";
 import {
   PUBLISH_TOOL,
   SYNC_TOOL,
@@ -107,6 +107,7 @@ import { matchesPolicy, policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
 import type { Seal } from "./seal.js";
 import { scratchDirOf, withSessionGitConfig } from "./session.js";
+import { stepTimer } from "./startup-steps.js";
 import {
   DEFAULT_MAX_COMMITS,
   prepareWorktree,
@@ -748,6 +749,11 @@ export async function runCodexSession(
       payload: { message: bound(message) },
     }).catch(() => {});
   };
+  // each step of the start, from here to `initialize`, is timed and logged; one past 30 s is warned of
+  const step = stepTimer({
+    log: (message) => warn(`runner: ${message}`),
+    warn: warning,
+  });
   let ended = false;
   let openRequest: RequestId | undefined;
   let withdrawn: AbortController | undefined;
@@ -816,11 +822,13 @@ export async function runCodexSession(
   let notes: string[];
   let refreshed: Refreshed | undefined;
   try {
-    ({ cwd, notes, refreshed } = await prepareWorktree(config, {
-      env: { ...env, ...deps.connector, ...config.sessionEnv },
-      warn,
-      signal: deps.signal,
-    }));
+    ({ cwd, notes, refreshed } = await step("worktree", () =>
+      prepareWorktree(config, {
+        env: { ...env, ...deps.connector, ...config.sessionEnv },
+        warn,
+        signal: deps.signal,
+      }),
+    ));
   } catch (error) {
     deps.signal.removeEventListener("abort", forward);
     if (deps.signal.aborted)
@@ -1007,21 +1015,25 @@ export async function runCodexSession(
   try {
     mkdirSync(scratch, { recursive: true, mode: 0o700 });
     if (connectorEnv[CONNECTOR_ENV]) {
-      broker = await startBroker({
-        socketPath: brokerSocketIn(scratch),
-        cwd,
-        env: { ...sessionEnv, ...connectorEnv },
-        sealProblem: () => deps.seal.problem ?? deps.seal.check(),
-        approve: approveBrokered,
-        warn: warning,
-        ...deps.brokerRuns,
-      });
+      broker = await step("broker", () =>
+        startBroker({
+          socketPath: brokerSocketIn(scratch),
+          cwd,
+          env: { ...sessionEnv, ...connectorEnv },
+          sealProblem: () => deps.seal.problem ?? deps.seal.check(),
+          approve: approveBrokered,
+          warn: warning,
+          ...deps.brokerRuns,
+        }),
+      );
       const secret = randomBytes(32).toString("hex");
-      toolsChannel = await startToolsChannel({
-        socketPath: toolsSocketIn(scratch),
-        secret,
-        call: callSkyTool,
-      });
+      toolsChannel = await step("tools-channel", () =>
+        startToolsChannel({
+          socketPath: toolsSocketIn(scratch),
+          secret,
+          call: callSkyTool,
+        }),
+      );
       toolsEnv = {
         [TOOLS_SOCKET_ENV]: toolsSocketIn(scratch),
         [TOOLS_SECRET_ENV]: secret,
@@ -1032,11 +1044,13 @@ export async function runCodexSession(
       );
     const key = deps.codexEnv[CODEX_KEY_ENV];
     if (!key) throw new Error(`${CODEX_KEY_ENV} is not set for this run`);
-    proxy = await (deps.startProxy ?? startGatewayProxy)({
-      upstream: deps.gatewayUrl ?? GATEWAY_CODEX_URL,
-      key,
-      warn: warning,
-    });
+    proxy = await step("gateway-proxy", () =>
+      (deps.startProxy ?? startGatewayProxy)({
+        upstream: deps.gatewayUrl ?? GATEWAY_CODEX_URL,
+        key,
+        warn: warning,
+      }),
+    );
     const codexHome = codexHomeOf(sessionEnv);
     const plugins = config.codexPlugins ?? [];
     const bin = deps.bin ?? env.SKY_CODEX_BIN ?? CODEX_BIN;
@@ -1047,7 +1061,9 @@ export async function runCodexSession(
     for (const name of CODEX_WITHHELD) delete childEnv[name];
     // the base profile's servers by their secrets' names, never their values; one whose secret this
     // run's env lacks stays in the shared file and is turned off on this run's Codex alone
-    const mcp = codexMcpTables(config.mcpServers, childEnv, CODEX_WITHHELD);
+    const mcp = await step("mcp-tables", () =>
+      codexMcpTables(config.mcpServers, childEnv, CODEX_WITHHELD),
+    );
     if (mcp.unresolved.length > 0)
       warning(codexUnresolvedWarning(mcp.unresolved));
     if (mcp.refused.length > 0) warning(codexRefusedWarning(mcp.refused));
@@ -1061,43 +1077,58 @@ export async function runCodexSession(
       ...mcp.tables,
       ...(toolsChannel ? [skyToolsTable(toolsCommand)] : []),
     ];
-    writeCodexConfig(codexHome, codexConfigToml(tables));
+    await step("config", () =>
+      writeCodexConfig(codexHome, codexConfigToml(tables)),
+    );
     // an earlier Codex that ended mid-backfill leaves a claim no later one gets past (see codex-state.ts)
-    for (const file of await resetStaleBackfill(codexHome))
+    for (const file of await step("state-backfill", () =>
+      resetStaleBackfill(codexHome),
+    ))
       warning(
         `Codex's state database ${file} was left mid-backfill by a Codex that ended before finishing it; Sky reset it, so this run's Codex redoes the backfill, which can take a minute or more on a sandbox with many saved sessions`,
       );
+    // Codex never caps its logs database's write-ahead log, which a busy sandbox's disk then has to keep up with
+    for (const { file, bytes } of await step("logs-wal", () =>
+      truncateLogsWal(codexHome),
+    ))
+      warn(
+        `runner: truncated Codex's ${file} write-ahead log, which had grown to ${Math.round(bytes / 1048576)} MiB`,
+      );
     // the seal's spawn ends the process with this signal; the run's own stop goes through the turn
-    child = deps.seal.spawn({
-      command: resolveCodexExecutable(bin),
-      args: [
-        ...codexRunOverrides({
-          baseUrl: proxy.baseUrl,
-          plugins,
-          ...(toolsChannel && {
-            toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
+    const gateway = proxy;
+    child = (await step("spawn", () =>
+      deps.seal.spawn({
+        note: (how) => warn(`runner: sealed Codex binary ${how}`),
+        command: resolveCodexExecutable(bin),
+        args: [
+          ...codexRunOverrides({
+            baseUrl: gateway.baseUrl,
+            plugins,
+            ...(toolsChannel && {
+              toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
+            }),
+            disabledServers: mcp.unresolved.map((u) => u.server),
           }),
-          disabledServers: mcp.unresolved.map((u) => u.server),
-        }),
-        "app-server",
-      ],
-      name: "Codex",
-      // the argv[0] `liveAppServers` (codex-state.ts) counts a live Codex by
-      program: "codex",
-      // drained by the app server for the tail its exit error carries
-      stderr: "pipe",
-      cwd,
-      env: {
-        ...childEnv,
-        // not a secret: the agent's shell form of publish and sync reads it to point at the tools, or,
-        // with no connector, at the secret that would give the run them
-        [CODEX_RUN_ENV]: toolsChannel ? "tools" : "none",
-        ...toolsEnv,
-        [CODEX_PROXY_TOKEN_ENV]: proxy.token,
-        CODEX_HOME: codexHome,
-      },
-      signal: new AbortController().signal,
-    }) as ChildProcess;
+          "app-server",
+        ],
+        name: "Codex",
+        // the argv[0] `liveAppServers` (codex-state.ts) counts a live Codex by
+        program: "codex",
+        // drained by the app server for the tail its exit error carries
+        stderr: "pipe",
+        cwd,
+        env: {
+          ...childEnv,
+          // not a secret: the agent's shell form of publish and sync reads it to point at the tools, or,
+          // with no connector, at the secret that would give the run them
+          [CODEX_RUN_ENV]: toolsChannel ? "tools" : "none",
+          ...toolsEnv,
+          [CODEX_PROXY_TOKEN_ENV]: gateway.token,
+          CODEX_HOME: codexHome,
+        },
+        signal: new AbortController().signal,
+      }),
+    )) as ChildProcess;
     server = new AppServer(child, warning);
     const app = server;
     // a request that Codex's own startup work holds up (see CODEX_STARTUP_TIMEOUT_MS) is told once past 20 s
@@ -1130,13 +1161,15 @@ export async function runCodexSession(
     app.onNotification = (method, params) => {
       if (method === "mcpServer/startupStatus/updated") early.push(params);
     };
-    await app.request(
-      "initialize",
-      {
-        clientInfo: { name: "sky", title: "Sky", version: CODEX_VERSION },
-        capabilities: { experimentalApi: true, requestAttestation: false },
-      },
-      startupOptions("initialize"),
+    await step("initialize", () =>
+      app.request(
+        "initialize",
+        {
+          clientInfo: { name: "sky", title: "Sky", version: CODEX_VERSION },
+          capabilities: { experimentalApi: true, requestAttestation: false },
+        },
+        startupOptions("initialize"),
+      ),
     );
     // Codex is past its exec, so what the kernel does with its `/proc` entries is settled
     const exposed = deps.seal.check();
