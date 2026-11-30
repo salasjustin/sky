@@ -321,8 +321,8 @@ export function codexRunOverrides(run: {
     // one inline table: a later `mcp_servers=` replaces an earlier `mcp_servers.<name>.<key>=` whole,
     // and the table merges into the file's key by key, so a turned-off server keeps its command or url
     ...(servers.length > 0 ? [`mcp_servers={${servers.join(",")}}`] : []),
-    // Codex 0.172.0 puts its logs database there when the key is set, and nothing else: the state
-    // database, the threads a resume reads and the rollout files stay in the Codex home
+    // Codex 0.172.0 moves only its logs database there when the key is set: the state database, the
+    // threads a resume reads and the rollout files stay in the Codex home
     ...(run.logDir === undefined ? [] : [`log_dir=${tomlString(run.logDir)}`]),
   ];
   return overrides.flatMap((override) => ["-c", override]);

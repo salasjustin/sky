@@ -238,7 +238,7 @@ export function runLogsDir(runId: string, host: LogsDirHost = {}): RunLogsDir {
       remove: () => {
         unremovedLogs.delete(dir);
         rmSync(dir, { recursive: true, force: true });
-        // the runner's own directory on tmpfs holds nothing else, and is memory a dead runner's pid would leave
+        // the runner's own tmpfs directory holds only this run's, so it goes too once it is empty
         if (tmpfs)
           try {
             rmdirSync(root);
