@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HttpResponse, http } from "msw";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import * as store from "./store.js";
 
@@ -853,4 +853,224 @@ test("a malformed SKY_STORE_LAYOUT stops the sync with a message that names the 
   expect(await storeSyncMain(["pull"], env, bad.io)).toBe(2);
   expect(bad.out.stderr).toContain("SKY_STORE_LAYOUT is not a store layout");
   expect(bad.out.stderr).not.toContain("secret-ish");
+});
+
+describe("a pull's time budget", () => {
+  const env = () => ({
+    SKY_STORE_HOME: ".store",
+    SKY_STORE_LAYOUT: JSON.stringify(layout),
+    SKY_STORE_REPO: "acme/store",
+    GITHUB_CONNECTOR: CONNECTOR,
+    GITHUB_GATEWAY_URL: GATEWAY,
+  });
+  /** The refs and recorded remote a pull moves, once it has fetched everything. */
+  const pullState = () => ({
+    synced: git(home, "rev-parse", "refs/sky/synced"),
+    head: git(home, "rev-parse", "HEAD"),
+    remote: (() => {
+      try {
+        return git(home, "config", "--get", "sky.remoteSha");
+      } catch {
+        return "";
+      }
+    })(),
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("a pull past its deadline stops before fetching, exits 3 and names the blobs left, and a pull after it finishes the job", async () => {
+    await pullStore(options());
+    const before = pullState();
+    pushElsewhere(many(120, "bulk"));
+    const stopped = io();
+
+    expect(
+      await storeSyncMain(
+        ["pull", "--locked", `--deadline=${Date.now() - 1}`],
+        env(),
+        stopped.io,
+      ),
+    ).toBe(3);
+
+    expect(stopped.out.stderr).toContain(
+      "pull stopped at its time budget: 120 of 120 blobs not yet fetched",
+    );
+    // no ref moved and no file arrived
+    expect(pullState()).toEqual(before);
+    expect(existsSync(join(home, "bulk"))).toBe(false);
+
+    const resumed = io();
+    expect(await storeSyncMain(["pull", "--locked"], env(), resumed.io)).toBe(
+      0,
+    );
+    expect(local("bulk/119.md")).toBe("bulk 119\n");
+    expect(pullState().remote).toBe(git(remote, "rev-parse", "main"));
+  });
+
+  test("a pull cut part-way leaves the store as it was, keeps what it fetched, and the next one fetches only the rest", async () => {
+    await pullStore(options());
+    const before = pullState();
+    pushElsewhere(many(120, "bulk"));
+    // the deadline passes once 30 blobs have been asked for: the clock is the only thing faked
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let asked = 0;
+    server.use(
+      http.get(`${REPO}/git/blobs/:sha`, () => {
+        if (++asked === 30) vi.setSystemTime(Date.now() + 10 * 60_000);
+      }),
+    );
+    const cut = io();
+
+    expect(
+      await storeSyncMain(
+        ["pull", "--locked", `--deadline=${Date.now() + 5 * 60_000}`],
+        env(),
+        cut.io,
+      ),
+    ).toBe(3);
+    vi.useRealTimers();
+
+    const left = Number(
+      /(\d+) of 120 blobs not yet fetched/.exec(cut.out.stderr)?.[1],
+    );
+    expect(left).toBeGreaterThan(0);
+    expect(left).toBeLessThan(120);
+    expect(pullState()).toEqual(before);
+    expect(existsSync(join(home, "bulk"))).toBe(false);
+    // the work tree and the index are as consistent as they were: nothing new, nothing lost
+    expect(git(home, "status", "--porcelain")).toBe("");
+
+    const rest = io();
+    expect(await storeSyncMain(["pull", "--locked"], env(), rest.io)).toBe(0);
+    expect(rest.out.stderr).toContain(`fetching ${left} of 123 blobs`);
+    expect(local("bulk/0.md")).toBe("bulk 0\n");
+    expect(local("bulk/119.md")).toBe("bulk 119\n");
+  });
+
+  test("a pull is given its deadline by the run, and the lock wait is bounded by it", {
+    timeout: 15_000,
+  }, async () => {
+    mkdirSync(home, { recursive: true });
+    const held = join(root, "held");
+    const script = join(root, "hold.sh");
+    writeFileSync(script, `touch ${held}; sleep 3\n`);
+    const quiet = { stdout: () => {}, stderr: () => {} };
+    const holder = underLock(home, "push", quiet, ["bash", script]);
+    for (const until = Date.now() + 5_000; !existsSync(held); ) {
+      if (Date.now() > until) throw new Error("the lock holder never started");
+      await sleep(20);
+    }
+    const waiter = io();
+    const started = Date.now();
+    // 600 s of lock wait, cut to the 1 s the deadline leaves
+    expect(
+      await underLock(
+        home,
+        "pull",
+        waiter.io,
+        ["true"],
+        600,
+        process.env,
+        Date.now() + 500,
+      ),
+    ).toBe(1);
+    expect(Date.now() - started).toBeLessThan(2_500);
+    expect(waiter.out.stderr).toContain("lock for over 1s");
+    await holder;
+  });
+
+  describe("on a run", () => {
+    // only the clock is faked, and a stub takes `takes` ms of it, so the time a pull waited is a figure
+    // the tests choose, not the zero an instant stub gives
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+    });
+    const stub = (code: number, stderr: string, takes = 0) =>
+      vi.fn(async (_argv: string[], _env: NodeJS.ProcessEnv, io) => {
+        vi.setSystemTime(Date.now() + takes);
+        io.stderr(stderr);
+        return code;
+      });
+
+    test("a pull that stopped at its budget is one warning and one report, naming the time and the blobs left; the run goes on", async () => {
+      const sync = stub(
+        3,
+        "store sync: fetching 400 of 400 blobs\nstore sync: fetched 100/400 blobs\nstore sync: pull stopped at its time budget: 300 of 400 blobs not yet fetched\n",
+        12_400,
+      );
+      const warned: string[] = [];
+      const reported: string[] = [];
+
+      await syncStoreQuietly("pull", {}, (l) => warned.push(l), {
+        budgetMs: 60_000,
+        report: (m) => reported.push(m),
+        sync,
+      });
+
+      expect(sync.mock.calls[0]?.[0]).toEqual([
+        "pull",
+        expect.stringMatching(/^--deadline=\d+$/),
+      ]);
+      expect(reported).toEqual([
+        "store sync: pull stopped after 12 s, its 60 s budget, with 300 of 400 blobs not yet fetched; the run goes on with the store as it is",
+      ]);
+      expect(warned).toEqual([`runner: ${reported[0]}`]);
+    });
+
+    test("a pull within its budget has no warning and no report, and a push is never given a deadline", async () => {
+      const warned: string[] = [];
+      const reported: string[] = [];
+      const pull = stub(0, "store sync: fetching 3 of 3 blobs\n");
+      await syncStoreQuietly("pull", {}, (l) => warned.push(l), {
+        budgetMs: 60_000,
+        report: (m) => reported.push(m),
+        sync: pull,
+      });
+      const push = stub(0, "");
+      await syncStoreQuietly("push", {}, (l) => warned.push(l), {
+        budgetMs: 60_000,
+        report: (m) => reported.push(m),
+        sync: push,
+      });
+      expect(pull.mock.calls[0]?.[0]).toEqual([
+        "pull",
+        expect.stringMatching(/^--deadline=\d+$/),
+      ]);
+      expect(warned).toEqual([]);
+      expect(reported).toEqual([]);
+      expect(push.mock.calls[0]?.[0]).toEqual(["push"]);
+    });
+
+    test("a pull that fails for another reason is logged line by line as before, with no report", async () => {
+      const warned: string[] = [];
+      const reported: string[] = [];
+      await syncStoreQuietly("pull", {}, (l) => warned.push(l), {
+        budgetMs: 60_000,
+        report: (m) => reported.push(m),
+        sync: stub(1, "store sync: pull failed: boom\n"),
+      });
+      expect(warned).toEqual(["runner: store sync: pull failed: boom"]);
+      expect(reported).toEqual([]);
+    });
+
+    test("a pull that waited its whole budget for another sync's lock is the same one warning", async () => {
+      const warned: string[] = [];
+      const reported: string[] = [];
+      await syncStoreQuietly("pull", {}, (l) => warned.push(l), {
+        budgetMs: 60_000,
+        report: (m) => reported.push(m),
+        sync: stub(
+          1,
+          "store sync: pull skipped: another sync held the store's lock for over 60s\n",
+          45_300,
+        ),
+      });
+      expect(reported).toEqual([
+        "store sync: pull stopped after 45 s, its 60 s budget, with no blobs fetched, as another sync held the store's lock; the run goes on with the store as it is",
+      ]);
+      expect(warned).toHaveLength(1);
+    });
+  });
 });

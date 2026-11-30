@@ -88,7 +88,13 @@ import {
   type GatewayProxyOptions,
   startGatewayProxy,
 } from "./codex-proxy.js";
-import { resetStaleBackfill, truncateLogsWal } from "./codex-state.js";
+import {
+  type LogsDirHost,
+  type RunLogsDir,
+  resetStaleBackfill,
+  runLogsDir,
+  truncateLogsWal,
+} from "./codex-state.js";
 import {
   PUBLISH_TOOL,
   SYNC_TOOL,
@@ -281,7 +287,8 @@ export class CodexErrorReply extends Error {}
  * `config.toml`: the run's proxy address (its port is the kernel's pick), the plugins it turns on (the
  * environment's setup installs them; ids are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and
  * `-`, `config.ts`), the `sky` MCP server's tool timeout, and `disabledServers`, the file's
- * base-profile servers whose secrets this run's env lacks, turned off. The options apply to every
+ * base-profile servers whose secrets this run's env lacks, turned off, and `logDir`, where the run's
+ * logs database goes instead of the shared home's disk. The options apply to every
  * thread the process opens or resumes, and none is a secret: the proxy's token reaches Codex only as
  * `SKY_CODEX_GATEWAY_TOKEN`.
  */
@@ -290,6 +297,8 @@ export function codexRunOverrides(run: {
   plugins: readonly string[];
   toolTimeoutSec?: number;
   disabledServers?: readonly string[];
+  /** The run's own directory for Codex's logs database (`runLogsDir`); the shared home's when absent. */
+  logDir?: string;
 }): string[] {
   const servers = [
     ...(run.toolTimeoutSec === undefined
@@ -312,6 +321,9 @@ export function codexRunOverrides(run: {
     // one inline table: a later `mcp_servers=` replaces an earlier `mcp_servers.<name>.<key>=` whole,
     // and the table merges into the file's key by key, so a turned-off server keeps its command or url
     ...(servers.length > 0 ? [`mcp_servers={${servers.join(",")}}`] : []),
+    // Codex 0.172.0 moves only its logs database there when the key is set: the state database, the
+    // threads a resume reads and the rollout files stay in the Codex home
+    ...(run.logDir === undefined ? [] : [`log_dir=${tomlString(run.logDir)}`]),
   ];
   return overrides.flatMap((override) => ["-c", override]);
 }
@@ -724,6 +736,8 @@ export type CodexDeps = {
   brokerRuns?: Pick<BrokerDeps, "publishRun" | "syncRun">;
   /** How long a stopped turn gets to end before Codex is killed. */
   stopGraceMs?: number;
+  /** Where the run's Codex logs directory is chosen and made; `/dev/shm` and the runner's temp directory when absent. */
+  logsDirHost?: LogsDirHost;
 };
 
 /** Runs one Codex turn for the run and reports it; resolves to the process exit code. */
@@ -941,6 +955,7 @@ export async function runCodexSession(
   };
 
   const scratch = scratchDirOf(runId);
+  let logs: RunLogsDir | undefined;
   let broker: Broker | undefined;
   let proxy: GatewayProxy | undefined;
   let child: ChildProcess | undefined;
@@ -1094,6 +1109,11 @@ export async function runCodexSession(
       warn(
         `runner: truncated Codex's ${file} write-ahead log, which had grown to ${Math.round(bytes / 1048576)} MiB`,
       );
+    // this run's own logs database, off the disk the shared Codex home lives on
+    const logsDir = await step("logs-dir", async () => {
+      logs = runLogsDir(runId, deps.logsDirHost);
+      return logs;
+    });
     // the seal's spawn ends the process with this signal; the run's own stop goes through the turn
     const gateway = proxy;
     child = (await step("spawn", () =>
@@ -1108,6 +1128,7 @@ export async function runCodexSession(
               toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
             }),
             disabledServers: mcp.unresolved.map((u) => u.server),
+            logDir: logsDir.dir,
           }),
           "app-server",
         ],
@@ -1904,6 +1925,8 @@ export async function runCodexSession(
     // after Codex: its last model call may still be streaming until it exits
     await proxy?.close().catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
+    // after Codex has exited: it holds its logs database open until then
+    (logs as RunLogsDir | undefined)?.remove();
   }
 
   let commitError: string | undefined;

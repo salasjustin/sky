@@ -1,6 +1,8 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -9,9 +11,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { credentialDir, sweepCredentialFiles } from "./claude-auth.js";
 import {
+  LOGS_TMPFS_MIN_FREE_BYTES,
   liveAppServers,
+  removeCodexLogsNow,
   resetStaleBackfill,
+  runLogsDir,
   truncateLogsWal,
 } from "./codex-state.js";
 
@@ -163,5 +169,101 @@ describe("liveAppServers", () => {
     addProc("21", `${sealed}/codex`, "-c", "x=1", "app-server");
     addProc("22", `${sealed}/claude`, "-c", "x=1", "app-server");
     expect(liveAppServers(proc)).toBe(1);
+  });
+});
+
+describe("runLogsDir", () => {
+  const TMPFS = 0x01021994;
+  const EXT4 = 0xef53;
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "codex-logs-"));
+  });
+  afterEach(() => {
+    removeCodexLogsNow();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const host = (
+    statfs: { type: number; free: number } | Error,
+    shm = join(root, "shm"),
+  ) => ({
+    shm,
+    fallbackRoot: join(root, "disk"),
+    statfs: () => {
+      if (statfs instanceof Error) throw statfs;
+      return statfs;
+    },
+  });
+  const modeOf = (path: string) => statSync(path).mode & 0o7777;
+
+  test("is a fresh 0700 directory of the runner's user on tmpfs when it has the room, and remove deletes it and the runner's tmpfs directory", () => {
+    const logs = runLogsDir(
+      "run_1",
+      host({ type: TMPFS, free: LOGS_TMPFS_MIN_FREE_BYTES }),
+    );
+    expect(logs.tmpfs).toBe(true);
+    expect(logs.dir).toBe(
+      join(credentialDir(join(root, "shm")), "codex-logs-run_1"),
+    );
+    expect(modeOf(logs.dir)).toBe(0o700);
+    expect(modeOf(join(logs.dir, ".."))).toBe(0o700);
+    expect(statSync(logs.dir).uid).toBe(process.getuid?.());
+    logs.remove();
+    logs.remove();
+    expect(existsSync(logs.dir)).toBe(false);
+    expect(readdirSync(join(root, "shm"))).toEqual([]);
+  });
+
+  test("an earlier run's leftovers at the same path are not inherited", () => {
+    const first = runLogsDir("run_1", host({ type: TMPFS, free: 2 ** 40 }));
+    writeFileSync(join(first.dir, "logs_2.sqlite"), "old");
+    const second = runLogsDir("run_1", host({ type: TMPFS, free: 2 ** 40 }));
+    expect(readdirSync(second.dir)).toEqual([]);
+  });
+
+  test.each([
+    ["isn't tmpfs", { type: EXT4, free: 2 ** 40 }],
+    [
+      "has less free than the budget",
+      { type: TMPFS, free: LOGS_TMPFS_MIN_FREE_BYTES - 1 },
+    ],
+    ["can't be asked about", new Error("ENOENT")],
+  ])(
+    "is beside the runner's other files on disk when /dev/shm %s",
+    (_, statfs) => {
+      const logs = runLogsDir("run_1", host(statfs));
+      expect(logs.tmpfs).toBe(false);
+      expect(logs.dir).toBe(join(root, "disk", "codex-logs-run_1"));
+      expect(modeOf(logs.dir)).toBe(0o700);
+      expect(existsSync(join(root, "shm"))).toBe(false);
+      logs.remove();
+      expect(existsSync(logs.dir)).toBe(false);
+      // the runner's own directory on disk holds more than this, and stays
+      expect(existsSync(join(root, "disk"))).toBe(true);
+    },
+  );
+
+  test("is on disk when the tmpfs directory can't be made", () => {
+    // a file where the runner's directory would be
+    writeFileSync(join(root, "shm"), "");
+    const logs = runLogsDir("run_1", host({ type: TMPFS, free: 2 ** 40 }));
+    expect(logs.tmpfs).toBe(false);
+    expect(logs.dir).toBe(join(root, "disk", "codex-logs-run_1"));
+    expect(modeOf(logs.dir)).toBe(0o700);
+  });
+
+  test("a runner dying now takes the directory with it, and a killed one's is swept like its other files", () => {
+    const logs = runLogsDir("run_1", host({ type: TMPFS, free: 2 ** 40 }));
+    removeCodexLogsNow();
+    expect(existsSync(logs.dir)).toBe(false);
+
+    // the directory of a runner that was killed outright: named for its pid, which is gone
+    const dead = join(root, "shm", "sky-runner-999999", "codex-logs-run_9");
+    mkdirSync(dead, { recursive: true });
+    const live = join(root, "shm", "sky-runner-4242", "codex-logs-run_8");
+    mkdirSync(live, { recursive: true });
+    sweepCredentialFiles((pid) => pid === 4242, join(root, "shm"), 1);
+    expect(existsSync(dead)).toBe(false);
+    expect(existsSync(live)).toBe(true);
   });
 });

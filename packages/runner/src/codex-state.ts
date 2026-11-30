@@ -1,5 +1,14 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  statfsSync,
+  statSync,
+} from "node:fs";
 import { join } from "node:path";
+import { credentialDir, ownDirectory } from "./claude-auth.js";
 
 // Codex 0.172.0 fills its state database (`state_<n>.sqlite` in the Codex home) from the saved
 // sessions once, marking `backfill_state` `running` while it does and `complete` after. A server
@@ -103,9 +112,12 @@ export const LOGS_WAL_TRUNCATE_BYTES = 64 * 1024 * 1024;
 // Codex 0.172.0 writes every log line of every run into `logs_<n>.sqlite` in its home, next to the state
 // database, and sets no `journal_size_limit` (`DEFAULT_JOURNAL_SIZE_LIMIT=-1`), so while any Codex holds
 // the database open its WAL only grows: one reached 767 MiB on a sandbox whose disk was already
-// saturated. No config key turns the logs database off, sets its level or caps its size (`sqlite_home`
-// moves it together with the state database, whose threads a resume needs), so Sky truncates the WAL at
-// launch, when no app server holds the database; while one does, the WAL is left to grow.
+// saturated. No config key turns the logs database off, sets its level or caps its size, and
+// `sqlite_home` moves it together with the state database, whose threads a resume needs. `log_dir` moves
+// the logs database alone (see `runLogsDir`), which is what each run's Codex gets. The shared home's
+// own database is still written by every Codex that started before that, and opened by every Codex to
+// prune it; Sky truncates its WAL at launch, when no app server holds it; while one does, the WAL is left
+// to grow.
 
 /**
  * Truncates each Codex logs database's write-ahead log of at least `minBytes` back to nothing, when no
@@ -155,4 +167,91 @@ export async function truncateLogsWal(
     }
   }
   return truncated;
+}
+
+/** The tmpfs a run's logs database prefers: Linux's shared memory, which no disk backs. */
+export const SHM_ROOT = "/dev/shm";
+/** A tmpfs with less than this free isn't given a run's logs database: Codex prunes each thread's rows to 10 MiB as it writes and the whole database to 64 MiB on a sweep every 30 minutes, and its WAL and the room the rest of the sandbox needs come on top. */
+export const LOGS_TMPFS_MIN_FREE_BYTES = 512 * 1024 * 1024;
+// statfs(2)'s f_type of tmpfs (linux/magic.h TMPFS_MAGIC)
+const TMPFS_MAGIC = 0x01021994;
+
+/** What a run's logs directory is chosen and made with; the host's own unless a test stands in. */
+export type LogsDirHost = {
+  /** The tmpfs root, `/dev/shm`. */
+  shm?: string;
+  /** The filesystem's type and free bytes for a user without privilege. */
+  statfs?: (path: string) => { type: number; free: number };
+  /** The runner's own temp directory, which a runner killed outright has swept with the rest; the real `credentialDir` when absent. */
+  fallbackRoot?: string;
+};
+
+const hostStatfs = (path: string) => {
+  const info = statfsSync(path, { bigint: true });
+  return {
+    type: Number(info.type),
+    free: Number(info.bavail * info.bsize),
+  };
+};
+
+// the directories `runLogsDir` made that the run's end hasn't removed yet
+const unremovedLogs = new Set<string>();
+
+/** Deletes every run logs directory still on disk, synchronously, for a runner dying by a signal or an uncaught exception. Never throws. */
+export function removeCodexLogsNow(): void {
+  for (const dir of unremovedLogs)
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  unremovedLogs.clear();
+}
+
+/** A run's Codex logs directory, and the removal of it. */
+export type RunLogsDir = {
+  dir: string;
+  /** Whether it is on tmpfs, not the disk. */
+  tmpfs: boolean;
+  /** Deletes the directory (and the runner's tmpfs directory above it, once empty); safe to call twice. */
+  remove: () => void;
+};
+
+/**
+ * The directory of a run's own Codex logs database (`-c log_dir=`). Codex 0.172.0 moves its logs
+ * database there, away from the state database a resume needs, and writes it at TRACE level whatever
+ * `RUST_LOG` says, rewriting it every few seconds. On tmpfs, which no disk backs, when `/dev/shm` is one
+ * with room for it; else beside the runner's other files on disk. Mode 0700 and the runner's own,
+ * made fresh: one left by an earlier run of the same id is removed first.
+ */
+export function runLogsDir(runId: string, host: LogsDirHost = {}): RunLogsDir {
+  const { shm = SHM_ROOT, statfs = hostStatfs } = host;
+  const name = `codex-logs-${runId}`;
+  const make = (root: string, tmpfs: boolean): RunLogsDir => {
+    ownDirectory(root);
+    const dir = join(root, name);
+    // before the mkdir: a signal can land while it is in flight
+    unremovedLogs.add(dir);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { mode: 0o700 });
+    return {
+      dir,
+      tmpfs,
+      remove: () => {
+        unremovedLogs.delete(dir);
+        rmSync(dir, { recursive: true, force: true });
+        // the runner's own tmpfs directory holds only this run's, so it goes too once it is empty
+        if (tmpfs)
+          try {
+            rmdirSync(root);
+          } catch {}
+      },
+    };
+  };
+  try {
+    const { type, free } = statfs(shm);
+    if (type === TMPFS_MAGIC && free >= LOGS_TMPFS_MIN_FREE_BYTES)
+      return make(credentialDir(shm), true);
+  } catch {
+    // no tmpfs, or one that can't be made in: the disk beside the runner's other files serves
+  }
+  return make(host.fallbackRoot ?? credentialDir(), false);
 }

@@ -15,6 +15,7 @@ import {
   runCodexSession,
   withdrawCodexKey,
 } from "./codex.js";
+import { removeCodexLogsNow, SHM_ROOT } from "./codex-state.js";
 import { codexToolsMain } from "./codex-tools.js";
 import { type Config, ConfigError, loadConfig } from "./config.js";
 import { takeConnector } from "./connector.js";
@@ -39,7 +40,11 @@ import { createDecisionWaiter } from "./requests.js";
 import { claimRunLog, processAlive } from "./runlog.js";
 import { createSeal, hideRunner, removeSealedCopiesNow } from "./seal.js";
 import { removeScratchNow, runSession } from "./session.js";
-import { storeSyncMain, syncStoreQuietly } from "./store.js";
+import {
+  STORE_PULL_BUDGET_MS,
+  storeSyncMain,
+  syncStoreQuietly,
+} from "./store.js";
 import { branchCheckMain } from "./sync.js";
 
 // the runner's stderr is the exec session's terminal, gone once the API detaches, so every line also
@@ -125,9 +130,13 @@ async function main(): Promise<void> {
   process.on("exit", removeScratchNow);
   // the copy of Claude's binary the session started from goes the same way
   process.on("exit", removeSealedCopiesNow);
+  // and a Codex run's logs directory, which may be memory
+  process.on("exit", removeCodexLogsNow);
   // a runner killed outright (SIGKILL, the OOM killer) left its credential files and its copy of
   // Claude's binary behind
   sweepCredentialFiles(processAlive);
+  // its tmpfs directories too: a Codex run's logs directory there is memory until it is removed
+  sweepCredentialFiles(processAlive, SHM_ROOT);
   // an earlier runner may have left its run's token in Claude Code's credential file, where any later
   // run's commands can read it; removed before this run starts any. A failure is a warning, not the run's
   try {
@@ -159,6 +168,7 @@ async function main(): Promise<void> {
     removeCredentialFilesNow();
     removeScratchNow();
     removeSealedCopiesNow();
+    removeCodexLogsNow();
     // a plugin command runs in its own process group, which the runner's signal death wouldn't reach
     killRefreshCommands();
     process.kill(process.pid, signal);
@@ -195,7 +205,10 @@ async function main(): Promise<void> {
   const codex = config.runtime === "codex";
   if (!controller.signal.aborted)
     await step("store sync", () =>
-      syncStoreQuietly("pull", { ...process.env, ...connector }, warn),
+      syncStoreQuietly("pull", { ...process.env, ...connector }, warn, {
+        budgetMs: STORE_PULL_BUDGET_MS,
+        report: warningReporter(post, config.runId),
+      }),
     );
   // the environment's own refresh script, on every runtime, before the plugin refresh (which it may give
   // a marketplace to update) and before a Codex session writes its config (so the session loads what the
