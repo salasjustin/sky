@@ -286,7 +286,7 @@ const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
 const TRANSIENT_BACKOFF_MS = [1000, 3000, 9000];
 // the remedy for a connector whose 401 outlasted the one retry of a read, worded as the other
 // connector messages are: the connection id lives in the environment's GITHUB_CONNECTOR secret
-const UNAUTHORIZED_REMEDY = `the connection's GitHub grant is gone: re-authorize the connector in the Sprites org, then point the environment at the new one with \`sky secret set <env> ${CONNECTOR_ENV} --connector=<new connection id>\``;
+const UNAUTHORIZED_REMEDY = `the connection's GitHub grant may be gone, or ${CONNECTOR_ENV} may name the wrong connection: re-authorize the connector in the Sprites org if its grant is gone, then point the environment at the right connection with \`sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>\``;
 const isUnauthorized = (error: unknown): error is GatewayError =>
   error instanceof GatewayError && error.status === 401;
 // the part of a gateway error after "returned <status>: "
@@ -634,13 +634,14 @@ export function gateway(options: {
     }
   }
   /**
-   * Runs a read again once, after the first transient pause, when it is refused with a 401: the
-   * gateway has answered one for a connection whose grant was fine. A 401 is the request refused
-   * before anything was done, but only a read is sent again: a write that fails is a real fault, so
-   * every other method passes through untouched. A second 401 names the remedy; a success on the
-   * retry is told to `warn` so a reader can tell a flake from a dead credential.
+   * Runs a read again once when it is refused with a 401, after a pause as long as the first
+   * transient retry's: the gateway has answered one for a connection whose grant was fine. A 401 is
+   * the request refused before anything was done, but only a read is sent again: a write that
+   * fails is a real fault, so every other method passes through untouched. A second 401 names the
+   * remedy; a success on the retry is told to `warn` so a reader can tell a flake from a dead
+   * credential.
    */
-  async function rereading<T>(
+  async function retryingRefusedRead<T>(
     method: string,
     path: string,
     attempt: () => Promise<T>,
@@ -672,7 +673,7 @@ export function gateway(options: {
     }
   }
   const request = (method: string, path: string, body?: unknown) =>
-    rereading(method, path, () =>
+    retryingRefusedRead(method, path, () =>
       retrying(whereOf(method, path), async () =>
         settle(await open(method, path, body)),
       ),
@@ -712,7 +713,7 @@ export function gateway(options: {
    * stopping early cancels the download. Anything but success throws a `GatewayError` before a chunk.
    */
   call.stream = async (path: string): Promise<AsyncGenerator<Buffer>> => {
-    const opened = await rereading("GET", path, () =>
+    const opened = await retryingRefusedRead("GET", path, () =>
       retrying(whereOf("GET", path), async () => {
         const attempt = await open("GET", path);
         if (!attempt.response.ok || attempt.limitBody) {

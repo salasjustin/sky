@@ -2256,7 +2256,7 @@ test("sync whose retried read is refused with a 401 again fails naming the conne
   expect(result.out).toBe("");
   expect(seen.calls).toBe(2);
   expect(result.err).toContain(
-    "sky sync: GitHub gateway: GET /repos/acme/private/git/ref/heads/trunk returned 401: Bad credentials (after 1 retry); the connection's GitHub grant is gone: re-authorize the connector in the Sprites org, then point the environment at the new one with `sky secret set <env> GITHUB_CONNECTOR --connector=<new connection id>`\n",
+    "sky sync: GitHub gateway: GET /repos/acme/private/git/ref/heads/trunk returned 401: Bad credentials (after 1 retry); the connection's GitHub grant may be gone, or GITHUB_CONNECTOR may name the wrong connection: re-authorize the connector in the Sprites org if its grant is gone, then point the environment at the right connection with `sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>`\n",
   );
   expect(result.warned).toEqual([]);
   expect(git(repoDir, "rev-parse", "origin/trunk")).toBe(old);

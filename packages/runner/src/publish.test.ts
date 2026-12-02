@@ -2729,7 +2729,7 @@ const refuseRead = (path: string, refusals: number) => {
 };
 
 const REMEDY =
-  "the connection's GitHub grant is gone: re-authorize the connector in the Sprites org, then point the environment at the new one with `sky secret set <env> GITHUB_CONNECTOR --connector=<new connection id>`";
+  "the connection's GitHub grant may be gone, or GITHUB_CONNECTOR may name the wrong connection: re-authorize the connector in the Sprites org if its grant is gone, then point the environment at the right connection with `sky secret set <env> GITHUB_CONNECTOR --connector=<connection id>`";
 
 test.each([
   ["the repo probe", "", "GET /repos/acme/widgets"],
