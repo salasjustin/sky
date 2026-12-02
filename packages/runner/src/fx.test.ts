@@ -143,6 +143,19 @@ describe("fxToolCallOf", () => {
     ).toMatchObject({ toolName: "Bash", input: { command: "" } });
   });
 
+  test("a shell call with no readable command is Bash under its title", () => {
+    for (const rawInput of [{ action: "poll" }, { command: "  " }, undefined])
+      expect(
+        fxToolCallOf(
+          { name: "shell", title: "git push origin main", rawInput },
+          cwd,
+        ),
+      ).toMatchObject({
+        toolName: "Bash",
+        input: { command: "git push origin main" },
+      });
+  });
+
   test("write_file is Write and any other file change is Edit, each with an absolute file_path", () => {
     expect(
       fxToolCallOf(
@@ -1067,38 +1080,119 @@ describe("runFxSession", () => {
     });
   });
 
+  test("a shell call whose command Sky can't read is never auto-approved on its title", async () => {
+    // `git status` is on the read-only list under a bare `Bash` rule, but the title is fx's label for a
+    // call whose command Sky never saw
+    config.approvalPolicy = ["Bash"];
+    config.sessionEnv.FAKE_FX_CALL = JSON.stringify({
+      name: "shell",
+      kind: "execute",
+      title: "git status",
+      rawInput: { action: "poll" },
+    });
+    expect(await run("custom")).toBe(0);
+    expect(ofType("run.waiting").map((e) => e.payload.request)).toMatchObject([
+      { toolName: "Bash", toolSummary: "git status" },
+    ]);
+    expect(ofType("claude.PreToolUse")[0]?.payload).not.toHaveProperty(
+      "autoApproved",
+    );
+  });
+
+  test("the same title with the command readable is auto-approved, so the hold above is the unread command's", async () => {
+    config.approvalPolicy = ["Bash"];
+    config.sessionEnv.FAKE_FX_CALL = JSON.stringify({
+      name: "shell",
+      kind: "execute",
+      title: "git status",
+      rawInput: { action: "run", command: "git status" },
+    });
+    expect(await run("custom")).toBe(0);
+    expect(ofType("run.waiting")).toEqual([]);
+    expect(ofType("claude.PreToolUse")[0]?.payload).toMatchObject({
+      autoApproved: { verdict: "approved" },
+    });
+  });
+
+  // a call that deletes or moves a file is a file change like an edit: an `Edit` rule holds it, and a
+  // path outside the worktree is the person's to approve even under no rule
   test.each([
-    ["delete_file", "delete", { path: "a.txt" }],
-    ["move_file", "move", { from: "a.txt", to: "b.txt" }],
+    ["delete_file", "delete", { path: "../a.txt" }, "../a.txt"],
+    ["move_file", "move", { from: "a.txt", to: "../b.txt" }, "a.txt"],
   ])(
-    "a %s call is asked about, recorded and answered under its own name and input",
-    async (name, kind, rawInput) => {
-      config.approvalPolicy = [name];
+    "a %s call that reaches outside the worktree is held as an Edit of the absolute paths",
+    async (name, kind, rawInput, shown) => {
+      config.approvalPolicy = [];
       config.sessionEnv.FAKE_FX_CALL = JSON.stringify({ name, kind, rawInput });
+      decide = () => "deny";
       expect(await run("custom")).toBe(0);
-      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
-        expect.objectContaining({
-          kind: "approval",
-          toolName: name,
-          toolSummary: name,
-          toolInput: JSON.stringify(rawInput),
-        }),
-      ]);
-      const names = [
-        ...ofType("claude.PreToolUse"),
-        ...ofType("claude.PostToolUse"),
-      ].map((e) => e.payload.toolName);
-      expect(names.length).toBeGreaterThan(0);
-      expect(names.every((n) => n === name)).toBe(true);
+      const request = ofType("run.waiting")[0]?.payload.request;
+      const summary = join(root, "worktrees", "agt_1", shown);
+      expect(request).toMatchObject({ toolName: "Edit", toolSummary: summary });
       expect(
-        ofType("run.waiting").some(
-          (e) =>
-            "toolName" in e.payload.request &&
-            ["Bash", "Write", "Edit"].includes(e.payload.request.toolName),
-        ),
-      ).toBe(false);
+        JSON.parse((request as { toolInput: string }).toolInput),
+      ).toMatchObject({ file_path: summary });
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject_once" } },
+      ]);
     },
   );
+
+  test("a delete_file inside the worktree is held by an Edit rule", async () => {
+    config.approvalPolicy = ["Edit"];
+    config.sessionEnv.FAKE_FX_CALL = JSON.stringify({
+      name: "delete_file",
+      kind: "delete",
+      rawInput: { path: "a.txt" },
+    });
+    expect(await run("custom")).toBe(0);
+    expect(ofType("run.waiting").map((e) => e.payload.request)).toMatchObject([
+      {
+        toolName: "Edit",
+        toolSummary: join(root, "worktrees", "agt_1", "a.txt"),
+      },
+    ]);
+  });
+
+  test.each([
+    ["web_fetch", "fetch", { url: "https://example.com" }],
+    ["grep", "search", { pattern: "x" }],
+  ])(
+    "a %s call no file or shell rule names runs unasked, recorded under its own name and input",
+    async (name, kind, rawInput) => {
+      // the default policy holds Bash, Edit and Write: none of them reaches a tool fx names otherwise
+      config.sessionEnv.FAKE_FX_CALL = JSON.stringify({ name, kind, rawInput });
+      expect(await run("custom")).toBe(0);
+      expect(ofType("run.waiting")).toEqual([]);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+      ]);
+      const recorded = [
+        ...ofType("claude.PreToolUse"),
+        ...ofType("claude.PostToolUse"),
+      ].map((e) => e.payload);
+      expect(recorded.length).toBeGreaterThan(0);
+      expect(recorded.every((p) => p.toolName === name)).toBe(true);
+    },
+  );
+
+  test("a rule that names an otherwise unmapped tool holds it under that name with fx's own input", async () => {
+    config.approvalPolicy = ["web_fetch"];
+    config.sessionEnv.FAKE_FX_CALL = JSON.stringify({
+      name: "web_fetch",
+      kind: "fetch",
+      rawInput: { url: "https://example.com" },
+    });
+    expect(await run("custom")).toBe(0);
+    expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+      expect.objectContaining({
+        kind: "approval",
+        toolName: "web_fetch",
+        toolSummary: "web_fetch",
+        toolInput: JSON.stringify({ url: "https://example.com" }),
+      }),
+    ]);
+  });
 
   test("fx exiting mid-turn fails the run with its exit", async () => {
     expect(await run("exits")).toBe(1);
