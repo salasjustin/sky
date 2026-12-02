@@ -273,15 +273,35 @@ const toOutcome = (r: ExecError["result"]): ExecOutcome => ({
   stderr: r.stderr.toString(),
 });
 
-// $1 the log, $2 the tail's byte count, the rest the argv; only a failure writes `<log>.tail`
-export const LOGGED_EXEC =
-  'log=$1; bytes=$2; shift 2; "$@" >"$log" 2>&1 || { rc=$?; tail -c "$bytes" "$log" >"$log.tail"; exit $rc; }';
+// $1 the log, $2 the tail's byte count, the rest the argv; only a failure writes `<log>.tail`.
+//
+// The argv's output goes to the log, so the exec's connection carries nothing while it runs, and
+// Sprites' proxy drops a silent exec. Measured on one incident: a silent `sleep 660` was cut at
+// 303.9 s while it kept running, and an exec printing a line every 20 s was still open at 400 s.
+// So a ticker, in the same shell, writes one dot to the exec's stdout every 20 s (`SKY_EXEC_TICK`
+// seconds, so tests can run it fast) until the argv ends. A step can then outlive the proxy's
+// silence limit, and only `sprites.longTimeoutMs` ends it. The dots go to the exec's stdout alone,
+// never the log or the tail, and the ticker's `sleep` writes nothing, so it cannot hold the exec
+// open. The ticker is killed when the argv ends. The wrapper sets no trap, so a signal ends it at
+// once instead of waiting for the argv, and the ticker then stops at its next poll of its parent
+// without printing another dot.
+export const LOGGED_EXEC = [
+  "log=$1; bytes=$2; shift 2; parent=$$",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a template
+  '(while kill -0 "$parent" 2>/dev/null; do sleep "${SKY_EXEC_TICK:-20}" >/dev/null 2>&1; kill -0 "$parent" 2>/dev/null && printf .; done) &',
+  "ticker=$!",
+  '"$@" >"$log" 2>&1; rc=$?',
+  "kill $ticker 2>/dev/null",
+  '[ $rc -eq 0 ] || tail -c "$bytes" "$log" >"$log.tail"',
+  "exit $rc",
+].join("\n");
 
 /**
  * Runs `argv` like `execInSprite`, but with its stdout and stderr together in `log` in the sprite,
- * so nothing but the exit frame crosses the HTTP exec: its frames carry no length, and output an
- * intermediary re-chunks is misread or rejected. On a nonzero exit, `tail` is the log's last
- * `tailBytes` bytes, read back over the filesystem API; empty when that read fails.
+ * so nothing of the command's own output crosses the HTTP exec, only the wrapper's keep-alive dots
+ * and the exit frame: its frames carry no length, and output an intermediary re-chunks is misread
+ * or rejected. On a nonzero exit, `tail` is the log's last `tailBytes` bytes, read back over the
+ * filesystem API; empty when that read fails.
  */
 export async function execLogged(
   ops: SpriteOps,
