@@ -324,10 +324,11 @@ const shellCommandOf = (call: FxToolCall): string | undefined => {
 
 /**
  * The Claude-shaped tool name and input Sky's approval policy and approval requests are written in.
- * fx's `shell` is `Bash` with the `command` it was asked to run, or the call's title when it names none
- * (so the person sees something; `answerPermission` never lets that title auto-approve or open a publish);
- * its `write_file` is `Write`, and any other file-changing tool (edit, delete, move) is `Edit`, each with
- * the file's absolute path as `file_path`. Any other tool keeps fx's name and its raw input.
+ * fx's `shell` is `Bash` with the `command` it was asked to run, or, when it names no readable one, the
+ * call's title, so the person sees something: `answerPermission` never lets that title auto-approve the
+ * call or open a publish. Its `write_file` is `Write`, and any other file-changing tool (edit, delete,
+ * move) is `Edit`, each with the file's absolute path as `file_path`. Any other tool keeps fx's name and
+ * its raw input.
  */
 export function fxToolCallOf(
   call: FxToolCall,
@@ -1031,7 +1032,8 @@ export async function runFxSession(
       };
       const merged = { ...names.get(callId), ...fxCall };
       const { toolName, input, files } = fxToolCallOf(merged, cwd);
-      // a shell call with no readable command is shown under its title, which is fx's label and not the command
+      // a shell call with no readable command is shown under its title, which is fx's label and not the
+      // command: it is held rather than auto-approved, and never taken for a publish or sync
       const unread = toolName === "Bash" && !shellCommandOf(merged);
       track(callId, fxCall);
       const tracked = calls.get(callId);

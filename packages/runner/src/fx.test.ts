@@ -643,7 +643,7 @@ describe("runFxSession", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  // the API refuses an approval whose request breaks the shared schema, which fails the run; so does this
+  // the API refuses an approval whose request breaks the shared schema, which fails the run; the harness parses it the same way
   const post: PostEvent = async (event) => {
     if (event.type === "run.waiting")
       PendingRequest.parse(event.payload.request);
@@ -1080,9 +1080,9 @@ describe("runFxSession", () => {
     });
   });
 
-  test("a shell call whose command Sky can't read is never auto-approved on its title", async () => {
-    // `git status` is on the read-only list under a bare `Bash` rule, but the title is fx's label for a
-    // call whose command Sky never saw
+  test("a shell call whose command Sky can't read is held, even under a read-only title", async () => {
+    // a bare `Bash` rule auto-approves `git status`, but here it is only fx's label for a call whose
+    // command Sky never saw
     config.approvalPolicy = ["Bash"];
     config.sessionEnv.FAKE_FX_CALL = JSON.stringify({
       name: "shell",
@@ -1099,7 +1099,7 @@ describe("runFxSession", () => {
     );
   });
 
-  test("the same title with the command readable is auto-approved, so the hold above is the unread command's", async () => {
+  test("the same title over a readable command is auto-approved", async () => {
     config.approvalPolicy = ["Bash"];
     config.sessionEnv.FAKE_FX_CALL = JSON.stringify({
       name: "shell",
@@ -1160,7 +1160,7 @@ describe("runFxSession", () => {
   ])(
     "a %s call no file or shell rule names runs unasked, recorded under its own name and input",
     async (name, kind, rawInput) => {
-      // the default policy holds Bash, Edit and Write: none of them reaches a tool fx names otherwise
+      // the default policy holds Bash, Edit and Write, and none of those rules names these tools
       config.sessionEnv.FAKE_FX_CALL = JSON.stringify({ name, kind, rawInput });
       expect(await run("custom")).toBe(0);
       expect(ofType("run.waiting")).toEqual([]);
