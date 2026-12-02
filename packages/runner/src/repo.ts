@@ -300,11 +300,14 @@ async function fetchBlobs(
     if (local.writeFailure?.error === error) throw error;
     // per blob, a spent limit would only fail again, one call per blob
     if (error instanceof GatewayError && error.rateLimited) throw error;
+    // naming the call must never replace the failure with an error of its own
+    const where =
+      typeof call.where === "function" ? call.where("GET", path) : path;
     const named =
       error instanceof GatewayError
         ? error
         : new GatewayError(
-            `GitHub gateway: ${call.where("GET", path)} answered with an archive that can't be read: ${messageOf(error)}`,
+            `GitHub gateway: ${where} answered with an archive that can't be read: ${messageOf(error)}`,
           );
     progress(
       `repo pull: the archive failed (${whyFailed(named)}); fetching ${missing.size} blobs one by one`,

@@ -17,9 +17,10 @@ import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { gateway, publish as publishRun } from "./publish.js";
-import { pullRepo } from "./repo.js";
+import { fetchCommit, pullRepo } from "./repo.js";
 import { RepoLockBusyError, withRepoLock } from "./repo-lock.js";
 import type { QueryFn } from "./session.js";
+import { git as runnerGit } from "./store.js";
 import * as sync from "./sync.js";
 import { hermeticRunSession as runSessionRaw } from "./testing/hermetic-run.js";
 
@@ -3153,4 +3154,99 @@ test("sync whose lookup of the branch fails other than by a 404 reports it, keep
     "sky sync: bringing in the branch's commits failed: GitHub gateway: GET /repos/acme/private/git/ref/heads/claude/agt_1 returned 501",
   );
   unchanged();
+});
+
+/** A commit of 25 new files on GitHub's `branch`: enough missing blobs that they come as one archive. */
+const pushManyFiles = (branch: string) => {
+  git(seed, "fetch", "-q", remote, "+refs/heads/*:refs/remotes/gh/*");
+  git(seed, "checkout", "-q", "-B", branch, "gh/trunk");
+  for (let i = 0; i < 25; i++) {
+    writeFileSync(join(seed, `file-${i}.txt`), `content ${i}\n`);
+  }
+  git(seed, "add", "--all");
+  git(seed, "commit", "-qm", "many files");
+  git(seed, "push", "-q", remote, `${branch}:refs/heads/${branch}`);
+  return git(seed, "rev-parse", "HEAD");
+};
+
+test("a cached call keeps every method the gateway's call has", () => {
+  const source = gh();
+  const wrapped = sync.cachingCommits(source);
+
+  // a method added to `Call` fails this list until someone decides it belongs on the wrapper
+  expect(Object.keys(source).sort()).toEqual([
+    "bytes",
+    "once",
+    "retrying",
+    "stream",
+    "where",
+  ]);
+  for (const name of Object.keys(source) as (keyof typeof source)[]) {
+    expect(wrapped[name], name).toBe(source[name]);
+  }
+});
+
+test("a branch pull whose tree comes as an archive streams it through the cached call", async () => {
+  const tip = pushManyFiles("feature/many");
+
+  await fetchBranch({
+    repoDir,
+    call: gh(),
+    branch: "feature/many",
+    tip,
+  });
+
+  expect(originRef("feature/many")).toBe(tip);
+  expect(requests.filter((r) => r.startsWith("GET /tarball/"))).toEqual([
+    `GET /tarball/${tip}`,
+  ]);
+  expect(requests.some((r) => r.startsWith("GET /git/blobs/"))).toBe(false);
+  expect(git(repoDir, "cat-file", "-p", `${tip}:file-24.txt`)).toBe(
+    "content 24",
+  );
+});
+
+test("an archive GitHub refuses is named with GitHub's own error, then the blobs come one by one", async () => {
+  const tip = pushManyFiles("feature/many");
+  server.use(
+    http.get(`${REPO}/tarball/:ref`, () =>
+      HttpResponse.json({ message: "Not Found" }, { status: 404 }),
+    ),
+  );
+  const lines: string[] = [];
+
+  await fetchCommit(
+    runnerGit(repoDir),
+    sync.cachingCommits(gh()),
+    tip,
+    (line) => lines.push(line),
+  );
+
+  expect(lines.join("\n")).toMatch(
+    /the archive failed \(.*GET \/repos\/acme\/private\/tarball\/\w+ returned 404.*\); fetching 25 blobs one by one/,
+  );
+  expect(lines.join("\n")).not.toContain("TypeError");
+  expect(git(repoDir, "cat-file", "-p", `${tip}:file-3.txt`)).toBe("content 3");
+});
+
+test("an archive that can't be read is reported as that, even where the call can't name itself", async () => {
+  const tip = pushManyFiles("feature/many");
+  server.use(
+    http.get(
+      `${REPO}/tarball/:ref`,
+      () => new HttpResponse(gzipSync(Buffer.from("not a tar archive"))),
+    ),
+  );
+  const lines: string[] = [];
+  const call = sync.cachingCommits(gh());
+  // a wrapper that lost `where`, as the cached call once did
+  (call as { where?: unknown }).where = undefined;
+
+  await fetchCommit(runnerGit(repoDir), call, tip, (line) => lines.push(line));
+
+  expect(lines.join("\n")).toContain(
+    `GitHub gateway: /tarball/${tip} answered with an archive that can't be read`,
+  );
+  expect(lines.join("\n")).not.toContain("is not a function");
+  expect(git(repoDir, "cat-file", "-p", `${tip}:file-3.txt`)).toBe("content 3");
 });
