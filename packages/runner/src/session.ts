@@ -370,7 +370,7 @@ export const publishHoldMs = (waitTimeoutMs: number) => waitTimeoutMs + 600_000;
  * `gh` fail there; the runner reaches GitHub through the Sprites connector instead, refreshing the
  * repo before the session and publishing through its own `publish`.
  */
-const publishInstructions = (
+export const publishInstructions = (
   refreshed: Refreshed | undefined,
   holdMs: number,
 ) =>

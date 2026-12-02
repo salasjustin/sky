@@ -21,6 +21,7 @@ import { type Config, ConfigError, loadConfig } from "./config.js";
 import { takeConnector } from "./connector.js";
 import { removeSkyLogin } from "./credentials.js";
 import { createPoster, warningReporter } from "./events.js";
+import { runFxSession } from "./fx.js";
 import { holdSprite, spriteApiFrom } from "./keepalive.js";
 import {
   killRefreshCommands,
@@ -103,9 +104,12 @@ async function main(): Promise<void> {
   // `claude` commands inherit, and the runner is put out of its commands' reach, so the repo's hooks and
   // config, which those run, find nothing; only the session's Claude process gets the credential back
   const credentialEnv = withdrawCredential(process.env);
-  // a Codex run's AI Gateway key leaves the env the same way, for the run's gateway proxy alone
+  // a Codex or fx run's AI Gateway key leaves the env the same way: for Codex's gateway proxy alone, and
+  // for fx the one process that talks to the gateway
   const codexEnv =
-    config.runtime === "codex" ? withdrawCodexKey(process.env) : {};
+    config.runtime === "codex" || config.runtime === "fx"
+      ? withdrawCodexKey(process.env)
+      : {};
   // sealed copies of the agent's binaries are kept between runs (`seal.ts`), in a directory of this user's
   const seal = createSeal(process.platform, {
     cache: join(tmpdir(), `sky-sealed-${process.getuid?.() ?? 0}`),
@@ -203,6 +207,7 @@ async function main(): Promise<void> {
   // a stop while the hold was landing skips setup; the session reports it as run.failed. Agents on one
   // sprite share the Kru store; a failed sync is logged, never the run's failure
   const codex = config.runtime === "codex";
+  const fx = config.runtime === "fx";
   if (!controller.signal.aborted)
     await step("store sync", () =>
       syncStoreQuietly("pull", { ...process.env, ...connector }, warn, {
@@ -261,9 +266,9 @@ async function main(): Promise<void> {
       warn(`runner: ${message}`);
       warningReporter(post, config.runId)(message);
     }
-  // a Codex run skips the plugin refresh: it runs `claude`, whose plugins Codex doesn't load
+  // a Codex or fx run skips the plugin refresh: it runs `claude`, whose plugins they don't load
   const pluginRefresh =
-    controller.signal.aborted || codex
+    controller.signal.aborted || codex || fx
       ? undefined
       : await setUpSession(
           controller.signal,
@@ -271,29 +276,39 @@ async function main(): Promise<void> {
         );
   warn("runner: session starting");
   try {
-    process.exitCode = codex
-      ? await runCodexSession(config, {
+    process.exitCode = fx
+      ? await runFxSession(config, {
           post,
           awaitDecision: createDecisionWaiter(config),
           signal: controller.signal,
           warn,
-          codexEnv,
-          seal,
+          gatewayEnv: codexEnv,
           connector,
           envRefresh,
         })
-      : await runSession(config, {
-          query,
-          post,
-          awaitDecision: createDecisionWaiter(config),
-          signal: controller.signal,
-          warn,
-          credentialEnv,
-          seal,
-          pluginRefresh,
-          envRefresh,
-          connector,
-        });
+      : codex
+        ? await runCodexSession(config, {
+            post,
+            awaitDecision: createDecisionWaiter(config),
+            signal: controller.signal,
+            warn,
+            codexEnv,
+            seal,
+            connector,
+            envRefresh,
+          })
+        : await runSession(config, {
+            query,
+            post,
+            awaitDecision: createDecisionWaiter(config),
+            signal: controller.signal,
+            warn,
+            credentialEnv,
+            seal,
+            pluginRefresh,
+            envRefresh,
+            connector,
+          });
   } finally {
     // the run is over, whatever way: nothing it started may keep its memory on a sprite other runs share
     await endSessionProcesses({ runId: config.runId, warn });

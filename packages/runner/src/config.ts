@@ -33,9 +33,15 @@ const Env = z.object({
   AGENT_TOKEN: z.string().min(1),
   // which agent drives the session: Claude Code through the Agent SDK, or Codex through its app server
   // (`codex.ts`), whose model is reached through the Vercel AI Gateway rather than a Claude credential
-  SKY_RUNTIME: z.enum(["claude-code", "codex"]).default("claude-code"),
+  // or fx through `fx acp` (`fx.ts`), reached through the same gateway
+  SKY_RUNTIME: z.enum(["claude-code", "codex", "fx"]).default("claude-code"),
   // the Codex session's model, as the AI Gateway names it; `DEFAULT_CODEX_MODEL` when unset
   SKY_CODEX_MODEL: z
+    .string()
+    .optional()
+    .transform((s) => s || undefined),
+  // the fx session's model, as the AI Gateway names it; `DEFAULT_FX_MODEL` when unset
+  SKY_FX_MODEL: z
     .string()
     .optional()
     .transform((s) => s || undefined),
@@ -99,10 +105,10 @@ const Env = z.object({
 
 /**
  * The variable holding the credential the run's session can't start without: for Claude Code, the one
- * `SKY_CLAUDE_AUTH` names; for Codex, the AI Gateway key, which only the run's gateway proxy reads.
+ * `SKY_CLAUDE_AUTH` names; for Codex, the AI Gateway key, which only the run's gateway proxy reads; for fx, the same key, which only the fx process gets.
  */
 const credentialVariable = (env: NodeJS.ProcessEnv) =>
-  env.SKY_RUNTIME === "codex"
+  env.SKY_RUNTIME === "codex" || env.SKY_RUNTIME === "fx"
     ? CODEX_KEY_ENV
     : env.SKY_CLAUDE_AUTH === "api-key"
       ? "SKY_CLAUDE_API_KEY"
@@ -113,10 +119,12 @@ export const CODEX_KEY_ENV = "AI_GATEWAY_API_KEY";
 
 export type Config = {
   /**
-   * `codex` when `SKY_RUNTIME=codex`, which runs through `runCodexSession`; absent for Claude Code, so a
-   * Claude Code run's config holds no runtime field at all.
+   * `codex` when `SKY_RUNTIME=codex`, which runs through `runCodexSession`, or `fx` when it is `fx`
+   * (`runFxSession`); absent for Claude Code, so a Claude Code run's config holds no runtime field at all.
    */
-  runtime?: "codex";
+  runtime?: "codex" | "fx";
+  /** The fx session's model, from `SKY_FX_MODEL`; set only on an fx run that names one. */
+  fxModel?: string;
   /** The Codex session's model, from `SKY_CODEX_MODEL`; set only on a Codex run that names one. */
   codexModel?: string;
   /** The Codex plugins the run turns on, from `SKY_CODEX_PLUGINS`; set only on a Codex run that names some. */
@@ -177,6 +185,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   }
   const e = parsed.data;
   return {
+    ...(e.SKY_RUNTIME === "fx" && {
+      runtime: e.SKY_RUNTIME,
+      ...(e.SKY_FX_MODEL && { fxModel: e.SKY_FX_MODEL }),
+    }),
     ...(e.SKY_RUNTIME === "codex" && {
       runtime: e.SKY_RUNTIME,
       ...(e.SKY_CODEX_MODEL && { codexModel: e.SKY_CODEX_MODEL }),
