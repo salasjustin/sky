@@ -1212,7 +1212,11 @@ export async function syncMain(
   argv: string[],
   env: NodeJS.ProcessEnv,
   io: { cwd: string; stdout: (s: string) => void; stderr: (s: string) => void },
-  deps: { lockWaitS?: number } = {},
+  deps: {
+    lockWaitS?: number;
+    /** Posts a `runner.warning`; told when a refused read succeeded on retry. */
+    warn?: (message: string) => void;
+  } = {},
 ): Promise<number> {
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.stdout(`usage: ${SYNC_USAGE}\n`);
@@ -1251,6 +1255,7 @@ export async function syncMain(
       owner,
       repo,
       progress: (line) => io.stderr(`${line}\n`),
+      ...(deps.warn && { warn: deps.warn }),
     });
     // both halves write the shared repo, so they hold the lock together
     const { synced, own } = await withRepoLock(

@@ -284,6 +284,14 @@ const RETRIES = 3;
 // the matching TRANSIENT_BACKOFF_MS pause
 const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
 const TRANSIENT_BACKOFF_MS = [1000, 3000, 9000];
+// the remedy for a connector whose 401 outlasted the one retry of a read, worded as the other
+// connector messages are: the connection id lives in the environment's GITHUB_CONNECTOR secret
+const UNAUTHORIZED_REMEDY = `the connection's GitHub grant may be gone, or ${CONNECTOR_ENV} may name the wrong connection: re-authorize the connector in the Sprites org if its grant is gone, then point the environment at the right connection with \`sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>\``;
+const isUnauthorized = (error: unknown): error is GatewayError =>
+  error instanceof GatewayError && error.status === 401;
+// the part of a gateway error after "returned <status>: "
+const detailFrom = (error: GatewayError) =>
+  error.message.replace(/^.*? returned \d+: /s, "");
 // the primary rate limit resets on the hour at the latest; a reset this near is waited out, a farther one fails naming its time
 const MAX_RESET_WAIT_S = 300;
 // under this many calls left in the hour, calls are spaced out rather than spent as fast as they go
@@ -473,8 +481,14 @@ export function gateway(options: {
   repo: string;
   rateLimit?: Partial<RateLimitPolicy>;
   timeout?: Partial<TimeoutPolicy>;
-  /** Told of each retry of a 5xx answer or a lost connection. */
+  /** Told of each retry of a 5xx answer, a lost connection or a refused read. */
   progress?: (line: string) => void;
+  /**
+   * Told, for the run's events, when a read the gateway refused with a 401 succeeded on its one
+   * retry: a flake, not a dead credential. Without it that notice goes to `progress`; a caller whose
+   * `progress` is a command's stderr gives this too, so the run's events carry it.
+   */
+  warn?: (message: string) => void;
 }) {
   const policy = { ...DEFAULT_POLICY, ...options.rateLimit };
   const timeout = { ...DEFAULT_TIMEOUT, ...options.timeout };
@@ -619,9 +633,50 @@ export function gateway(options: {
       }
     }
   }
+  /**
+   * Runs a read again once when it is refused with a 401, after a pause as long as the first
+   * transient retry's: the gateway has answered one for a connection whose grant was fine. A 401 is
+   * the request refused before anything was done, but only a read is sent again: a write that
+   * fails is a real fault, so every other method passes through untouched. A second 401 names the
+   * remedy; a success on the retry is told to `warn` so a reader can tell a flake from a dead
+   * credential.
+   */
+  async function retryingRefusedRead<T>(
+    method: string,
+    path: string,
+    attempt: () => Promise<T>,
+  ): Promise<T> {
+    if (method !== "GET") return attempt();
+    try {
+      return await attempt();
+    } catch (first) {
+      if (!isUnauthorized(first)) throw first;
+      const where = whereOf(method, path);
+      const wait = TRANSIENT_BACKOFF_MS[0] ?? 0;
+      options.progress?.(
+        `GitHub gateway: ${where} answered 401; retrying once in ${wait / 1000} s`,
+      );
+      await policy.sleep(wait);
+      try {
+        const answer = await attempt();
+        (options.warn ?? options.progress)?.(
+          `GitHub gateway: ${where} answered 401 (${detailFrom(first)}) and then succeeded on one retry; the connector's credential is working, so this was a one-off refusal`,
+        );
+        return answer;
+      } catch (second) {
+        if (!isUnauthorized(second)) throw second;
+        throw new GatewayError(
+          `${second.message} (after 1 retry); ${UNAUTHORIZED_REMEDY}`,
+          401,
+        );
+      }
+    }
+  }
   const request = (method: string, path: string, body?: unknown) =>
-    retrying(whereOf(method, path), async () =>
-      settle(await open(method, path, body)),
+    retryingRefusedRead(method, path, () =>
+      retrying(whereOf(method, path), async () =>
+        settle(await open(method, path, body)),
+      ),
     );
   const parsed = <T>(where: string, answer: Buffer): T => {
     try {
@@ -658,16 +713,18 @@ export function gateway(options: {
    * stopping early cancels the download. Anything but success throws a `GatewayError` before a chunk.
    */
   call.stream = async (path: string): Promise<AsyncGenerator<Buffer>> => {
-    const opened = await retrying(whereOf("GET", path), async () => {
-      const attempt = await open("GET", path);
-      if (!attempt.response.ok || attempt.limitBody) {
-        await settle(attempt);
-        throw new GatewayError(
-          `GitHub gateway: ${attempt.where} answered with an unexpected body`,
-        );
-      }
-      return attempt;
-    });
+    const opened = await retryingRefusedRead("GET", path, () =>
+      retrying(whereOf("GET", path), async () => {
+        const attempt = await open("GET", path);
+        if (!attempt.response.ok || attempt.limitBody) {
+          await settle(attempt);
+          throw new GatewayError(
+            `GitHub gateway: ${attempt.where} answered with an unexpected body`,
+          );
+        }
+        return attempt;
+      }),
+    );
     return chunksOf(opened.response, opened.idle, opened.where);
   };
   call.where = whereOf;
@@ -860,6 +917,8 @@ export async function publish(options: {
   identity?: { author: PersonName; committer: PersonName };
   /** Told of each retry of a gateway call. */
   progress?: (line: string) => void;
+  /** Told, for the run's events, that a refused read succeeded on retry. */
+  warn?: (message: string) => void;
   /** The gateway's rate-limit policy, whose `sleep` also paces retries; a test sets its own. */
   rateLimit?: Partial<RateLimitPolicy>;
   /**
@@ -1509,7 +1568,11 @@ export async function publishWith(
   values: PublishValues,
   env: NodeJS.ProcessEnv,
   io: { cwd: string; stdout: (s: string) => void; stderr: (s: string) => void },
-  deps: { review?: (plan: PublishPlan) => Promise<void> } = {},
+  deps: {
+    review?: (plan: PublishPlan) => Promise<void>;
+    /** Posts a `runner.warning`; told when a refused read succeeded on retry. */
+    warn?: (message: string) => void;
+  } = {},
 ): Promise<number> {
   const connectorId = env[CONNECTOR_ENV];
   if (!connectorId) {
@@ -1527,6 +1590,7 @@ export async function publishWith(
       defaultBranch: env[BRANCH_ENV] || undefined,
       identity: configuredIdentity(env),
       progress: (line) => io.stderr(`${line}\n`),
+      ...(deps.warn && { warn: deps.warn }),
       ...(deps.review && { review: deps.review }),
     });
     io.stderr(
@@ -1553,7 +1617,7 @@ export async function publishMain(
   argv: string[],
   env: NodeJS.ProcessEnv,
   io: { cwd: string; stdout: (s: string) => void; stderr: (s: string) => void },
-  deps: { review?: (plan: PublishPlan) => Promise<void> } = {},
+  deps: Parameters<typeof publishWith>[3] = {},
 ): Promise<number> {
   const args = await readPublishArgs(argv, io);
   if ("code" in args) return args.code;
