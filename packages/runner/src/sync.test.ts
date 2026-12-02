@@ -3156,7 +3156,7 @@ test("sync whose lookup of the branch fails other than by a 404 reports it, keep
   unchanged();
 });
 
-/** A commit of 25 new files on GitHub's `branch`: enough missing blobs that they come as one archive. */
+/** A commit of enough new files on GitHub's `branch` that their blobs come as one archive. */
 const pushManyFiles = (branch: string) => {
   git(seed, "fetch", "-q", remote, "+refs/heads/*:refs/remotes/gh/*");
   git(seed, "checkout", "-q", "-B", branch, "gh/trunk");
@@ -3239,7 +3239,7 @@ test("an archive that can't be read is reported as that, even where the call can
   );
   const lines: string[] = [];
   const call = sync.cachingCommits(gh());
-  // a wrapper that lost `where`, as the cached call once did
+  // a call that can't name itself, so the message has to fall back to the path
   (call as { where?: unknown }).where = undefined;
 
   await fetchCommit(runnerGit(repoDir), call, tip, (line) => lines.push(line));

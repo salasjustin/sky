@@ -108,7 +108,7 @@ export function cachingCommits(call: Call): Call {
     }
     return held as Promise<T>;
   };
-  // the gateway's own methods (`stream`, `where`, ...) ride along: `fetchCommit` calls them on this
+  // keeps the gateway's methods (`stream`, `where`, ...), so a caller that streams or names a path still can
   return Object.assign(cached, call);
 }
 
