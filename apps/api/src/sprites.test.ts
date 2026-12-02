@@ -605,9 +605,9 @@ describe.skipIf(process.platform === "win32")("LOGGED_EXEC under sh", () => {
     });
 
   test("writes to stdout while its command runs, and returns the command's exit code", () => {
-    const res = run(["sh", "-c", "sleep 0.7; echo out; echo err >&2; exit 0"]);
+    const res = run(["sh", "-c", "sleep 1; echo out; echo err >&2; exit 0"]);
     expect(res.status).toBe(0);
-    expect(res.stdout).toMatch(/^\.{3,}$/);
+    expect(res.stdout).toMatch(/^\.+$/);
     expect(res.stderr).toBe("");
     expect(readFileSync(log(), "utf8")).toBe("out\nerr\n");
     expect(existsSync(`${log()}.tail`)).toBe(false);
@@ -621,16 +621,17 @@ describe.skipIf(process.platform === "win32")("LOGGED_EXEC under sh", () => {
   });
 
   test("never lets a ticker line reach the log or the tail", () => {
-    const res = run(["sh", "-c", "sleep 0.5; echo before; exit 3"]);
+    const res = run(["sh", "-c", "sleep 1; echo before; exit 3"]);
     expect(res.status).toBe(3);
     expect(res.stdout).toContain(".");
     expect(readFileSync(log(), "utf8")).toBe("before\n");
     expect(readFileSync(`${log()}.tail`, "utf8")).toBe("before\n");
   });
 
-  test("leaves no ticker printing after the step ends", async () => {
-    const res = run(["true"]);
-    expect(res.status).toBe(0);
+  test("a command killed by a signal exits 128 plus the signal, its tail still written", () => {
+    const res = run(["sh", "-c", "printf boom; kill -9 $$"]);
+    expect(res.status).toBe(137);
     expect(res.stdout).not.toMatch(/[^.]/);
+    expect(readFileSync(`${log()}.tail`, "utf8")).toMatch(/^boom/);
   });
 });

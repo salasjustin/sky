@@ -280,15 +280,14 @@ const toOutcome = (r: ExecError["result"]): ExecOutcome => ({
 // while it kept running; an exec printing a line every 20 s survived 400 s). So a ticker writes one
 // dot to the exec's stdout every 20 s (`SKY_EXEC_TICK` seconds, for tests) until the argv ends. A step
 // can therefore outlive five minutes; `sprites.longTimeoutMs` bounds it, never the proxy. The ticker
-// never touches the log or the tail, polls its parent so a killed shell leaves none printing, and
-// its sleep has no stdout, so it cannot hold the exec open.
+// never touches the log or the tail and its sleep has no stdout. It is killed when the argv ends;
+// when the shell is killed instead (no trap, so a signal ends it at once), the ticker's next poll
+// of its parent ends it without a dot.
 export const LOGGED_EXEC = [
   "log=$1; bytes=$2; shift 2; parent=$$",
   // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a template
   '(while kill -0 "$parent" 2>/dev/null; do sleep "${SKY_EXEC_TICK:-20}" >/dev/null 2>&1; kill -0 "$parent" 2>/dev/null && printf .; done) &',
   "ticker=$!",
-  "trap 'kill $ticker 2>/dev/null' EXIT",
-  "trap 'exit 143' HUP INT TERM",
   '"$@" >"$log" 2>&1; rc=$?',
   "kill $ticker 2>/dev/null",
   '[ $rc -eq 0 ] || tail -c "$bytes" "$log" >"$log.tail"',
@@ -297,8 +296,9 @@ export const LOGGED_EXEC = [
 
 /**
  * Runs `argv` like `execInSprite`, but with its stdout and stderr together in `log` in the sprite,
- * so nothing but the exit frame crosses the HTTP exec: its frames carry no length, and output an
- * intermediary re-chunks is misread or rejected. On a nonzero exit, `tail` is the log's last
+ * so nothing of the command's own output crosses the HTTP exec, only the wrapper's keep-alive dots
+ * and the exit frame: its frames carry no length, and output an intermediary re-chunks is misread
+ * or rejected. On a nonzero exit, `tail` is the log's last
  * `tailBytes` bytes, read back over the filesystem API; empty when that read fails.
  */
 export async function execLogged(
