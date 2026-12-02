@@ -358,9 +358,10 @@ export function sessionOptions(
 /**
  * How long a `publish` or `sync` call is allowed to hold: the run's own wait for the approval, plus
  * a margin so the runner's answer at that limit arrives before the call is cut. The Bash tool's
- * ceiling is ten minutes (`BASH_MAX_TIMEOUT_MS`, raised for a run that holds the connector), which is
- * less than a person may take, so the call asks for this instead. Codex's tool timeout carries the
- * same margin (`codex.ts`, `toolTimeoutSec`).
+ * stock ceiling is ten minutes, which is less than a person may take to answer, so a run that holds
+ * the connector raises it (`BASH_MAX_TIMEOUT_MS`, in the session's settings) to this value, and the
+ * prompt gives the call this timeout. Codex's tool timeout carries the same margin (`codex.ts`,
+ * `toolTimeoutSec`).
  */
 export const publishHoldMs = (waitTimeoutMs: number) => waitTimeoutMs + 600_000;
 
@@ -390,7 +391,9 @@ const publishInstructions = (
     "instead of `git push` or `gh pr create`. It sends the branch's commits to GitHub, opens a pull request into the base branch (or finds the open one), and prints its URL. Run it again after more commits to update the same pull request.",
     "`--branch <name>` publishes to a GitHub branch of that name instead of your worktree's branch, and the pull request's head is that branch; pass the same name each time. Stay on your worktree's branch rather than switching to another local branch; `--branch` is how you choose the GitHub branch. Commits go out under the git author configured for this environment, with every `Co-authored-by` trailer removed.",
     "Once commits are published, add new commits rather than amending or rebasing them: a rewritten branch can't be published again.",
-    "`publish` and `sync` don't touch GitHub themselves: they ask this run's runner, the only process that holds the GitHub credential, which does the work. For each, the runner opens one approval for the person watching the run and waits for it: for `publish`, the branch it goes to and the commits, files and diff stat that go out; for `sync`, the branch and the commits it may rebase. `publish` first refreshes the base from GitHub, which can rebase your branch, and then sends nothing until it is approved; `sync` fetches and changes nothing until it is approved. Nothing in the environment skips the approval, so expect the call to last as long as the person takes: give that call \`timeout: ${holdMs}\`, the ceiling this session raises the Bash tool to for exactly this, so it waits out the answer instead of being cut at the tool's own limit. A denied approval sends nothing, and a head that moved after the approval, or a `sync` whose worktree switched branch, is refused: commit what you need first, then run it again, and never commit or switch branches while it waits.",
+    "`publish` and `sync` don't touch GitHub themselves: they ask this run's runner, the only process that holds the GitHub credential, which does the work. For each, the runner opens one approval for the person watching the run and waits for it: for `publish`, the branch it goes to and the commits, files and diff stat that go out; for `sync`, the branch and the commits it may rebase. `publish` first refreshes the base from GitHub, which can rebase your branch, and then sends nothing until it is approved; `sync` fetches and changes nothing until it is approved. Nothing in the environment skips the approval, so expect the call to last as long as the person takes: give that call \`timeout: " +
+      holdMs +
+      "\`, the ceiling this session raises the Bash tool to for exactly this, so it waits out the answer instead of being cut at the tool's own limit. A denied approval sends nothing, and a head that moved after the approval, or a `sync` whose worktree switched branch, is refused: commit what you need first, then run it again, and never commit or switch branches while it waits.",
     "Run each as one plain command, nothing chained, piped, redirected or wrapped around it, so the call itself asks nothing and the runner's approval is the only one; written any other way, it is also held as a Bash call. Write a multi-line body to a file with the Write tool and pass `--body @<path>`, rather than a heredoc or `$(…)` in the command: the runner reads that file itself, only from your worktree or the run's scratch directory, and shows the person the body's size and first 500 characters. The runner serves a request only while that plain call runs, in the foreground, and only on that call's one-time token. Your commands are not given the GitHub connector: don't look for a GitHub credential or call GitHub's API any other way.",
   ].join("\n");
 

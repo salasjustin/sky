@@ -1246,7 +1246,8 @@ test("a run that can publish raises the Bash tool's ceiling to the wait a publis
   expect(options?.settings).toMatchObject({
     env: { BASH_MAX_TIMEOUT_MS: String(holdMs) },
   });
-  const append = (options?.systemPrompt as { append?: string }).append ?? "";
+  const prompt = options?.systemPrompt as { append?: string } | undefined;
+  const append = prompt?.append ?? "";
   expect(append).toContain(`timeout: ${holdMs}`);
   expect(append).not.toContain("10-minute");
 });
