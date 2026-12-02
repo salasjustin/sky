@@ -690,7 +690,7 @@ export async function runFxSession(
 
   try {
     mkdirSync(scratch, { recursive: true, mode: 0o700 });
-    if ((deps.connector ?? {})[CONNECTOR_ENV]) {
+    if (deps.connector?.[CONNECTOR_ENV]) {
       broker = await step("broker", () =>
         startBroker({
           socketPath: brokerSocketIn(scratch),
