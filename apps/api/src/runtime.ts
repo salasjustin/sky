@@ -46,6 +46,8 @@ export const CLAUDE_UNAVAILABLE = "claude_unavailable:";
  * (the runner's wording), or when its environment has no gateway key.
  */
 export const CODEX_UNAVAILABLE = "codex_unavailable:";
+/** The code an fx run fails with for the same reasons: a refused or missing gateway key, or an fx install that failed. */
+export const FX_UNAVAILABLE = "fx_unavailable:";
 
 /**
  * The prompt of a follow-up whose agent's last session ran on the other runtime, which can't resume

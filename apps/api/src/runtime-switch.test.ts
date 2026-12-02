@@ -570,6 +570,50 @@ test("a Codex launch in an environment with no gateway key fails at once, saying
   expect(wire.calls).toEqual([]);
 });
 
+test("an fx launch installs the pinned release before the runner starts and hands it the runtime", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  await setGatewayKey(envId);
+  const base = wire.exec;
+  const ensures: string[] = [];
+  wire.exec = (argv, sprite) => {
+    if (argv[0] === "sh" && argv[2]?.includes("fx-linux-x86_64")) {
+      ensures.push(argv[2]);
+      return { exitCode: 3 };
+    }
+    return base(argv, sprite);
+  };
+  const r = await launched(envId);
+  expect(ensures).toHaveLength(1);
+  expect(ensures[0]).toContain("v0.0.18");
+  expect(r.file.SKY_RUNTIME).toBe("fx");
+  expect(r.file.AI_GATEWAY_API_KEY).toBe(GATEWAY_KEY);
+  expect(r.file.SKY_CLAUDE_AUTH).toBeUndefined();
+});
+
+test("an fx launch whose install fails fails the run fx_unavailable, naming the way back to Claude Code", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  await setGatewayKey(envId);
+  const base = wire.exec;
+  wire.exec = (argv, sprite) =>
+    argv[0] === "sh" && argv[2]?.includes("fx-linux-x86_64")
+      ? { exitCode: 1, stderr: "fx 0.0.18 checksum mismatch\n" }
+      : base(argv, sprite);
+  const error = await refused(envId);
+  expect(error).toMatch(/^fx_unavailable: /);
+  expect(error).toContain("checksum mismatch");
+  expect(error.endsWith(`sky env set-runtime ${envId} claude-code`)).toBe(true);
+  expect(wire.sessions).toHaveLength(0);
+});
+
+test("an fx launch in an environment with no gateway key fails at once, saying how to fix it", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  const error = await refused(envId);
+  expect(error).toMatch(/^fx_unavailable: /);
+  expect(error).toContain("AI_GATEWAY_API_KEY");
+  expect(error).toContain(`sky env set-runtime ${envId} claude-code`);
+  expect(wire.calls).toEqual([]);
+});
+
 // --- set-runtime ---------------------------------------------------------------------------------
 
 test("switching to Codex is refused while the environment has no AI_GATEWAY_API_KEY", async () => {
