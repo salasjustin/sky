@@ -115,6 +115,13 @@ export const isBrokerCall = (
 /** The env var the runner puts in front of the agent's own call, which the call sends with its request. */
 export const BROKER_TOKEN_ENV = "SKY_BROKER_TOKEN";
 
+/**
+ * For a runtime whose commands the runner can't rewrite (fx's: the agent's tool runs the command as
+ * written), the file the runner writes a call's one-time token to while that call runs, and removes
+ * after; the call reads it when its own env holds no `BROKER_TOKEN_ENV`.
+ */
+export const BROKER_TOKEN_FILE_ENV = "SKY_BROKER_TOKEN_FILE";
+
 /** `command` with this call's one-time token set in front of it, for the shell to put in the command's env. */
 export const withBrokerToken = (command: string, token: string) =>
   `${BROKER_TOKEN_ENV}=${token} ${command}`;

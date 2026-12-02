@@ -570,6 +570,50 @@ test("a Codex launch in an environment with no gateway key fails at once, saying
   expect(wire.calls).toEqual([]);
 });
 
+test("an fx launch installs the pinned release before the runner starts and hands it the runtime", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  await setGatewayKey(envId);
+  const base = wire.exec;
+  const ensures: string[] = [];
+  wire.exec = (argv, sprite) => {
+    if (argv[0] === "sh" && argv[2]?.includes("fx-linux-x86_64")) {
+      ensures.push(argv[2]);
+      return { exitCode: 3 };
+    }
+    return base(argv, sprite);
+  };
+  const r = await launched(envId);
+  expect(ensures).toHaveLength(1);
+  expect(ensures[0]).toContain("v0.0.18");
+  expect(r.file.SKY_RUNTIME).toBe("fx");
+  expect(r.file.AI_GATEWAY_API_KEY).toBe(GATEWAY_KEY);
+  expect(r.file.SKY_CLAUDE_AUTH).toBeUndefined();
+});
+
+test("an fx launch whose install fails fails the run fx_unavailable, naming the way back to Claude Code", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  await setGatewayKey(envId);
+  const base = wire.exec;
+  wire.exec = (argv, sprite) =>
+    argv[0] === "sh" && argv[2]?.includes("fx-linux-x86_64")
+      ? { exitCode: 1, stderr: "fx 0.0.18 checksum mismatch\n" }
+      : base(argv, sprite);
+  const error = await refused(envId);
+  expect(error).toMatch(/^fx_unavailable: /);
+  expect(error).toContain("checksum mismatch");
+  expect(error.endsWith(`sky env set-runtime ${envId} claude-code`)).toBe(true);
+  expect(wire.sessions).toHaveLength(0);
+});
+
+test("an fx launch in an environment with no gateway key fails at once, saying how to fix it", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  const error = await refused(envId);
+  expect(error).toMatch(/^fx_unavailable: /);
+  expect(error).toContain("AI_GATEWAY_API_KEY");
+  expect(error).toContain(`sky env set-runtime ${envId} claude-code`);
+  expect(wire.calls).toEqual([]);
+});
+
 // --- set-runtime ---------------------------------------------------------------------------------
 
 test("switching to Codex is refused while the environment has no AI_GATEWAY_API_KEY", async () => {
@@ -632,6 +676,52 @@ test("a switch that can't install Codex leaves the runtime as it was", async () 
   };
   expect(body.error.code).toBe("codex_install_failed");
   expect(body.error.message).toContain("disk full");
+  expect(
+    db.select().from(environments).where(eq(environments.id, envId)).get()
+      ?.runtime,
+  ).toBeNull();
+});
+
+test("switching to fx is refused without the gateway key, installs the pinned release on the live sprite and stores the runtime", async () => {
+  const envId = readyEnv();
+  const refusedSwitch = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "fx",
+  });
+  expect(refusedSwitch.status).toBe(409);
+  expect(
+    ((await refusedSwitch.json()) as { error: { message: string } }).error
+      .message,
+  ).toContain("which fx runs need");
+  await setGatewayKey(envId);
+  const before = wire.calls.length;
+  const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "fx",
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ id: envId, runtime: "fx" });
+  const made = wire.calls.slice(before);
+  expect(made).toHaveLength(1);
+  expect(made[0]).toContain(
+    "vercel-labs/fx/releases/download/v0.0.18/fx-linux-x86_64.tar.gz",
+  );
+  expect(made[0]).toContain(".sha256");
+  expect(made[0]).toContain("/opt/sky/bin/fx");
+  expect(made[0]).not.toContain("npm install");
+});
+
+test("a switch that can't install fx is refused fx_install_failed and leaves the runtime as it was", async () => {
+  const envId = readyEnv();
+  await setGatewayKey(envId);
+  wire.exec = () => ({ exitCode: 1, stderr: "fx 0.0.18 checksum mismatch\n" });
+  const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "fx",
+  });
+  expect(res.status).toBe(502);
+  const body = (await res.json()) as {
+    error: { code: string; message: string };
+  };
+  expect(body.error.code).toBe("fx_install_failed");
+  expect(body.error.message).toContain("checksum mismatch");
   expect(
     db.select().from(environments).where(eq(environments.id, envId)).get()
       ?.runtime,

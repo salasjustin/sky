@@ -958,11 +958,14 @@ test.each([
 );
 
 test.each([
-  [["env", "set-runtime", "web"], /takes <env> <claude-code\|codex\|default>/],
+  [
+    ["env", "set-runtime", "web"],
+    /takes <env> <claude-code\|codex\|fx\|default>/,
+  ],
   [["env", "set-runtime", "web", "codex", "extra"], /takes <env>/],
   [
     ["env", "set-runtime", "web", "claude"],
-    /use claude-code, codex or default/,
+    /use claude-code, codex, fx or default/,
   ],
 ])("%j is a usage error with no request", async (argv, message) => {
   let requests = 0;

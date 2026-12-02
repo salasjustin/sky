@@ -64,6 +64,39 @@ export async function ensureCodex(
 
 /** The Codex install ran on the sprite and failed; any other failure of `ensureCodex` is the exec's own. */
 export class CodexInstallError extends Error {}
+// = FX_VERSION in packages/runner/src/fx.ts: the fx release an fx run drives
+export const FX_VERSION = "0.0.18";
+export const FX_BIN = `${RUNNER_DIR}/bin/fx`;
+const FX_ASSET = "fx-linux-x86_64.tar.gz";
+const FX_URL = `https://github.com/vercel-labs/fx/releases/download/v${FX_VERSION}/${FX_ASSET}`;
+// exits 0 when FX_BIN already prints the pinned version, 3 when it had to download it, 1 otherwise.
+// fx is one static binary: the pinned release tarball is checked against its published .sha256 before
+// anything is installed, in a directory of its own, then moved into place so a run never sees half a file.
+// Under a lock like Codex's, and touching nothing but FX_BIN
+export const ENSURE_FX = `pinned() { [ -x ${FX_BIN} ] && [ "$(${FX_BIN} --version 2>/dev/null | tr -d '\\r' | awk '{print $NF}')" = ${FX_VERSION} ]; }; pinned && exit 0; exec 9>/tmp/sky-fx-install.lock && flock -w 600 9 || exit 1; pinned && exit 0; [ -w ${RUNNER_DIR} ] || sudo install -d -o "$(id -u)" -g "$(id -g)" ${RUNNER_DIR}; mkdir -p ${RUNNER_DIR}/bin && tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && cd "$tmp" && curl -fsSL --retry 3 -o ${FX_ASSET} ${FX_URL} >&2 && curl -fsSL --retry 3 -o ${FX_ASSET}.sha256 ${FX_URL}.sha256 >&2 || { echo "downloading fx ${FX_VERSION} failed" >&2; exit 1; }; want="$(awk '{print $1; exit}' ${FX_ASSET}.sha256)"; have="$(sha256sum ${FX_ASSET} | awk '{print $1}')"; [ -n "$want" ] && [ "$want" = "$have" ] || { echo "fx ${FX_VERSION} checksum mismatch: published $want, downloaded $have" >&2; exit 1; }; mkdir x && tar -xzf ${FX_ASSET} -C x && bin="$(find x -type f -name fx | head -n 1)" && [ -n "$bin" ] && install -m 755 "$bin" ${FX_BIN}.new && mv -f ${FX_BIN}.new ${FX_BIN} && pinned && exit 3; echo "fx ${FX_VERSION} is still not at ${FX_BIN} after the install" >&2; exit 1`;
+
+/**
+ * Makes the sprite hold the pinned fx binary at `FX_BIN`, which every run finds there without
+ * installing it: `installed` when it had to download it, `present` when it was there. Throws with the
+ * install's output tail when it fails.
+ */
+export async function ensureFx(
+  sprites: SpriteOps,
+  spriteName: string,
+): Promise<"present" | "installed"> {
+  const out = await execInSprite(sprites, spriteName, ["sh", "-c", ENSURE_FX], {
+    op: "ensure-fx",
+    timeoutMs: sprites.longTimeoutMs,
+  });
+  if (out.exitCode === 0) return "present";
+  if (out.exitCode === 3) return "installed";
+  throw new FxInstallError(
+    `installing fx ${FX_VERSION} failed (exit ${out.exitCode}): ${out.stderr.trim().slice(-TAIL_CHARS)}`,
+  );
+}
+
+/** The fx install ran on the sprite and failed; any other failure of `ensureFx` is the exec's own. */
+export class FxInstallError extends Error {}
 // finds the SDK's bundled `claude` under the runner dir, which is the script's first argument
 const FIND_CLAUDE = `
 const sdk = process.argv[1] + "/node_modules/@anthropic-ai";

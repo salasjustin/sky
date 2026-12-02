@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import net from "node:net";
 import {
   BROKER_SOCKET_ENV,
   BROKER_TOKEN_ENV,
+  BROKER_TOKEN_FILE_ENV,
   type BrokerReply,
 } from "./broker.js";
 import { readPublishArgs } from "./publish.js";
@@ -29,6 +31,17 @@ type Io = {
   stdout: (s: string) => void;
   stderr: (s: string) => void;
 };
+
+/** The token the runner left in `BROKER_TOKEN_FILE_ENV`'s file for the call it let through, if there is one. */
+function tokenFromFile(env: NodeJS.ProcessEnv): string | undefined {
+  const file = env[BROKER_TOKEN_FILE_ENV];
+  if (!file) return undefined;
+  try {
+    return readFileSync(file, "utf8").trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Sends one request to the runner's broker and relays its answer: the runner's output on this
@@ -66,7 +79,7 @@ export async function askBroker(
       else if (reply.t === "exit") exit = reply.code;
     };
     // the token the runner put in front of this call; without it the runner refuses the request
-    const token = env[BROKER_TOKEN_ENV];
+    const token = env[BROKER_TOKEN_ENV] ?? tokenFromFile(env);
     socket.on("connect", () =>
       socket.write(
         `${JSON.stringify({ ...request, ...(token && { token }) })}\n`,
