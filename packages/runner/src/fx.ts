@@ -23,8 +23,9 @@
  * (`BROKER_TOKEN_FILE_ENV`), and removes it when the call ends. The broker's own approval is the
  * person's, so the Bash call itself asks nothing.
  *
- * Not carried over: the gateway key stays out of the runner's env but fx's shell tool inherits fx's
- * own, so the agent's commands can read it (Codex's proxy keeps it away from them); and a person's
+ * Not carried over: the gateway key leaves the runner's env but is handed to fx, whose shell tool
+ * inherits it, so the agent's commands can read it (Codex's proxy keeps it away from them; doing the
+ * same here is still open); and a person's
  * reason for denying a call isn't passed to fx, which has no way to take one mid-turn.
  */
 import { type ChildProcess, spawn as spawnChild } from "node:child_process";
@@ -1165,8 +1166,8 @@ export async function runFxSession(
       } else if (reason === "cancelled") {
         if (!stopReason) streamError ??= "the turn was cancelled";
       } else {
-        // fx answers a turn its gateway call failed on (a refused key included) with a stop reason and no
-        // error, so what it said last is kept: it is all `gatewayUnavailable` has to go on
+        // fx has answered a turn with a stop reason and no error when its gateway call was refused (seen once,
+        // with a key the gateway didn't accept), so what it said last is kept for `gatewayUnavailable` to read
         const said = lastText.trim().slice(0, 300);
         streamError ??= `fx ended the turn: ${reason ?? "no stop reason"}${said ? ` (${said})` : ""}`;
       }
