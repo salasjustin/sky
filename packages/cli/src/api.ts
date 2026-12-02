@@ -193,7 +193,7 @@ export class ApiError extends Error {
 }
 
 const requestTimeoutMs = 30_000;
-/** A switch to Codex waits for the server to install it on the sandbox when it's missing. */
+/** A switch to Codex or fx waits for the server to install it on the sandbox when it's missing. */
 const codexSwitchTimeoutMs = 15 * 60_000;
 /** A rebuild answers after its unpublished-work check (up to SPRITES_TIMEOUT_MS in apps/api/src/sprites.ts) and the preview stop, both sprite calls. */
 const rebuildTimeoutMs = 3 * 60_000;
@@ -481,13 +481,13 @@ export function createApi(config: Config) {
       );
       return env(status, json);
     },
-    /** Sets the runtime the env's runs use, or null to follow its `SKY_RUNTIME` secret again; 409 `gateway_key_missing` for Codex without the env's AI_GATEWAY_API_KEY, 502 `codex_install_failed` when Codex can't be installed. */
+    /** Sets the runtime the env's runs use, or null to follow its `SKY_RUNTIME` secret again; 409 `gateway_key_missing` for Codex or fx without the env's AI_GATEWAY_API_KEY, 502 `codex_install_failed` or `fx_install_failed` when it can't be installed. */
     async setEnvironmentRuntime(id: string, runtime: Runtime | null) {
       const { status, json } = await request(
         "PUT",
         `/v1/environments/${encodeURIComponent(id)}/runtime`,
         { runtime },
-        runtime === "codex"
+        runtime === "codex" || runtime === "fx"
           ? {
               timeoutMs: codexSwitchTimeoutMs,
               // the server goes on installing and stores the runtime after the CLI gives up

@@ -20,6 +20,7 @@ export function effectiveRuntime(
 const RUNTIME_NAMES: Record<Runtime, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
+  fx: "fx",
 };
 
 export const runtimeName = (runtime: Runtime) => RUNTIME_NAMES[runtime];

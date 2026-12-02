@@ -638,6 +638,52 @@ test("a switch that can't install Codex leaves the runtime as it was", async () 
   ).toBeNull();
 });
 
+test("switching to fx is refused without the gateway key, installs the pinned release on the live sprite and stores the runtime", async () => {
+  const envId = readyEnv();
+  const refusedSwitch = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "fx",
+  });
+  expect(refusedSwitch.status).toBe(409);
+  expect(
+    ((await refusedSwitch.json()) as { error: { message: string } }).error
+      .message,
+  ).toContain("which fx runs need");
+  await setGatewayKey(envId);
+  const before = wire.calls.length;
+  const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "fx",
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ id: envId, runtime: "fx" });
+  const made = wire.calls.slice(before);
+  expect(made).toHaveLength(1);
+  expect(made[0]).toContain(
+    "vercel-labs/fx/releases/download/v0.0.18/fx-linux-x86_64.tar.gz",
+  );
+  expect(made[0]).toContain(".sha256");
+  expect(made[0]).toContain("/opt/sky/bin/fx");
+  expect(made[0]).not.toContain("npm install");
+});
+
+test("a switch that can't install fx is refused fx_install_failed and leaves the runtime as it was", async () => {
+  const envId = readyEnv();
+  await setGatewayKey(envId);
+  wire.exec = () => ({ exitCode: 1, stderr: "fx 0.0.18 checksum mismatch\n" });
+  const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "fx",
+  });
+  expect(res.status).toBe(502);
+  const body = (await res.json()) as {
+    error: { code: string; message: string };
+  };
+  expect(body.error.code).toBe("fx_install_failed");
+  expect(body.error.message).toContain("checksum mismatch");
+  expect(
+    db.select().from(environments).where(eq(environments.id, envId)).get()
+      ?.runtime,
+  ).toBeNull();
+});
+
 test("switching to default stores no runtime, so the environment follows its SKY_RUNTIME secret again", async () => {
   const envId = readyEnv({ runtime: "codex" });
   expect(

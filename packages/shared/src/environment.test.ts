@@ -54,14 +54,16 @@ test("rejects a malformed repo, a zero cap and an unknown status", () => {
   );
 });
 
-test("a runtime is Claude Code or Codex and nothing else", () => {
+test("a runtime is Claude Code, Codex or fx and nothing else", () => {
   expect(Runtime.parse("claude-code")).toBe("claude-code");
   expect(Runtime.parse("codex")).toBe("codex");
+  expect(Runtime.parse("fx")).toBe("fx");
   expect(Runtime.safeParse("gpt").success).toBe(false);
 });
 
-test("an environment keeps its Codex runtime and rejects an unknown one", () => {
+test("an environment keeps its Codex or fx runtime and rejects an unknown one", () => {
   expect(Environment.parse({ ...env, runtime: "codex" }).runtime).toBe("codex");
+  expect(Environment.parse({ ...env, runtime: "fx" }).runtime).toBe("fx");
   expect(Environment.safeParse({ ...env, runtime: "gpt" }).success).toBe(false);
 });
 
