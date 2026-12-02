@@ -90,9 +90,13 @@ const resolved = (g: Git, ref: string) =>
   g(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).catch(() => "");
 
 /** Commits are immutable, so one lookup serves the walk and `fetchCommit` after it. */
-function cachingCommits(call: Call): Call {
+export function cachingCommits(call: Call): Call {
   const commits = new Map<string, Promise<unknown>>();
-  return (<T>(method: string, path: string, body?: unknown): Promise<T> => {
+  const cached = <T>(
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<T> => {
     if (method !== "GET" || !path.startsWith("/git/commits/"))
       return call<T>(method, path, body);
     let held = commits.get(path);
@@ -103,7 +107,9 @@ function cachingCommits(call: Call): Call {
       commits.set(path, held);
     }
     return held as Promise<T>;
-  }) as Call;
+  };
+  // keeps the gateway's methods (`stream`, `where`, ...), so a caller that streams or names a path still can
+  return Object.assign(cached, call);
 }
 
 /**
