@@ -273,9 +273,27 @@ const toOutcome = (r: ExecError["result"]): ExecOutcome => ({
   stderr: r.stderr.toString(),
 });
 
-// $1 the log, $2 the tail's byte count, the rest the argv; only a failure writes `<log>.tail`
-export const LOGGED_EXEC =
-  'log=$1; bytes=$2; shift 2; "$@" >"$log" 2>&1 || { rc=$?; tail -c "$bytes" "$log" >"$log.tail"; exit $rc; }';
+// $1 the log, $2 the tail's byte count, the rest the argv; only a failure writes `<log>.tail`.
+//
+// The argv's output goes to the log, which leaves the exec's connection silent, and Sprites' proxy
+// drops a silent exec at about five minutes (measured: a silent `sleep 660` was cut at 303.9 s
+// while it kept running; an exec printing a line every 20 s survived 400 s). So a ticker writes one
+// dot to the exec's stdout every 20 s (`SKY_EXEC_TICK` seconds, for tests) until the argv ends. A step
+// can therefore outlive five minutes; `sprites.longTimeoutMs` bounds it, never the proxy. The ticker
+// never touches the log or the tail, polls its parent so a killed shell leaves none printing, and
+// its sleep has no stdout, so it cannot hold the exec open.
+export const LOGGED_EXEC = [
+  "log=$1; bytes=$2; shift 2; parent=$$",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a template
+  '(while kill -0 "$parent" 2>/dev/null; do sleep "${SKY_EXEC_TICK:-20}" >/dev/null 2>&1; kill -0 "$parent" 2>/dev/null && printf .; done) &',
+  "ticker=$!",
+  "trap 'kill $ticker 2>/dev/null' EXIT",
+  "trap 'exit 143' HUP INT TERM",
+  '"$@" >"$log" 2>&1; rc=$?',
+  "kill $ticker 2>/dev/null",
+  '[ $rc -eq 0 ] || tail -c "$bytes" "$log" >"$log.tail"',
+  "exit $rc",
+].join("\n");
 
 /**
  * Runs `argv` like `execInSprite`, but with its stdout and stderr together in `log` in the sprite,

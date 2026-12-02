@@ -19,6 +19,7 @@ import {
   CAPPED_WRAPPER_FAILED,
   execCapped,
   execInSprite,
+  LOGGED_EXEC,
   SpriteExecStreamError,
   type SpriteOps,
   SpriteTimeoutError,
@@ -584,4 +585,52 @@ test("a bound in whole minutes or seconds reads as such in the error", async () 
   } finally {
     vi.useRealTimers();
   }
+});
+
+// the script itself, run under sh; its ticker is sped up from 20 s so a test can see it
+describe.skipIf(process.platform === "win32")("LOGGED_EXEC under sh", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "sky-logged-exec-"));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const log = () => join(root, "log");
+  const run = (argv: string[], bytes = 100) =>
+    spawnSync("sh", ["-c", LOGGED_EXEC, "sh", log(), `${bytes}`, ...argv], {
+      encoding: "utf8",
+      env: { ...process.env, SKY_EXEC_TICK: "0.1" },
+    });
+
+  test("writes to stdout while its command runs, and returns the command's exit code", () => {
+    const res = run(["sh", "-c", "sleep 0.7; echo out; echo err >&2; exit 0"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(/^\.{3,}$/);
+    expect(res.stderr).toBe("");
+    expect(readFileSync(log(), "utf8")).toBe("out\nerr\n");
+    expect(existsSync(`${log()}.tail`)).toBe(false);
+  });
+
+  test("on a failure writes the log's last bytes to <log>.tail and exits with the command's status", () => {
+    const res = run(["sh", "-c", "sleep 0.3; printf 0123456789; exit 7"], 4);
+    expect(res.status).toBe(7);
+    expect(readFileSync(log(), "utf8")).toBe("0123456789");
+    expect(readFileSync(`${log()}.tail`, "utf8")).toBe("6789");
+  });
+
+  test("never lets a ticker line reach the log or the tail", () => {
+    const res = run(["sh", "-c", "sleep 0.5; echo before; exit 3"]);
+    expect(res.status).toBe(3);
+    expect(res.stdout).toContain(".");
+    expect(readFileSync(log(), "utf8")).toBe("before\n");
+    expect(readFileSync(`${log()}.tail`, "utf8")).toBe("before\n");
+  });
+
+  test("leaves no ticker printing after the step ends", async () => {
+    const res = run(["true"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).not.toMatch(/[^.]/);
+  });
 });
