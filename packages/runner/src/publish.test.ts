@@ -2743,26 +2743,31 @@ test.each([
     "/pulls",
     "GET /repos/acme/widgets/pulls?state=open&head=acme%3Aclaude%2Fagt_1",
   ],
-])("a 401 on %s is retried once after a pause and the publish succeeds, the retry reported", async (_name, path, where) => {
-  const gh = fakeGitHub();
-  writeFileSync(join(work, "a.txt"), "first\n");
-  commit("Add a");
-  const seen = refuseRead(path, 1);
-  const warned: string[] = [];
+])(
+  "a 401 on %s is retried once after a pause and the publish succeeds, the retry reported",
+  async (_name, path, where) => {
+    const gh = fakeGitHub();
+    writeFileSync(join(work, "a.txt"), "first\n");
+    commit("Add a");
+    const seen = refuseRead(path, 1);
+    const warned: string[] = [];
 
-  const { result, sleeps, lines } = retryRun({
-    warn: (message) => warned.push(message),
-  });
+    const { result, sleeps, lines } = retryRun({
+      warn: (message) => warned.push(message),
+    });
 
-  expect((await result).created).toBe(true);
-  expect(seen.calls).toBe(2);
-  expect(sleeps).toEqual([1000]);
-  expect(lines).toEqual([`GitHub gateway: ${where} answered 401; retrying once in 1 s`]);
-  expect(warned).toEqual([
-    `GitHub gateway: ${where} answered 401 (Bad credentials) and then succeeded on one retry; the connector's credential is working, so this was a one-off refusal`,
-  ]);
-  expect(gh.refWrites).toHaveLength(1);
-});
+    expect((await result).created).toBe(true);
+    expect(seen.calls).toBe(2);
+    expect(sleeps).toEqual([1000]);
+    expect(lines).toEqual([
+      `GitHub gateway: ${where} answered 401; retrying once in 1 s`,
+    ]);
+    expect(warned).toEqual([
+      `GitHub gateway: ${where} answered 401 (Bad credentials) and then succeeded on one retry; the connector's credential is working, so this was a one-off refusal`,
+    ]);
+    expect(gh.refWrites).toHaveLength(1);
+  },
+);
 
 test("a 401 retried successfully with no warn callback is told to progress instead", async () => {
   fakeGitHub();
@@ -2804,38 +2809,41 @@ test.each([
   ["POST", "/git/trees"],
   ["POST", "/git/commits"],
   ["POST", "/git/refs"],
-])("a 401 on the write %s %s is not retried: it fails as GitHub sent it, with no remedy and no pause", async (_method, path) => {
-  fakeGitHub();
-  writeFileSync(join(work, "a.txt"), "first\n");
-  commit("Add a");
-  let calls = 0;
-  server.use(
-    http.post(`${REPO}${path}`, () => {
-      calls++;
-      return refused();
-    }),
-  );
-  const warned: string[] = [];
+])(
+  "a 401 on the write %s %s is not retried: it fails as GitHub sent it, with no remedy and no pause",
+  async (_method, path) => {
+    fakeGitHub();
+    writeFileSync(join(work, "a.txt"), "first\n");
+    commit("Add a");
+    let calls = 0;
+    server.use(
+      http.post(`${REPO}${path}`, () => {
+        calls++;
+        return refused();
+      }),
+    );
+    const warned: string[] = [];
 
-  const { result, sleeps, lines } = retryRun({
-    warn: (message) => warned.push(message),
-  });
+    const { result, sleeps, lines } = retryRun({
+      warn: (message) => warned.push(message),
+    });
 
-  const error = await result.then(
-    () => undefined,
-    (thrown: unknown) => thrown,
-  );
-  expect(error).toBeInstanceOf(GatewayError);
-  expect((error as GatewayError).status).toBe(401);
-  expect((error as GatewayError).message).toBe(
-    `GitHub gateway: POST /repos/acme/widgets${path} returned 401: Bad credentials`,
-  );
-  expect((error as GatewayError).message).not.toContain("sky secret set");
-  expect(calls).toBe(1);
-  expect(sleeps).toEqual([]);
-  expect(lines).toEqual([]);
-  expect(warned).toEqual([]);
-});
+    const error = await result.then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(GatewayError);
+    expect((error as GatewayError).status).toBe(401);
+    expect((error as GatewayError).message).toBe(
+      `GitHub gateway: POST /repos/acme/widgets${path} returned 401: Bad credentials`,
+    );
+    expect((error as GatewayError).message).not.toContain("sky secret set");
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
+    expect(lines).toEqual([]);
+    expect(warned).toEqual([]);
+  },
+);
 
 test("a 401 on the ref update is not retried either", async () => {
   writeFileSync(join(work, "a.txt"), "first\n");
