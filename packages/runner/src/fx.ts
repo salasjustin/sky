@@ -64,6 +64,7 @@ import { createHeartbeat } from "./heartbeat.js";
 import { policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
 import {
+  publishHoldMs,
   publishInstructions,
   scratchDirOf,
   withSessionGitConfig,
@@ -408,6 +409,8 @@ export const fxUnavailable = (cause: GatewayUnavailable, said: string) =>
 /** What the agent is told at the head of every fx run's prompt: approvals, how GitHub is reached, the checks and the start-of-run notes. */
 export function fxInstructions(options: {
   broker: boolean;
+  /** How long a publish or sync may wait for the person; see `publishHoldMs`. */
+  holdMs: number;
   refreshed?: Refreshed;
   checks: string[];
   notes: string[];
@@ -415,7 +418,8 @@ export function fxInstructions(options: {
   const parts: string[] = [
     "Some of your shell commands and file changes wait for the person watching this run to approve them. A step that comes back rejected was refused: don't retry it in another form.",
   ];
-  if (options.broker) parts.push(publishInstructions(options.refreshed));
+  if (options.broker)
+    parts.push(publishInstructions(options.refreshed, options.holdMs));
   if (options.checks.length > 0)
     parts.push(
       [
@@ -1104,6 +1108,7 @@ export async function runFxSession(
 
     const instructions = fxInstructions({
       broker: broker !== undefined,
+      holdMs: publishHoldMs(config.waitTimeoutMs),
       refreshed,
       checks: config.checks,
       notes,

@@ -261,10 +261,16 @@ describe("updateText, modelOf, gatewayUnavailable, fxInstructions", () => {
   });
 
   test("the instructions carry the publish commands only with a broker", () => {
-    const without = fxInstructions({ broker: false, checks: [], notes: [] });
+    const without = fxInstructions({
+      broker: false,
+      holdMs: 60_000,
+      checks: [],
+      notes: [],
+    });
     expect(without).not.toContain("publish");
     const withBroker = fxInstructions({
       broker: true,
+      holdMs: 60_000,
       checks: ["pnpm test"],
       notes: ["rebased"],
     });
