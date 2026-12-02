@@ -314,11 +314,21 @@ export type FxToolCall = {
   rawInput?: unknown;
 };
 
+/** The command a shell call asks to run, when rawInput holds a readable one; a blank one is none. */
+const shellCommandOf = (call: FxToolCall): string | undefined => {
+  const command = isRecord(call.rawInput)
+    ? textOf(call.rawInput.command)
+    : undefined;
+  return command?.trim() ? command : undefined;
+};
+
 /**
  * The Claude-shaped tool name and input Sky's approval policy and approval requests are written in.
- * fx's `shell` is `Bash` with the `command` it was asked to run; its `write_file` is `Write`, and any
- * other file-changing tool is `Edit`, each with the file's absolute path as `file_path`. Any other tool
- * keeps fx's name and its raw input.
+ * fx's `shell` is `Bash` with the `command` it was asked to run, or, when it names no readable one, the
+ * call's title, so the person sees something: `answerPermission` never lets that title auto-approve the
+ * call or open a publish. Its `write_file` is `Write`, and any other file-changing tool (edit, delete,
+ * move) is `Edit`, each with the file's absolute path as `file_path`. Any other tool keeps fx's name and
+ * its raw input.
  */
 export function fxToolCallOf(
   call: FxToolCall,
@@ -326,14 +336,22 @@ export function fxToolCallOf(
 ): { toolName: string; input: Record<string, unknown>; files: string[] } {
   const raw = isRecord(call.rawInput) ? call.rawInput : {};
   const name = call.name ?? call.title ?? call.kind ?? "tool";
-  const command = textOf(raw.command);
-  if (name === "shell" || (call.kind === "execute" && command !== undefined))
+  const command = shellCommandOf(call);
+  if (
+    name === "shell" ||
+    (call.kind === "execute" && textOf(raw.command) !== undefined)
+  )
     return {
       toolName: "Bash",
-      input: { command: command ?? "" },
+      input: { command: command ?? call.title ?? "" },
       files: [],
     };
-  if (call.kind === "edit" || name === "write_file") {
+  if (
+    call.kind === "edit" ||
+    call.kind === "delete" ||
+    call.kind === "move" ||
+    name === "write_file"
+  ) {
     const paths = [
       raw.path,
       raw.file_path,
@@ -359,8 +377,11 @@ const outside = (root: string, path: string) => {
   return rel === ".." || rel.startsWith("../") || isAbsolute(rel);
 };
 
-const summaryOf = (toolName: string, input: Record<string, unknown>) =>
-  String(input.command ?? input.file_path ?? toolName);
+/** What an approval shows for a call; never blank, which the API refuses. */
+const summaryOf = (toolName: string, input: Record<string, unknown>) => {
+  const summary = String(input.command ?? input.file_path ?? toolName);
+  return summary.trim() === "" ? toolName : summary;
+};
 
 /** The text of a `tool_call_update`'s `content`: its text blocks, and the path of a diff. */
 export function updateText(content: unknown): string {
@@ -1009,10 +1030,11 @@ export async function runFxSession(
         ...(textOf(toolCall.kind) && { kind: textOf(toolCall.kind) }),
         rawInput: toolCall.rawInput ?? names.get(callId)?.rawInput,
       };
-      const { toolName, input, files } = fxToolCallOf(
-        { ...names.get(callId), ...fxCall },
-        cwd,
-      );
+      const merged = { ...names.get(callId), ...fxCall };
+      const { toolName, input, files } = fxToolCallOf(merged, cwd);
+      // a shell call with no readable command is shown under its title, which is fx's label and not the
+      // command: it is held rather than auto-approved, and never taken for a publish or sync
+      const unread = toolName === "Bash" && !shellCommandOf(merged);
       track(callId, fxCall);
       const tracked = calls.get(callId);
       if (tracked) {
@@ -1022,7 +1044,7 @@ export async function runFxSession(
       // the agent's own publish or sync: the broker opens the person's approval, so this call asks
       // nothing, and holds the call's one-time token in the file only that command reads
       const op =
-        broker && toolName === "Bash"
+        broker && toolName === "Bash" && !unread
           ? brokerCallOp(String(input.command ?? ""), {
               execPath: process.execPath,
               script: process.argv[1],
@@ -1068,7 +1090,9 @@ export async function runFxSession(
       // a change to a file outside the worktree is the person's to approve, whatever the policy says
       const outsideWorktree = files.some((path) => outside(cwd, path));
       const outcome =
-        outsideWorktree || outcomes.includes("hold")
+        outsideWorktree ||
+        outcomes.includes("hold") ||
+        (unread && outcomes.includes("auto-approved"))
           ? "hold"
           : outcomes.includes("auto-approved")
             ? "auto-approved"
