@@ -344,7 +344,8 @@ export function fxToolCallOf(
     );
     return {
       toolName: name === "write_file" ? "Write" : "Edit",
-      input: { file_path: paths[0] ?? cwd, ...raw },
+      // the absolute path last, so a relative `file_path` in fx's input can't stand in for it in a Write(…) pattern
+      input: { ...raw, file_path: paths[0] ?? cwd },
       files: paths.length > 0 ? paths : [cwd],
     };
   }
@@ -1163,7 +1164,12 @@ export async function runFxSession(
         };
       } else if (reason === "cancelled") {
         if (!stopReason) streamError ??= "the turn was cancelled";
-      } else streamError ??= `fx ended the turn: ${reason ?? "no stop reason"}`;
+      } else {
+        // fx answers a turn its gateway call failed on (a refused key included) with a stop reason and no
+        // error, so what it said last is kept: it is all `gatewayUnavailable` has to go on
+        const said = lastText.trim().slice(0, 300);
+        streamError ??= `fx ended the turn: ${reason ?? "no stop reason"}${said ? ` (${said})` : ""}`;
+      }
     }
   } catch (error) {
     streamError = abortController.signal.aborted
