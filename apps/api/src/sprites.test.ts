@@ -604,7 +604,7 @@ describe.skipIf(process.platform === "win32")("LOGGED_EXEC under sh", () => {
       env: { ...process.env, SKY_EXEC_TICK: "0.1" },
     });
 
-  test("writes to stdout while its command runs, and returns the command's exit code", () => {
+  test("a logged exec keeps its connection fed while its command runs, and returns the command's exit code", () => {
     const res = run(["sh", "-c", "sleep 1; echo out; echo err >&2; exit 0"]);
     expect(res.status).toBe(0);
     expect(res.stdout).toMatch(/^\.+$/);
@@ -620,7 +620,7 @@ describe.skipIf(process.platform === "win32")("LOGGED_EXEC under sh", () => {
     expect(readFileSync(`${log()}.tail`, "utf8")).toBe("6789");
   });
 
-  test("never lets a ticker line reach the log or the tail", () => {
+  test("a logged exec keeps its keep-alive out of the log and the tail", () => {
     const res = run(["sh", "-c", "sleep 1; echo before; exit 3"]);
     expect(res.status).toBe(3);
     expect(res.stdout).toContain(".");
