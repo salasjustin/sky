@@ -6,12 +6,18 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
-import type { Decision, RequestId, RunnerEventPost } from "@sky/shared";
+import {
+  type Decision,
+  PendingRequest,
+  type RequestId,
+  type RunnerEventPost,
+} from "@sky/shared";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { BrokerDeps } from "./broker.js";
 import { type Config, loadConfig } from "./config.js";
@@ -473,7 +479,21 @@ const scenarios = {
   async error() {
     send({ id: promptId, error: { code: -32000, message: process.env.FAKE_FX_ERROR } });
   },
-  async refusal() { finish("refusal"); },
+  async refusal() {
+    if (process.env.FAKE_FX_MESSAGE) chunk("agent_message_chunk", "m1", process.env.FAKE_FX_MESSAGE);
+    finish(process.env.FAKE_FX_STOP ?? "refusal");
+  },
+  // one tool call shaped by FAKE_FX_CALL (name, kind, title, rawInput), asked about as given and then ended
+  async custom() {
+    const spec = JSON.parse(process.env.FAKE_FX_CALL);
+    const frame = { toolCallId: "call_1", name: spec.name, kind: spec.kind, status: "pending", rawInput: spec.rawInput, ...(spec.title !== undefined && { title: spec.title }) };
+    note({ sessionUpdate: "tool_call", ...frame });
+    const reply = await ask("session/request_permission", { sessionId: SID, toolCall: frame, options: OPTIONS });
+    log({ permission: { toolCallId: "call_1", reply } });
+    if (reply.outcome.outcome === "selected" && reply.outcome.optionId === "allow_once") completed("call_1", "ok");
+    else failed("call_1", "rejected");
+    finish("end_turn");
+  },
   async exits() { process.exit(4); },
   // the agent's own publish: the token reaches it through the file the runner wrote, and the broker serves it
   async publish() {
@@ -497,6 +517,18 @@ const scenarios = {
     await new Promise((r) => setTimeout(r, 100));
     log({ tokenFileAfter: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
     finish("end_turn");
+  },
+  // the agent's own publish, in flight until the run is stopped
+  async publishHeld() {
+    const command = process.env.FAKE_FX_COMMAND;
+    call("call_1", "shell", "execute", { action: "run", command });
+    await permission("call_1", "shell", "execute", { action: "run", command });
+    log({ tokenFileAtRun: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
+    await new Promise((r) => { const poll = setInterval(() => { if (cancelled) { clearInterval(poll); r(); } }, 5); });
+    failed("call_1", "cancelled");
+    await new Promise((r) => setTimeout(r, 100));
+    log({ tokenFileAfter: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
+    finish("cancelled");
   },
 };
 const model = () => argv[argv.indexOf("--model") + 1];
@@ -598,7 +630,10 @@ describe("runFxSession", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // the API refuses an approval whose request breaks the shared schema, which fails the run; so does this
   const post: PostEvent = async (event) => {
+    if (event.type === "run.waiting")
+      PendingRequest.parse(event.payload.request);
     events.push(event);
   };
   const awaitDecision: AwaitDecision = async (id) => {
@@ -913,6 +948,158 @@ describe("runFxSession", () => {
     );
   });
 
+  test("a stop reason other than end_turn, with a last message, fails the run naming both", async () => {
+    config.sessionEnv.FAKE_FX_STOP = "max_tokens";
+    config.sessionEnv.FAKE_FX_MESSAGE = "the context is full";
+    expect(await run("refusal")).toBe(1);
+    expect(ofType("run.failed")[0]?.payload.error).toBe(
+      "fx ended the turn: max_tokens (the context is full)",
+    );
+  });
+
+  test.each([
+    [
+      "402 Payment Required: insufficient credits",
+      /^fx_unavailable: the AI Gateway is out of credit \(fx said: fx ended the turn: refusal \(402/,
+    ],
+    [
+      "429 Too Many Requests",
+      /^fx_unavailable: the AI Gateway rate-limited this run \(fx said: fx ended the turn: refusal \(429/,
+    ],
+    [
+      "Invalid API key",
+      /^fx_unavailable: the AI Gateway refused this environment's AI_GATEWAY_API_KEY \(fx said: fx ended the turn: refusal \(Invalid/,
+    ],
+  ])(
+    "a stop reason whose last message is the gateway refusing (%s) fails as fx_unavailable",
+    async (message, expected) => {
+      config.sessionEnv.FAKE_FX_MESSAGE = message;
+      expect(await run("refusal")).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(expected);
+    },
+  );
+
+  describe("a shell call whose command Sky can't read", () => {
+    const shellCall = (title?: string) =>
+      JSON.stringify({
+        name: "shell",
+        kind: "execute",
+        rawInput: { action: "poll" },
+        ...(title !== undefined && { title }),
+      });
+
+    test("is asked about under its title, as Bash, and the run goes on", async () => {
+      config.sessionEnv.FAKE_FX_CALL = shellCall("git push origin main");
+      const exit = await run("custom");
+      expect(ofType("run.failed").map((e) => e.payload.error)).toEqual([]);
+      expect(exit).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+        expect.objectContaining({
+          kind: "approval",
+          toolName: "Bash",
+          toolSummary: "git push origin main",
+          toolInput: JSON.stringify({ command: "git push origin main" }),
+        }),
+      ]);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+      ]);
+      expect(ofType("run.finished")).toHaveLength(1);
+    });
+
+    test("with no title either is asked about under the tool's name, and the run goes on", async () => {
+      config.sessionEnv.FAKE_FX_CALL = shellCall();
+      const exit = await run("custom");
+      expect(ofType("run.failed").map((e) => e.payload.error)).toEqual([]);
+      expect(exit).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+        expect.objectContaining({
+          kind: "approval",
+          toolName: "Bash",
+          toolSummary: "Bash",
+          toolInput: JSON.stringify({ command: "" }),
+        }),
+      ]);
+      expect(ofType("run.finished")).toHaveLength(1);
+    });
+  });
+
+  describe("a write_file with a relative file_path", () => {
+    const writeCall = (file_path: string) =>
+      JSON.stringify({
+        name: "write_file",
+        kind: "edit",
+        rawInput: { file_path, content: "x" },
+      });
+    const worktree = () => join(root, "worktrees", "agt_1");
+
+    test("is held under a rule naming the absolute path inside the worktree", async () => {
+      config.approvalPolicy = [`Write(${join(worktree(), "sub", "a.txt")})`];
+      config.sessionEnv.FAKE_FX_CALL = writeCall("sub/a.txt");
+      expect(await run("custom")).toBe(0);
+      const request = ofType("run.waiting")[0]?.payload.request;
+      expect(request).toMatchObject({
+        toolName: "Write",
+        toolSummary: join(worktree(), "sub", "a.txt"),
+      });
+      expect(JSON.parse((request as { toolInput: string }).toolInput)).toEqual({
+        file_path: join(worktree(), "sub", "a.txt"),
+        content: "x",
+      });
+    });
+
+    test("that resolves outside the worktree is held with the path it resolves to", async () => {
+      config.approvalPolicy = [];
+      config.sessionEnv.FAKE_FX_CALL = writeCall("../outside.txt");
+      decide = () => "deny";
+      expect(await run("custom")).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toMatchObject(
+        [
+          {
+            toolName: "Write",
+            toolSummary: join(root, "worktrees", "outside.txt"),
+          },
+        ],
+      );
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject_once" } },
+      ]);
+    });
+  });
+
+  test.each([
+    ["delete_file", "delete", { path: "a.txt" }],
+    ["move_file", "move", { from: "a.txt", to: "b.txt" }],
+  ])(
+    "a %s call is asked about, recorded and answered under its own name and input",
+    async (name, kind, rawInput) => {
+      config.approvalPolicy = [name];
+      config.sessionEnv.FAKE_FX_CALL = JSON.stringify({ name, kind, rawInput });
+      expect(await run("custom")).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+        expect.objectContaining({
+          kind: "approval",
+          toolName: name,
+          toolSummary: name,
+          toolInput: JSON.stringify(rawInput),
+        }),
+      ]);
+      const names = [
+        ...ofType("claude.PreToolUse"),
+        ...ofType("claude.PostToolUse"),
+      ].map((e) => e.payload.toolName);
+      expect(names.length).toBeGreaterThan(0);
+      expect(names.every((n) => n === name)).toBe(true);
+      expect(
+        ofType("run.waiting").some(
+          (e) =>
+            "toolName" in e.payload.request &&
+            ["Bash", "Write", "Edit"].includes(e.payload.request.toolName),
+        ),
+      ).toBe(false);
+    },
+  );
+
   test("fx exiting mid-turn fails the run with its exit", async () => {
     expect(await run("exits")).toBe(1);
     expect(ofType("run.failed")[0]?.payload.error).toMatch(
@@ -998,6 +1185,70 @@ describe("runFxSession", () => {
       expect(
         log.find((m) => m.tokenFileAfter !== undefined).tokenFileAfter,
       ).toBe(false);
+    });
+
+    test("while the call is in flight the token file is the run user's own, mode 0600, in a 0700 directory", async () => {
+      let seen:
+        | {
+            file: ReturnType<typeof statSync>;
+            dir: ReturnType<typeof statSync>;
+          }
+        | undefined;
+      publishRun.mockImplementation(async (_values, _env, io) => {
+        const file = sent()[0].env.tokenFile as string;
+        seen = { file: statSync(file), dir: statSync(dirname(file)) };
+        io.stdout("https://github.com/o/r/pull/9\n");
+        return 0;
+      });
+      expect(await publishing()).toBe(0);
+      expect(publishRun).toHaveBeenCalledOnce();
+      expect(seen?.file.isFile()).toBe(true);
+      expect(seen?.file.uid).toBe(process.getuid?.());
+      expect((seen?.file.mode ?? 0) & 0o777).toBe(0o600);
+      expect((seen?.dir.mode ?? 0) & 0o777).toBe(0o700);
+    });
+
+    test.each([
+      ["an approval", "approve"],
+      ["a denial", "deny"],
+    ] as const)(
+      "the token file is gone once the call settles after %s",
+      async (_case, verdict) => {
+        decide = () => verdict;
+        expect(await publishing()).toBe(0);
+        const log = sent();
+        expect(
+          log.find((m) => m.tokenFileAtRun !== undefined).tokenFileAtRun,
+        ).toBe(true);
+        expect(
+          log.find((m) => m.tokenFileAfter !== undefined).tokenFileAfter,
+        ).toBe(false);
+        // the one approval was the broker's, answered as the person did
+        expect(approvals()).toEqual(["Publish"]);
+      },
+    );
+
+    test("the token file is gone once the call settles after a stop", async () => {
+      const stop = new AbortController();
+      decide = () => "approve";
+      const running = run("publishHeld", {
+        signal: stop.signal,
+        connector: { [CONNECTOR_ENV]: "conn_1" },
+        brokerRuns: { publishRun, syncRun: vi.fn() },
+      });
+      await vi.waitFor(() =>
+        expect(sent().some((m) => m.tokenFileAtRun === true)).toBe(true),
+      );
+      stop.abort("SIGTERM");
+      expect(await running).toBe(1);
+      const log = sent();
+      expect(log.some((m) => m.method === "session/cancel")).toBe(true);
+      expect(
+        log.find((m) => m.tokenFileAfter !== undefined).tokenFileAfter,
+      ).toBe(false);
+      expect(ofType("run.failed")[0]?.payload.error).toBe(
+        "interrupted by SIGTERM",
+      );
     });
 
     test("a broker request with no token is refused, and nothing is published", async () => {

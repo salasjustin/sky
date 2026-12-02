@@ -330,7 +330,8 @@ export function fxToolCallOf(
   if (name === "shell" || (call.kind === "execute" && command !== undefined))
     return {
       toolName: "Bash",
-      input: { command: command ?? "" },
+      // a blank command shows the person nothing and lets a broad `Bash` rule decide a call no one can see
+      input: { command: command ?? call.title ?? "" },
       files: [],
     };
   if (call.kind === "edit" || name === "write_file") {
@@ -359,8 +360,11 @@ const outside = (root: string, path: string) => {
   return rel === ".." || rel.startsWith("../") || isAbsolute(rel);
 };
 
-const summaryOf = (toolName: string, input: Record<string, unknown>) =>
-  String(input.command ?? input.file_path ?? toolName);
+/** What an approval shows for a call; never blank, which the API refuses. */
+const summaryOf = (toolName: string, input: Record<string, unknown>) => {
+  const summary = String(input.command ?? input.file_path ?? toolName);
+  return summary.trim() === "" ? toolName : summary;
+};
 
 /** The text of a `tool_call_update`'s `content`: its text blocks, and the path of a diff. */
 export function updateText(content: unknown): string {
