@@ -2809,6 +2809,7 @@ test.each([
   ["POST", "/git/trees"],
   ["POST", "/git/commits"],
   ["POST", "/git/refs"],
+  ["POST", "/pulls"],
 ])(
   "a 401 on the write %s %s is not retried: it fails as GitHub sent it, with no remedy and no pause",
   async (_method, path) => {
@@ -2844,6 +2845,27 @@ test.each([
     expect(warned).toEqual([]);
   },
 );
+
+test("a 401 on an open pull request's update is not retried either", async () => {
+  fakeGitHub({ pulls: [OPEN_PR], allowPullUpdates: true });
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  let calls = 0;
+  server.use(
+    http.patch(`${REPO}/pulls/3`, () => {
+      calls++;
+      return refused();
+    }),
+  );
+
+  const { result, sleeps } = retryRun({ title: "New title" });
+
+  await expect(result).rejects.toThrow(
+    "GitHub gateway: PATCH /repos/acme/widgets/pulls/3 returned 401: Bad credentials",
+  );
+  expect(calls).toBe(1);
+  expect(sleeps).toEqual([]);
+});
 
 test("a 401 on the ref update is not retried either", async () => {
   writeFileSync(join(work, "a.txt"), "first\n");
