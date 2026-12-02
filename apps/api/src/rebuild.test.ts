@@ -254,8 +254,12 @@ test.each([
       rebuiltAt: null,
     });
     // the sprite is reprovisioned from scratch, the same steps as provisioning
-    expect(wire.calls).toContain(
-      `exec ${spriteNameFor(envId)} - rm -rf /workspace/repo /workspace/worktrees`,
+    expect(wire.calls).toContainEqual(
+      expect.stringMatching(
+        new RegExp(
+          `^exec ${spriteNameFor(envId)} - sh -c .+ sh /workspace/.sky-trash \\d{15}-[0-9a-f]{8} /workspace/repo /workspace/worktrees$`,
+        ),
+      ),
     );
   },
 );

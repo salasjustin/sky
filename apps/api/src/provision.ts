@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { type Db, type environmentFailureSteps, environments } from "@sky/db";
 import type { BaseProfile, EnvironmentId } from "@sky/shared";
 import { eq, sql } from "drizzle-orm";
@@ -21,6 +22,16 @@ import {
 export const REPO_DIR = "/workspace/repo";
 // the runner's worktrees point at the clone, so they go when it does
 export const WORKTREES_DIR = "/workspace/worktrees";
+// where a provisioning run moves the previous repo and worktrees instead of deleting them: a rename is
+// instant on one filesystem, while deleting a tree of ~1M files (node_modules) outlasts any step bound
+export const TRASH_DIR = "/workspace/.sky-trash";
+// how many trash entries (one per provisioning run) survive the out-of-band cleanup
+export const TRASH_KEEP = 2;
+const TRASH_LOG = "/tmp/sky-trash.log";
+// `sh -c <this> sh <trash> <entry> <path…>`: each path that exists moves into <trash>/<entry>/
+export const MOVE_ASIDE = `mkdir -p "$1/$2" || exit 1; trash=$1; entry=$2; shift 2; for p; do if [ -e "$p" ] || [ -L "$p" ]; then mv -- "$p" "$trash/$entry/" || exit 1; fi; done`;
+// run as `nohup sh -c <this> sh <trash> <keep>`; names sort oldest-first, and the only thing removed is a child of <trash>
+const PRUNE_TRASH = `cd "$1" || exit 0; ls -1 | sort -r | tail -n +$(($2 + 1)) | while read -r e; do rm -rf -- "./$e"; done`;
 export const RUNNER_DIR = "/opt/sky";
 export const RUNNER = `${RUNNER_DIR}/runner.mjs`;
 // = the version in packages/runner/package.json; the runner bundle leaves the SDK external
@@ -621,7 +632,41 @@ export function createProvisioner({
         "/tmp/sky-sdk.log",
       );
       begin("clone");
-      await exec(["rm", "-rf", REPO_DIR, WORKTREES_DIR], "rm-repo");
+      // sortable, and unique per run so a second retry never collides with the first's entry
+      const entry = `${Date.now().toString().padStart(15, "0")}-${randomUUID().slice(0, 8)}`;
+      await exec(
+        [
+          "sh",
+          "-c",
+          MOVE_ASIDE,
+          "sh",
+          TRASH_DIR,
+          entry,
+          REPO_DIR,
+          WORKTREES_DIR,
+        ],
+        "mv-repo",
+      );
+      log(
+        `sprite ${name}: moved any previous ${REPO_DIR} and ${WORKTREES_DIR} to ${TRASH_DIR}/${entry} instead of deleting them`,
+      );
+      // Detached, and not awaited: a slow volume's delete is exactly what the move above keeps off
+      // the provisioning path, so the old trees go in a background shell nothing here waits for. A
+      // failure or a cut leaves them for the next run's cleanup and never fails the step; the
+      // script only ever removes children of TRASH_DIR.
+      void execInSprite(
+        sprites,
+        name,
+        [
+          "sh",
+          "-c",
+          `nohup sh -c '${PRUNE_TRASH}' sh ${TRASH_DIR} ${TRASH_KEEP} >>${TRASH_LOG} 2>&1 </dev/null &`,
+        ],
+        { op: "prune-trash" },
+      ).catch((err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        log(`sprite ${name}: cleaning ${TRASH_DIR} failed: ${detail}`);
+      });
       await cloneRepo();
       begin("setup");
       // the profile first, so the env's setup can use what it installs
