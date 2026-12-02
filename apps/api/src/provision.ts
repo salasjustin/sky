@@ -25,13 +25,17 @@ export const WORKTREES_DIR = "/workspace/worktrees";
 // where a provisioning run moves the previous repo and worktrees instead of deleting them: a rename is
 // instant on one filesystem, while deleting a tree of ~1M files (node_modules) outlasts any step bound
 export const TRASH_DIR = "/workspace/.sky-trash";
-// how many trash entries (one per provisioning run) survive the out-of-band cleanup
-export const TRASH_KEEP = 2;
+// How many trash entries (one per provisioning run that had something to move) survive the cleanup. One:
+// an entry can hold a whole checkout with node_modules, and on a 20 GiB volume a second one beside the
+// live tree and the clone in progress is what fills it.
+export const TRASH_KEEP = 1;
 const TRASH_LOG = "/tmp/sky-trash.log";
-// `sh -c <this> sh <trash> <entry> <path…>`: each path that exists moves into <trash>/<entry>/
-export const MOVE_ASIDE = `mkdir -p "$1/$2" || exit 1; trash=$1; entry=$2; shift 2; for p; do if [ -e "$p" ] || [ -L "$p" ]; then mv -- "$p" "$trash/$entry/" || exit 1; fi; done`;
-// run as `nohup sh -c <this> sh <trash> <keep>`; names sort oldest-first, and the only thing removed is a child of <trash>
-const PRUNE_TRASH = `cd "$1" || exit 0; ls -1 | sort -r | tail -n +$(($2 + 1)) | while read -r e; do rm -rf -- "./$e"; done`;
+// `sh -c <this> sh <trash> <entry> <path…>`: each path that exists moves into <trash>/<entry>/, which a run with
+// nothing to move never creates, so an empty run cannot push a real tree out of the kept entries
+export const MOVE_ASIDE = `trash=$1; entry=$2; shift 2; mkdir -p "$trash" || exit 1; for p; do if [ -e "$p" ] || [ -L "$p" ]; then mkdir -p "$trash/$entry" && mv -- "$p" "$trash/$entry/" || exit 1; fi; done`;
+// run as `nohup sh -c <this> sh <trash> <keep>`: entry names start with a fixed-width epoch, so `sort -r` lists
+// the newest first, the <keep> newest are skipped, and what remains is removed as a child of <trash>
+export const PRUNE_TRASH = `cd "$1" || exit 0; ls -1 | sort -r | tail -n +$(($2 + 1)) | while read -r e; do rm -rf -- "./$e"; done`;
 export const RUNNER_DIR = "/opt/sky";
 export const RUNNER = `${RUNNER_DIR}/runner.mjs`;
 // = the version in packages/runner/package.json; the runner bundle leaves the SDK external

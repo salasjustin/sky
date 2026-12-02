@@ -17,7 +17,12 @@ import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
-import { failInterruptedProvisioning, MOVE_ASIDE } from "./provision.js";
+import {
+  failInterruptedProvisioning,
+  MOVE_ASIDE,
+  PRUNE_TRASH,
+  TRASH_KEEP,
+} from "./provision.js";
 import { spriteNameFor } from "./sprites.js";
 import {
   envFileOf,
@@ -2082,7 +2087,7 @@ test("provisioning a sprite whose repo exists moves it into the trash directory,
   ).toBe(false);
   const clone = calls.findIndex((c) => c.includes("git clone"));
   expect(
-    calls.findIndex((c) => c.includes("/workspace/.sky-trash ")),
+    calls.findIndex((c) => !isPrune(c) && c.includes("/workspace/.sky-trash ")),
   ).toBeLessThan(clone);
   const entry = readdirSync(trashed(root));
   expect(entry).toHaveLength(1);
@@ -2106,6 +2111,38 @@ test("a path that does not exist is skipped rather than failing the step", async
   expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
   const [entry] = readdirSync(trashed(root));
   expect(readdirSync(join(trashed(root), entry ?? ""))).toEqual(["repo"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("a run with nothing to move creates no trash entry, so it cannot push an earlier tree out of the kept ones", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
+  moveAsideLocally(root);
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+  expect(readdirSync(trashed(root))).toEqual([]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("the cleanup script removes every trash entry but the newest, and nothing beside the trash directory", () => {
+  const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
+  const trash = join(root, "trash");
+  const entries = ["001-aaaaaaaa", "002-bbbbbbbb", "003-cccccccc"];
+  for (const entry of entries) {
+    mkdirSync(join(trash, entry, "repo"), { recursive: true });
+    writeFileSync(join(trash, entry, "repo", "file"), entry);
+  }
+  mkdirSync(join(root, "beside"));
+  writeFileSync(join(root, "beside", "keep"), "x");
+  const run = (dir: string) =>
+    spawnSync("sh", ["-c", PRUNE_TRASH, "sh", dir, String(TRASH_KEEP)], {
+      encoding: "utf8",
+    });
+  expect(run(trash).status).toBe(0);
+  expect(readdirSync(trash)).toEqual(["003-cccccccc"]);
+  expect(existsSync(join(root, "beside", "keep"))).toBe(true);
+  // a trash directory that is not there is not an error, and nothing else is walked instead
+  expect(run(join(root, "missing")).status).toBe(0);
+  expect(readdirSync(root).sort()).toEqual(["beside", "trash"]);
   rmSync(root, { recursive: true, force: true });
 });
 
