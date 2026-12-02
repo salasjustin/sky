@@ -2192,6 +2192,90 @@ test("sync relays the gateway's error plainly on stderr, exits 1 and prints noth
   expect(git(repoDir, "rev-parse", "origin/trunk")).toBe(old);
 });
 
+const unauthorized = () =>
+  HttpResponse.json({ message: "Bad credentials" }, { status: 401 });
+
+/** Answers the first `refusals` calls of GitHub's trunk ref with a 401, then lets the real route answer. */
+const refuseTrunkRef = (refusals: number) => {
+  const seen = { calls: 0 };
+  server.use(
+    http.get(`${REPO}/git/ref/heads/trunk`, () => {
+      seen.calls++;
+      if (seen.calls <= refusals) return unauthorized();
+      return undefined;
+    }),
+  );
+  return seen;
+};
+
+const syncWithWarnings = async (cwd: string) => {
+  const io = { out: "", err: "" };
+  const warned: string[] = [];
+  const code = await syncMain(
+    [],
+    ENV,
+    {
+      cwd,
+      stdout: (s) => {
+        io.out += s;
+      },
+      stderr: (s) => {
+        io.err += s;
+      },
+    },
+    { warn: (message) => warned.push(message) },
+  );
+  return { code, warned, ...io };
+};
+
+test("sync retries a 401 on its read once and succeeds, saying so on stderr and as a runner warning", async () => {
+  const { cwd } = await prepare();
+  const seen = refuseTrunkRef(1);
+
+  const result = await syncWithWarnings(cwd);
+
+  expect(result.code).toBe(0);
+  expect(result.out).toContain(TRUNK_CURRENT());
+  expect(seen.calls).toBe(2);
+  expect(result.err).toBe(
+    "GitHub gateway: GET /repos/acme/private/git/ref/heads/trunk answered 401; retrying once in 1 s\n",
+  );
+  expect(result.warned).toEqual([
+    "GitHub gateway: GET /repos/acme/private/git/ref/heads/trunk answered 401 (Bad credentials) and then succeeded on one retry; the connector's credential is working, so this was a one-off refusal",
+  ]);
+});
+
+test("sync whose retried read is refused with a 401 again fails naming the connector's remedy, and posts no warning", async () => {
+  const { cwd } = await prepare();
+  const old = git(repoDir, "rev-parse", "origin/trunk");
+  const seen = refuseTrunkRef(2);
+
+  const result = await syncWithWarnings(cwd);
+
+  expect(result.code).toBe(1);
+  expect(result.out).toBe("");
+  expect(seen.calls).toBe(2);
+  expect(result.err).toContain(
+    "sky sync: GitHub gateway: GET /repos/acme/private/git/ref/heads/trunk returned 401: Bad credentials (after 1 retry); the connection's GitHub grant is gone: re-authorize the connector in the Sprites org, then point the environment at the new one with `sky secret set <env> GITHUB_CONNECTOR --connector=<new connection id>`\n",
+  );
+  expect(result.warned).toEqual([]);
+  expect(git(repoDir, "rev-parse", "origin/trunk")).toBe(old);
+});
+
+test("a run's start-of-run refresh retries a 401 once and posts it as a runner warning, not a failed refresh", async () => {
+  const seen = refuseTrunkRef(1);
+
+  const { code, append } = await runOnce();
+
+  expect(code).toBe(0);
+  expect(seen.calls).toBe(2);
+  expect(append).not.toContain("couldn't refresh from GitHub");
+  expect(warnings).toEqual([
+    "runner: GitHub gateway: GET /repos/acme/private/git/ref/heads/trunk answered 401; retrying once in 1 s",
+    "runner: GitHub gateway: GET /repos/acme/private/git/ref/heads/trunk answered 401 (Bad credentials) and then succeeded on one retry; the connector's credential is working, so this was a one-off refusal",
+  ]);
+});
+
 test("sync without a connector exits 2 saying what to set, and asks GitHub for nothing", async () => {
   const { cwd } = await prepare();
   requests = [];

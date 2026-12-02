@@ -530,6 +530,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
           deps.env,
           io,
           {
+            warn: deps.warn,
             review: async (plan) => {
               await ask(publishAsk(plan));
               sent = plan;
@@ -578,6 +579,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
         ["--branch", plan.branch],
         deps.env,
         io,
+        { warn: deps.warn },
       );
       send({ t: "exit", code });
     } catch (error) {

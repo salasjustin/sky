@@ -2712,6 +2712,175 @@ test.each(
   },
 );
 
+const refused = () =>
+  HttpResponse.json({ message: "Bad credentials" }, { status: 401 });
+
+/** Answers the first `refusals` GETs of `path` with a 401, then lets the route `fakeGitHub` made answer. */
+const refuseRead = (path: string, refusals: number) => {
+  const seen = { calls: 0 };
+  server.use(
+    http.get(`${REPO}${path}`, () => {
+      seen.calls++;
+      if (seen.calls <= refusals) return refused();
+      return undefined;
+    }),
+  );
+  return seen;
+};
+
+const REMEDY =
+  "the connection's GitHub grant is gone: re-authorize the connector in the Sprites org, then point the environment at the new one with `sky secret set <env> GITHUB_CONNECTOR --connector=<new connection id>`";
+
+test.each([
+  ["the repo probe", "", "GET /repos/acme/widgets"],
+  [
+    "the base's ref read",
+    "/git/ref/heads/main",
+    "GET /repos/acme/widgets/git/ref/heads/main",
+  ],
+  [
+    "the open pull request lookup",
+    "/pulls",
+    "GET /repos/acme/widgets/pulls?state=open&head=acme%3Aclaude%2Fagt_1",
+  ],
+])("a 401 on %s is retried once after a pause and the publish succeeds, the retry reported", async (_name, path, where) => {
+  const gh = fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  const seen = refuseRead(path, 1);
+  const warned: string[] = [];
+
+  const { result, sleeps, lines } = retryRun({
+    warn: (message) => warned.push(message),
+  });
+
+  expect((await result).created).toBe(true);
+  expect(seen.calls).toBe(2);
+  expect(sleeps).toEqual([1000]);
+  expect(lines).toEqual([`GitHub gateway: ${where} answered 401; retrying once in 1 s`]);
+  expect(warned).toEqual([
+    `GitHub gateway: ${where} answered 401 (Bad credentials) and then succeeded on one retry; the connector's credential is working, so this was a one-off refusal`,
+  ]);
+  expect(gh.refWrites).toHaveLength(1);
+});
+
+test("a 401 retried successfully with no warn callback is told to progress instead", async () => {
+  fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  refuseRead("/git/ref/heads/main", 1);
+
+  const { result, lines } = retryRun();
+
+  await result;
+  expect(lines).toHaveLength(2);
+  expect(lines[1]).toContain("then succeeded on one retry");
+});
+
+test("a read refused with a 401 twice fails naming the connector remedy, after exactly one retry and with nothing written", async () => {
+  const gh = fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  const seen = refuseRead("/git/ref/heads/main", 2);
+  const warned: string[] = [];
+
+  const { result, sleeps } = retryRun({
+    warn: (message) => warned.push(message),
+  });
+
+  await expect(result).rejects.toThrow(
+    `GitHub gateway: GET /repos/acme/widgets/git/ref/heads/main returned 401: Bad credentials (after 1 retry); ${REMEDY}`,
+  );
+  await expect(result).rejects.toMatchObject({ status: 401 });
+  expect(seen.calls).toBe(2);
+  expect(sleeps).toEqual([1000]);
+  expect(warned).toEqual([]);
+  expect(gh.refWrites).toEqual([]);
+  expect(gh.blobs).toEqual([]);
+});
+
+test.each([
+  ["POST", "/git/blobs"],
+  ["POST", "/git/trees"],
+  ["POST", "/git/commits"],
+  ["POST", "/git/refs"],
+])("a 401 on the write %s %s is not retried: it fails as GitHub sent it, with no remedy and no pause", async (_method, path) => {
+  fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  let calls = 0;
+  server.use(
+    http.post(`${REPO}${path}`, () => {
+      calls++;
+      return refused();
+    }),
+  );
+  const warned: string[] = [];
+
+  const { result, sleeps, lines } = retryRun({
+    warn: (message) => warned.push(message),
+  });
+
+  const error = await result.then(
+    () => undefined,
+    (thrown: unknown) => thrown,
+  );
+  expect(error).toBeInstanceOf(GatewayError);
+  expect((error as GatewayError).status).toBe(401);
+  expect((error as GatewayError).message).toBe(
+    `GitHub gateway: POST /repos/acme/widgets${path} returned 401: Bad credentials`,
+  );
+  expect((error as GatewayError).message).not.toContain("sky secret set");
+  expect(calls).toBe(1);
+  expect(sleeps).toEqual([]);
+  expect(lines).toEqual([]);
+  expect(warned).toEqual([]);
+});
+
+test("a 401 on the ref update is not retried either", async () => {
+  writeFileSync(join(work, "a.txt"), "first\n");
+  const first = commit("Add a");
+  writeFileSync(join(work, "b.txt"), "second\n");
+  commit("Add b");
+  fakeGitHub({ ref: first });
+  let calls = 0;
+  server.use(
+    http.patch(`${REPO}/git/refs/heads/claude/agt_1`, () => {
+      calls++;
+      return refused();
+    }),
+  );
+
+  const { result, sleeps } = retryRun();
+
+  await expect(result).rejects.toThrow(
+    "GitHub gateway: PATCH /repos/acme/widgets/git/refs/heads/claude/agt_1 returned 401: Bad credentials",
+  );
+  expect(calls).toBe(1);
+  expect(sleeps).toEqual([]);
+});
+
+test("a 401 does not reach the transient 5xx retries: a 502 after it is retried on its own count", async () => {
+  fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  let calls = 0;
+  server.use(
+    http.get(`${REPO}/git/ref/heads/main`, () => {
+      calls++;
+      if (calls === 1) return refused();
+      if (calls === 2) return badGateway();
+      return undefined;
+    }),
+  );
+
+  const { result, sleeps } = retryRun();
+
+  expect((await result).created).toBe(true);
+  expect(calls).toBe(3);
+  expect(sleeps).toEqual([1000, 1000]);
+});
+
 test("a 502 on the fast-forward of an existing ref is retried and succeeds", async () => {
   writeFileSync(join(work, "a.txt"), "first\n");
   const first = commit("Add a");
