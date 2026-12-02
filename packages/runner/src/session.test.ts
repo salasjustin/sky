@@ -1226,6 +1226,32 @@ test("with a GitHub connector held by the runner, the session is told to publish
   }
 });
 
+test("a run that can publish raises the Bash tool's ceiling to the wait a publish call holds, and names that timeout in the instruction", async () => {
+  // the stock ceiling is ten minutes, and a person may take longer than that to answer a `publish`
+  // ask: the call would be cut, withdrawing the request, while the runner would still have held it
+  const waitTimeoutMs = 120 * 60_000;
+  const holdMs = waitTimeoutMs + 600_000;
+  const query = scripted([init, success]);
+  await runSession(
+    { ...config, waitTimeoutMs },
+    {
+      query,
+      post: recorder().post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      connector: { GITHUB_CONNECTOR: "conn_123" },
+    },
+  );
+  const options = query.calls[0]?.options;
+  expect(options?.settings).toMatchObject({
+    env: { BASH_MAX_TIMEOUT_MS: String(holdMs) },
+  });
+  const prompt = options?.systemPrompt as { append?: string } | undefined;
+  const append = prompt?.append ?? "";
+  expect(append).toContain(`timeout: ${holdMs}`);
+  expect(append).not.toContain("10-minute");
+});
+
 const appendOf = async (
   checks: string[],
   credentialEnv: NodeJS.ProcessEnv = {},
