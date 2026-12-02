@@ -1188,24 +1188,28 @@ describe("runFxSession", () => {
     });
 
     test("while the call is in flight the token file is the run user's own, mode 0600, in a 0700 directory", async () => {
-      let seen:
-        | {
-            file: ReturnType<typeof statSync>;
-            dir: ReturnType<typeof statSync>;
-          }
-        | undefined;
+      const seen: {
+        isFile?: boolean;
+        uid?: number;
+        mode?: number;
+        dirMode?: number;
+      } = {};
       publishRun.mockImplementation(async (_values, _env, io) => {
         const file = sent()[0].env.tokenFile as string;
-        seen = { file: statSync(file), dir: statSync(dirname(file)) };
+        const fileStat = statSync(file);
+        seen.isFile = fileStat.isFile();
+        seen.uid = Number(fileStat.uid);
+        seen.mode = Number(fileStat.mode);
+        seen.dirMode = Number(statSync(dirname(file)).mode);
         io.stdout("https://github.com/o/r/pull/9\n");
         return 0;
       });
       expect(await publishing()).toBe(0);
       expect(publishRun).toHaveBeenCalledOnce();
-      expect(seen?.file.isFile()).toBe(true);
-      expect(seen?.file.uid).toBe(process.getuid?.());
-      expect((seen?.file.mode ?? 0) & 0o777).toBe(0o600);
-      expect((seen?.dir.mode ?? 0) & 0o777).toBe(0o700);
+      expect(seen.isFile).toBe(true);
+      expect(seen.uid).toBe(process.getuid?.());
+      expect((seen.mode ?? 0) & 0o777).toBe(0o600);
+      expect((seen.dirMode ?? 0) & 0o777).toBe(0o700);
     });
 
     test.each([
