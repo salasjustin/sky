@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -16,7 +17,12 @@ import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
-import { failInterruptedProvisioning } from "./provision.js";
+import {
+  failInterruptedProvisioning,
+  MOVE_ASIDE,
+  PRUNE_TRASH,
+  TRASH_KEEP,
+} from "./provision.js";
 import { spriteNameFor } from "./sprites.js";
 import {
   envFileOf,
@@ -116,6 +122,16 @@ const pluginsCall = (sprite: string) =>
     ),
   );
 
+const moveCall = (sprite: string) =>
+  expect.stringMatching(
+    new RegExp(
+      `^exec ${sprite} - sh -c .+ sh /workspace/.sky-trash \\d{15}-[0-9a-f]{8} /workspace/repo /workspace/worktrees$`,
+    ),
+  );
+// the prune runs detached, so where its call lands among the steps' calls is not pinned
+const isPrune = (call: string) => call.includes(" nohup sh -c ");
+const withoutPrune = (calls: string[]) => calls.filter((c) => !isPrune(c));
+
 const BASE_FILE = "/tmp/sky-base.json";
 const LEFTOVER_BASE_FILE = "/tmp/sky-base-profile.json";
 // the profile step's script is opaque here; the base profile tests below run it in node and pin what it does
@@ -195,12 +211,12 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     failure: null,
   });
   const sprite = spriteNameFor(created.id);
-  expect(wire.calls).toEqual([
+  expect(withoutPrune(wire.calls)).toEqual([
     `get ${sprite}`,
     `create ${sprite}`,
     `label ${sprite}`,
     `exec ${sprite} - sh -c ${installRunnerSdk} &> /tmp/sky-sdk.log`,
-    `exec ${sprite} - rm -rf /workspace/repo /workspace/worktrees`,
+    moveCall(sprite),
     `exec ${sprite} - git clone https://github.com/acme/kru.git /workspace/repo &> /tmp/sky-clone.log`,
     ...baseApplyCalls(sprite),
     setupCall(sprite, "pnpm install"),
@@ -1081,11 +1097,11 @@ test("PATCH that changes setup reruns setup and replaces checkpointId", async ()
     checkpointId: "v2",
   });
   const sprite = spriteNameFor(id);
-  expect(wire.calls).toEqual([
+  expect(withoutPrune(wire.calls)).toEqual([
     `get ${sprite}`,
     `label ${sprite}`,
     `exec ${sprite} - sh -c ${installRunnerSdk} &> /tmp/sky-sdk.log`,
-    `exec ${sprite} - rm -rf /workspace/repo /workspace/worktrees`,
+    moveCall(sprite),
     `exec ${sprite} - git clone https://github.com/acme/kru.git /workspace/repo &> /tmp/sky-clone.log`,
     ...baseApplyCalls(sprite),
     setupCall(sprite, "pnpm install --frozen-lockfile"),
@@ -1151,12 +1167,12 @@ test("with a connector, provisioning checks the profile's store out through the 
   const { id, env } = await reprovisionWith(githubConnector);
   expect(env).toMatchObject({ status: "ready", failure: null });
   const sprite = spriteNameFor(id);
-  expect(wire.calls).toEqual([
+  expect(withoutPrune(wire.calls)).toEqual([
     `get ${sprite}`,
     `label ${sprite}`,
     // the runner loads the SDK at startup, so a fresh sprite's repo-pull needs it installed first
     `exec ${sprite} - sh -c ${installRunnerSdk} &> /tmp/sky-sdk.log`,
-    `exec ${sprite} - rm -rf /workspace/repo /workspace/worktrees`,
+    moveCall(sprite),
     `exec ${sprite} - sha256sum /opt/sky/runner.mjs`,
     `write ${sprite} /opt/sky/runner.mjs.provision-${id}`,
     `exec ${sprite} - mv -f /opt/sky/runner.mjs.provision-${id} /opt/sky/runner.mjs`,
@@ -2028,6 +2044,153 @@ test("a retry clears the previous failure while it provisions", async () => {
 const retry = (id: string, headers: Record<string, string> = auth) =>
   app.request(`/v1/environments/${id}/retry`, { method: "POST", headers });
 
+/** Runs the move-aside script in a real shell against a scratch root standing in for /workspace. */
+function moveAsideLocally(root: string) {
+  const local = (path: string) => join(root, path);
+  wire.exec = (argv) => {
+    if (argv[0] !== "sh" || argv[2] !== MOVE_ASIDE) return { exitCode: 0 };
+    const out = spawnSync(
+      "sh",
+      [
+        "-c",
+        MOVE_ASIDE,
+        "sh",
+        ...argv.slice(4).map((a) => (a.startsWith("/") ? local(a) : a)),
+      ],
+      { encoding: "utf8" },
+    );
+    return { exitCode: out.status ?? 1, stderr: out.stderr };
+  };
+}
+
+const trashed = (root: string) => join(root, "/workspace/.sky-trash");
+
+test("provisioning a sprite whose repo exists moves it into the trash directory, deleting nothing recursively before the clone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
+  mkdirSync(join(root, "/workspace/repo/node_modules"), { recursive: true });
+  writeFileSync(join(root, "/workspace/repo/node_modules/dep.js"), "x");
+  mkdirSync(join(root, "/workspace/worktrees/agt_1"), { recursive: true });
+  moveAsideLocally(root);
+  const logged: string[] = [];
+  app = createApp({
+    db,
+    config: testConfig(),
+    sprites: new SpritesClient(spritesToken),
+    log: (line) => logged.push(line),
+    nudgeDeliveries: () => {},
+  });
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+  const calls = wire.calls.filter((c) => c.startsWith("exec"));
+  expect(
+    calls.some((c) => / rm -rf /.test(c) && c.includes("/workspace/repo")),
+  ).toBe(false);
+  const clone = calls.findIndex((c) => c.includes("git clone"));
+  expect(
+    calls.findIndex((c) => !isPrune(c) && c.includes("/workspace/.sky-trash ")),
+  ).toBeLessThan(clone);
+  const entry = readdirSync(trashed(root));
+  expect(entry).toHaveLength(1);
+  expect(
+    existsSync(join(trashed(root), entry[0] ?? "", "repo/node_modules/dep.js")),
+  ).toBe(true);
+  expect(
+    existsSync(join(trashed(root), entry[0] ?? "", "worktrees/agt_1")),
+  ).toBe(true);
+  expect(existsSync(join(root, "/workspace/repo"))).toBe(false);
+  expect(logged.join("\n")).toContain(`/workspace/.sky-trash/${entry[0]}`);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("a path that does not exist is skipped rather than failing the step", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
+  // only the repo exists; there are no worktrees yet
+  mkdirSync(join(root, "/workspace/repo"), { recursive: true });
+  moveAsideLocally(root);
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+  const [entry] = readdirSync(trashed(root));
+  expect(readdirSync(join(trashed(root), entry ?? ""))).toEqual(["repo"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("a provisioning that finds nothing to move creates no trash entry, so it cannot push an earlier tree out of the kept one", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
+  moveAsideLocally(root);
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+  expect(readdirSync(trashed(root))).toEqual([]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("the cleanup removes every trash entry but the newest, leaves what is beside the trash directory, and ignores a missing one", () => {
+  // runs the cleanup script under sh on a temp directory: three entries, and a sibling directory that must survive
+  const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
+  const trash = join(root, "trash");
+  const entries = ["001-aaaaaaaa", "002-bbbbbbbb", "003-cccccccc"];
+  for (const entry of entries) {
+    mkdirSync(join(trash, entry, "repo"), { recursive: true });
+    writeFileSync(join(trash, entry, "repo", "file"), entry);
+  }
+  mkdirSync(join(root, "beside"));
+  writeFileSync(join(root, "beside", "keep"), "x");
+  const run = (dir: string) =>
+    spawnSync("sh", ["-c", PRUNE_TRASH, "sh", dir, String(TRASH_KEEP)], {
+      encoding: "utf8",
+    });
+  expect(run(trash).status).toBe(0);
+  expect(readdirSync(trash)).toEqual(["003-cccccccc"]);
+  expect(existsSync(join(root, "beside", "keep"))).toBe(true);
+  // a trash directory that is not there is not an error, and nothing else is walked instead
+  expect(run(join(root, "missing")).status).toBe(0);
+  expect(readdirSync(root).sort()).toEqual(["beside", "trash"]);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("provisioning reaches ready without waiting for the cleanup of older trash entries", async () => {
+  wire.exec = (argv) =>
+    argv.join(" ").includes("nohup")
+      ? { exitCode: 1, stderr: "rm: Read-only file system" }
+      : { exitCode: 0 };
+  const logged: string[] = [];
+  app = createApp({
+    db,
+    config: testConfig(),
+    sprites: new SpritesClient(spritesToken),
+    log: (line) => logged.push(line),
+    nudgeDeliveries: () => {},
+  });
+  // the cleanup is held until the env is ready, then exits 1: provisioning must not wait on it or fail on it
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  wire.gate = (call) => (isPrune(call) ? held : Promise.resolve());
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({
+    status: "ready",
+    checkpointId: "v1",
+    failure: null,
+  });
+  expect(wire.calls.some(isPrune)).toBe(true);
+  release();
+});
+
+test("two provisionings in a row move the old repo to two distinct trash names", async () => {
+  wire.exec = (argv) =>
+    isSetup(argv) ? { exitCode: 1, stderr: "boom\n" } : { exitCode: 0 };
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  await settled(id);
+  wire.exec = () => ({ exitCode: 0 });
+  expect((await retry(id)).status).toBe(202);
+  await settled(id);
+  const names = wire.calls
+    .filter((c) => !isPrune(c) && c.includes(" sh /workspace/.sky-trash "))
+    .map((c) => c.split(" sh /workspace/.sky-trash ")[1]?.split(" ")[0]);
+  expect(names).toHaveLength(2);
+  expect(new Set(names).size).toBe(2);
+});
+
 test("retry of a setup failure reruns provisioning on the same spec and ends ready", async () => {
   wire.exec = (argv) =>
     isSetup(argv) ? { exitCode: 1, stderr: "boom\n" } : { exitCode: 0 };
@@ -2044,11 +2207,11 @@ test("retry of a setup failure reruns provisioning on the same spec and ends rea
   });
   expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
   const sprite = spriteNameFor(id);
-  expect(wire.calls).toEqual([
+  expect(withoutPrune(wire.calls)).toEqual([
     `get ${sprite}`,
     `label ${sprite}`,
     `exec ${sprite} - sh -c ${installRunnerSdk} &> /tmp/sky-sdk.log`,
-    `exec ${sprite} - rm -rf /workspace/repo /workspace/worktrees`,
+    moveCall(sprite),
     `exec ${sprite} - git clone https://github.com/acme/kru.git /workspace/repo &> /tmp/sky-clone.log`,
     ...baseApplyCalls(sprite),
     setupCall(sprite, "pnpm install"),
