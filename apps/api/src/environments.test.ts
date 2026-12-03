@@ -2114,7 +2114,7 @@ test("a path that does not exist is skipped rather than failing the step", async
   rmSync(root, { recursive: true, force: true });
 });
 
-test("a run with nothing to move creates no trash entry, so it cannot push an earlier tree out of the kept ones", async () => {
+test("a provisioning that finds nothing to move creates no trash entry, so it cannot push an earlier tree out of the kept one", async () => {
   const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
   moveAsideLocally(root);
   const { id } = (await (await post(kru)).json()) as { id: string };
@@ -2123,7 +2123,8 @@ test("a run with nothing to move creates no trash entry, so it cannot push an ea
   rmSync(root, { recursive: true, force: true });
 });
 
-test("the cleanup script removes every trash entry but the newest, and nothing beside the trash directory", () => {
+test("the cleanup removes every trash entry but the newest, leaves what is beside the trash directory, and ignores a missing one", () => {
+  // runs the cleanup script under sh on a temp directory: three entries, and a sibling directory that must survive
   const root = mkdtempSync(join(tmpdir(), "sky-trash-"));
   const trash = join(root, "trash");
   const entries = ["001-aaaaaaaa", "002-bbbbbbbb", "003-cccccccc"];
@@ -2146,7 +2147,7 @@ test("the cleanup script removes every trash entry but the newest, and nothing b
   rmSync(root, { recursive: true, force: true });
 });
 
-test("a cleanup of old trash that fails or never answers does not hold up provisioning, which still reaches ready", async () => {
+test("provisioning reaches ready without waiting for the cleanup of older trash entries", async () => {
   wire.exec = (argv) =>
     argv.join(" ").includes("nohup")
       ? { exitCode: 1, stderr: "rm: Read-only file system" }
@@ -2159,7 +2160,7 @@ test("a cleanup of old trash that fails or never answers does not hold up provis
     log: (line) => logged.push(line),
     nudgeDeliveries: () => {},
   });
-  // held until the env is ready: provisioning must not wait on it
+  // the cleanup is held until the env is ready, then exits 1: provisioning must not wait on it or fail on it
   let release = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;

@@ -20,21 +20,22 @@ import {
 } from "./sprites.js";
 
 export const REPO_DIR = "/workspace/repo";
-// the runner's worktrees point at the clone, so they go when it does
+// the runner's worktrees point at the clone, so they move aside with it
 export const WORKTREES_DIR = "/workspace/worktrees";
-// where a provisioning run moves the previous repo and worktrees instead of deleting them: a rename is
-// instant on one filesystem, while deleting a tree of ~1M files (node_modules) outlasts any step bound
+// Where a provisioning run moves the previous repo and worktrees instead of deleting them: a rename is
+// instant on one filesystem, while deleting the ~930k-file node_modules of one environment, at the 5 files/s
+// measured on its sprite, outlasted the step's one-minute bound on every retry
 export const TRASH_DIR = "/workspace/.sky-trash";
-// How many trash entries (one per provisioning run that had something to move) survive the cleanup. One:
-// an entry can hold a whole checkout with node_modules, and on a 20 GiB volume a second one beside the
-// live tree and the clone in progress is what fills it.
+// How many moved-aside trees (one entry per run that had something to move) the cleanup leaves. One: a tree
+// can hold a whole checkout with node_modules, and a second beside the live repo and the clone in progress
+// can fill a 20 GiB volume.
 export const TRASH_KEEP = 1;
 const TRASH_LOG = "/tmp/sky-trash.log";
-// `sh -c <this> sh <trash> <entry> <path…>`: each path that exists moves into <trash>/<entry>/, which a run with
-// nothing to move never creates, so an empty run cannot push a real tree out of the kept entries
+// `sh -c <this> sh <trash> <entry> <path…>`: each path that exists moves into <trash>/<entry>/, which a run
+// with nothing to move never creates, so an empty run cannot push a real tree out of the kept entry
 export const MOVE_ASIDE = `trash=$1; entry=$2; shift 2; mkdir -p "$trash" || exit 1; for p; do if [ -e "$p" ] || [ -L "$p" ]; then mkdir -p "$trash/$entry" && mv -- "$p" "$trash/$entry/" || exit 1; fi; done`;
 // run as `nohup sh -c <this> sh <trash> <keep>`: entry names start with a fixed-width epoch, so `sort -r` lists
-// the newest first, the <keep> newest are skipped, and what remains is removed as a child of <trash>
+// the newest first, the <keep> newest are skipped, and every other entry is removed as a child of <trash>
 export const PRUNE_TRASH = `cd "$1" || exit 0; ls -1 | sort -r | tail -n +$(($2 + 1)) | while read -r e; do rm -rf -- "./$e"; done`;
 export const RUNNER_DIR = "/opt/sky";
 export const RUNNER = `${RUNNER_DIR}/runner.mjs`;
@@ -636,7 +637,8 @@ export function createProvisioner({
         "/tmp/sky-sdk.log",
       );
       begin("clone");
-      // sortable, and unique per run so a second retry never collides with the first's entry
+      // <epoch ms, zero-padded so names sort by age>-<8 hex>: unique per run, so a second retry never
+      // collides with the first's entry
       const entry = `${Date.now().toString().padStart(15, "0")}-${randomUUID().slice(0, 8)}`;
       await exec(
         [
@@ -652,11 +654,11 @@ export function createProvisioner({
         "mv-repo",
       );
       log(
-        `sprite ${name}: moved any previous ${REPO_DIR} and ${WORKTREES_DIR} to ${TRASH_DIR}/${entry} instead of deleting them`,
+        `sprite ${name}: moved the previous ${REPO_DIR} and ${WORKTREES_DIR}, where present, to ${TRASH_DIR}/${entry}; older trash is deleted in the background`,
       );
       // Detached, and not awaited: a slow volume's delete is exactly what the move above keeps off
-      // the provisioning path, so the old trees go in a background shell nothing here waits for. A
-      // failure or a cut leaves them for the next run's cleanup and never fails the step; the
+      // the provisioning path, so older trash entries go in a background shell nothing here waits
+      // for. A failure or a cut leaves them for the next run's cleanup and never fails the step; the
       // script only ever removes children of TRASH_DIR.
       void execInSprite(
         sprites,
