@@ -9166,6 +9166,7 @@ describe("the memory cap", () => {
     expect(error).toContain(
       `shares; running then: "pnpm build". Run fewer heavy jobs`,
     );
+    expect(error).not.toMatch(/preview/i);
     expect(error).not.toContain("runner_lost");
   });
 
