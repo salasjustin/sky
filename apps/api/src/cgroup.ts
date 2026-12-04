@@ -25,11 +25,14 @@ const DROP_CACHES = "/proc/sys/vm/drop_caches";
 // The kernel leaves memory charged to the group that first used it, so when this setup moved any
 // process, the clean page cache is dropped once afterwards, releasing the cache charged outside `capped`
 // before the move (slab, anonymous and mapped memory stay where they were charged); a failure to drop
-// it is ignored.
+// it is ignored. It runs from an EXIT trap, so a setup that moved processes and then failed a later step
+// still releases that cache; the file is read into `drop` first, as `fail` exits from inside a function,
+// where `$4` is no longer the script's.
 // $1 is `sky`'s `memory.max` in bytes, $2 `capped`'s, $3 the cgroup mount, $4 the file that drops the
 // page cache. A failure prints `<step>: <error>` and exits 1; a value already in place is not written
 // again, so a second run changes nothing.
-export const CGROUP_SETUP = `R="\${3:-${CGROUP_ROOT}}"; C="$R/capped"; S="$C/sky"; B="$C/base"; moved=0
+export const CGROUP_SETUP = `R="\${3:-${CGROUP_ROOT}}"; C="$R/capped"; S="$C/sky"; B="$C/base"; moved=0; drop="\${4:-${DROP_CACHES}}"
+trap 'if [ "$moved" = 1 ]; then { sync; echo 1 > "$drop"; } 2>/dev/null || true; fi' EXIT
 fail() { printf '%s: %s\\n' "$1" "$2"; exit 1; }
 put() { [ "$(cat "$2" 2>/dev/null)" = "$1" ] && return 0; o=$( { echo "$1" > "$2"; } 2>&1 ) || fail "$3" "$o"; }
 move() { for _ in 1 2 3; do pids=$(cat "$1/cgroup.procs" 2>/dev/null); [ -n "$pids" ] || return 0; for p in $pids; do { echo "$p" > "$2/cgroup.procs"; } 2>/dev/null && moved=1; done; done; }
@@ -49,8 +52,7 @@ for g in base sky; do
 done
 put "$2" "$C/memory.max" "set capped memory.max"
 put "$1" "$S/memory.max" "set memory.max"
-put max "$S/memory.high" "set memory.high"
-if [ "$moved" = 1 ]; then { sync; echo 1 > "\${4:-${DROP_CACHES}}"; } 2>/dev/null || true; fi`;
+put max "$S/memory.high" "set memory.high"`;
 
 /**
  * Shell that lifts the caps off the cgroups an earlier setup left (`capped`, `sky`, and the root-level

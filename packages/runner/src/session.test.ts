@@ -8912,9 +8912,38 @@ describe("the memory cap", () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("killed 1 of this run's commands for memory");
     expect(warnings[0]).toContain(
-      "at the sprite's memory cap (7424 MB for Sky's work)",
+      `at the sprite's memory cap (7424 MB for Sky's work), command "pnpm build". A killed command returned`,
     );
-    expect(warnings[0]).toContain('"pnpm build"');
+  });
+
+  test("a warning that names more than one killed command says commands, with no parentheses around them", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const test2 = {
+      ...bash("t2"),
+      tool_input: { command: "pnpm test" },
+    };
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        hook("PreToolUse", test2),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...test2, error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      `(7424 MB for Sky's work), commands "pnpm build"; "pnpm test". A killed command returned`,
+    );
   });
 
   test("the warning and the out_of_memory error state the cap the sprite was set up with", async () => {

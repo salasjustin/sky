@@ -248,13 +248,16 @@ test("the first setup drops the page cache once, after the root's processes move
 
 test("the setup drops the page cache through /proc/sys/vm/drop_caches unless told otherwise", () => {
   // a literal pin: a wrong path here fails silently (the drop's failure is ignored), so nothing else would notice
-  expect(CGROUP_SETUP).toMatch(
-    /echo 1 > "\$\{4:-\/proc\/sys\/vm\/drop_caches\}"/,
-  );
+  expect(CGROUP_SETUP).toMatch(/drop="\$\{4:-\/proc\/sys\/vm\/drop_caches\}"/);
+  expect(CGROUP_SETUP).toContain('echo 1 > "$drop"');
 });
 
 test("a page cache drop that can't be written still leaves the setup done, with the caps in place", () => {
   sprite();
+  // a real kernel creates a cgroup's `cgroup.subtree_control` with the directory; the stand-in's
+  // `mkdir -p` in the script can't, so the file is there before the script reads it
+  mkdirSync(join(root, "capped"));
+  writeFileSync(join(root, "capped/cgroup.subtree_control"), "");
   const out = run(7783743488, 8321499136, undefined, join(root, "no/such/dir"));
   expect(out.status).toBe(0);
   expect(out.stdout).toBe("");
@@ -264,6 +267,26 @@ test("a page cache drop that can't be written still leaves the setup done, with 
   expect(existsSync(join(root, "no"))).toBe(false);
   expect(read("capped/memory.max")).toBe("8321499136");
   expect(read("capped/sky/memory.max")).toBe("7783743488");
+});
+
+test("a setup that moved processes and then fails a later step still drops the page cache, and still fails naming the step", () => {
+  sprite();
+  mkdirSync(join(root, "capped"));
+  mkdirSync(join(root, "capped/cgroup.subtree_control"));
+  const out = run();
+  expect(out.status).toBe(1);
+  expect(out.stdout).toMatch(/^enable memory controller in capped: /);
+  // the root's processes had moved before the step failed
+  expect(read("capped/base/cgroup.procs")).toBe("2");
+  expect(syncCalls()).toBe(1);
+  expect(dropped()).toBe("1");
+});
+
+test("a setup that fails before moving any process drops no cache", () => {
+  sprite("cpuset cpu io pids");
+  expect(run().status).toBe(1);
+  expect(dropped()).toBe(false);
+  expect(syncCalls()).toBe(0);
 });
 
 test("a migration from the old layout drops the page cache too", () => {

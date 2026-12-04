@@ -1995,7 +1995,7 @@ function namedCommands(commands: string[], verb = "ran"): string {
     JSON.stringify(c.length > COMMAND_MAX ? `${c.slice(0, COMMAND_MAX)}…` : c),
   );
   return verb === "ran"
-    ? ` (command: ${cut.join("; ")})`
+    ? `, ${unique.length === 1 ? "command" : "commands"} ${cut.join("; ")}`
     : `; running then: ${cut.join("; ")}`;
 }
 
