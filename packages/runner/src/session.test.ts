@@ -17,6 +17,7 @@ import {
   statSync,
   symlinkSync,
   truncateSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
@@ -9203,10 +9204,11 @@ describe("the memory cap", () => {
         },
       );
     await run();
-    const before = statSync(file).mtimeMs;
-    await new Promise((r) => setTimeout(r, 25));
+    // a fixed past mtime: a rewrite of the same text moves it to now, on any filesystem's granularity
+    const past = new Date("2000-01-01T00:00:00Z");
+    utimesSync(file, past, past);
     await run();
-    expect(statSync(file).mtimeMs).toBe(before);
+    expect(statSync(file).mtime).toEqual(past);
   });
 
   test("a home the rules can't be written into puts the budget in the session's prompt, with one warning", async () => {

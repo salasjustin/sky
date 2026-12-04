@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,32 +37,77 @@ function sprite(controllers = "cpuset cpu io memory pids") {
   writeFileSync(join(root, "cgroup.procs"), "1\n2\n");
 }
 
-// `rmdir` of a cgroup directory works where it holds only the kernel's own files; the stand-in's hold
-// plain ones, so a shim removes them
-function rmdirShim() {
+/**
+ * The two cgroup behaviors the stand-in's plain files lack, for a test that relies on them:
+ * - a write of a pid to a `cgroup.procs` appends it there and takes it out of every other group's
+ *   (done by an `echo` function that bash loads through BASH_ENV; it finds the file being written
+ *   from the shell's stdout);
+ * - `rmdir` of a group that still holds a process fails with EBUSY, and removes an empty one.
+ */
+function kernelStandIn() {
   const bin = `${root}-bin`;
   mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, "rmdir"), '#!/bin/sh\nrm -rf "$@"\n', {
-    mode: 0o755,
-  });
-  return bin;
+  const log = join(bin, "moves");
+  writeFileSync(log, "");
+  writeFileSync(
+    join(bin, "rmdir"),
+    `#!/bin/sh
+for d in "$@"; do
+  if [ -s "$d/cgroup.procs" ]; then
+    echo "rmdir: $d: Device or resource busy" >&2
+    exit 1
+  fi
+  rm -rf "$d"
+done
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "env.sh"),
+    `echo() {
+  builtin echo "$@"
+  case "$1" in ''|*[!0-9]*) return 0;; esac
+  local dest f
+  dest=$(readlink "/proc/$$/fd/1")
+  case "$dest" in */cgroup.procs) ;; *) return 0;; esac
+  sed -i "/^$1 /d" "${log}"
+  printf '%s %s\\n' "$1" "$dest" >> "${log}"
+  for f in $(find "${root}" -name cgroup.procs); do
+    [ "$f" = "$dest" ] || sed -i "/^$1\\$/d" "$f"
+  done
+  awk -v d="$dest" '$2 == d { print $1 }' "${log}" > "$dest"
+}
+`,
+  );
+  return { PATH: `${bin}:${process.env.PATH}`, BASH_ENV: join(bin, "env.sh") };
 }
 
-const run = (max = 7783743488, parent = 8321499136, shim?: string) =>
+const run = (
+  max = 7783743488,
+  parent = 8321499136,
+  standIn?: Record<string, string>,
+) =>
   spawnSync(
     "bash",
     ["-c", CGROUP_SETUP, "_", String(max), String(parent), root],
     {
       encoding: "utf8",
       // bash's error text is localized; the tests match its English
-      env: {
-        ...process.env,
-        LC_ALL: "C",
-        ...(shim && { PATH: `${shim}:${process.env.PATH}` }),
-      },
+      env: { ...process.env, LC_ALL: "C", ...standIn },
     },
   );
 const read = (path: string) => readFileSync(join(root, path), "utf8").trim();
+
+const PAST = new Date("2000-01-01T00:00:00Z");
+
+/** Sets every file's modification time to PAST, so a rewrite shows as a newer one on any filesystem. */
+function backdate(dir = root) {
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) backdate(path);
+    else utimesSync(path, PAST, PAST);
+  }
+}
 
 /** Every file under the mount with its content and modification time. */
 function snapshot(dir = root): Record<string, string> {
@@ -109,13 +155,14 @@ function oldLayout() {
   writeFileSync(join(root, "sky/memory.high"), "7394556928\n");
 }
 
-test("a sprite with the old base and sky at the root has their processes moved under capped, and the empty groups removed", async () => {
+test("a sprite with the old base and sky at the root has their processes moved under capped, and the empty groups removed", () => {
   oldLayout();
-  const shim = rmdirShim();
-  const out = run(7783743488, 8321499136, shim);
+  const standIn = kernelStandIn();
+  const out = run(7783743488, 8321499136, standIn);
   expect(out.status).toBe(0);
   expect(out.stdout).toBe("");
-  expect(read("capped/base/cgroup.procs")).toBe("11");
+  // every pid of each group, and the stand-in's rmdir only removes a group the move emptied
+  expect(read("capped/base/cgroup.procs")).toBe("10\n11");
   expect(read("capped/sky/cgroup.procs")).toBe("20");
   expect(existsSync(join(root, "base"))).toBe(false);
   expect(existsSync(join(root, "sky"))).toBe(false);
@@ -125,28 +172,28 @@ test("a sprite with the old base and sky at the root has their processes moved u
   expect(read("capped/memory.max")).toBe("8321499136");
   expect(read("capped/cgroup.subtree_control")).toContain("+memory");
   // and a run after the migration changes nothing
+  backdate();
   const first = snapshot();
-  await new Promise((r) => setTimeout(r, 25));
-  expect(run(7783743488, 8321499136, shim).status).toBe(0);
+  expect(run(7783743488, 8321499136, standIn).status).toBe(0);
   expect(snapshot()).toEqual(first);
 });
 
-test("a second run changes nothing: no file is rewritten", async () => {
+test("a second run changes nothing: no file is rewritten", () => {
   sprite();
   expect(run().status).toBe(0);
+  backdate();
   const first = snapshot();
-  await new Promise((r) => setTimeout(r, 25));
   const second = run();
   expect(second.status).toBe(0);
   expect(second.stdout).toBe("");
   expect(snapshot()).toEqual(first);
 });
 
-test("a changed cap is written on the next run, and only the changed values", async () => {
+test("a changed cap is written on the next run, and only the changed values", () => {
   sprite();
   expect(run().status).toBe(0);
+  backdate();
   const first = snapshot();
-  await new Promise((r) => setTimeout(r, 25));
   expect(run(3000000000, 3500000000).status).toBe(0);
   const second = snapshot();
   expect(read("capped/sky/memory.max")).toBe("3000000000");
@@ -205,6 +252,19 @@ test("with the cap off, the reset lifts every limit off the cgroups an earlier s
   expect(read("capped/memory.max")).toBe("max");
   expect(read("capped/sky/memory.max")).toBe("max");
   expect(read("capped/sky/memory.high")).toBe("max");
+});
+
+test.each([
+  "capped",
+  "capped/sky",
+])("with the cap off, the reset lifts a memory.high above max in %s", (dir) => {
+  sprite();
+  expect(run().status).toBe(0);
+  // an earlier version's memory.high; capped/memory.high doesn't exist until one is written
+  writeFileSync(join(root, dir, "memory.high"), "7394556928\n");
+  const out = reset();
+  expect(out.status).toBe(0);
+  expect(read(`${dir}/memory.high`)).toBe("max");
 });
 
 test("with the cap off, the reset also lifts the sky cgroup an older layout left at the root", () => {
