@@ -205,7 +205,7 @@ async function main(): Promise<void> {
     signal: controller.signal,
   });
   await step("sprite hold", () => hold.ready);
-  // the runner, and so everything the run starts, goes into the capped cgroup the API set up; a step that
+  // the runner, and so everything the run starts, goes into the `sky` cgroup the API set up; a step that
   // fails is a warning, never the run's failure. The kill count is read after, so a kill that predates
   // the run isn't counted against it. A runner that did not join the cgroup is watched no further: its
   // commands aren't in it, so a kill count there says nothing of this run

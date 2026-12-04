@@ -23,8 +23,9 @@ const DROP_CACHES = "/proc/sys/vm/drop_caches";
 // controller also can't be turned on while a process sits there. A sprite set up by an earlier version
 // has `base` and `sky` at the root: their processes move to the new ones and the empty groups go.
 // The kernel leaves memory charged to the group that first used it, so when this setup moved any
-// process, the page cache is dropped once afterwards: what was charged outside `capped` before the move
-// is released, and a failure to drop it is ignored.
+// process, the clean page cache is dropped once afterwards, releasing the cache charged outside `capped`
+// before the move (slab, anonymous and mapped memory stay where they were charged); a failure to drop
+// it is ignored.
 // $1 is `sky`'s `memory.max` in bytes, $2 `capped`'s, $3 the cgroup mount, $4 the file that drops the
 // page cache. A failure prints `<step>: <error>` and exits 1; a value already in place is not written
 // again, so a second run changes nothing.
@@ -85,7 +86,7 @@ export function parseMemTotalMb(meminfo: string): number | undefined {
 export type CapSetup = {
   /** The cap the sprite's cgroup now enforces; absent when it is off or could not be set. */
   cap?: MemoryCap;
-  /** Names the step that failed and its error, for the run's `runner.warning`; absent on success or when the cap is off. */
+  /** Names the step that failed and its error, for a run's `runner.warning` or the log; absent on success or when the cap is off. */
   warning?: string;
 };
 
@@ -103,10 +104,10 @@ function failedStep(out: {
 
 /**
  * Makes sure the sprite's Sky cgroup exists with the memory cap the config asks for (see
- * `CGROUP_SETUP`), before a runner or a preview starts. Never throws: the cap is a guard, not a gate,
- * so a step that fails is returned as a `warning` and the work goes ahead uncapped. With the cap off
- * it lifts any cap left from before (see `CGROUP_RESET`) and returns nothing; a reset that fails is
- * only logged.
+ * `CGROUP_SETUP`), before a runner or a preview starts and when an environment is provisioned. Never
+ * throws: the cap is a guard, not a gate, so a step that fails is returned as a `warning` and the work
+ * goes ahead uncapped. With the cap off it lifts any cap left from before (see `CGROUP_RESET`) and
+ * returns nothing; a reset that fails is only logged.
  */
 export async function ensureMemoryCap(
   sprites: SpriteOps,
