@@ -32,7 +32,7 @@ import { DIFF, DIFF_MAX_BYTES } from "./agents.js";
 import { createApp } from "./app.js";
 import { BASE_ENV_NAMES } from "./base-profile.js";
 import { boot } from "./boot.js";
-import { CGROUP_RESET } from "./cgroup.js";
+import { CGROUP_RESET, WAKE_ATTEMPTS, WAKE_RETRY_MS } from "./cgroup.js";
 import type { Config } from "./config.js";
 import { envSecretAad, seal } from "./crypto.js";
 import { holdArgv, releaseArgv } from "./launch.js";
@@ -4955,6 +4955,101 @@ test("a sprite where sudo itself fails names the setup as the step", async () =>
   await sessionOpened();
   expect(warningsOf(run.id)).toEqual([
     "the memory cap was not applied, so the work on this sprite is not capped: run the cgroup setup: exit 1: sudo: a password is required",
+  ]);
+});
+
+const CONTAINER_STARTING_STDERR =
+  "container `app` does not exist: open `/run/crun/app/status`: No such file or directory\n";
+
+/**
+ * Runs the memory cap's wake retry without its real pause: the `WAKE_RETRY_MS` timer fires on a 0 ms
+ * timer, every other delay is scheduled as asked. The caller restores the spy.
+ */
+function instantWakeRetries() {
+  const realSetTimeout = globalThis.setTimeout;
+  return vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation(((fn: () => void, ms?: number, ...args: unknown[]) =>
+      Reflect.apply(realSetTimeout, globalThis, [
+        fn,
+        ms === WAKE_RETRY_MS ? 0 : ms,
+        ...args,
+      ])) as unknown as typeof setTimeout);
+}
+
+test("a sprite whose container is still starting is read again until it answers, and is capped", async () => {
+  const timers = instantWakeRetries();
+  try {
+    const envId = readyEnv();
+    const setups = cappedSprite({ memTotalKb: 16379764 });
+    const capped = wire.exec;
+    let reads = 0;
+    wire.exec = (argv) => {
+      if (argv[0] === "cat" && argv[1] === "/proc/meminfo" && ++reads === 1) {
+        return { exitCode: 1, stderr: CONTAINER_STARTING_STDERR };
+      }
+      return capped(argv);
+    };
+    const { run } = await launched(envId);
+    await sessionOpened();
+    expect(reads).toBe(2);
+    expect(setups).toHaveLength(1);
+    expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe(String(8192 - 768));
+    expect(warningsOf(run.id)).toEqual([]);
+  } finally {
+    timers.mockRestore();
+  }
+});
+
+test("a container that never starts is read WAKE_ATTEMPTS times, then the sprite is launched on uncapped with the last error named", async () => {
+  const timers = instantWakeRetries();
+  try {
+    const envId = readyEnv();
+    const setups = cappedSprite({ memTotalKb: 16379764 });
+    const capped = wire.exec;
+    let reads = 0;
+    wire.exec = (argv) => {
+      if (argv[0] === "cat" && argv[1] === "/proc/meminfo") {
+        reads++;
+        return { exitCode: 1, stderr: CONTAINER_STARTING_STDERR };
+      }
+      return capped(argv);
+    };
+    const { run } = await launched(envId);
+    await sessionOpened();
+    expect(reads).toBe(WAKE_ATTEMPTS);
+    expect(setups).toHaveLength(0);
+    expect(wire.sessions[0]?.env).not.toHaveProperty("SKY_MEMORY_CAP_MB");
+    expect(warningsOf(run.id)).toEqual([
+      "the memory cap was not applied, so the work on this sprite is not capped: read MemTotal: exit 1: container `app` does not exist: open `/run/crun/app/status`: No such file or directory",
+    ]);
+  } finally {
+    timers.mockRestore();
+  }
+});
+
+test("a read that fails for another reason is not tried again, and the sprite is launched on uncapped", async () => {
+  const envId = readyEnv();
+  const setups = cappedSprite({ memTotalKb: 16379764 });
+  const capped = wire.exec;
+  let reads = 0;
+  // ends like the container-starting answer ("No such file or directory") but names no container
+  wire.exec = (argv) => {
+    if (argv[0] === "cat" && argv[1] === "/proc/meminfo") {
+      reads++;
+      return {
+        exitCode: 1,
+        stderr: "cat: /proc/meminfo: No such file or directory\n",
+      };
+    }
+    return capped(argv);
+  };
+  const { run } = await launched(envId);
+  await sessionOpened();
+  expect(reads).toBe(1);
+  expect(setups).toHaveLength(0);
+  expect(warningsOf(run.id)).toEqual([
+    "the memory cap was not applied, so the work on this sprite is not capped: read MemTotal: exit 1: cat: /proc/meminfo: No such file or directory",
   ]);
 });
 
