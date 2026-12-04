@@ -38,6 +38,8 @@ const run = (max = 7783743488, high = 7394556928) =>
     ["-c", CGROUP_SETUP, "_", String(max), String(high), root],
     {
       encoding: "utf8",
+      // bash's error text is localized; the tests match its English
+      env: { ...process.env, LC_ALL: "C" },
     },
   );
 

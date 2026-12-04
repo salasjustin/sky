@@ -9032,6 +9032,45 @@ describe("the memory cap", () => {
     expect(error).not.toContain("runner_lost");
   });
 
+  test("a session whose process exits with code 137 alongside a kill in the cap fails the run out_of_memory", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const code = await runSession(config, {
+      query: scripted([
+        init,
+        killedBy(kills),
+        new Error("Claude Code process exited with code 137"),
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    expect(code).toBe(1);
+    const failed = posted.at(-1);
+    const error = failed?.type === "run.failed" ? failed.payload.error : "";
+    expect(error).toMatch(/^out_of_memory: /);
+    expect(error).toContain("7424 MB memory cap");
+  });
+
+  test("a session whose process exits with code 137 and no kill in the cap keeps its own error", async () => {
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        new Error("Claude Code process exited with code 137"),
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped({ n: 0 }),
+    });
+    expect(posted.at(-1)).toMatchObject({
+      type: "run.failed",
+      payload: { error: "Claude Code process exited with code 137" },
+    });
+  });
+
   test("a session that fails for another reason keeps its own error, kills in the cap or not", async () => {
     const kills = { n: 0 };
     const { posted, post } = recorder();

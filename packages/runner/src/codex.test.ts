@@ -833,6 +833,21 @@ describe("runCodexSession", () => {
     });
   });
 
+  const threadInstructions = (): string =>
+    sent().find((m) => m.method === "thread/start").params
+      .developerInstructions;
+
+  test("a capped run's thread starts with the memory budget for its cap", async () => {
+    config.memoryCapMb = 7424;
+    expect(await run()).toBe(0);
+    expect(threadInstructions()).toContain("under a 7424 MB memory cap");
+  });
+
+  test("an uncapped run's thread starts without a memory budget", async () => {
+    expect(await run()).toBe(0);
+    expect(threadInstructions()).not.toContain("Memory budget");
+  });
+
   test("a run with no refresh posts the bare run.started", async () => {
     await run();
     expect(ofType("run.started")[0]?.payload).toEqual({ sessionId: "thr_1" });

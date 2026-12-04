@@ -720,6 +720,20 @@ describe("runFxSession", () => {
       .filter((m) => m.permission)
       .map((m) => m.permission.reply);
 
+  const promptText = (): string =>
+    sent().find((m) => m.method === "session/prompt").params.prompt[0].text;
+
+  test("a capped run's prompt carries the memory budget for its cap", async () => {
+    config.memoryCapMb = 7424;
+    expect(await run()).toBe(0);
+    expect(promptText()).toContain("under a 7424 MB memory cap");
+  });
+
+  test("an uncapped run's prompt carries no memory budget", async () => {
+    expect(await run()).toBe(0);
+    expect(promptText()).not.toContain("Memory budget");
+  });
+
   test("starts fx on the pinned model in the worktree, speaks the ACP handshake and records the turn", async () => {
     vi.stubEnv("AGENT_TOKEN", "agent-secret");
     expect(await run()).toBe(0);

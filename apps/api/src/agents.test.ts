@@ -4867,16 +4867,20 @@ test("a launch on a sprite whose guest reports more than the limit caps the cgro
   expect(warningsOf(run.id)).toEqual([]);
   // the cgroup is set up before the sprite is read for the floor, and before the runner starts
   const order = wire.calls.map((c) =>
-    c.includes("/proc/meminfo")
-      ? "meminfo"
-      : c.includes(" sudo ")
-        ? "sudo"
-        : c.includes("memory.current")
-          ? "usage"
-          : "other",
+    c.startsWith("session ")
+      ? "runner"
+      : c.includes("/proc/meminfo")
+        ? "meminfo"
+        : c.includes(" sudo ")
+          ? "sudo"
+          : c.includes("memory.current")
+            ? "usage"
+            : "other",
   );
   expect(order.indexOf("meminfo")).toBeLessThan(order.indexOf("sudo"));
   expect(order.indexOf("sudo")).toBeLessThan(order.indexOf("usage"));
+  expect(order.indexOf("sudo")).toBeLessThan(order.indexOf("runner"));
+  expect(order.indexOf("usage")).toBeLessThan(order.indexOf("runner"));
 });
 
 test("a guest that reports less memory than the limit is capped below its own total", async () => {
