@@ -16,7 +16,6 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import {
   CGROUP_RESET,
   CGROUP_SETUP,
-  JOIN_SKY_CGROUP,
   parseCapUsage,
   parseMemTotalMb,
 } from "./cgroup.js";
@@ -504,16 +503,3 @@ test.each(["file", "shmem", "file_dirty", "file_writeback"])(
     expect(parseCapUsage(capped + sky)).toBeUndefined();
   },
 );
-
-test("the join snippet writes the shell's own pid to the sky cgroup only when it exists, and never fails", () => {
-  expect(JOIN_SKY_CGROUP).toContain("[ ! -d /sys/fs/cgroup/capped/sky ]");
-  expect(JOIN_SKY_CGROUP).toContain(
-    "echo $$ | sudo -n tee /sys/fs/cgroup/capped/sky/cgroup.procs",
-  );
-  // `|| true` ends the group, so a sprite with no cgroup or no sudo goes on uncapped
-  expect(JOIN_SKY_CGROUP).toMatch(/\|\| true; \}$/);
-  // a shell that parses it runs it as one command inside an `&&` chain
-  expect(
-    spawnSync("bash", ["-n", "-c", `${JOIN_SKY_CGROUP} && echo joined`]).status,
-  ).toBe(0);
-});

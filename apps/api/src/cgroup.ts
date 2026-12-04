@@ -56,9 +56,9 @@ put max "$S/memory.high" "set memory.high"`;
 
 /**
  * Shell that lifts the caps off the cgroups an earlier setup left (`capped`, `sky`, and the root-level
- * `sky` of an older layout), for when the cap is turned off: previews keep joining `sky` while it
- * exists, and only a boot removes it. A sprite with none of them is left as it is. $1 is the cgroup
- * mount; a failure prints `reset <file>: <error>` and exits 1.
+ * `sky` of an older layout), for when the cap is turned off: the groups stay while they hold processes,
+ * and only a boot removes them. A sprite with none of them is left as it is. $1 is the cgroup mount; a
+ * failure prints `reset <file>: <error>` and exits 1.
  */
 export const CGROUP_RESET = `R="\${1:-${CGROUP_ROOT}}"
 for d in "$R/capped" "$R/capped/sky" "$R/sky"; do
@@ -69,13 +69,6 @@ for d in "$R/capped" "$R/capped/sky" "$R/sky"; do
     o=$( { echo max > "$d/$f"; } 2>&1 ) || { printf 'reset %s: %s\\n' "\${d#$R/}/$f" "$o"; exit 1; }
   done
 done`;
-
-/**
- * Shell that puts the shell running it, and so the program it then `exec`s and everything that starts,
- * into Sky's cgroup; for the jobs Sky starts outside the runner (a preview's build, app and proxy).
- * Always succeeds: a sprite without the cgroup, or without `sudo`, runs the job uncapped.
- */
-export const JOIN_SKY_CGROUP = `{ [ ! -d ${SKY_CGROUP} ] || echo $$ | sudo -n tee ${SKY_CGROUP}/cgroup.procs >/dev/null 2>&1 || true; }`;
 
 const MB = 1024 * 1024;
 
@@ -106,7 +99,7 @@ function failedStep(out: {
 
 /**
  * Makes sure the sprite's Sky cgroup exists with the memory cap the config asks for (see
- * `CGROUP_SETUP`), before a runner or a preview starts and when an environment is provisioned. Never
+ * `CGROUP_SETUP`), before a runner starts and when an environment is provisioned. Never
  * throws: the cap is a guard, not a gate, so a step that fails is returned as a `warning` and the work
  * goes ahead uncapped. With the cap off it lifts any cap left from before (see `CGROUP_RESET`) and
  * returns nothing; a reset that fails is only logged.

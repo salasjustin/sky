@@ -37,7 +37,6 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
-import { JOIN_SKY_CGROUP } from "./cgroup.js";
 import type { Config } from "./config.js";
 import { envSecretAad, seal } from "./crypto.js";
 import { failInterruptedPreviews, sweepExpiredPreviews } from "./previews.js";
@@ -320,51 +319,6 @@ test("starting a preview creates the proxy and the app, flips the URL public and
     ),
   );
   expect(preview.replaced).toBeNull();
-});
-
-test("with the memory limit on, the cgroup is set up before the proxy starts and the proxy, build and app all join it", async () => {
-  config = testConfig({
-    runnerBundlePath: join(dir, "runner.mjs"),
-    baseProfiles: { team },
-    anthropicApiKey: "sk-ant-api03-the-pay-per-use-key",
-    spriteMemoryLimitMb: 8192,
-    spriteMemoryReserveMb: 768,
-  });
-  app = makeApp();
-  const setups: string[][] = [];
-  const model = wire.exec;
-  wire.exec = (argv, name) => {
-    if (argv[0] === "cat" && argv[1] === "/proc/meminfo")
-      return { exitCode: 0, stdout: "MemTotal:       16379764 kB\n" };
-    if (argv[0] === "sudo") {
-      setups.push(argv);
-      return { exitCode: 0 };
-    }
-    return model(argv, name);
-  };
-  const envId = readyEnv();
-  const agentId = seedAgent(envId);
-  await started(agentId, BODY);
-
-  expect(setups).toHaveLength(1);
-  // 8192 less the 768 reserve, in bytes
-  expect(setups[0]?.[6]).toBe(String(7424 * 1048576));
-  const setup = wire.calls.findIndex((c) => c.includes(" sudo -n bash -c "));
-  const proxyCreated = wire.calls.indexOf(
-    `service-create ${sprite(envId)} ${PREVIEW_PROXY_SERVICE}`,
-  );
-  expect(setup).toBeGreaterThan(-1);
-  expect(setup).toBeLessThan(proxyCreated);
-
-  const proxy = servicesOf(envId).get(PREVIEW_PROXY_SERVICE);
-  const appService = servicesOf(envId).get(PREVIEW_APP_SERVICE);
-  expect(proxy?.args?.[1]).toContain(JOIN_SKY_CGROUP);
-  expect(appService?.args?.[1]).toContain(JOIN_SKY_CGROUP);
-  const builds = buildsOn(envId);
-  expect(builds).toHaveLength(1);
-  expect(builds[0]).toContain(JOIN_SKY_CGROUP);
-  const unapplied = logs.filter((l) => l.includes("not applied"));
-  expect(unapplied).toEqual([]);
 });
 
 test.each([
