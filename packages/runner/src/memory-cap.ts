@@ -22,20 +22,51 @@ export const sudo: Privileged = (argv) =>
   });
 
 // The runner takes this oom_score_adj so the kernel, choosing within the cap, picks the process that
-// grew over the runner. Lowering it needs privilege, which is why it goes through `sudo`; what the
-// runner starts afterwards inherits it, so among those the biggest still goes first.
+// grew over the runner. Lowering it needs privilege, which is why it goes through `sudo`. A child
+// inherits it on fork, so each child the runner starts puts itself back at 0 (see `childArgv`): a
+// preview the API starts sits at 0, and a run's build must not outrank it.
 export const RUNNER_OOM_SCORE_ADJ = -500;
+
+/**
+ * The script a child execs through to put itself back at oom_score_adj 0 before it starts anything;
+ * raising one's own score needs no privilege. Written from inside the child because a write from the
+ * runner after `spawn` returns lands after a shell child has already forked its first command.
+ */
+export const RESET_OOM_SCORE =
+  '{ echo 0 >/proc/self/oom_score_adj; } 2>/dev/null; exec "$0" "$@"';
+
+const EXEC = 'exec "$0" "$@"';
+
+let runnerLowered = false;
+
+/** The `sh -c` script that execs a child: through the reset once the runner's score is lowered. */
+export function execScript(): string {
+  return runnerLowered ? RESET_OOM_SCORE : EXEC;
+}
+
+/** `file` and `args` as the runner starts them: through the reset once its score is lowered, as given otherwise. */
+export function childArgv(
+  file: string,
+  args: readonly string[],
+): [string, string[]] {
+  return runnerLowered
+    ? ["sh", ["-c", RESET_OOM_SCORE, file, ...args]]
+    : [file, [...args]];
+}
 
 const WRITE = 'echo "$1" > "$2"';
 
-/** What the runner could not do to protect itself at the cap, one message per step, naming the step. */
+/**
+ * What the runner could not do to protect itself at the cap, one message per step, naming the step.
+ * Once its score is lowered, `childArgv` and `execScript` start its children through the reset.
+ */
 export async function enterMemoryCap(
   pid: number,
   run: Privileged = sudo,
   cgroup: string = SKY_CGROUP,
 ): Promise<string[]> {
   const failures: string[] = [];
-  const steps: [string, string[]][] = [
+  const steps: [string, string[], (() => void)?][] = [
     [
       "join the memory cap's cgroup",
       ["sh", "-c", WRITE, "sh", String(pid), join(cgroup, "cgroup.procs")],
@@ -50,11 +81,15 @@ export async function enterMemoryCap(
         String(RUNNER_OOM_SCORE_ADJ),
         `/proc/${pid}/oom_score_adj`,
       ],
+      () => {
+        runnerLowered = true;
+      },
     ],
   ];
-  for (const [name, argv] of steps) {
+  for (const [name, argv, done] of steps) {
     try {
       await run(argv);
+      done?.();
     } catch (error) {
       failures.push(
         `${name}: ${error instanceof Error ? error.message : String(error)}`,

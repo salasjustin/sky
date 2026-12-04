@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   enterMemoryCap,
   killsSince,
@@ -10,6 +11,21 @@ import {
   readOomKills,
   watchCap,
 } from "./memory-cap.js";
+
+/** A fresh copy of the module, so whether the runner's score was lowered starts unset. */
+const freshCap = async () => {
+  vi.resetModules();
+  return import("./memory-cap.js");
+};
+
+/** This process's own oom_score_adj; undefined off Linux. */
+const ownAdj = () => {
+  try {
+    return readFileSync("/proc/self/oom_score_adj", "utf8").trim();
+  } catch {
+    return undefined;
+  }
+};
 
 let dir: string;
 beforeEach(() => {
@@ -83,3 +99,44 @@ test("kills are counted from the run's start, not the cgroup's", () => {
 test("a cgroup whose kills can't be read at the start gives no watch, so no kill is claimed", () => {
   expect(watchCap(7424, () => undefined)).toBeUndefined();
 });
+
+test("once the runner's oom_score_adj is lowered, each child it starts execs through a reset to 0 first", async () => {
+  const cap = await freshCap();
+  expect(cap.childArgv("git", ["status"])).toEqual(["git", ["status"]]);
+  expect(cap.execScript()).toBe('exec "$0" "$@"');
+  await cap.enterMemoryCap(4242, async () => {});
+  expect(cap.childArgv("git", ["status"])).toEqual([
+    "sh",
+    ["-c", cap.RESET_OOM_SCORE, "git", "status"],
+  ]);
+  expect(cap.execScript()).toBe(cap.RESET_OOM_SCORE);
+});
+
+test("a runner whose oom_score_adj could not be lowered starts its children unchanged", async () => {
+  const cap = await freshCap();
+  await cap.enterMemoryCap(7, async (argv) => {
+    if (argv.includes("/proc/7/oom_score_adj"))
+      throw new Error("sudo: a password is required");
+  });
+  expect(cap.childArgv("git", ["status"])).toEqual(["git", ["status"]]);
+  expect(cap.execScript()).toBe('exec "$0" "$@"');
+});
+
+// the runner's -500 can't be taken without privilege, so a raised score stands in for it: the reset
+// goes back to 0 from either side, and that holds only from a process that started at 0
+test.skipIf(ownAdj() !== "0")(
+  "a child started through the reset, and what that child starts, run at oom_score_adj 0",
+  async () => {
+    const cap = await freshCap();
+    await cap.enterMemoryCap(4242, async () => {});
+    const [file, args] = cap.childArgv("sh", [
+      "-c",
+      "sh -c 'cat /proc/self/oom_score_adj'; true",
+    ]);
+    const raised = 'echo 300 > /proc/self/oom_score_adj && exec "$0" "$@"';
+    const read = execFileSync("sh", ["-c", raised, file, ...args], {
+      encoding: "utf8",
+    });
+    expect(read.trim()).toBe("0");
+  },
+);

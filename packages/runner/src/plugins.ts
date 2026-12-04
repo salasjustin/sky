@@ -18,6 +18,7 @@ import type {
   PluginVersion,
 } from "@sky/shared";
 import { withoutConnector } from "./connector.js";
+import { childArgv } from "./memory-cap.js";
 
 /**
  * Overall budget for the refresh, the wait on another run's refresh included. It is sized so the updates
@@ -94,7 +95,7 @@ export function runInGroup(
       reject(signal.reason);
       return;
     }
-    const child = spawn(file, args, {
+    const child = spawn(...childArgv(file, args), {
       env: options.env,
       ...(options.cwd !== undefined && { cwd: options.cwd }),
       detached: true,

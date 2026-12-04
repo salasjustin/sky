@@ -62,6 +62,7 @@ import { CODEX_KEY_ENV, type Config } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
+import { childArgv } from "./memory-cap.js";
 import { policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
 import {
@@ -755,8 +756,14 @@ export async function runFxSession(
     const bin = deps.bin ?? env.SKY_FX_BIN ?? FX_BIN;
     const child = await step("spawn", () =>
       (deps.spawn ?? spawnChild)(
-        bin,
-        ["acp", "--ask", "--provider", "gateway", "--model", model],
+        ...childArgv(bin, [
+          "acp",
+          "--ask",
+          "--provider",
+          "gateway",
+          "--model",
+          model,
+        ]),
         { cwd, env: childEnv },
       ),
     );
