@@ -46,8 +46,7 @@ function sprite(controllers = "cpuset cpu io memory pids") {
  * - `rmdir` of a group that still holds a process fails with EBUSY, and removes an empty one.
  */
 function kernelStandIn() {
-  const bin = `${root}-bin`;
-  mkdirSync(bin, { recursive: true });
+  const bin = binDir();
   const log = join(bin, "moves");
   writeFileSync(log, "");
   writeFileSync(
@@ -83,6 +82,38 @@ done
   return { PATH: `${bin}:${process.env.PATH}`, BASH_ENV: join(bin, "env.sh") };
 }
 
+/**
+ * The directory every run puts first on PATH, holding a `sync` that only records its call: the real
+ * one would flush the host's disks. A setup that drops the page cache runs `sync` once, just before.
+ */
+function binDir() {
+  const bin = `${root}-bin`;
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, "sync"),
+    `#!/bin/sh\nprintf x >> "${join(bin, "syncs")}"\n`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+const syncCalls = () => {
+  const log = join(`${root}-bin`, "syncs");
+  return existsSync(log) ? readFileSync(log, "utf8").length : 0;
+};
+
+/**
+ * Root's pid 1 stands in for a kernel thread: writing it to a cgroup.procs fails, any other pid is
+ * written as usual.
+ */
+function pid1WontMove() {
+  const bin = binDir();
+  writeFileSync(
+    join(bin, "env.sh"),
+    `echo() { [ "$1" = 1 ] && case "$(readlink /proc/$$/fd/1)" in */cgroup.procs) return 1;; esac; builtin echo "$@"; }\n`,
+  );
+  return { BASH_ENV: join(bin, "env.sh") };
+}
+
 /** Where the setup is told to write its page cache drop, instead of the real /proc/sys/vm/drop_caches. */
 const dropFile = () => `${root}-drop`;
 const dropped = () =>
@@ -92,14 +123,20 @@ const run = (
   max = 7783743488,
   parent = 8321499136,
   standIn?: Record<string, string>,
+  drop = dropFile(),
 ) =>
   spawnSync(
     "bash",
-    ["-c", CGROUP_SETUP, "_", String(max), String(parent), root, dropFile()],
+    ["-c", CGROUP_SETUP, "_", String(max), String(parent), root, drop],
     {
       encoding: "utf8",
       // bash's error text is localized; the tests match its English
-      env: { ...process.env, LC_ALL: "C", ...standIn },
+      env: {
+        ...process.env,
+        LC_ALL: "C",
+        PATH: `${binDir()}:${process.env.PATH}`,
+        ...standIn,
+      },
     },
   );
 const read = (path: string) => readFileSync(join(root, path), "utf8").trim();
@@ -198,12 +235,35 @@ test("a second run changes nothing: no file is rewritten, and no cache is droppe
   expect(snapshot()).toEqual(first);
   // the root has nothing left to move, so there is no cache charged outside capped to release
   expect(dropped()).toBe(false);
+  expect(syncCalls()).toBe(1);
 });
 
 test("the first setup drops the page cache once, after the root's processes moved", () => {
   sprite();
   expect(run().status).toBe(0);
   expect(dropped()).toBe("1");
+  // the move loop makes three passes over the root; the drop is not repeated per pass
+  expect(syncCalls()).toBe(1);
+});
+
+test("the setup drops the page cache through /proc/sys/vm/drop_caches unless told otherwise", () => {
+  // a literal pin: a wrong path here fails silently (the drop's failure is ignored), so nothing else would notice
+  expect(CGROUP_SETUP).toMatch(
+    /echo 1 > "\$\{4:-\/proc\/sys\/vm\/drop_caches\}"/,
+  );
+});
+
+test("a page cache drop that can't be written still leaves the setup done, with the caps in place", () => {
+  sprite();
+  const out = run(7783743488, 8321499136, undefined, join(root, "no/such/dir"));
+  expect(out.status).toBe(0);
+  expect(out.stdout).toBe("");
+  expect(out.stderr).toBe("");
+  // the drop was tried (sync ran just before it) and is the only thing that failed
+  expect(syncCalls()).toBe(1);
+  expect(existsSync(join(root, "no"))).toBe(false);
+  expect(read("capped/memory.max")).toBe("8321499136");
+  expect(read("capped/sky/memory.max")).toBe("7783743488");
 });
 
 test("a migration from the old layout drops the page cache too", () => {
@@ -225,18 +285,25 @@ test("a sprite whose image already enables the controller still has its root pro
 test("a root process that won't move is skipped silently, and a root of only those drops no cache", () => {
   sprite();
   writeFileSync(join(root, "cgroup.procs"), "1\n");
-  const bin = `${root}-bin`;
-  mkdirSync(bin, { recursive: true });
-  // pid 1 stands in for a kernel thread: the write of it to a cgroup.procs fails
-  writeFileSync(
-    join(bin, "env.sh"),
-    `echo() { [ "$1" = 1 ] && case "$(readlink /proc/$$/fd/1)" in */cgroup.procs) return 1;; esac; builtin echo "$@"; }\n`,
-  );
-  const out = run(7783743488, 8321499136, { BASH_ENV: join(bin, "env.sh") });
+  const out = run(7783743488, 8321499136, pid1WontMove());
   expect(out.status).toBe(0);
   expect(out.stdout).toBe("");
   expect(read("capped/memory.max")).toBe("8321499136");
   expect(dropped()).toBe(false);
+  expect(syncCalls()).toBe(0);
+});
+
+test("a root holding one process that won't move and one that does moves the one, finishes the setup, and drops the page cache", () => {
+  sprite();
+  // sprite()'s root holds pids 1 and 2
+  const out = run(7783743488, 8321499136, pid1WontMove());
+  expect(out.status).toBe(0);
+  expect(out.stdout).toBe("");
+  expect(read("capped/base/cgroup.procs")).toBe("2");
+  expect(read("capped/memory.max")).toBe("8321499136");
+  expect(read("capped/sky/memory.max")).toBe("7783743488");
+  expect(dropped()).toBe("1");
+  expect(syncCalls()).toBe(1);
 });
 
 test("a changed cap is written on the next run, and only the changed values", () => {

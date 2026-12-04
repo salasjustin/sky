@@ -8872,8 +8872,8 @@ test("a run the API ended while a call waited posts no withdrawal and nothing te
 
 describe("the memory cap", () => {
   const CAP_MB = 7424;
-  const capped = (kills: { n: number }, killsAtStart = 0) => ({
-    capMb: CAP_MB,
+  const capped = (kills: { n: number }, killsAtStart = 0, capMb = CAP_MB) => ({
+    capMb,
     killsAtStart,
     read: () => kills.n,
   });
@@ -8915,6 +8915,53 @@ describe("the memory cap", () => {
       "at the sprite's memory cap (7424 MB for Sky's work)",
     );
     expect(warnings[0]).toContain('"pnpm build"');
+  });
+
+  test("the warning and the out_of_memory error state the cap the sprite was set up with", async () => {
+    const warned = { n: 0 };
+    const warnedRun = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(warned),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        success,
+      ]),
+      post: warnedRun.post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(warned, 0, 3328),
+    });
+    const warnings = warningTexts(warnedRun.posted).filter((m) =>
+      m.includes("memory"),
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      "at the sprite's memory cap (3328 MB for Sky's work)",
+    );
+    expect(warnings[0]).not.toContain("7424");
+
+    const killed = { n: 0 };
+    const killedRun = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        killedBy(killed),
+        new Error("Claude Code process terminated by signal SIGKILL"),
+      ]),
+      post: killedRun.post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(killed, 0, 3328),
+    });
+    const failed = killedRun.posted.at(-1);
+    const error = failed?.type === "run.failed" ? failed.payload.error : "";
+    expect(error).toMatch(/^out_of_memory: /);
+    expect(error).toContain(
+      "at the sprite's memory cap (3328 MB for Sky's work)",
+    );
+    expect(error).not.toContain("7424");
   });
 
   test("a command whose output carries the shell's Killed report is named, though its exit status reads otherwise", async () => {
