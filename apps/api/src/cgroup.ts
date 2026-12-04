@@ -101,14 +101,15 @@ function failedStep(out: {
 
 /** What the sprite's exec answers while its container is still starting, as when a sleeping sprite wakes. */
 const CONTAINER_STARTING = /container `[^`]*` does not exist/;
-/** How many times, and how far apart, the first read of a launch is tried while the container starts. */
+/** How many times, and how far apart, the setup's first read is tried while the container starts. */
 export const WAKE_ATTEMPTS = 5;
 export const WAKE_RETRY_MS = 1000;
 
 /**
- * Reads `/proc/meminfo`, the setup's first exec in the sprite, so the one that meets a container still
- * starting: retried while the exec says so, up to `WAKE_ATTEMPTS` times, since a run launched on a
- * sprite that has just woken would otherwise go uncapped. Any other failure is returned at once.
+ * Reads `/proc/meminfo`, the setup's first exec in the sprite and so the one that meets a container
+ * still starting: retried while the exec says so, up to `WAKE_ATTEMPTS` reads in all, since a launch or
+ * provisioning on a sprite that has just woken would otherwise go uncapped. Any other failure is
+ * returned at once.
  */
 async function readMeminfo(sprites: SpriteOps, spriteName: string) {
   for (let attempt = 1; ; attempt++) {

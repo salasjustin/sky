@@ -5035,7 +5035,7 @@ test("a read that fails for another reason is not tried again, and the sprite is
   const setups = cappedSprite({ memTotalKb: 16379764 });
   const capped = wire.exec;
   let reads = 0;
-  // names no container, so only a retry keyed on the container-starting error tells it from one
+  // ends like the container-starting answer ("No such file or directory") but names no container
   wire.exec = (argv) => {
     if (argv[0] === "cat" && argv[1] === "/proc/meminfo") {
       reads++;
