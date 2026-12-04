@@ -63,7 +63,7 @@ export function childArgv(
 const WRITE = 'echo "$1" > "$2"';
 
 /**
- * What the runner could not do to protect itself at the cap, one message per step, naming the step.
+ * The steps of putting the runner under the cap that failed, one message each, naming the step.
  * Once its score is lowered, `childArgv` and `execScript` start its children through the reset.
  */
 export async function enterMemoryCap(

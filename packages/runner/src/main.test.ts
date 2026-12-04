@@ -638,8 +638,8 @@ describe("the memory cap", () => {
     expect(sudoCalled).toBe(true);
     const capWarnings = messages.filter((m) => m.startsWith("memory cap:"));
     expect(capWarnings.sort()).toEqual([
-      "memory cap: join the memory cap's cgroup: sudo: a password is required; this run's work is not fully capped",
-      "memory cap: lower the runner's oom_score_adj: sudo: a password is required; this run's work is not fully capped",
+      "memory cap: could not join the memory cap's cgroup: sudo: a password is required; the run goes on without that protection",
+      "memory cap: could not lower the runner's oom_score_adj: sudo: a password is required; the run goes on without that protection",
     ]);
   }, 30_000);
 

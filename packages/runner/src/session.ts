@@ -1897,8 +1897,8 @@ export async function runSession(
     const killed = killedCommands.length;
     const message =
       killed > 0
-        ? `the kernel killed ${killed} of this run's commands for memory in this sandbox's ${deps.memoryCap.capMb} MB memory cap${namedCommands(killedCommands)}. A killed command returned to the session as a failed command. The cap is shared by every run on this environment and any preview`
-        : `the kernel killed ${oomKills} process${oomKills === 1 ? "" : "es"} for memory in Sky's ${deps.memoryCap.capMb} MB memory cap on this sandbox during this run. None of this run's commands shows the kill; the cap is shared by every run on this environment and any preview`;
+        ? `the kernel killed ${killed} of this run's commands for memory at the ${deps.memoryCap.capMb} MB memory cap on this sandbox${namedCommands(killedCommands)}. A killed command returned to the session as a failed command. The cap is shared by every run on this environment and any preview`
+        : `the kernel killed ${oomKills} process${oomKills === 1 ? "" : "es"} for memory at the ${deps.memoryCap.capMb} MB memory cap on this sandbox during this run. None of this run's commands shows the kill; the cap is shared by every run on this environment and any preview`;
     warn(`runner: ${message}`);
     await post({
       type: "runner.warning",
@@ -1926,7 +1926,7 @@ export async function runSession(
     SESSION_KILLED.test(streamError);
   const failure =
     sessionKilled && deps.memoryCap
-      ? `out_of_memory: this run's Claude session was killed for memory: the ${deps.memoryCap.capMb} MB memory cap on this sandbox is shared by every run on the environment and any preview${namedCommands(oomCommands, "was running")}. Run fewer heavy jobs at once or lower the environment's concurrency, then retry`
+      ? `out_of_memory: the kernel killed this run's Claude session at the ${deps.memoryCap.capMb} MB memory cap on this sandbox, which every run on this environment and any preview share${namedCommands(oomCommands, "was running")}. Run fewer heavy jobs at once or lower the environment's concurrency, then retry`
       : (stopReason ?? streamError);
   if (failure) return fail(failure, usage, rollup);
   if (!result) return fail("session ended without a result", undefined, rollup);
@@ -1986,7 +1986,7 @@ function commandKilled(result: unknown): boolean {
 
 const COMMAND_MAX = 200;
 
-/** Up to three of the commands, each cut, as a clause for a message; none when none is known. */
+/** The last three distinct commands, each cut to `COMMAND_MAX`, as a clause for a message; none when none is known. */
 function namedCommands(commands: string[], verb = "ran"): string {
   const unique = [...new Set(commands)].slice(-3);
   if (unique.length === 0) return "";

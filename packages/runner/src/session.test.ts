@@ -8966,7 +8966,7 @@ describe("the memory cap", () => {
     expect(code).toBe(0);
     const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("Sky's 7424 MB memory cap");
+    expect(warnings[0]).toContain("the 7424 MB memory cap on this sandbox");
     expect(warnings[0]).not.toContain("pnpm build");
     expect(warnings[0]).not.toContain("command:");
     expect(warnings[0]).not.toContain("returned to the session");

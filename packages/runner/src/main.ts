@@ -216,7 +216,7 @@ async function main(): Promise<void> {
           for (const failure of await enterMemoryCap(process.pid)) {
             warn(`runner: memory cap: ${failure}`);
             report(
-              `memory cap: ${failure}; this run's work is not fully capped`,
+              `memory cap: could not ${failure}; the run goes on without that protection`,
             );
           }
           return watchCap(config.memoryCapMb as number);
