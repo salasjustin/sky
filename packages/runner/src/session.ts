@@ -79,7 +79,12 @@ import {
   userConfigFile,
   userScopeServers,
 } from "./mcp.js";
-import { type CapWatch, killsSince, writeMemoryBudget } from "./memory-cap.js";
+import {
+  type CapWatch,
+  killsSince,
+  removeMemoryBudget,
+  writeMemoryBudget,
+} from "./memory-cap.js";
 import {
   configDirPlace,
   extraRootOf,
@@ -1660,14 +1665,21 @@ export async function runSession(
       );
     // every session on the sprite reads the memory budget from Claude's user-level rules, a nested
     // `claude -p` included since it inherits this home; only when that can't be written does this
-    // session carry it in its own prompt
+    // session carry it in its own prompt. An uncapped run removes it, or every session keeps an old cap
     let budget: string | undefined;
-    if (config.memoryCapMb !== undefined) {
+    const claudeConfigDir =
+      sessionEnvOf(config).CLAUDE_CONFIG_DIR || join(claudeHome, ".claude");
+    if (config.memoryCapMb === undefined) {
       try {
-        writeMemoryBudget(
-          sessionEnvOf(config).CLAUDE_CONFIG_DIR || join(claudeHome, ".claude"),
-          config.memoryCapMb,
+        removeMemoryBudget(claudeConfigDir);
+      } catch (error) {
+        warn(
+          `runner: could not remove an old memory budget from Claude's user rules: ${messageOf(error)}`,
         );
+      }
+    } else {
+      try {
+        writeMemoryBudget(claudeConfigDir, config.memoryCapMb);
       } catch (error) {
         budget = memoryBudget(config.memoryCapMb);
         const message = `could not write the memory budget into Claude's user rules, so only this session has it, in its prompt: ${messageOf(error)}`;

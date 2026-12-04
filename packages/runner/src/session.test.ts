@@ -9166,6 +9166,37 @@ describe("the memory cap", () => {
     ).toHaveLength(1);
   });
 
+  test("a run with no cap removes the budget an earlier capped run left, and nothing else among the rules", async () => {
+    const home = join(root, "home");
+    const rules = join(home, ".claude/rules");
+    const run = (memoryCapMb?: number) =>
+      runSession(
+        {
+          ...config,
+          ...(memoryCapMb !== undefined && { memoryCapMb }),
+          sessionEnv: { HOME: home },
+        },
+        {
+          query: scripted([init, success]),
+          post: recorder().post,
+          signal: new AbortController().signal,
+          awaitDecision: noDecision,
+        },
+      );
+    await run(CAP_MB);
+    writeFileSync(join(rules, "mine.md"), "the user's own rule\n");
+    expect(existsSync(join(rules, "sky-memory-budget.md"))).toBe(true);
+    await run();
+    expect(existsSync(join(rules, "sky-memory-budget.md"))).toBe(false);
+    expect(readFileSync(join(rules, "mine.md"), "utf8")).toBe(
+      "the user's own rule\n",
+    );
+    await run(CAP_MB);
+    expect(
+      readFileSync(join(rules, "sky-memory-budget.md"), "utf8"),
+    ).toContain("7424 MB");
+  });
+
   test("a run with no cap writes no budget anywhere", async () => {
     const home = join(root, "home");
     const query = scripted([init, success]);

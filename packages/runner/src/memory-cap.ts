@@ -1,5 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { memoryBudget, parseOomKills, SKY_CGROUP } from "@sky/shared";
 
@@ -152,4 +158,9 @@ export function writeMemoryBudget(configDir: string, capMb: number): void {
   const staged = `${file}.${process.pid}.tmp`;
   writeFileSync(staged, text);
   renameSync(staged, file);
+}
+
+/** Removes the budget rule, for a run with no cap; a file that isn't there is fine. Throws when it can't be removed. */
+export function removeMemoryBudget(configDir: string): void {
+  rmSync(join(configDir, BUDGET_RULE_FILE), { force: true });
 }

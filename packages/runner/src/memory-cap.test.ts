@@ -1,15 +1,24 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
+  BUDGET_RULE_FILE,
   enterMemoryCap,
   killsSince,
   type Privileged,
   RUNNER_OOM_SCORE_ADJ,
   readOomKills,
+  removeMemoryBudget,
   watchCap,
+  writeMemoryBudget,
 } from "./memory-cap.js";
 
 /** A fresh copy of the module, so whether the runner's score was lowered starts unset. */
@@ -140,3 +149,14 @@ test.skipIf(ownAdj() !== "0")(
     expect(read.trim()).toBe("0");
   },
 );
+
+test("the budget rule is removed where it was written, and a directory with none is left as it is", () => {
+  writeMemoryBudget(dir, 7424);
+  writeFileSync(join(dir, "rules", "mine.md"), "x");
+  removeMemoryBudget(dir);
+  expect(existsSync(join(dir, BUDGET_RULE_FILE))).toBe(false);
+  expect(readFileSync(join(dir, "rules", "mine.md"), "utf8")).toBe("x");
+  expect(() => removeMemoryBudget(dir)).not.toThrow();
+  expect(() => removeMemoryBudget(join(dir, "missing"))).not.toThrow();
+  expect(existsSync(join(dir, "missing"))).toBe(false);
+});
