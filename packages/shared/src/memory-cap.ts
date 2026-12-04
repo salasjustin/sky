@@ -1,8 +1,8 @@
 /** The cgroup v2 mount on a sprite. */
 export const CGROUP_ROOT = "/sys/fs/cgroup";
 /**
- * The cgroup that holds everything on a sprite (its `base` child for the processes that were in the
- * root, and `sky`), so the kernel reclaims file cache before the machine passes its host's limit.
+ * The cgroup that holds the sprite's processes (its `base` child for those that were in the root at
+ * setup, and `sky`), so the kernel reclaims file cache before the machine passes its host's limit.
  */
 export const CAPPED_CGROUP = `${CGROUP_ROOT}/capped`;
 /** The cgroup Sky's work on a sprite runs in, with the memory cap on it. */
@@ -22,9 +22,10 @@ export type MemoryCap = {
 
 /**
  * The memory caps of a sprite's cgroups. The effective limit is the smaller of what the guest reports
- * (`memTotalMb`) and the configured `limitMb`; `sky` gets it less `reserveMb` for the sprite's own
- * processes, and the parent holding both gets it less a small headroom, which `sky` never exceeds.
- * Undefined when `limitMb` is 0, which turns the cap off.
+ * (`memTotalMb`) and the configured `limitMb`; `sky` gets it less `reserveMb`, and the parent holding
+ * both gets it less 256 MB for the kernel, so the sprite's own processes have at least the
+ * difference. `sky` never exceeds the parent, and neither goes below 256 MB. Undefined when `limitMb`
+ * is 0 or less, which turns the cap off.
  */
 export function memoryCap(options: {
   memTotalMb: number;

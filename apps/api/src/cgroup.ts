@@ -14,8 +14,9 @@ import { execInSprite, type SpriteOps } from "./sprites.js";
 // lower still. `memory.high` is left at `max`: with no swap, a process held between it and `memory.max`
 // stalls instead of being killed. A boot resets all of it, so the setup runs before every runner starts.
 //
-// The memory controller can only be turned on in the root's `subtree_control` once no process sits in
-// the root cgroup, so the root's processes move to `base` first. A sprite set up by an earlier version
+// The root's processes move to `base` before the memory controller is turned on, so they and
+// everything they start count against `capped`; where the mount is not the kernel's real root, the
+// controller also can't be turned on while a process sits there. A sprite set up by an earlier version
 // has `base` and `sky` at the root: their processes move to the new ones and the empty groups go.
 // $1 is `sky`'s `memory.max` in bytes, $2 `capped`'s, $3 the cgroup mount. A failure prints
 // `<step>: <error>` and exits 1; a value already in place is not written again, so a second run
