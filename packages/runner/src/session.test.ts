@@ -8946,6 +8946,58 @@ describe("the memory cap", () => {
     );
   });
 
+  test("the same command killed twice is one command, in the singular", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        hook("PreToolUse", bash("t2")),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...bash("t2"), error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("killed 2 of this run's commands");
+    expect(warnings[0]).toContain(`), command "pnpm build". A killed`);
+  });
+
+  test("a killed command longer than 200 characters is named by its first 200, then an ellipsis", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const head = `pnpm ${"x".repeat(195)}`;
+    const long = {
+      ...bash("t1"),
+      tool_input: { command: `${head}${"y".repeat(100)}` },
+    };
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", long),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...long, error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(`command "${head}…". A killed`);
+    expect(warnings[0]).not.toContain("yyy");
+  });
+
   test("the warning and the out_of_memory error state the cap the sprite was set up with", async () => {
     const warned = { n: 0 };
     const warnedRun = recorder();
@@ -9111,7 +9163,9 @@ describe("the memory cap", () => {
     expect(error).toContain(
       "at the sprite's memory cap (7424 MB for Sky's work)",
     );
-    expect(error).toContain('"pnpm build"');
+    expect(error).toContain(
+      `share; running then: "pnpm build". Run fewer heavy jobs`,
+    );
     expect(error).not.toContain("runner_lost");
   });
 
