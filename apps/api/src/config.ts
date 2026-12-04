@@ -53,8 +53,9 @@ const configSchema = z
      */
     LAUNCH_DEADLINE_MINUTES: z.coerce.number().positive().default(15),
     /**
-     * A launch is refused with `sprite_low_memory` when its sprite has less memory available (MB, as
-     * `free -m` reports it) than this; 0 turns the check off.
+     * A launch is refused with `sprite_low_memory` when its sprite has less memory available (MB) than
+     * this: the headroom under the memory cap when the cap is on, else (or when the cap's cgroup can't
+     * be read) what `free -m` reports. 0 turns the check off.
      */
     SPRITE_MIN_FREE_MB: z.coerce.number().int().min(0).default(1024),
     /**

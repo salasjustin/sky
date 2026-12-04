@@ -33,6 +33,18 @@ put "$1" "$S/memory.max" "set memory.max"
 put "$2" "$S/memory.high" "set memory.high"`;
 
 /**
+ * Shell that lifts the cap off a `sky` cgroup an earlier setup left, for when the cap is turned off:
+ * previews keep joining that cgroup while it exists, and only a boot removes it. A sprite with no `sky`
+ * cgroup is left as it is. $1 is the cgroup mount; a failure prints `reset <file>: <error>` and exits 1.
+ */
+export const CGROUP_RESET = `S="\${1:-${CGROUP_ROOT}}/sky"
+[ -d "$S" ] || exit 0
+for f in memory.max memory.high; do
+  [ "$(cat "$S/$f" 2>/dev/null)" = max ] && continue
+  o=$( { echo max > "$S/$f"; } 2>&1 ) || { printf 'reset %s: %s\\n' "$f" "$o"; exit 1; }
+done`;
+
+/**
  * Shell that puts the shell running it, and so the program it then `exec`s and everything that starts,
  * into Sky's cgroup; for the jobs Sky starts outside the runner (a preview's build, app and proxy).
  * Always succeeds: a sprite without the cgroup, or without `sudo`, runs the job uncapped.
@@ -69,14 +81,19 @@ function failedStep(out: {
 /**
  * Makes sure the sprite's Sky cgroup exists with the memory cap the config asks for (see
  * `CGROUP_SETUP`), before a runner or a preview starts. Never throws: the cap is a guard, not a gate,
- * so a step that fails is returned as a `warning` and the work goes ahead uncapped.
+ * so a step that fails is returned as a `warning` and the work goes ahead uncapped. With the cap off
+ * it lifts any cap left from before (see `CGROUP_RESET`) and returns nothing; a reset that fails is
+ * only logged.
  */
 export async function ensureMemoryCap(
   sprites: SpriteOps,
   spriteName: string,
   config: Pick<Config, "spriteMemoryLimitMb" | "spriteMemoryReserveMb">,
 ): Promise<CapSetup> {
-  if (config.spriteMemoryLimitMb <= 0) return {};
+  if (config.spriteMemoryLimitMb <= 0) {
+    await liftMemoryCap(sprites, spriteName);
+    return {};
+  }
   const uncapped = (step: string) => ({
     warning: `the memory cap was not applied, so this run is not capped: ${step}`,
   });
@@ -121,6 +138,29 @@ export async function ensureMemoryCap(
   } catch (err) {
     return uncapped(
       `reach the sprite: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+async function liftMemoryCap(
+  sprites: SpriteOps,
+  spriteName: string,
+): Promise<void> {
+  try {
+    const out = await execInSprite(
+      sprites,
+      spriteName,
+      ["sudo", "-n", "bash", "-c", CGROUP_RESET, "_", CGROUP_ROOT],
+      { op: "cgroup-reset" },
+    );
+    if (out.exitCode !== 0) {
+      sprites.log(
+        `lifting the memory cap on ${spriteName} failed: ${out.stdout.trim() || out.stderr.trim() || `exit ${out.exitCode}`}`,
+      );
+    }
+  } catch (err) {
+    sprites.log(
+      `lifting the memory cap on ${spriteName} failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 }

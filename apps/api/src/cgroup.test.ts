@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import {
+  CGROUP_RESET,
   CGROUP_SETUP,
   JOIN_SKY_CGROUP,
   parseCapUsage,
@@ -117,6 +118,33 @@ test("a controller that can't be enabled fails naming that step and the error", 
   const out = run();
   expect(out.status).toBe(1);
   expect(out.stdout).toMatch(/^enable memory controller: .*Is a directory/);
+});
+
+const reset = () =>
+  spawnSync("bash", ["-c", CGROUP_RESET, "_", root], { encoding: "utf8" });
+
+test("with the cap off, the reset lifts both limits off a sky cgroup an earlier setup capped", () => {
+  sprite();
+  expect(run().status).toBe(0);
+  const out = reset();
+  expect(out.status).toBe(0);
+  expect(out.stdout).toBe("");
+  expect(readFileSync(join(root, "sky/memory.max"), "utf8").trim()).toBe(
+    "max",
+  );
+  expect(readFileSync(join(root, "sky/memory.high"), "utf8").trim()).toBe(
+    "max",
+  );
+});
+
+test("with the cap off, the reset leaves a sprite with no sky cgroup untouched", () => {
+  sprite();
+  const before = snapshot();
+  const out = reset();
+  expect(out.status).toBe(0);
+  expect(out.stdout).toBe("");
+  // no cgroup created, no root process moved, the controller not enabled
+  expect(snapshot()).toEqual(before);
 });
 
 test("MemTotal is read from /proc/meminfo in MB", () => {
