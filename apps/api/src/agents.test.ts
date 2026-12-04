@@ -4958,6 +4958,50 @@ test("a sprite where sudo itself fails names the setup as the step", async () =>
   ]);
 });
 
+test("a sprite whose container is still starting is read again until it answers, and is capped", async () => {
+  const envId = readyEnv();
+  const setups = cappedSprite({ memTotalKb: 16379764 });
+  const capped = wire.exec;
+  let reads = 0;
+  wire.exec = (argv, name) => {
+    if (argv[0] === "cat" && argv[1] === "/proc/meminfo" && ++reads === 1) {
+      return {
+        exitCode: 1,
+        stderr:
+          "container `app` does not exist: open `/run/crun/app/status`: No such file or directory\n",
+      };
+    }
+    return capped(argv, name);
+  };
+  const { run } = await launched(envId);
+  await sessionOpened();
+  expect(reads).toBe(2);
+  expect(setups).toHaveLength(1);
+  expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe(String(8192 - 768));
+  expect(warningsOf(run.id)).toEqual([]);
+});
+
+test("a read that fails for another reason is not tried again, and the sprite is launched on uncapped", async () => {
+  const envId = readyEnv();
+  const setups = cappedSprite({ memTotalKb: 16379764 });
+  const capped = wire.exec;
+  let reads = 0;
+  wire.exec = (argv, name) => {
+    if (argv[0] === "cat" && argv[1] === "/proc/meminfo") {
+      reads++;
+      return { exitCode: 1, stderr: "cat: /proc/meminfo: Permission denied\n" };
+    }
+    return capped(argv, name);
+  };
+  const { run } = await launched(envId);
+  await sessionOpened();
+  expect(reads).toBe(1);
+  expect(setups).toHaveLength(0);
+  expect(warningsOf(run.id)).toEqual([
+    "the memory cap was not applied, so the work on this sprite is not capped: read MemTotal: exit 1: cat: /proc/meminfo: Permission denied",
+  ]);
+});
+
 test("with the cgroup in place the floor counts against what is left under the cap, not the memory the guest reports", async () => {
   const envId = readyEnv();
   // `free -m` would pass the floor; the cap leaves 7424 - 7000 = 424 MB, below 1024

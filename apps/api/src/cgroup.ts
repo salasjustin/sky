@@ -99,6 +99,35 @@ function failedStep(out: {
   return `run the cgroup setup: exit ${out.exitCode}${said ? `: ${said}` : ""}`;
 }
 
+/** What the sprite's exec answers while its container is still starting, as when a sleeping sprite wakes. */
+const CONTAINER_STARTING = /container `[^`]*` does not exist/;
+/** How many times, and how far apart, the first read of a launch is tried while the container starts. */
+export const WAKE_ATTEMPTS = 5;
+export const WAKE_RETRY_MS = 1000;
+
+/**
+ * Reads `/proc/meminfo`, the setup's first exec in the sprite, so the one that meets a container still
+ * starting: retried while the exec says so, up to `WAKE_ATTEMPTS` times, since a run launched on a
+ * sprite that has just woken would otherwise go uncapped. Any other failure is returned at once.
+ */
+async function readMeminfo(sprites: SpriteOps, spriteName: string) {
+  for (let attempt = 1; ; attempt++) {
+    const out = await execInSprite(
+      sprites,
+      spriteName,
+      ["cat", "/proc/meminfo"],
+      { op: "meminfo" },
+    );
+    if (
+      out.exitCode === 0 ||
+      attempt >= WAKE_ATTEMPTS ||
+      !CONTAINER_STARTING.test(out.stderr)
+    )
+      return out;
+    await new Promise((resolve) => setTimeout(resolve, WAKE_RETRY_MS));
+  }
+}
+
 /**
  * Makes sure the sprite's Sky cgroup exists with the memory cap the config asks for (see
  * `CGROUP_SETUP`), before a runner starts and when an environment is provisioned. Never
@@ -119,12 +148,7 @@ export async function ensureMemoryCap(
     warning: `the memory cap was not applied, so the work on this sprite is not capped: ${step}`,
   });
   try {
-    const meminfo = await execInSprite(
-      sprites,
-      spriteName,
-      ["cat", "/proc/meminfo"],
-      { op: "meminfo" },
-    );
+    const meminfo = await readMeminfo(sprites, spriteName);
     const memTotalMb =
       meminfo.exitCode === 0 ? parseMemTotalMb(meminfo.stdout) : undefined;
     if (memTotalMb === undefined) {
