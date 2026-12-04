@@ -4805,13 +4805,13 @@ function cappedSprite({
 }: {
   memTotalKb: number;
   /**
-   * What the usage script prints for `sky`, and for `capped` (the same as `sky`'s when absent); no `usage`
-   * leaves the script to fail, as on a sprite with no cgroup.
+   * What the usage script prints for `sky`, and for `capped` (the same as `sky`'s when absent), its
+   * `fileMb` all clean page cache; no `usage` leaves the script to fail, as on a sprite with no cgroup.
    */
   usage?: {
     currentMb: number;
-    inactiveFileMb: number;
-    capped?: { currentMb: number; inactiveFileMb: number };
+    fileMb: number;
+    capped?: { currentMb: number; fileMb: number };
   };
   setup?: { exitCode: number; stdout?: string; stderr?: string };
   overrides?: Partial<Config>;
@@ -4854,7 +4854,7 @@ function cappedSprite({
             ]
               .map(
                 ([path, u]) =>
-                  `== ${path}\n${(u as typeof usage).currentMb * 1048576}\ninactive_file ${(u as typeof usage).inactiveFileMb * 1048576}\n`,
+                  `== ${path}\n${(u as typeof usage).currentMb * 1048576}\nfile ${(u as typeof usage).fileMb * 1048576}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n`,
               )
               .join(""),
           }
@@ -4964,7 +4964,7 @@ test("with the cgroup in place the floor counts against what is left under the c
   freeAnswers(12_000);
   cappedSprite({
     memTotalKb: 16379764,
-    usage: { currentMb: 7000, inactiveFileMb: 0 },
+    usage: { currentMb: 7000, fileMb: 0 },
   });
   const { agent, run } = await launched(envId);
   await vi.waitFor(async () =>
@@ -4984,8 +4984,8 @@ test("the floor refuses on the smaller headroom: the limit of everything on the 
     memTotalKb: 16379764,
     usage: {
       currentMb: 1000,
-      inactiveFileMb: 0,
-      capped: { currentMb: 7500, inactiveFileMb: 0 },
+      fileMb: 0,
+      capped: { currentMb: 7500, fileMb: 0 },
     },
   });
   const { agent, run } = await launched(envId);
@@ -4998,14 +4998,17 @@ test("the floor refuses on the smaller headroom: the limit of everything on the 
   expect(wire.sessions).toHaveLength(0);
 });
 
-test("file cache in capped, like sky's, is not counted against the floor", async () => {
+test("file cache in capped, active as well as inactive, is not counted against the floor", async () => {
   const envId = readyEnv();
+  // a fallback to `free -m` would refuse, so the launch going ahead means the cap's reading passed
+  freeAnswers(10);
+  // the clone, installs and git calls charged to capped leave their cache active, as nothing there pressures it
   cappedSprite({
     memTotalKb: 16379764,
     usage: {
       currentMb: 1000,
-      inactiveFileMb: 0,
-      capped: { currentMb: 7500, inactiveFileMb: 6500 },
+      fileMb: 0,
+      capped: { currentMb: 7500, fileMb: 6500 },
     },
   });
   await launched(envId);
@@ -5015,9 +5018,10 @@ test("file cache in capped, like sky's, is not counted against the floor", async
 
 test("file cache the kernel can drop is not counted against the floor", async () => {
   const envId = readyEnv();
+  freeAnswers(10);
   cappedSprite({
     memTotalKb: 16379764,
-    usage: { currentMb: 7000, inactiveFileMb: 6000 },
+    usage: { currentMb: 7000, fileMb: 6000 },
   });
   await launched(envId);
   await sessionOpened();

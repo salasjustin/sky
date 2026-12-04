@@ -188,17 +188,18 @@ async function liftMemoryCap(
   }
 }
 
-// each cgroup's memory.current and, from memory.stat, the file cache the kernel can drop at once
-const CAP_USAGE = `set -e; for g in ${CAPPED_CGROUP} ${SKY_CGROUP}; do echo "== $g"; cat "$g/memory.current"; grep '^inactive_file ' "$g/memory.stat"; done`;
+// each cgroup's memory.current and, from memory.stat, the counters its reclaimable file cache is worked out from
+const CAP_USAGE = `set -e; for g in ${CAPPED_CGROUP} ${SKY_CGROUP}; do echo "== $g"; cat "$g/memory.current"; grep -E '^(file|shmem|file_dirty|file_writeback) ' "$g/memory.stat"; done`;
 
 /** What each of the two caps holds, in MB, that the kernel can't simply drop. */
 export type CapUsage = { cappedMb: number; skyMb: number };
 
 /**
- * The memory `capped` and `sky` each hold, in MB: `memory.current` less the inactive file cache, which
- * the kernel reclaims rather than kills for, so a cgroup that has read a lot of files isn't counted
- * full. Undefined when either can't be read, as when the cgroups don't exist. Throws when the sprite
- * can't answer.
+ * The memory `capped` and `sky` each hold, in MB: `memory.current` less the clean file cache, active
+ * or inactive, which the kernel reclaims rather than kills for, so a cgroup that has read a lot of
+ * files isn't counted full. tmpfs and shared memory, and dirty or writeback pages, stay counted: with
+ * no swap they can't be dropped. Undefined when either can't be read, as when the cgroups don't exist.
+ * Throws when the sprite can't answer.
  */
 export async function readCapUsage(
   sprites: SpriteOps,
@@ -214,16 +215,34 @@ export async function readCapUsage(
   return parseCapUsage(out.stdout);
 }
 
-/** Each cgroup's section of `CAP_USAGE`'s output (`== <path>`, `memory.current`, the `inactive_file` line), as working sets. */
+/** Each cgroup's section of `CAP_USAGE`'s output (`== <path>`, `memory.current`, its `memory.stat` lines), as working sets. */
 export function parseCapUsage(stdout: string): CapUsage | undefined {
   const workingSet = (path: string) => {
     const section = stdout
       .split(/^== /m)
       .find((part) => part.startsWith(`${path}\n`));
-    const current = section && /^(\d+)$/m.exec(section);
-    const cache = section && /^inactive_file\s+(\d+)$/m.exec(section);
-    if (!current || !cache) return undefined;
-    return Math.max(0, Number(current[1]) - Number(cache[1])) / MB;
+    if (!section) return undefined;
+    const stat = (key: string) => {
+      const line = new RegExp(`^${key}\\s+(\\d+)$`, "m").exec(section);
+      return line ? Number(line[1]) : undefined;
+    };
+    const current = /^(\d+)$/m.exec(section);
+    const file = stat("file");
+    const shmem = stat("shmem");
+    const dirty = stat("file_dirty");
+    const writeback = stat("file_writeback");
+    if (
+      !current ||
+      file === undefined ||
+      shmem === undefined ||
+      dirty === undefined ||
+      writeback === undefined
+    ) {
+      return undefined;
+    }
+    // type-based counters, not active_file + inactive_file: those are LRU lists, which hold dirty pages and leave shmem on the anon list
+    const reclaimable = Math.max(0, file - shmem - dirty - writeback);
+    return Math.max(0, Number(current[1]) - reclaimable) / MB;
   };
   const cappedMb = workingSet(CAPPED_CGROUP);
   const skyMb = workingSet(SKY_CGROUP);

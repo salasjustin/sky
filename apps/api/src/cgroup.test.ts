@@ -343,29 +343,57 @@ test("MemTotal is read from /proc/meminfo in MB", () => {
   expect(parseMemTotalMb("MemFree: 1 kB\n")).toBeUndefined();
 });
 
-const section = (path: string, currentMb: number, inactiveFileMb: number) =>
-  `== ${path}\n${currentMb * 1048576}\ninactive_file ${inactiveFileMb * 1048576}\n`;
+// a section as the usage script prints it: memory.current, then the memory.stat lines it greps, in the kernel's order
+const section = (
+  path: string,
+  currentMb: number,
+  { fileMb = 0, shmemMb = 0, dirtyMb = 0, writebackMb = 0 } = {},
+) =>
+  `== ${path}\n${currentMb * 1048576}\nfile ${fileMb * 1048576}\nshmem ${shmemMb * 1048576}\nfile_dirty ${dirtyMb * 1048576}\nfile_writeback ${writebackMb * 1048576}\n`;
 
-test("each cap's usage is its memory.current less the inactive file cache", () => {
+test("each cap's usage is its memory.current less its clean file cache, active or inactive", () => {
   expect(
     parseCapUsage(
-      section("/sys/fs/cgroup/capped", 5000, 1000) +
-        section("/sys/fs/cgroup/capped/sky", 1000, 400),
+      section("/sys/fs/cgroup/capped", 5000, { fileMb: 1000 }) +
+        section("/sys/fs/cgroup/capped/sky", 1000, { fileMb: 400 }),
     ),
   ).toEqual({ cappedMb: 4000, skyMb: 600 });
 });
 
+test("tmpfs and shared memory, dirty and writeback pages are counted as used", () => {
+  const capped = section("/sys/fs/cgroup/capped", 5000, {
+    fileMb: 3000,
+    shmemMb: 1000,
+    dirtyMb: 500,
+    writebackMb: 250,
+  });
+  const sky = section("/sys/fs/cgroup/capped/sky", 1000, {
+    fileMb: 400,
+    shmemMb: 400,
+  });
+  expect(parseCapUsage(capped + sky)).toEqual({ cappedMb: 3750, skyMb: 1000 });
+});
+
 test("usage is undefined when either cgroup's section is missing or incomplete", () => {
+  const capped = section("/sys/fs/cgroup/capped", 5000, { fileMb: 1000 });
   expect(parseCapUsage("123\n")).toBeUndefined();
+  expect(parseCapUsage(capped)).toBeUndefined();
   expect(
-    parseCapUsage(section("/sys/fs/cgroup/capped", 5000, 1000)),
-  ).toBeUndefined();
-  expect(
-    parseCapUsage(
-      `${section("/sys/fs/cgroup/capped", 5000, 1000)}== /sys/fs/cgroup/capped/sky\n123\n`,
-    ),
+    parseCapUsage(`${capped}== /sys/fs/cgroup/capped/sky\n123\n`),
   ).toBeUndefined();
 });
+
+test.each(["file", "shmem", "file_dirty", "file_writeback"])(
+  "usage is undefined when a section lacks its %s line",
+  (key) => {
+    const capped = section("/sys/fs/cgroup/capped", 5000, { fileMb: 1000 });
+    const sky = section("/sys/fs/cgroup/capped/sky", 1000, { fileMb: 400 })
+      .split("\n")
+      .filter((line) => !line.startsWith(`${key} `))
+      .join("\n");
+    expect(parseCapUsage(capped + sky)).toBeUndefined();
+  },
+);
 
 test("the join snippet writes the shell's own pid to the sky cgroup only when it exists, and never fails", () => {
   expect(JOIN_SKY_CGROUP).toContain("[ ! -d /sys/fs/cgroup/capped/sky ]");
