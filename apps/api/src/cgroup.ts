@@ -16,7 +16,8 @@ const DROP_CACHES = "/proc/sys/vm/drop_caches";
 // the whole machine at its limit while the guest kernel, told it has more, never feels pressure, so
 // `capped` is limited a little under that limit (the kernel then reclaims file cache before the machine
 // passes it) and `sky` lower still. `memory.high` is left at `max`: with no swap, a process held between
-// it and `memory.max` stalls instead of being killed. A boot resets all of it, so the setup runs before every runner starts.
+// it and `memory.max` stalls instead of being killed. A boot resets all of it, so the setup runs before
+// every runner starts.
 //
 // The root's processes move to `base` on every setup, so they and everything they start count against
 // `capped` even where the image already enabled the controller (a process that won't move, such as a
