@@ -321,6 +321,52 @@ test("starting a preview creates the proxy and the app, flips the URL public and
   expect(preview.replaced).toBeNull();
 });
 
+test("with the memory limit on, a preview is set up without touching cgroups, so the sprite keeps tracking its services", async () => {
+  config = testConfig({
+    runnerBundlePath: join(dir, "runner.mjs"),
+    baseProfiles: { team },
+    anthropicApiKey: "sk-ant-api03-the-pay-per-use-key",
+    spriteMemoryLimitMb: 8192,
+    spriteMemoryReserveMb: 768,
+  });
+  app = makeApp();
+  const sudos: string[][] = [];
+  const model = wire.exec;
+  wire.exec = (argv, name) => {
+    if (argv[0] === "cat" && argv[1] === "/proc/meminfo")
+      return { exitCode: 0, stdout: "MemTotal:       16379764 kB\n" };
+    if (argv[0] === "sudo") {
+      sudos.push(argv);
+      return { exitCode: 0 };
+    }
+    return model(argv, name);
+  };
+  const envId = readyEnv();
+  const agentId = seedAgent(envId);
+  await started(agentId, BODY);
+
+  // both services and the build ran, so the absences below are not a preview that never started
+  const proxy = servicesOf(envId).get(PREVIEW_PROXY_SERVICE);
+  const appService = servicesOf(envId).get(PREVIEW_APP_SERVICE);
+  expect(proxy?.args?.[1]).toContain(`node ${RUNNER} preview-proxy`);
+  expect(appService?.args).toContain(BODY.start);
+  const builds = buildsOn(envId);
+  expect(builds).toHaveLength(1);
+  expect(builds[0]).toContain(` ${BODY.build} &> `);
+
+  expect(sudos).toEqual([]);
+  expect(wire.calls.filter((c) => c.includes(" sudo -n bash -c "))).toEqual([]);
+  const commands = [
+    JSON.stringify(proxy?.args),
+    JSON.stringify(appService?.args),
+    ...builds,
+  ];
+  for (const command of commands) {
+    expect(command).not.toContain("cgroup.procs");
+    expect(command).not.toContain("capped/sky");
+  }
+});
+
 test.each([
   ["a cd first", "cd web && pwd > ../ran", (dir: string) => `${dir}/web\n`],
   ["a variable set for it", `FOO=1 sh -c 'echo "$FOO"' > ran`, () => "1\n"],
