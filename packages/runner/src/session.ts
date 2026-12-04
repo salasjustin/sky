@@ -552,7 +552,8 @@ function sessionHooks(
       toolName: string,
       toolInput: unknown,
     ) => void;
-    toolEnded: (toolUseId: string) => void;
+    /** A tool call returned; `killed` when its own result shows its process was SIGKILLed. */
+    toolEnded: (toolUseId: string, killed: boolean) => void;
     /** A subagent started or stopped, by its agent id. */
     subagent: (agentId: string, running: boolean) => void;
     /** An `Agent` call returned with its subagent launched in the background. */
@@ -617,8 +618,8 @@ function sessionHooks(
       return output;
     }, gateTimeout),
     PostToolUse: matcher<"PostToolUse">((input) => {
-      on.toolEnded(input.tool_use_id);
       const response = input.tool_response;
+      on.toolEnded(input.tool_use_id, commandKilled(response));
       const launched = launchedAgentId(input.tool_name, response);
       if (launched) on.subagentLaunched(launched);
       on.event({
@@ -637,7 +638,7 @@ function sessionHooks(
       });
     }),
     PostToolUseFailure: matcher<"PostToolUseFailure">((input) => {
-      on.toolEnded(input.tool_use_id);
+      on.toolEnded(input.tool_use_id, commandKilled(input.error));
       on.event({
         type: "claude.PostToolUseFailure",
         payload: {
@@ -1444,16 +1445,17 @@ export async function runSession(
   });
   // calls the gate let through, by tool use id, until a Post hook says how they ended
   const letThrough = new Map<string, string>();
-  // the Bash commands running now, by tool use id, and those a memory kill was logged during: what the
-  // run's warning and an `out_of_memory` failure name
-  const bashRunning = new Map<string, string>();
+  // the Bash commands running now, by tool use id, with the cap's kill count when each started, and
+  // those killed for memory: what the run's warning and an `out_of_memory` failure name. The count is
+  // the whole cap's, every run and preview on the sprite, so it only corroborates a command's own
+  // result; it never picks the command
+  const bashRunning = new Map<string, { command: string; kills?: number }>();
   const killedCommands: string[] = [];
-  let killsSeen = deps.memoryCap?.killsAtStart ?? 0;
-  const noteKill = (command: string | undefined) => {
+  const killedForMemory = (killsAtStart: number | undefined) => {
     const now = deps.memoryCap?.read();
-    if (now === undefined || now <= killsSeen) return;
-    killsSeen = now;
-    if (command) killedCommands.push(command);
+    return (
+      killsAtStart !== undefined && now !== undefined && now > killsAtStart
+    );
   };
   /**
    * A call the gate let through whose error result comes back with no Post hook never ran: Claude
@@ -1498,14 +1500,20 @@ export async function runSession(
       letThrough.set(toolUseId, toolName);
       heartbeat.started(toolUseId, toolName);
       const command = (toolInput as { command?: unknown } | null)?.command;
-      if (toolName === "Bash" && typeof command === "string")
-        bashRunning.set(toolUseId, command);
+      if (toolName === "Bash" && typeof command === "string") {
+        const kills = deps.memoryCap?.read();
+        bashRunning.set(toolUseId, {
+          command,
+          ...(kills !== undefined && { kills }),
+        });
+      }
     },
-    toolEnded: (toolUseId) => {
-      const command = bashRunning.get(toolUseId);
-      if (command !== undefined) {
+    toolEnded: (toolUseId, killed) => {
+      const bash = bashRunning.get(toolUseId);
+      if (bash !== undefined) {
         bashRunning.delete(toolUseId);
-        noteKill(command);
+        if (killed && killedForMemory(bash.kills))
+          killedCommands.push(bash.command);
       }
       letThrough.delete(toolUseId);
       // the agent's own publish or sync call is over: its token serves nothing more
@@ -1868,12 +1876,17 @@ export async function runSession(
   }
 
   // processes the cap's cgroup killed for memory during the run: a Bash command killed there came back
-  // to the session as a failed command, so the run goes on, but the PM is told
+  // to the session as a failed command, so the run goes on, but the PM is told. A command is named only
+  // on its own result; a kill none of this run's commands shows may be another run's or a preview's
   const oomKills = deps.memoryCap ? killsSince(deps.memoryCap) : 0;
-  const running = [...bashRunning.values()];
+  const running = [...bashRunning.values()].map((bash) => bash.command);
   const oomCommands = killedCommands.length > 0 ? killedCommands : running;
   if (deps.memoryCap && oomKills > 0) {
-    const message = `the kernel killed ${oomKills} process${oomKills === 1 ? "" : "es"} for memory in this sandbox's ${deps.memoryCap.capMb} MB memory cap during this run${namedCommands(oomCommands)}. A killed command returned to the session as a failed command. The cap is shared by every run on this environment and any preview`;
+    const killed = killedCommands.length;
+    const message =
+      killed > 0
+        ? `the kernel killed ${killed} of this run's commands for memory in this sandbox's ${deps.memoryCap.capMb} MB memory cap${namedCommands(killedCommands)}. A killed command returned to the session as a failed command. The cap is shared by every run on this environment and any preview`
+        : `the kernel killed ${oomKills} process${oomKills === 1 ? "" : "es"} for memory in Sky's ${deps.memoryCap.capMb} MB memory cap on this sandbox during this run. None of this run's commands shows the kill; the cap is shared by every run on this environment and any preview`;
     warn(`runner: ${message}`);
     await post({
       type: "runner.warning",
@@ -1940,6 +1953,24 @@ const warnStderr = (line: string) => process.stderr.write(`${line}\n`);
 
 // how the SDK reports a Claude process the kernel killed: by signal, or as exit 137
 const SESSION_KILLED = /SIGKILL|\b137\b|\bkilled\b/i;
+
+// a SIGKILLed command's own result: exit status 137 (128 + 9), or the shell's report of the signal,
+// "<pid> Killed <command>" or a "Killed" line
+const COMMAND_KILLED =
+  /\b[Ee]xit(?: code| status)?:? 137\b|^Killed$|\d\s+Killed\b/m;
+
+/** Whether a tool call's result, its text or the Bash tool's `stdout`/`stderr`, shows its process was SIGKILLed. */
+function commandKilled(result: unknown): boolean {
+  const text =
+    typeof result === "string"
+      ? result
+      : result !== null && typeof result === "object"
+        ? Object.values(result)
+            .filter((value) => typeof value === "string")
+            .join("\n")
+        : "";
+  return COMMAND_KILLED.test(text);
+}
 
 const COMMAND_MAX = 200;
 

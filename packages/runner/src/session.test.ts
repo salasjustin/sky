@@ -8909,9 +8909,84 @@ describe("the memory cap", () => {
     expect(posted.at(-1)?.type).toBe("run.finished");
     const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("killed 1 process for memory");
+    expect(warnings[0]).toContain("killed 1 of this run's commands for memory");
     expect(warnings[0]).toContain("7424 MB memory cap");
     expect(warnings[0]).toContain('"pnpm build"');
+  });
+
+  test("a command whose output carries the shell's Killed report is named, though its exit status reads otherwise", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUse", {
+          ...bash("t1"),
+          tool_response: {
+            stdout: "",
+            stderr: "bash: line 1: 4242 Killed                  pnpm build",
+            interrupted: false,
+          },
+        }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('"pnpm build"');
+  });
+
+  // two agents on one sprite share the cap's counter: a kill in the other run raises it while this
+  // run's command ends cleanly
+  test("a kill count that rose while this run's ending command exited 0 names no command, in one warning naming the cap", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const code = await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUse", { ...bash("t1"), tool_response: "ok" }),
+        hook("PreToolUse", bash("t2")),
+        killedBy(kills),
+        hook("PostToolUse", { ...bash("t2"), tool_response: "ok" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    expect(code).toBe(0);
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Sky's 7424 MB memory cap");
+    expect(warnings[0]).not.toContain("pnpm build");
+    expect(warnings[0]).not.toContain("command:");
+    expect(warnings[0]).not.toContain("returned to the session");
+  });
+
+  test("a command that exited 137 with no kill in the cap is not called a memory kill", async () => {
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped({ n: 2 }, 2),
+    });
+    expect(warningTexts(posted)).toEqual([]);
   });
 
   test("a kill count that did not move over the run adds no warning, and a count from before the run is not the run's", async () => {
