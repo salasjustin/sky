@@ -30,7 +30,7 @@ export const sudo: Privileged = (argv) =>
 // The runner takes this oom_score_adj so the kernel, choosing within the cap, picks the process that
 // grew over the runner. Lowering it needs privilege, which is why it goes through `sudo`. A child
 // inherits it on fork, so each child the runner starts puts itself back at 0 (see `childArgv`): a
-// preview the API starts sits at 0, and a run's build must not outrank it.
+// run's build that kept -500 would be shielded like the runner, and the kernel would kill elsewhere.
 export const RUNNER_OOM_SCORE_ADJ = -500;
 
 /**
