@@ -275,7 +275,9 @@ test("a setup that moved processes and then fails a later step still drops the p
   const out = run();
   expect(out.status).toBe(1);
   // the trap's sync and drop add nothing to stdout
-  expect(out.stdout).toMatch(/^set capped memory\.max: [^\n]*Is a directory\n$/);
+  expect(out.stdout).toMatch(
+    /^set capped memory\.max: [^\n]*Is a directory\n$/,
+  );
   // the root's processes had moved before the step failed
   expect(read("capped/base/cgroup.procs")).toBe("2");
   expect(syncCalls()).toBe(1);
@@ -295,7 +297,9 @@ test("a setup that moved nothing and then fails a later step drops no cache", ()
   mkdirSync(join(root, "capped/memory.max"), { recursive: true });
   const out = run(7783743488, 8321499136, pid1WontMove());
   expect(out.status).toBe(1);
-  expect(out.stdout).toMatch(/^set capped memory\.max: [^\n]*Is a directory\n$/);
+  expect(out.stdout).toMatch(
+    /^set capped memory\.max: [^\n]*Is a directory\n$/,
+  );
   expect(dropped()).toBe(false);
   expect(syncCalls()).toBe(0);
 });
