@@ -8911,7 +8911,9 @@ describe("the memory cap", () => {
     const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("killed 1 of this run's commands for memory");
-    expect(warnings[0]).toContain("7424 MB memory cap");
+    expect(warnings[0]).toContain(
+      "at the sprite's memory cap (7424 MB for Sky's work)",
+    );
     expect(warnings[0]).toContain('"pnpm build"');
   });
 
@@ -8967,7 +8969,9 @@ describe("the memory cap", () => {
     expect(code).toBe(0);
     const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("the 7424 MB memory cap on this sandbox");
+    expect(warnings[0]).toContain(
+      "at the sprite's memory cap (7424 MB for Sky's work)",
+    );
     expect(warnings[0]).not.toContain("pnpm build");
     expect(warnings[0]).not.toContain("command:");
     expect(warnings[0]).not.toContain("returned to the session");
@@ -9028,7 +9032,9 @@ describe("the memory cap", () => {
     expect(failed?.type).toBe("run.failed");
     const error = failed?.type === "run.failed" ? failed.payload.error : "";
     expect(error).toMatch(/^out_of_memory: /);
-    expect(error).toContain("7424 MB memory cap");
+    expect(error).toContain(
+      "at the sprite's memory cap (7424 MB for Sky's work)",
+    );
     expect(error).toContain('"pnpm build"');
     expect(error).not.toContain("runner_lost");
   });
@@ -9051,7 +9057,9 @@ describe("the memory cap", () => {
     const failed = posted.at(-1);
     const error = failed?.type === "run.failed" ? failed.payload.error : "";
     expect(error).toMatch(/^out_of_memory: /);
-    expect(error).toContain("7424 MB memory cap");
+    expect(error).toContain(
+      "at the sprite's memory cap (7424 MB for Sky's work)",
+    );
   });
 
   test("a session whose process exits with code 137 and no kill in the cap keeps its own error", async () => {

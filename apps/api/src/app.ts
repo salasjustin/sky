@@ -107,6 +107,7 @@ export function createApp({
     sprites: spriteOps,
     ensureBundle,
     baseProfiles: config.baseProfiles,
+    memory: config,
     log,
   });
   const usage = createUsageProbe({ db, config, log });

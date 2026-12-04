@@ -28,6 +28,7 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(root, { recursive: true, force: true });
   rmSync(`${root}-bin`, { recursive: true, force: true });
+  rmSync(dropFile(), { force: true });
 });
 
 /** A cgroup mount as the sprite has it before Sky: the controller listed, none enabled, pids in the root. */
@@ -82,6 +83,11 @@ done
   return { PATH: `${bin}:${process.env.PATH}`, BASH_ENV: join(bin, "env.sh") };
 }
 
+/** Where the setup is told to write its page cache drop, instead of the real /proc/sys/vm/drop_caches. */
+const dropFile = () => `${root}-drop`;
+const dropped = () =>
+  existsSync(dropFile()) && readFileSync(dropFile(), "utf8").trim();
+
 const run = (
   max = 7783743488,
   parent = 8321499136,
@@ -89,7 +95,7 @@ const run = (
 ) =>
   spawnSync(
     "bash",
-    ["-c", CGROUP_SETUP, "_", String(max), String(parent), root],
+    ["-c", CGROUP_SETUP, "_", String(max), String(parent), root, dropFile()],
     {
       encoding: "utf8",
       // bash's error text is localized; the tests match its English
@@ -178,23 +184,68 @@ test("a sprite with the old base and sky at the root has their processes moved u
   expect(snapshot()).toEqual(first);
 });
 
-test("a second run changes nothing: no file is rewritten", () => {
+test("a second run changes nothing: no file is rewritten, and no cache is dropped again", () => {
   sprite();
-  expect(run().status).toBe(0);
+  const standIn = kernelStandIn();
+  expect(run(7783743488, 8321499136, standIn).status).toBe(0);
+  expect(dropped()).toBe("1");
+  rmSync(dropFile());
   backdate();
   const first = snapshot();
-  const second = run();
+  const second = run(7783743488, 8321499136, standIn);
   expect(second.status).toBe(0);
   expect(second.stdout).toBe("");
   expect(snapshot()).toEqual(first);
+  // the root has nothing left to move, so there is no cache charged outside capped to release
+  expect(dropped()).toBe(false);
+});
+
+test("the first setup drops the page cache once, after the root's processes moved", () => {
+  sprite();
+  expect(run().status).toBe(0);
+  expect(dropped()).toBe("1");
+});
+
+test("a migration from the old layout drops the page cache too", () => {
+  oldLayout();
+  expect(run(7783743488, 8321499136, kernelStandIn()).status).toBe(0);
+  expect(dropped()).toBe("1");
+});
+
+test("a sprite whose image already enables the controller still has its root processes moved into capped/base", () => {
+  sprite();
+  writeFileSync(join(root, "cgroup.subtree_control"), "+memory\n");
+  const out = run(7783743488, 8321499136, kernelStandIn());
+  expect(out.status).toBe(0);
+  expect(read("capped/base/cgroup.procs")).toBe("1\n2");
+  expect(read("cgroup.procs")).toBe("");
+  expect(dropped()).toBe("1");
+});
+
+test("a root process that won't move is skipped silently, and a root of only those drops no cache", () => {
+  sprite();
+  writeFileSync(join(root, "cgroup.procs"), "1\n");
+  const bin = `${root}-bin`;
+  mkdirSync(bin, { recursive: true });
+  // pid 1 stands in for a kernel thread: the write of it to a cgroup.procs fails
+  writeFileSync(
+    join(bin, "env.sh"),
+    `echo() { [ "$1" = 1 ] && case "$(readlink /proc/$$/fd/1)" in */cgroup.procs) return 1;; esac; builtin echo "$@"; }\n`,
+  );
+  const out = run(7783743488, 8321499136, { BASH_ENV: join(bin, "env.sh") });
+  expect(out.status).toBe(0);
+  expect(out.stdout).toBe("");
+  expect(read("capped/memory.max")).toBe("8321499136");
+  expect(dropped()).toBe(false);
 });
 
 test("a changed cap is written on the next run, and only the changed values", () => {
   sprite();
-  expect(run().status).toBe(0);
+  const standIn = kernelStandIn();
+  expect(run(7783743488, 8321499136, standIn).status).toBe(0);
   backdate();
   const first = snapshot();
-  expect(run(3000000000, 3500000000).status).toBe(0);
+  expect(run(3000000000, 3500000000, standIn).status).toBe(0);
   const second = snapshot();
   expect(read("capped/sky/memory.max")).toBe("3000000000");
   expect(read("capped/memory.max")).toBe("3500000000");
@@ -254,18 +305,18 @@ test("with the cap off, the reset lifts every limit off the cgroups an earlier s
   expect(read("capped/sky/memory.high")).toBe("max");
 });
 
-test.each([
-  "capped",
-  "capped/sky",
-])("with the cap off, the reset lifts a memory.high above max in %s", (dir) => {
-  sprite();
-  expect(run().status).toBe(0);
-  // an earlier version's memory.high; capped/memory.high doesn't exist until one is written
-  writeFileSync(join(root, dir, "memory.high"), "7394556928\n");
-  const out = reset();
-  expect(out.status).toBe(0);
-  expect(read(`${dir}/memory.high`)).toBe("max");
-});
+test.each(["capped", "capped/sky"])(
+  "with the cap off, the reset lifts a memory.high above max in %s",
+  (dir) => {
+    sprite();
+    expect(run().status).toBe(0);
+    // an earlier version's memory.high; capped/memory.high doesn't exist until one is written
+    writeFileSync(join(root, dir, "memory.high"), "7394556928\n");
+    const out = reset();
+    expect(out.status).toBe(0);
+    expect(read(`${dir}/memory.high`)).toBe("max");
+  },
+);
 
 test("with the cap off, the reset also lifts the sky cgroup an older layout left at the root", () => {
   oldLayout();
@@ -292,11 +343,28 @@ test("MemTotal is read from /proc/meminfo in MB", () => {
   expect(parseMemTotalMb("MemFree: 1 kB\n")).toBeUndefined();
 });
 
-test("the cap's usage is memory.current less the inactive file cache", () => {
+const section = (path: string, currentMb: number, inactiveFileMb: number) =>
+  `== ${path}\n${currentMb * 1048576}\ninactive_file ${inactiveFileMb * 1048576}\n`;
+
+test("each cap's usage is its memory.current less the inactive file cache", () => {
   expect(
-    parseCapUsage(`${1000 * 1048576}\ninactive_file ${400 * 1048576}\n`),
-  ).toBe(600);
+    parseCapUsage(
+      section("/sys/fs/cgroup/capped", 5000, 1000) +
+        section("/sys/fs/cgroup/capped/sky", 1000, 400),
+    ),
+  ).toEqual({ cappedMb: 4000, skyMb: 600 });
+});
+
+test("usage is undefined when either cgroup's section is missing or incomplete", () => {
   expect(parseCapUsage("123\n")).toBeUndefined();
+  expect(
+    parseCapUsage(section("/sys/fs/cgroup/capped", 5000, 1000)),
+  ).toBeUndefined();
+  expect(
+    parseCapUsage(
+      `${section("/sys/fs/cgroup/capped", 5000, 1000)}== /sys/fs/cgroup/capped/sky\n123\n`,
+    ),
+  ).toBeUndefined();
 });
 
 test("the join snippet writes the shell's own pid to the sky cgroup only when it exists, and never fails", () => {

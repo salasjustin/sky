@@ -274,6 +274,85 @@ test("a label call that fails is attempted, logged once with the sprite and caus
   ]);
 });
 
+/** An API with the memory cap on; the stub sprite's guest reports 16 GB and `setup` answers the cgroup setup. */
+function cappedProvisioning(
+  setup: { exitCode: number; stdout?: string; stderr?: string },
+  logged: string[],
+) {
+  app = createApp({
+    db,
+    config: testConfig({
+      spriteMemoryLimitMb: 8192,
+      spriteMemoryReserveMb: 768,
+    }),
+    sprites: new SpritesClient(spritesToken),
+    log: (line) => logged.push(line),
+    nudgeDeliveries: () => {},
+  });
+  const setups: string[][] = [];
+  const exec = wire.exec;
+  wire.exec = (argv) => {
+    if (argv[0] === "cat" && argv[1] === "/proc/meminfo")
+      return { exitCode: 0, stdout: "MemTotal:       16379764 kB\n" };
+    if (argv[0] === "sudo") {
+      setups.push(argv);
+      return setup;
+    }
+    return exec(argv);
+  };
+  return setups;
+}
+
+test("provisioning sets the memory cap up first, before the installs, the clone and the setup script fill the page cache", async () => {
+  const setups = cappedProvisioning({ exitCode: 0 }, []);
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+  const sprite = spriteNameFor(id);
+  const calls = withoutPrune(wire.calls);
+  const index = (needle: string) => calls.findIndex((c) => c.includes(needle));
+  expect(setups).toHaveLength(1);
+  expect(setups[0]?.[6]).toBe(String(7424 * 1048576));
+  expect(setups[0]?.[7]).toBe(String(7936 * 1048576));
+  expect(index("/proc/meminfo")).toBeGreaterThan(index(`create ${sprite}`));
+  expect(index(" sudo -n bash -c ")).toBeGreaterThan(index("/proc/meminfo"));
+  expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-sdk.log"));
+  expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-clone.log"));
+  expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-setup.log"));
+});
+
+test("a sprite that can't take the memory cap is logged and provisioned uncapped: the cap is never a gate", async () => {
+  const logged: string[] = [];
+  cappedProvisioning(
+    {
+      exitCode: 1,
+      stdout:
+        "enable memory controller: sh: write error: Device or resource busy\n",
+    },
+    logged,
+  );
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({
+    status: "ready",
+    checkpointId: "v1",
+    failure: null,
+  });
+  expect(
+    logged.filter((line) => line.includes("the memory cap was not applied")),
+  ).toEqual([
+    `provisioning ${id}: the memory cap was not applied, so the work on this sprite is not capped: enable memory controller: sh: write error: Device or resource busy`,
+  ]);
+});
+
+test("with the cap off, provisioning touches no cgroup", async () => {
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  expect(await settled(id)).toMatchObject({ status: "ready" });
+  expect(
+    wire.calls.some(
+      (c) => c.includes("/proc/meminfo") || c.includes(" sudo -n bash -c "),
+    ),
+  ).toBe(false);
+});
+
 test("a label call that hangs is cut at the Sprites bound, logged once, and provisioning goes on", {
   timeout: 10_000,
 }, async () => {

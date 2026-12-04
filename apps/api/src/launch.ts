@@ -613,7 +613,7 @@ export function createLauncher({
     if (floorMb <= 0) return;
     // what is left under the cap is what a run can claim, whatever the guest reports of its own total
     if (cap) {
-      const usedMb = await readCapUsage(sprites, launch.spriteName).catch(
+      const used = await readCapUsage(sprites, launch.spriteName).catch(
         (err: unknown) => {
           log(
             `launching ${launch.runId}: reading the memory cap usage of ${launch.spriteName} failed: ${err}`,
@@ -621,11 +621,18 @@ export function createLauncher({
           return undefined;
         },
       );
-      if (usedMb !== undefined) {
-        const leftMb = Math.floor(cap.maxMb - usedMb);
+      if (used !== undefined) {
+        // the smaller headroom decides: Sky's own cap, or the limit of everything on the sprite
+        const skyLeftMb = Math.floor(cap.maxMb - used.skyMb);
+        const cappedLeftMb = Math.floor(cap.parentMb - used.cappedMb);
+        const leftMb = Math.min(skyLeftMb, cappedLeftMb);
         if (leftMb < floorMb) {
+          const under =
+            skyLeftMb <= cappedLeftMb
+              ? `its ${cap.maxMb} MB cap`
+              : `the sprite's ${cap.parentMb} MB limit`;
           throw new LowMemoryError(
-            `sprite_low_memory: sprite ${launch.spriteName} has ${leftMb} MB of memory left under its ${cap.maxMb} MB cap, below the ${floorMb} MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
+            `sprite_low_memory: sprite ${launch.spriteName} has ${leftMb} MB of memory left under ${under}, below the ${floorMb} MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
           );
         }
         return;

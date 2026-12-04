@@ -1,4 +1,5 @@
 import {
+  CAPPED_CGROUP,
   CGROUP_ROOT,
   type MemoryCap,
   memoryCap,
@@ -7,6 +8,8 @@ import {
 import type { Config } from "./config.js";
 import { execInSprite, type SpriteOps } from "./sprites.js";
 
+const DROP_CACHES = "/proc/sys/vm/drop_caches";
+
 // Everything on a sprite runs under one parent cgroup, `capped`, with two children: `base` for the
 // processes that were in the root, and `sky` for Sky's work. The sprite's host kills the whole machine
 // at its limit while the guest kernel, told it has more, never feels pressure, so `capped` is limited a
@@ -14,21 +17,25 @@ import { execInSprite, type SpriteOps } from "./sprites.js";
 // lower still. `memory.high` is left at `max`: with no swap, a process held between it and `memory.max`
 // stalls instead of being killed. A boot resets all of it, so the setup runs before every runner starts.
 //
-// The root's processes move to `base` before the memory controller is turned on, so they and
-// everything they start count against `capped`; where the mount is not the kernel's real root, the
+// The root's processes move to `base` on every setup, so they and everything they start count against
+// `capped` even where the image already enabled the controller (a process that won't move, such as a
+// kernel thread, or exits mid-move, is skipped); where the mount is not the kernel's real root, the
 // controller also can't be turned on while a process sits there. A sprite set up by an earlier version
 // has `base` and `sky` at the root: their processes move to the new ones and the empty groups go.
-// $1 is `sky`'s `memory.max` in bytes, $2 `capped`'s, $3 the cgroup mount. A failure prints
-// `<step>: <error>` and exits 1; a value already in place is not written again, so a second run
-// changes nothing.
-export const CGROUP_SETUP = `R="\${3:-${CGROUP_ROOT}}"; C="$R/capped"; S="$C/sky"; B="$C/base"
+// The kernel leaves memory charged to the group that first used it, so when this setup moved any
+// process, the page cache is dropped once afterwards: what was charged outside `capped` before the move
+// is released, and a failure to drop it is ignored.
+// $1 is `sky`'s `memory.max` in bytes, $2 `capped`'s, $3 the cgroup mount, $4 the file that drops the
+// page cache. A failure prints `<step>: <error>` and exits 1; a value already in place is not written
+// again, so a second run changes nothing.
+export const CGROUP_SETUP = `R="\${3:-${CGROUP_ROOT}}"; C="$R/capped"; S="$C/sky"; B="$C/base"; moved=0
 fail() { printf '%s: %s\\n' "$1" "$2"; exit 1; }
 put() { [ "$(cat "$2" 2>/dev/null)" = "$1" ] && return 0; o=$( { echo "$1" > "$2"; } 2>&1 ) || fail "$3" "$o"; }
-move() { for _ in 1 2 3; do pids=$(cat "$1/cgroup.procs" 2>/dev/null); [ -n "$pids" ] || return 0; for p in $pids; do { echo "$p" > "$2/cgroup.procs"; } 2>/dev/null; done; done; }
+move() { for _ in 1 2 3; do pids=$(cat "$1/cgroup.procs" 2>/dev/null); [ -n "$pids" ] || return 0; for p in $pids; do { echo "$p" > "$2/cgroup.procs"; } 2>/dev/null && moved=1; done; done; }
 grep -qw memory "$R/cgroup.controllers" || fail "memory controller" "not listed in cgroup.controllers"
 o=$(mkdir -p "$B" "$S" 2>&1) || fail "create capped cgroups" "$o"
+move "$R" "$B"
 if ! grep -qw memory "$R/cgroup.subtree_control"; then
-  move "$R" "$B"
   o=$( { echo +memory > "$R/cgroup.subtree_control"; } 2>&1 ) || fail "enable memory controller" "$o"
 fi
 if ! grep -qw memory "$C/cgroup.subtree_control"; then
@@ -41,7 +48,8 @@ for g in base sky; do
 done
 put "$2" "$C/memory.max" "set capped memory.max"
 put "$1" "$S/memory.max" "set memory.max"
-put max "$S/memory.high" "set memory.high"`;
+put max "$S/memory.high" "set memory.high"
+if [ "$moved" = 1 ]; then { sync; echo 1 > "\${4:-${DROP_CACHES}}"; } 2>/dev/null || true; fi`;
 
 /**
  * Shell that lifts the caps off the cgroups an earlier setup left (`capped`, `sky`, and the root-level
@@ -110,7 +118,7 @@ export async function ensureMemoryCap(
     return {};
   }
   const uncapped = (step: string) => ({
-    warning: `the memory cap was not applied, so this run is not capped: ${step}`,
+    warning: `the memory cap was not applied, so the work on this sprite is not capped: ${step}`,
   });
   try {
     const meminfo = await execInSprite(
@@ -180,19 +188,22 @@ async function liftMemoryCap(
   }
 }
 
-// the cgroup's memory.current and, from memory.stat, the file cache the kernel can drop at once
-const CAP_USAGE = `cat ${SKY_CGROUP}/memory.current && grep '^inactive_file ' ${SKY_CGROUP}/memory.stat`;
+// each cgroup's memory.current and, from memory.stat, the file cache the kernel can drop at once
+const CAP_USAGE = `set -e; for g in ${CAPPED_CGROUP} ${SKY_CGROUP}; do echo "== $g"; cat "$g/memory.current"; grep '^inactive_file ' "$g/memory.stat"; done`;
+
+/** What each of the two caps holds, in MB, that the kernel can't simply drop. */
+export type CapUsage = { cappedMb: number; skyMb: number };
 
 /**
- * The memory Sky's cgroup holds that the kernel can't simply drop, in MB: `memory.current` less its
- * inactive file cache, which the kernel reclaims rather than kills for, so a cgroup that has read a lot
- * of files isn't counted full. Undefined when it can't be read, as when the cgroup
- * doesn't exist. Throws when the sprite can't answer.
+ * The memory `capped` and `sky` each hold, in MB: `memory.current` less the inactive file cache, which
+ * the kernel reclaims rather than kills for, so a cgroup that has read a lot of files isn't counted
+ * full. Undefined when either can't be read, as when the cgroups don't exist. Throws when the sprite
+ * can't answer.
  */
 export async function readCapUsage(
   sprites: SpriteOps,
   spriteName: string,
-): Promise<number | undefined> {
+): Promise<CapUsage | undefined> {
   const out = await execInSprite(
     sprites,
     spriteName,
@@ -203,10 +214,20 @@ export async function readCapUsage(
   return parseCapUsage(out.stdout);
 }
 
-/** `memory.current` then the `inactive_file` line, as `CAP_USAGE` prints them; the working set in MB. */
-export function parseCapUsage(stdout: string): number | undefined {
-  const current = /^(\d+)$/m.exec(stdout);
-  const cache = /^inactive_file\s+(\d+)$/m.exec(stdout);
-  if (!current || !cache) return undefined;
-  return Math.max(0, Number(current[1]) - Number(cache[1])) / MB;
+/** Each cgroup's section of `CAP_USAGE`'s output (`== <path>`, `memory.current`, the `inactive_file` line), as working sets. */
+export function parseCapUsage(stdout: string): CapUsage | undefined {
+  const workingSet = (path: string) => {
+    const section = stdout
+      .split(/^== /m)
+      .find((part) => part.startsWith(`${path}\n`));
+    const current = section && /^(\d+)$/m.exec(section);
+    const cache = section && /^inactive_file\s+(\d+)$/m.exec(section);
+    if (!current || !cache) return undefined;
+    return Math.max(0, Number(current[1]) - Number(cache[1])) / MB;
+  };
+  const cappedMb = workingSet(CAPPED_CGROUP);
+  const skyMb = workingSet(SKY_CGROUP);
+  return cappedMb === undefined || skyMb === undefined
+    ? undefined
+    : { cappedMb, skyMb };
 }
