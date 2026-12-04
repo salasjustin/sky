@@ -317,6 +317,43 @@ describe("createSeal", () => {
       },
     );
 
+    // the session inherits the runner's lowered oom_score_adj on fork; it puts itself back at 0
+    // before the copy runs, so the agent's commands don't outrank a preview at the cap
+    test("once the runner's oom_score_adj is lowered, the shell resets the session's to 0 before it execs the copy", async () => {
+      vi.resetModules();
+      const cap = await import("./memory-cap.js");
+      const { createSeal: freshSeal } = await import("./seal.js");
+      await cap.enterMemoryCap(4242, async () => {});
+      const started: (readonly string[])[] = [];
+      const seal = freshSeal("linux", {
+        hideRunner: () => undefined,
+        files: filesOf(SANDBOX),
+        dir,
+        spawn: (_command, args) => {
+          started.push(args);
+          return Object.assign(new EventEmitter(), {
+            pid: 4242,
+            exitCode: null,
+            signalCode: null,
+          }) as unknown as ChildProcess;
+        },
+      });
+      const claude = join(dir, "claude-binary");
+      writeFileSync(claude, "");
+      seal.spawn({
+        command: claude,
+        args: ["--print"],
+        env: {},
+        signal: new AbortController().signal,
+      });
+      expect(started[0]?.slice(2, 5)).toEqual([
+        "/usr/bin/dash",
+        "-c",
+        cap.RESET_OOM_SCORE,
+      ]);
+      expect(started[0]?.at(-1)).toBe("--print");
+    });
+
     test.each(["", "bin/codex", "..", "."])(
       'refuses "%s" as the copy\'s file name',
       (program) => {

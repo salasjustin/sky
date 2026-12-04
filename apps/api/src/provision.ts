@@ -3,6 +3,8 @@ import { type Db, type environmentFailureSteps, environments } from "@sky/db";
 import type { BaseProfile, EnvironmentId } from "@sky/shared";
 import { eq, sql } from "drizzle-orm";
 import { storeEnv } from "./base-profile.js";
+import { ensureMemoryCap } from "./cgroup.js";
+import type { Config } from "./config.js";
 import { type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import { cloneUrl } from "./remote.js";
 import type { BundleInstaller } from "./runner-bundle.js";
@@ -387,6 +389,8 @@ type Deps = {
   ensureBundle: BundleInstaller;
   /** The API's configured base profiles, by name. */
   baseProfiles: Record<string, BaseProfile>;
+  /** The memory limit and reserve the sprite's cgroups are capped by, as at a launch. */
+  memory: Pick<Config, "spriteMemoryLimitMb" | "spriteMemoryReserveMb">;
   log: (line: string) => void;
   /** How many provisions may run connector-heavy steps (the repo and store pulls) at once. */
   connectorConcurrency?: number;
@@ -411,6 +415,7 @@ export function createProvisioner({
   sprites,
   ensureBundle,
   baseProfiles,
+  memory,
   log,
   connectorConcurrency = CONNECTOR_CONCURRENCY,
 }: Deps) {
@@ -629,6 +634,14 @@ export function createProvisioner({
       }
       begin("create");
       await ensureSprite(sprites, name, baseSpriteLabels(env.id, env.repo));
+      // before anything that fills the page cache (the installs, the clone, the setup script): the kernel
+      // leaves memory charged to the group that first used it, and cache charged outside `capped` isn't
+      // reclaimed when `capped` fills. Never a gate: a sprite that can't take the cap is provisioned uncapped
+      // (with the cap off there is nothing to set up, and a launch or preview lifts an old one)
+      if (memory.spriteMemoryLimitMb > 0) {
+        const { warning } = await ensureMemoryCap(sprites, name, memory);
+        if (warning) log(`provisioning ${env.id}: ${warning}`);
+      }
       // before the clone: the runner imports the SDK at load, and the connector's repo-pull runs it
       begin("setup");
       await execNoisy(

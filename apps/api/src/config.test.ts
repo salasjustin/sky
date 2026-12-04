@@ -34,6 +34,8 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
       runProbeMs: 5 * 60_000,
       launchDeadlineMs: 15 * 60_000,
       spriteMinFreeMb: 1024,
+      spriteMemoryLimitMb: 8192,
+      spriteMemoryReserveMb: 768,
       waitTimeoutMs: 120 * 60_000,
       baseProfiles: {},
       spritesLongTimeoutMs: 30 * 60_000,
@@ -75,6 +77,25 @@ test("SPRITE_MIN_FREE_MB overrides its default, and 0 turns the launch memory ch
   expect(loadConfig({ ...required, SPRITE_MIN_FREE_MB: "-1" })).toMatchObject({
     ok: false,
   });
+});
+
+test("SPRITE_MEMORY_LIMIT_MB and SPRITE_MEMORY_RESERVE_MB override their defaults, and a limit of 0 turns the cap off", () => {
+  expect(
+    loadConfig({
+      ...required,
+      SPRITE_MEMORY_LIMIT_MB: "4096",
+      SPRITE_MEMORY_RESERVE_MB: "512",
+    }),
+  ).toMatchObject({
+    ok: true,
+    config: { spriteMemoryLimitMb: 4096, spriteMemoryReserveMb: 512 },
+  });
+  expect(
+    loadConfig({ ...required, SPRITE_MEMORY_LIMIT_MB: "0" }),
+  ).toMatchObject({ ok: true, config: { spriteMemoryLimitMb: 0 } });
+  expect(
+    loadConfig({ ...required, SPRITE_MEMORY_LIMIT_MB: "-1" }),
+  ).toMatchObject({ ok: false });
 });
 
 test("RUN_PROBE_MINUTES overrides its default, and a short RUN_TIMEOUT_MINUTES shortens the default", () => {

@@ -37,6 +37,7 @@ import {
   type AutoApproved,
   type Decision,
   type EnvRefresh,
+  memoryBudget,
   type PendingRequest,
   type RequestId,
   RUNNER_TEXT_MAX,
@@ -61,6 +62,7 @@ import { CODEX_KEY_ENV, type Config } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
+import { childArgv } from "./memory-cap.js";
 import { policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
 import {
@@ -435,10 +437,14 @@ export function fxInstructions(options: {
   refreshed?: Refreshed;
   checks: string[];
   notes: string[];
+  /** The memory cap the run's work is under, in MB; none when it is not capped. */
+  memoryCapMb?: number;
 }): string {
   const parts: string[] = [
     "Some of your shell commands and file changes wait for the person watching this run to approve them. A step that comes back rejected was refused: don't retry it in another form.",
   ];
+  if (options.memoryCapMb !== undefined)
+    parts.push(memoryBudget(options.memoryCapMb));
   if (options.broker)
     parts.push(publishInstructions(options.refreshed, options.holdMs));
   if (options.checks.length > 0)
@@ -750,8 +756,14 @@ export async function runFxSession(
     const bin = deps.bin ?? env.SKY_FX_BIN ?? FX_BIN;
     const child = await step("spawn", () =>
       (deps.spawn ?? spawnChild)(
-        bin,
-        ["acp", "--ask", "--provider", "gateway", "--model", model],
+        ...childArgv(bin, [
+          "acp",
+          "--ask",
+          "--provider",
+          "gateway",
+          "--model",
+          model,
+        ]),
         { cwd, env: childEnv },
       ),
     );
@@ -1136,6 +1148,9 @@ export async function runFxSession(
       refreshed,
       checks: config.checks,
       notes,
+      ...(config.memoryCapMb !== undefined && {
+        memoryCapMb: config.memoryCapMb,
+      }),
     });
     const prompt = instructions
       ? `${instructions}\n\n---\n\n${config.prompt}`

@@ -297,6 +297,23 @@ describe("updateText, modelOf, gatewayUnavailable, fxInstructions", () => {
     expect(withBroker).toContain("- pnpm test");
     expect(withBroker).toContain("- rebased");
   });
+
+  test("the instructions carry the memory budget only on a capped run", () => {
+    const capped = fxInstructions({
+      broker: false,
+      holdMs: 60_000,
+      checks: [],
+      notes: [],
+      memoryCapMb: 7424,
+    });
+    expect(capped).toContain("7424 MB");
+    expect(capped).toContain(
+      "dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once",
+    );
+    expect(
+      fxInstructions({ broker: false, holdMs: 60_000, checks: [], notes: [] }),
+    ).not.toContain("Memory budget");
+  });
 });
 
 describe("AcpConnection framing", () => {
@@ -702,6 +719,20 @@ describe("runFxSession", () => {
     sent()
       .filter((m) => m.permission)
       .map((m) => m.permission.reply);
+
+  const promptText = (): string =>
+    sent().find((m) => m.method === "session/prompt").params.prompt[0].text;
+
+  test("a capped run's prompt carries the memory budget for its cap", async () => {
+    config.memoryCapMb = 7424;
+    expect(await run()).toBe(0);
+    expect(promptText()).toContain("under a 7424 MB memory cap");
+  });
+
+  test("an uncapped run's prompt carries no memory budget", async () => {
+    expect(await run()).toBe(0);
+    expect(promptText()).not.toContain("Memory budget");
+  });
 
   test("starts fx on the pinned model in the worktree, speaks the ACP handshake and records the turn", async () => {
     vi.stubEnv("AGENT_TOKEN", "agent-secret");

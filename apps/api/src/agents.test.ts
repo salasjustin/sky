@@ -32,6 +32,7 @@ import { DIFF, DIFF_MAX_BYTES } from "./agents.js";
 import { createApp } from "./app.js";
 import { BASE_ENV_NAMES } from "./base-profile.js";
 import { boot } from "./boot.js";
+import { CGROUP_RESET } from "./cgroup.js";
 import type { Config } from "./config.js";
 import { envSecretAad, seal } from "./crypto.js";
 import { holdArgv, releaseArgv } from "./launch.js";
@@ -207,6 +208,8 @@ test("launch uploads the bundle, then starts the runner as a detached session an
   const { agent, run } = await launchedCreatedAgo(envId, 0);
   const sprite = spriteNameFor(envId);
   expect(wire.calls).toEqual([
+    // with the cap off, a cap an earlier setup left on the sprite is lifted first
+    expect.stringContaining(`exec ${sprite} - sudo -n bash -c `),
     // the sprite's free memory is checked before anything is written to it
     `exec ${sprite} - free -m`,
     `exec ${sprite} - sha256sum /opt/sky/runner.mjs`,
@@ -4768,7 +4771,8 @@ test("a launch on a sprite with memory at or above the floor goes ahead", async 
   freeAnswers(config.spriteMinFreeMb);
   const { run } = await launched(envId);
   await sessionOpened();
-  expect(wire.calls[0]).toBe(`exec ${spriteNameFor(envId)} - free -m`);
+  // the cap is off in these tests, so the only exec before the floor is the lift of an old cap
+  expect(wire.calls[1]).toBe(`exec ${spriteNameFor(envId)} - free -m`);
   expect(runStatus(run.id)).toEqual({ status: "starting" });
 });
 
@@ -4790,6 +4794,249 @@ test("a floor of 0 turns the launch memory check off", async () => {
   await launched(envId);
   await sessionOpened();
   expect(wire.calls.some((c) => c.includes(" free "))).toBe(false);
+});
+
+/** An API with the memory cap on, over a stub sprite whose guest reports `memTotalKb` of memory. */
+function cappedSprite({
+  memTotalKb,
+  usage,
+  setup = { exitCode: 0 },
+  overrides = {},
+}: {
+  memTotalKb: number;
+  /**
+   * What the usage script prints for `sky`, and for `capped` (the same as `sky`'s when absent), its
+   * `fileMb` all clean page cache; no `usage` leaves the script to fail, as on a sprite with no cgroup.
+   */
+  usage?: {
+    currentMb: number;
+    fileMb: number;
+    capped?: { currentMb: number; fileMb: number };
+  };
+  setup?: { exitCode: number; stdout?: string; stderr?: string };
+  overrides?: Partial<Config>;
+}) {
+  config = testConfig({
+    runnerBundlePath: join(dir, "runner.mjs"),
+    baseProfiles: { team, bare },
+    spriteMemoryLimitMb: 8192,
+    spriteMemoryReserveMb: 768,
+    ...overrides,
+  });
+  app = createApp({
+    db,
+    config,
+    sprites: new SpritesClient(spritesToken),
+    log: (line) => logs.push(line),
+    nudgeDeliveries: () => {},
+    launchWatchMs: 50,
+  });
+  const setups: string[][] = [];
+  const exec = wire.exec;
+  wire.exec = (argv) => {
+    if (argv[0] === "cat" && argv[1] === "/proc/meminfo") {
+      return {
+        exitCode: 0,
+        stdout: `MemTotal:       ${memTotalKb} kB\nMemFree:        1 kB\n`,
+      };
+    }
+    if (argv[0] === "sudo") {
+      setups.push(argv);
+      return setup;
+    }
+    if (argv[0] === "bash" && argv[2]?.includes("memory.current")) {
+      return usage
+        ? {
+            exitCode: 0,
+            stdout: [
+              ["/sys/fs/cgroup/capped", usage.capped ?? usage],
+              ["/sys/fs/cgroup/capped/sky", usage],
+            ]
+              .map(
+                ([path, u]) =>
+                  `== ${path}\n${(u as typeof usage).currentMb * 1048576}\nfile ${(u as typeof usage).fileMb * 1048576}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n`,
+              )
+              .join(""),
+          }
+        : { exitCode: 1, stderr: "cat: No such file or directory" };
+    }
+    return exec(argv);
+  };
+  return setups;
+}
+
+const MB = 1048576;
+
+test("a launch on a sprite whose guest reports more than the limit caps the cgroup at the limit less the reserve, and hands the runner the cap", async () => {
+  const envId = readyEnv();
+  // the guest is told 16 GB, the host's limit is 8192
+  const setups = cappedSprite({ memTotalKb: 16379764 });
+  const { run } = await launched(envId);
+  await sessionOpened();
+  expect(setups).toHaveLength(1);
+  const [sudo, n, bash, c, script, , max, parent, root] = setups[0] ?? [];
+  expect([sudo, n, bash, c]).toEqual(["sudo", "-n", "bash", "-c"]);
+  expect(script).toContain("memory.max");
+  // sky at the limit less the reserve, the cgroup holding it and the rest of the sprite at the limit less 256
+  expect([max, parent, root]).toEqual([
+    String(7424 * MB),
+    String(7936 * MB),
+    "/sys/fs/cgroup",
+  ]);
+  expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe("7424");
+  expect(warningsOf(run.id)).toEqual([]);
+  // the cgroup is set up before the sprite is read for the floor, and before the runner starts
+  const order = wire.calls.map((c) =>
+    c.startsWith("session ")
+      ? "runner"
+      : c.includes("/proc/meminfo")
+        ? "meminfo"
+        : c.includes(" sudo ")
+          ? "sudo"
+          : c.includes("memory.current")
+            ? "usage"
+            : "other",
+  );
+  expect(order.indexOf("meminfo")).toBeLessThan(order.indexOf("sudo"));
+  expect(order.indexOf("sudo")).toBeLessThan(order.indexOf("usage"));
+  expect(order.indexOf("sudo")).toBeLessThan(order.indexOf("runner"));
+  expect(order.indexOf("usage")).toBeLessThan(order.indexOf("runner"));
+});
+
+test("a guest that reports less memory than the limit is capped below its own total", async () => {
+  const envId = readyEnv();
+  const setups = cappedSprite({ memTotalKb: 4096 * 1024 });
+  await launched(envId);
+  await sessionOpened();
+  expect(setups[0]?.[6]).toBe(String((4096 - 768) * MB));
+  expect(setups[0]?.[7]).toBe(String((4096 - 256) * MB));
+  expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe(String(4096 - 768));
+});
+
+test("a memory limit of 0 turns the cap off: the caps an earlier setup left are lifted, no cgroup is set up and the runner is given no cap", async () => {
+  const envId = readyEnv();
+  const setups = cappedSprite({
+    memTotalKb: 16379764,
+    overrides: { spriteMemoryLimitMb: 0 },
+  });
+  await launched(envId);
+  await sessionOpened();
+  expect(setups.map((argv) => argv[4])).toEqual([CGROUP_RESET]);
+  expect(wire.calls.some((c) => c.includes("/proc/meminfo"))).toBe(false);
+  expect(wire.sessions[0]?.env).not.toHaveProperty("SKY_MEMORY_CAP_MB");
+});
+
+test("a sprite where the cgroup setup fails is launched on uncapped, with one runner.warning naming the step and its error", async () => {
+  const envId = readyEnv();
+  cappedSprite({
+    memTotalKb: 16379764,
+    setup: {
+      exitCode: 1,
+      stdout:
+        "enable memory controller: sh: write error: Device or resource busy\n",
+    },
+  });
+  const { run } = await launched(envId);
+  await sessionOpened();
+  expect(wire.sessions[0]?.env).not.toHaveProperty("SKY_MEMORY_CAP_MB");
+  expect(warningsOf(run.id)).toEqual([
+    "the memory cap was not applied, so the work on this sprite is not capped: enable memory controller: sh: write error: Device or resource busy",
+  ]);
+  expect(runStatus(run.id)).toEqual({ status: "starting" });
+});
+
+test("a sprite where sudo itself fails names the setup as the step", async () => {
+  const envId = readyEnv();
+  cappedSprite({
+    memTotalKb: 16379764,
+    setup: { exitCode: 1, stderr: "sudo: a password is required\n" },
+  });
+  const { run } = await launched(envId);
+  await sessionOpened();
+  expect(warningsOf(run.id)).toEqual([
+    "the memory cap was not applied, so the work on this sprite is not capped: run the cgroup setup: exit 1: sudo: a password is required",
+  ]);
+});
+
+test("with the cgroup in place the floor counts against what is left under the cap, not the memory the guest reports", async () => {
+  const envId = readyEnv();
+  // `free -m` would pass the floor; the cap leaves 7424 - 7000 = 424 MB, below 1024
+  freeAnswers(12_000);
+  cappedSprite({
+    memTotalKb: 16379764,
+    usage: { currentMb: 7000, fileMb: 0 },
+  });
+  const { agent, run } = await launched(envId);
+  await vi.waitFor(async () =>
+    expect((await getRun(agent.id, run.id)).body.status).toBe("failed"),
+  );
+  expect(runFailure(run.id)).toMatch(
+    /^sprite_low_memory: sprite \S+ has 424 MB of memory left under its 7424 MB cap, below the 1024 MB floor/,
+  );
+  expect(wire.sessions).toHaveLength(0);
+});
+
+test("the floor refuses on the smaller headroom: the limit of everything on the sprite can leave less than sky's own cap", async () => {
+  const envId = readyEnv();
+  freeAnswers(12_000);
+  // sky has 7424 - 1000 = 6424 MB left, but capped holds the rest of the sprite: 7936 - 7500 = 436
+  cappedSprite({
+    memTotalKb: 16379764,
+    usage: {
+      currentMb: 1000,
+      fileMb: 0,
+      capped: { currentMb: 7500, fileMb: 0 },
+    },
+  });
+  const { agent, run } = await launched(envId);
+  await vi.waitFor(async () =>
+    expect((await getRun(agent.id, run.id)).body.status).toBe("failed"),
+  );
+  expect(runFailure(run.id)).toMatch(
+    /^sprite_low_memory: sprite \S+ has 436 MB of memory left under the sprite's 7936 MB limit, below the 1024 MB floor/,
+  );
+  expect(wire.sessions).toHaveLength(0);
+});
+
+test("file cache in capped, active as well as inactive, is not counted against the floor", async () => {
+  const envId = readyEnv();
+  // a fallback to `free -m` would refuse, so the launch going ahead means the cap's reading passed
+  freeAnswers(10);
+  // the clone, installs and git calls charged to capped leave their cache active, as nothing there pressures it
+  cappedSprite({
+    memTotalKb: 16379764,
+    usage: {
+      currentMb: 1000,
+      fileMb: 0,
+      capped: { currentMb: 7500, fileMb: 6500 },
+    },
+  });
+  await launched(envId);
+  await sessionOpened();
+  expect(wire.sessions).toHaveLength(1);
+});
+
+test("file cache the kernel can drop is not counted against the floor", async () => {
+  const envId = readyEnv();
+  freeAnswers(10);
+  cappedSprite({
+    memTotalKb: 16379764,
+    usage: { currentMb: 7000, fileMb: 6000 },
+  });
+  await launched(envId);
+  await sessionOpened();
+  expect(wire.sessions).toHaveLength(1);
+});
+
+test("a cap whose cgroup can't be read falls back to free -m for the floor", async () => {
+  const envId = readyEnv();
+  freeAnswers(10);
+  cappedSprite({ memTotalKb: 16379764 });
+  const { agent, run } = await launched(envId);
+  await vi.waitFor(async () =>
+    expect((await getRun(agent.id, run.id)).body.status).toBe("failed"),
+  );
+  expect(runFailure(run.id)).toContain("10 MB of memory available");
 });
 
 test("a launch on a sprite whose memory can't be read goes ahead and logs it", async () => {

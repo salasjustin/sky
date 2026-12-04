@@ -31,6 +31,7 @@ import {
   type Decision,
   type DirEntry,
   type EnvRefresh,
+  memoryBudget,
   type PendingRequest,
   type RequestId,
   RUNNER_TEXT_MAX,
@@ -78,6 +79,12 @@ import {
   userConfigFile,
   userScopeServers,
 } from "./mcp.js";
+import {
+  type CapWatch,
+  killsSince,
+  removeMemoryBudget,
+  writeMemoryBudget,
+} from "./memory-cap.js";
 import {
   configDirPlace,
   extraRootOf,
@@ -275,6 +282,8 @@ export function sessionOptions(
   refreshed?: Refreshed,
   /** Whether the runner holds a GitHub connector, so `publish` and `sync` work. */
   publishing = false,
+  /** The memory budget, for a run whose user-level rules it could not be written into. */
+  budget?: string,
 ): Options {
   return {
     cwd,
@@ -323,6 +332,7 @@ export function sessionOptions(
       preset: "claude_code",
       append: [
         UNANSWERED_NOTE,
+        ...(budget ? [budget] : []),
         ...(publishing
           ? [
               publishInstructions(
@@ -542,8 +552,13 @@ function sessionHooks(
     /** Why a Bash call will run unasked under a policy that holds Bash, for its `claude.PreToolUse`; undefined for any other call. */
     autoApproved?: (input: PreToolUseHookInput) => AutoApproved | undefined;
     /** A tool call is running: it passed `gate`. */
-    toolStarted: (toolUseId: string, toolName: string) => void;
-    toolEnded: (toolUseId: string) => void;
+    toolStarted: (
+      toolUseId: string,
+      toolName: string,
+      toolInput: unknown,
+    ) => void;
+    /** A tool call returned; `killed` when its own result shows its process was SIGKILLed. */
+    toolEnded: (toolUseId: string, killed: boolean) => void;
     /** A subagent started or stopped, by its agent id. */
     subagent: (agentId: string, running: boolean) => void;
     /** An `Agent` call returned with its subagent launched in the background. */
@@ -604,12 +619,12 @@ function sessionHooks(
         (output.hookSpecificOutput?.hookEventName === "PreToolUse" &&
           output.hookSpecificOutput.permissionDecision === "deny");
       if (!denied && input.tool_name !== "AskUserQuestion")
-        on.toolStarted(input.tool_use_id, input.tool_name);
+        on.toolStarted(input.tool_use_id, input.tool_name, input.tool_input);
       return output;
     }, gateTimeout),
     PostToolUse: matcher<"PostToolUse">((input) => {
-      on.toolEnded(input.tool_use_id);
       const response = input.tool_response;
+      on.toolEnded(input.tool_use_id, commandKilled(response));
       const launched = launchedAgentId(input.tool_name, response);
       if (launched) on.subagentLaunched(launched);
       on.event({
@@ -628,7 +643,7 @@ function sessionHooks(
       });
     }),
     PostToolUseFailure: matcher<"PostToolUseFailure">((input) => {
-      on.toolEnded(input.tool_use_id);
+      on.toolEnded(input.tool_use_id, commandKilled(input.error));
       on.event({
         type: "claude.PostToolUseFailure",
         payload: {
@@ -770,6 +785,8 @@ export async function runSession(
      * GitHub only through the broker, after an approval.
      */
     connector?: NodeJS.ProcessEnv;
+    /** The run's memory cap and its cgroup's kill count at the start; absent when the run is not capped. */
+    memoryCap?: CapWatch;
   },
 ): Promise<0 | 1> {
   const { runId } = config;
@@ -1433,6 +1450,18 @@ export async function runSession(
   });
   // calls the gate let through, by tool use id, until a Post hook says how they ended
   const letThrough = new Map<string, string>();
+  // the Bash commands running now, by tool use id, with the cap's kill count when each started, and
+  // those killed for memory: what the run's warning and an `out_of_memory` failure name. The count is
+  // the whole cap's, every run and preview on the sprite, so it only corroborates a command's own
+  // result; it never picks the command
+  const bashRunning = new Map<string, { command: string; kills?: number }>();
+  const killedCommands: string[] = [];
+  const killedForMemory = (killsAtStart: number | undefined) => {
+    const now = deps.memoryCap?.read();
+    return (
+      killsAtStart !== undefined && now !== undefined && now > killsAtStart
+    );
+  };
   /**
    * A call the gate let through whose error result comes back with no Post hook never ran: Claude
    * Code turned it down after the gate, as a plugin's or a settings file's own PreToolUse hook does,
@@ -1472,11 +1501,25 @@ export async function runSession(
       )
         ? undefined
         : classify(input).note,
-    toolStarted: (toolUseId, toolName) => {
+    toolStarted: (toolUseId, toolName, toolInput) => {
       letThrough.set(toolUseId, toolName);
       heartbeat.started(toolUseId, toolName);
+      const command = (toolInput as { command?: unknown } | null)?.command;
+      if (toolName === "Bash" && typeof command === "string") {
+        const kills = deps.memoryCap?.read();
+        bashRunning.set(toolUseId, {
+          command,
+          ...(kills !== undefined && { kills }),
+        });
+      }
     },
-    toolEnded: (toolUseId) => {
+    toolEnded: (toolUseId, killed) => {
+      const bash = bashRunning.get(toolUseId);
+      if (bash !== undefined) {
+        bashRunning.delete(toolUseId);
+        if (killed && killedForMemory(bash.kills))
+          killedCommands.push(bash.command);
+      }
       letThrough.delete(toolUseId);
       // the agent's own publish or sync call is over: its token serves nothing more
       broker?.release(toolUseId);
@@ -1620,6 +1663,32 @@ export async function runSession(
         undefined,
         config.agentId,
       );
+    // every session on the sprite reads the memory budget from Claude's user-level rules, a nested
+    // `claude -p` included since it inherits this home; only when that can't be written does this
+    // session carry it in its own prompt. An uncapped run removes it, or every session keeps an old cap
+    let budget: string | undefined;
+    const claudeConfigDir =
+      sessionEnvOf(config).CLAUDE_CONFIG_DIR || join(claudeHome, ".claude");
+    if (config.memoryCapMb === undefined) {
+      try {
+        removeMemoryBudget(claudeConfigDir);
+      } catch (error) {
+        warn(
+          `runner: could not remove an old memory budget from Claude's user rules: ${messageOf(error)}`,
+        );
+      }
+    } else {
+      try {
+        writeMemoryBudget(claudeConfigDir, config.memoryCapMb);
+      } catch (error) {
+        budget = memoryBudget(config.memoryCapMb);
+        const message = `could not write the memory budget into Claude's user rules, so only this session has it, in its prompt: ${messageOf(error)}`;
+        warn(`runner: ${message}`);
+        void post({ type: "runner.warning", payload: { message } }).catch(
+          () => {},
+        );
+      }
+    }
     const stream = deps.query({
       prompt: input.messages,
       options: sessionOptions(
@@ -1637,6 +1706,7 @@ export async function runSession(
         scratch,
         refreshed,
         publishing,
+        budget,
       ),
     });
     for await (const message of stream) {
@@ -1817,6 +1887,25 @@ export async function runSession(
     }
   }
 
+  // processes the cap's cgroup killed for memory during the run: a Bash command killed there came back
+  // to the session as a failed command, so the run goes on, but the PM is told. A command is named only
+  // on its own result; a kill none of this run's commands shows may be another run's or a preview's
+  const oomKills = deps.memoryCap ? killsSince(deps.memoryCap) : 0;
+  const running = [...bashRunning.values()].map((bash) => bash.command);
+  const oomCommands = killedCommands.length > 0 ? killedCommands : running;
+  if (deps.memoryCap && oomKills > 0) {
+    const killed = killedCommands.length;
+    const message =
+      killed > 0
+        ? `the kernel killed ${killed} of this run's commands for memory at the sprite's memory cap (${deps.memoryCap.capMb} MB for Sky's work)${namedCommands(killedCommands)}. A killed command returned to the session as a failed command. The cap is shared by every run on this environment and any preview`
+        : `the kernel killed ${oomKills} process${oomKills === 1 ? "" : "es"} for memory at the sprite's memory cap (${deps.memoryCap.capMb} MB for Sky's work) during this run. None of this run's commands shows the kill; the cap is shared by every run on this environment and any preview`;
+    warn(`runner: ${message}`);
+    await post({
+      type: "runner.warning",
+      payload: { message: bound(message) },
+    }).catch(() => {});
+  }
+
   let commitError: string | undefined;
   try {
     await commitAll({ cwd, agentId: config.agentId, runId });
@@ -1827,7 +1916,18 @@ export async function runSession(
   // a run the API already ended posts nothing, so it needs no rollup
   const rollup = ended ? undefined : await rollupOf(cwd, runStart);
   const usage = result && usageOf(result);
-  const failure = stopReason ?? streamError;
+  // the session's own process went to the cap's kill: the stream ended with that, not a stop of ours
+  const sessionKilled =
+    deps.memoryCap !== undefined &&
+    oomKills > 0 &&
+    stopReason === undefined &&
+    !deps.signal.aborted &&
+    streamError !== undefined &&
+    SESSION_KILLED.test(streamError);
+  const failure =
+    sessionKilled && deps.memoryCap
+      ? `out_of_memory: the kernel killed this run's Claude session at the sprite's memory cap (${deps.memoryCap.capMb} MB for Sky's work), which every run on this environment and any preview share${namedCommands(oomCommands, "was running")}. Run fewer heavy jobs at once or lower the environment's concurrency, then retry`
+      : (stopReason ?? streamError);
   if (failure) return fail(failure, usage, rollup);
   if (!result) return fail("session ended without a result", undefined, rollup);
   if (result.subtype !== "success" || result.is_error) {
@@ -1862,6 +1962,42 @@ export async function runSession(
 }
 
 const warnStderr = (line: string) => process.stderr.write(`${line}\n`);
+
+// how the SDK reports a Claude process the kernel killed: by SIGKILL, or as exit 137 (128 + 9); no
+// other word, so an unrelated error that says "killed" or holds the number 137 stays its own
+const SESSION_KILLED = /SIGKILL|\b(?:exit|code|status) 137\b/i;
+
+// a SIGKILLed command's own result: exit status 137 (128 + 9), or the shell's report of the signal,
+// "<pid> Killed <command>" or a "Killed" line
+const COMMAND_KILLED =
+  /\b[Ee]xit(?: code| status)?:? 137\b|^Killed$|\d\s+Killed\b/m;
+
+/** Whether a tool call's result, its text or the Bash tool's `stdout`/`stderr`, shows its process was SIGKILLed. */
+function commandKilled(result: unknown): boolean {
+  const text =
+    typeof result === "string"
+      ? result
+      : result !== null && typeof result === "object"
+        ? Object.values(result)
+            .filter((value) => typeof value === "string")
+            .join("\n")
+        : "";
+  return COMMAND_KILLED.test(text);
+}
+
+const COMMAND_MAX = 200;
+
+/** The last three distinct commands, each cut to `COMMAND_MAX`, as a clause for a message; none when none is known. */
+function namedCommands(commands: string[], verb = "ran"): string {
+  const unique = [...new Set(commands)].slice(-3);
+  if (unique.length === 0) return "";
+  const cut = unique.map((c) =>
+    JSON.stringify(c.length > COMMAND_MAX ? `${c.slice(0, COMMAND_MAX)}…` : c),
+  );
+  return verb === "ran"
+    ? `, ${unique.length === 1 ? "command" : "commands"} ${cut.join("; ")}`
+    : `; running then: ${cut.join("; ")}`;
+}
 
 type AssistantContent = Extract<
   SDKMessage,

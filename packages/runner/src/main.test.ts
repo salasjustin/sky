@@ -586,6 +586,71 @@ test("a failed run posts run.failed to the API with the agent token, exits 1, an
   // resolves and the timeout fails the test, with no wall-clock threshold to tune
 }, 20_000);
 
+describe("the memory cap", () => {
+  /** Runs the bundle with a `sudo` on its PATH that refuses and records that it was called. */
+  async function runWithRefusingSudo(extra: Record<string, string>) {
+    const runs = mkdtempSync(join(tmpdir(), "runner-main-cap-"));
+    const bin = join(runs, "bin");
+    mkdirSync(bin);
+    const called = join(runs, "sudo.called");
+    writeFileSync(
+      join(bin, "sudo"),
+      `#!/bin/sh\necho called >> '${called}'\necho "sudo: a password is required" >&2\nexit 1\n`,
+    );
+    chmodSync(join(bin, "sudo"), 0o755);
+    const messages: string[] = [];
+    const api = createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        const event = JSON.parse(body) as {
+          type: string;
+          payload: { message?: string };
+        };
+        if (event.type === "runner.warning" && event.payload.message)
+          messages.push(event.payload.message);
+        res.writeHead(204).end();
+      });
+    });
+    api.listen(0, "127.0.0.1");
+    await once(api, "listening");
+    const { port } = api.address() as AddressInfo;
+    try {
+      const { code } = await runBundle({
+        ...runEnv(`http://127.0.0.1:${port}`, join(runs, "cap.prompt")),
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        ...extra,
+      });
+      return { code, messages, sudoCalled: existsSync(called) };
+    } finally {
+      api.closeAllConnections();
+      api.close();
+      rmSync(runs, { recursive: true, force: true });
+    }
+  }
+
+  test("a capped run whose privileged steps fail posts one warning per step and goes on to its own end", async () => {
+    const { code, messages, sudoCalled } = await runWithRefusingSudo({
+      SKY_MEMORY_CAP_MB: "7424",
+    });
+    // no worktree here: the run goes on past the warnings to fail at its own setup
+    expect(code).toBe(1);
+    expect(sudoCalled).toBe(true);
+    const capWarnings = messages.filter((m) => m.startsWith("memory cap:"));
+    expect(capWarnings.sort()).toEqual([
+      "memory cap: could not join the memory cap's cgroup: sudo: a password is required; the run goes on without that protection",
+      "memory cap: could not lower the runner's oom_score_adj: sudo: a password is required; the run goes on without that protection",
+    ]);
+  }, 30_000);
+
+  test("a run with no cap asks sudo for nothing and posts no memory cap warning", async () => {
+    const { code, messages, sudoCalled } = await runWithRefusingSudo({});
+    expect(code).toBe(1);
+    expect(sudoCalled).toBe(false);
+    expect(messages.filter((m) => m.startsWith("memory cap:"))).toEqual([]);
+  }, 30_000);
+});
+
 test("a host whose runner can't change its effective user fails the run as credential_exposed, before any worktree work", async () => {
   const received: { body: unknown }[] = [];
   const api = createServer((req, res) => {

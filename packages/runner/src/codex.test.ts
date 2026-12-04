@@ -325,6 +325,22 @@ describe("codexInstructions", () => {
     ).not.toContain("sky_publish");
   });
 
+  test("carries the memory budget only on a capped run", () => {
+    const capped = codexInstructions({
+      broker: false,
+      checks: [],
+      notes: [],
+      memoryCapMb: 7424,
+    });
+    expect(capped).toContain("7424 MB");
+    expect(capped).toContain(
+      "dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once",
+    );
+    expect(
+      codexInstructions({ broker: false, checks: [], notes: [] }),
+    ).not.toContain("Memory budget");
+  });
+
   test("lists the checks, and says a `claude` check can't run", () => {
     const text = codexInstructions({
       broker: false,
@@ -815,6 +831,21 @@ describe("runCodexSession", () => {
       sessionId: "thr_1",
       refresh: record,
     });
+  });
+
+  const threadInstructions = (): string =>
+    sent().find((m) => m.method === "thread/start").params
+      .developerInstructions;
+
+  test("a capped run's thread starts with the memory budget for its cap", async () => {
+    config.memoryCapMb = 7424;
+    expect(await run()).toBe(0);
+    expect(threadInstructions()).toContain("under a 7424 MB memory cap");
+  });
+
+  test("an uncapped run's thread starts without a memory budget", async () => {
+    expect(await run()).toBe(0);
+    expect(threadInstructions()).not.toContain("Memory budget");
   });
 
   test("a run with no refresh posts the bare run.started", async () => {

@@ -17,6 +17,7 @@ import {
   statSync,
   symlinkSync,
   truncateSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
@@ -8867,4 +8868,551 @@ test("a run the API ended while a call waited posts no withdrawal and nothing te
     "run.started",
     "run.waiting",
   ]);
+});
+
+describe("the memory cap", () => {
+  const CAP_MB = 7424;
+  const capped = (kills: { n: number }, killsAtStart = 0, capMb = CAP_MB) => ({
+    capMb,
+    killsAtStart,
+    read: () => kills.n,
+  });
+  const killedBy =
+    (kills: { n: number }): Step =>
+    async () => {
+      kills.n += 1;
+    };
+  const promptAppend = (query: { calls: Parameters<QueryFn>[0][] }) =>
+    (query.calls[0]?.options.systemPrompt as { append?: string } | undefined)
+      ?.append ?? "";
+  const warningTexts = (posted: RunnerEventPost[]) =>
+    posted.flatMap((e) =>
+      e.type === "runner.warning" ? [e.payload.message] : [],
+    );
+
+  test("a Bash command killed at the cap comes back to the session as a failed command: the run finishes, with one warning naming the cap and the command", async () => {
+    const kills = { n: 3 };
+    const { posted, post } = recorder();
+    const code = await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills, 3),
+    });
+    expect(code).toBe(0);
+    expect(posted.at(-1)?.type).toBe("run.finished");
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("killed 1 of this run's commands for memory");
+    expect(warnings[0]).toContain(
+      `at the sprite's memory cap (7424 MB for Sky's work), command "pnpm build". A killed command returned`,
+    );
+  });
+
+  test("a warning that names more than one killed command says commands, with no parentheses around them", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const test2 = {
+      ...bash("t2"),
+      tool_input: { command: "pnpm test" },
+    };
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        hook("PreToolUse", test2),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...test2, error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      `(7424 MB for Sky's work), commands "pnpm build"; "pnpm test". A killed command returned`,
+    );
+  });
+
+  test("the same command killed twice is one command, in the singular", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        hook("PreToolUse", bash("t2")),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...bash("t2"), error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("killed 2 of this run's commands");
+    expect(warnings[0]).toContain(`), command "pnpm build". A killed`);
+  });
+
+  test("a killed command longer than 200 characters is named by its first 200, then an ellipsis", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const head = `pnpm ${"x".repeat(195)}`;
+    const long = {
+      ...bash("t1"),
+      tool_input: { command: `${head}${"y".repeat(100)}` },
+    };
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", long),
+        killedBy(kills),
+        hook("PostToolUseFailure", { ...long, error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(`command "${head}…". A killed`);
+    expect(warnings[0]).not.toContain("yyy");
+  });
+
+  test("the warning and the out_of_memory error state the cap the sprite was set up with", async () => {
+    const warned = { n: 0 };
+    const warnedRun = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(warned),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        success,
+      ]),
+      post: warnedRun.post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(warned, 0, 3328),
+    });
+    const warnings = warningTexts(warnedRun.posted).filter((m) =>
+      m.includes("memory"),
+    );
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      "at the sprite's memory cap (3328 MB for Sky's work)",
+    );
+    expect(warnings[0]).not.toContain("7424");
+
+    const killed = { n: 0 };
+    const killedRun = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        killedBy(killed),
+        new Error("Claude Code process terminated by signal SIGKILL"),
+      ]),
+      post: killedRun.post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(killed, 0, 3328),
+    });
+    const failed = killedRun.posted.at(-1);
+    const error = failed?.type === "run.failed" ? failed.payload.error : "";
+    expect(error).toMatch(/^out_of_memory: /);
+    expect(error).toContain(
+      "at the sprite's memory cap (3328 MB for Sky's work)",
+    );
+    expect(error).not.toContain("7424");
+  });
+
+  test("a command whose output carries the shell's Killed report is named, though its exit status reads otherwise", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUse", {
+          ...bash("t1"),
+          tool_response: {
+            stdout: "",
+            stderr: "bash: line 1: 4242 Killed                  pnpm build",
+            interrupted: false,
+          },
+        }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('"pnpm build"');
+  });
+
+  // two agents on one sprite share the cap's counter: a kill in the other run raises it while this
+  // run's command ends cleanly
+  test("a kill count that rose while this run's ending command exited 0 names no command, in one warning naming the cap", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const code = await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        hook("PostToolUse", { ...bash("t1"), tool_response: "ok" }),
+        hook("PreToolUse", bash("t2")),
+        killedBy(kills),
+        hook("PostToolUse", { ...bash("t2"), tool_response: "ok" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    expect(code).toBe(0);
+    const warnings = warningTexts(posted).filter((m) => m.includes("memory"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      "at the sprite's memory cap (7424 MB for Sky's work)",
+    );
+    expect(warnings[0]).not.toContain("pnpm build");
+    expect(warnings[0]).not.toContain("command:");
+    expect(warnings[0]).not.toContain("returned to the session");
+  });
+
+  test("a command that exited 137 with no kill in the cap is not called a memory kill", async () => {
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        hook("PostToolUseFailure", { ...bash("t1"), error: "exit 137" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped({ n: 2 }, 2),
+    });
+    expect(warningTexts(posted)).toEqual([]);
+  });
+
+  test("a kill count that did not move over the run adds no warning, and a count from before the run is not the run's", async () => {
+    const { posted, post } = recorder();
+    const code = await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        hook("PostToolUse", { ...bash("t1"), tool_response: "ok" }),
+        success,
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped({ n: 5 }, 5),
+    });
+    expect(code).toBe(0);
+    expect(warningTexts(posted)).toEqual([]);
+  });
+
+  test("a session killed at the cap fails the run out_of_memory, naming the cap and what was running", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const code = await runSession(config, {
+      query: scripted([
+        init,
+        hook("PreToolUse", bash("t1")),
+        killedBy(kills),
+        new Error("Claude Code process terminated by signal SIGKILL"),
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    expect(code).toBe(1);
+    const failed = posted.at(-1);
+    expect(failed?.type).toBe("run.failed");
+    const error = failed?.type === "run.failed" ? failed.payload.error : "";
+    expect(error).toMatch(/^out_of_memory: /);
+    expect(error).toContain(
+      "at the sprite's memory cap (7424 MB for Sky's work)",
+    );
+    expect(error).toContain(
+      `share; running then: "pnpm build". Run fewer heavy jobs`,
+    );
+    expect(error).not.toContain("runner_lost");
+  });
+
+  test("a session whose process exits with code 137 alongside a kill in the cap fails the run out_of_memory", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    const code = await runSession(config, {
+      query: scripted([
+        init,
+        killedBy(kills),
+        new Error("Claude Code process exited with code 137"),
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    expect(code).toBe(1);
+    const failed = posted.at(-1);
+    const error = failed?.type === "run.failed" ? failed.payload.error : "";
+    expect(error).toMatch(/^out_of_memory: /);
+    expect(error).toContain(
+      "at the sprite's memory cap (7424 MB for Sky's work)",
+    );
+  });
+
+  test("a session whose process exits with code 137 and no kill in the cap keeps its own error", async () => {
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        new Error("Claude Code process exited with code 137"),
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped({ n: 0 }),
+    });
+    expect(posted.at(-1)).toMatchObject({
+      type: "run.failed",
+      payload: { error: "Claude Code process exited with code 137" },
+    });
+  });
+
+  test.each([
+    "Claude Code process killed by the user's hook",
+    "the task was killed: stale lock",
+    "request 13700 failed",
+    "Claude Code process exited with code 1370",
+  ])(
+    "an unrelated error (%s) is not out_of_memory, even with a kill in the cap",
+    async (message) => {
+      const kills = { n: 0 };
+      const { posted, post } = recorder();
+      await runSession(config, {
+        query: scripted([init, killedBy(kills), new Error(message)]),
+        post,
+        signal: new AbortController().signal,
+        awaitDecision: noDecision,
+        memoryCap: capped(kills),
+      });
+      expect(posted.at(-1)).toMatchObject({
+        type: "run.failed",
+        payload: { error: message },
+      });
+    },
+  );
+
+  test("a session that fails for another reason keeps its own error, kills in the cap or not", async () => {
+    const kills = { n: 0 };
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        killedBy(kills),
+        new Error("Claude Code process exited with code 1"),
+      ]),
+      post,
+      signal: new AbortController().signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    expect(posted.at(-1)).toMatchObject({
+      type: "run.failed",
+      payload: { error: "Claude Code process exited with code 1" },
+    });
+    // the kill is still reported
+    expect(
+      warningTexts(posted).some((m) => m.includes("killed 1 process")),
+    ).toBe(true);
+  });
+
+  test("a stop that ends in a kill is the stop, not out_of_memory", async () => {
+    const kills = { n: 0 };
+    const stop = new AbortController();
+    const { posted, post } = recorder();
+    await runSession(config, {
+      query: scripted([
+        init,
+        killedBy(kills),
+        () => stop.abort("SIGTERM"),
+        new Error("Claude Code process terminated by signal SIGKILL"),
+      ]),
+      post,
+      signal: stop.signal,
+      awaitDecision: noDecision,
+      memoryCap: capped(kills),
+    });
+    const failed = posted.at(-1);
+    expect(failed?.type === "run.failed" && failed.payload.error).toMatch(
+      /^interrupted by SIGTERM/,
+    );
+  });
+
+  test("a capped run's budget is written into Claude's user rules under the session's home, where a nested claude finds it, and not into the prompt", async () => {
+    const home = join(root, "home");
+    const query = scripted([init, success]);
+    await runSession(
+      { ...config, memoryCapMb: CAP_MB, sessionEnv: { HOME: home } },
+      {
+        query,
+        post: recorder().post,
+        signal: new AbortController().signal,
+        awaitDecision: noDecision,
+      },
+    );
+    const rules = readFileSync(
+      join(home, ".claude/rules/sky-memory-budget.md"),
+      "utf8",
+    );
+    expect(rules).toContain("7424 MB");
+    expect(rules).toContain(
+      "dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once",
+    );
+    expect(promptAppend(query)).not.toContain("Memory budget");
+    // the session's HOME is pinned in its flag settings, which a nested claude inherits through its env
+    const settings = query.calls[0]?.options.settings as
+      | { env: Record<string, string> }
+      | undefined;
+    expect(settings?.env.HOME).toBe(home);
+  });
+
+  test("a profile's CLAUDE_CONFIG_DIR is where the budget goes", async () => {
+    const configDir = join(root, "claude-config");
+    await runSession(
+      {
+        ...config,
+        memoryCapMb: CAP_MB,
+        sessionEnv: { HOME: join(root, "home"), CLAUDE_CONFIG_DIR: configDir },
+      },
+      {
+        query: scripted([init, success]),
+        post: recorder().post,
+        signal: new AbortController().signal,
+        awaitDecision: noDecision,
+      },
+    );
+    expect(
+      readFileSync(join(configDir, "rules/sky-memory-budget.md"), "utf8"),
+    ).toContain("7424 MB");
+  });
+
+  test("a second run writes nothing when the rule already says the same", async () => {
+    const home = join(root, "home");
+    const file = join(home, ".claude/rules/sky-memory-budget.md");
+    const run = () =>
+      runSession(
+        { ...config, memoryCapMb: CAP_MB, sessionEnv: { HOME: home } },
+        {
+          query: scripted([init, success]),
+          post: recorder().post,
+          signal: new AbortController().signal,
+          awaitDecision: noDecision,
+        },
+      );
+    await run();
+    // a fixed past mtime: a rewrite of the same text moves it to now, on any filesystem's granularity
+    const past = new Date("2000-01-01T00:00:00Z");
+    utimesSync(file, past, past);
+    await run();
+    expect(statSync(file).mtime).toEqual(past);
+  });
+
+  test("a home the rules can't be written into puts the budget in the session's prompt, with one warning", async () => {
+    const blocked = join(root, "not-a-dir");
+    writeFileSync(blocked, "x");
+    const { posted, post } = recorder();
+    const query = scripted([init, success]);
+    await runSession(
+      { ...config, memoryCapMb: CAP_MB, sessionEnv: { HOME: blocked } },
+      {
+        query,
+        post,
+        signal: new AbortController().signal,
+        awaitDecision: noDecision,
+      },
+    );
+    expect(promptAppend(query)).toContain("7424 MB");
+    expect(
+      warningTexts(posted).filter((m) => m.includes("memory budget")),
+    ).toHaveLength(1);
+  });
+
+  test("a run with no cap removes the budget an earlier capped run left, and nothing else among the rules", async () => {
+    const home = join(root, "home");
+    const rules = join(home, ".claude/rules");
+    const run = (memoryCapMb?: number) =>
+      runSession(
+        {
+          ...config,
+          ...(memoryCapMb !== undefined && { memoryCapMb }),
+          sessionEnv: { HOME: home },
+        },
+        {
+          query: scripted([init, success]),
+          post: recorder().post,
+          signal: new AbortController().signal,
+          awaitDecision: noDecision,
+        },
+      );
+    await run(CAP_MB);
+    writeFileSync(join(rules, "mine.md"), "the user's own rule\n");
+    expect(existsSync(join(rules, "sky-memory-budget.md"))).toBe(true);
+    await run();
+    expect(existsSync(join(rules, "sky-memory-budget.md"))).toBe(false);
+    expect(readFileSync(join(rules, "mine.md"), "utf8")).toBe(
+      "the user's own rule\n",
+    );
+    await run(CAP_MB);
+    expect(readFileSync(join(rules, "sky-memory-budget.md"), "utf8")).toContain(
+      "7424 MB",
+    );
+  });
+
+  test("a run with no cap writes no budget anywhere", async () => {
+    const home = join(root, "home");
+    const query = scripted([init, success]);
+    await runSession(
+      { ...config, sessionEnv: { HOME: home } },
+      {
+        query,
+        post: recorder().post,
+        signal: new AbortController().signal,
+        awaitDecision: noDecision,
+      },
+    );
+    expect(existsSync(join(home, ".claude"))).toBe(false);
+    expect(promptAppend(query)).not.toContain("Memory budget");
+  });
 });

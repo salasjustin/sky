@@ -27,6 +27,7 @@ import type {
   SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import { credentialDir, ownDirectory } from "./claude-auth.js";
+import { execScript } from "./memory-cap.js";
 
 // Every command the repo starts runs as the user the runner and Claude run as, and `/proc/<pid>/environ`,
 // `mem` and `fd` of a process are readable by every other process of its user, unless the kernel marks
@@ -525,7 +526,7 @@ export function createSeal(
             `--ambient-caps=${READ_OVERRIDES}`,
             programs.sh,
             "-c",
-            'exec "$0" "$@"',
+            execScript(),
             binary as string,
             ...spawnOptions.args,
           ],

@@ -18,6 +18,7 @@ import {
 } from "@sky/shared";
 import { and, eq, inArray, lte } from "drizzle-orm";
 import { canUseEnv, ownAgents, type Principal } from "./auth.js";
+import { ensureMemoryCap, JOIN_SKY_CGROUP } from "./cgroup.js";
 import type { Config } from "./config.js";
 import {
   envFile,
@@ -73,11 +74,11 @@ const MANAGERS = {
 
 // the user's command, whole, as $1 of a shell of its own: `cd web && pnpm start` and `FOO=1 pnpm start` run as
 // written, and a single program still replaces that shell as the service's process
-const RUN_APP_SERVER = `${WITH_PACKAGE_MANAGERS} && exec bash -c "$1"`;
+const RUN_APP_SERVER = `${JOIN_SKY_CGROUP} && ${WITH_PACKAGE_MANAGERS} && exec bash -c "$1"`;
 // the build, run under `setsid` so it and everything it starts are one process group: $1 the preview's
 // directory, where it leaves the group's id for `KILL_BUILD` and finds the env file it sources for the app's
 // own variables; $2 the command, whole
-const RUN_BUILD = `echo $$ >"$1/pid" && ${WITH_PACKAGE_MANAGERS} && set -a && . "$1/env" && set +a && exec bash -c "$2"`;
+const RUN_BUILD = `echo $$ >"$1/pid" && ${JOIN_SKY_CGROUP} && ${WITH_PACKAGE_MANAGERS} && set -a && . "$1/env" && set +a && exec bash -c "$2"`;
 // TERM to the build's process group, KILL to what of it outlives 5 s; a group never recorded has nothing to end
 const KILL_BUILD = `pid=$(cat "$1/pid" 2>/dev/null) || exit 0; case $pid in ''|*[!0-9]*) exit 0;; esac; [ "$pid" -gt 1 ] || exit 0; kill -TERM -- "-$pid" 2>/dev/null || exit 0; for _ in 1 2 3 4 5; do kill -0 -- "-$pid" 2>/dev/null || exit 0; sleep 1; done; kill -KILL -- "-$pid" 2>/dev/null; exit 0`;
 
@@ -788,6 +789,13 @@ export function createPreviews({
         const known = [...secretValues, token];
         try {
           await ensureBundle(spriteName, `preview-${agentId}`);
+          // the cgroup the proxy, build and app join below; a sprite that can't take it runs the preview uncapped
+          const { warning } = await ensureMemoryCap(
+            sprites,
+            spriteName,
+            config,
+          );
+          if (warning) log(`preview on ${spriteName}: ${warning}`);
           // the proxy and the public URL first: the link works from now on, showing a page that says the
           // preview is building, and the proxy holds 8080 before the app opens a port of its own (a
           // sprite's URL goes to 8080, or else to the first HTTP port opened)
@@ -798,7 +806,7 @@ export function createPreviews({
               cmd: "bash",
               args: [
                 "-c",
-                `${WITH_PACKAGE_MANAGERS} && exec node ${RUNNER} preview-proxy`,
+                `${JOIN_SKY_CGROUP} && ${WITH_PACKAGE_MANAGERS} && exec node ${RUNNER} preview-proxy`,
               ],
               env: {
                 PREVIEW_TOKEN_HASH: tokenHash,

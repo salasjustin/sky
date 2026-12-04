@@ -33,6 +33,7 @@ const reservedNames = new Set<string>([
   "SKY_CLAUDE_AUTH",
   "SKY_CLAUDE_API_KEY",
   "SKY_REFRESH",
+  "SKY_MEMORY_CAP_MB",
   "PROMPT",
   "PROMPT_FILE",
   "ENV_FILE",
