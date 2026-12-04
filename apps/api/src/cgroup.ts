@@ -10,11 +10,12 @@ import { execInSprite, type SpriteOps } from "./sprites.js";
 
 const DROP_CACHES = "/proc/sys/vm/drop_caches";
 
-// Everything on a sprite runs under one parent cgroup, `capped`, with two children: `base` for the
-// processes that were in the root, and `sky` for Sky's work. The sprite's host kills the whole machine
-// at its limit while the guest kernel, told it has more, never feels pressure, so `capped` is limited a
-// little under that limit (the kernel then reclaims file cache before the machine passes it) and `sky`
-// lower still. `memory.high` is left at `max`: with no swap, a process held between it and `memory.max`
+// The setup builds one parent cgroup, `capped`, with two children: `base`, where it moves the processes
+// it finds in the root, and `sky` for Sky's runner work (Sky never moves a preview's processes into
+// `sky`, as a sprite service moved to another cgroup is reported as exited). The sprite's host kills
+// the whole machine at its limit while the guest kernel, told it has more, never feels pressure, so
+// `capped` is limited a little under that limit (the kernel then reclaims file cache before the machine
+// passes it) and `sky` lower still. `memory.high` is left at `max`: with no swap, a process held between it and `memory.max`
 // stalls instead of being killed. A boot resets all of it, so the setup runs before every runner starts.
 //
 // The root's processes move to `base` on every setup, so they and everything they start count against
