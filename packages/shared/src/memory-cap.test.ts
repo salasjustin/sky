@@ -58,7 +58,7 @@ test("the budget names the cap, who shares it, and the rule that follows", () =>
   expect(text).toContain("7424 MB");
   expect(text).toContain("parent session");
   expect(text).toContain("every other run on this environment");
-  expect(text).toContain("any preview");
+  expect(text).not.toContain("preview");
   expect(text).toContain(
     "dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once",
   );

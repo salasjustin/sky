@@ -637,7 +637,7 @@ export function createProvisioner({
       // before anything that fills the page cache (the installs, the clone, the setup script): the kernel
       // leaves memory charged to the group that first used it, and cache charged outside `capped` isn't
       // reclaimed when `capped` fills. Never a gate: a sprite that can't take the cap is provisioned uncapped
-      // (with the cap off there is nothing to set up, and a launch or preview lifts an old one)
+      // (with the cap off there is nothing to set up, and a launch lifts an old one)
       if (memory.spriteMemoryLimitMb > 0) {
         const { warning } = await ensureMemoryCap(sprites, name, memory);
         if (warning) log(`provisioning ${env.id}: ${warning}`);

@@ -51,4 +51,4 @@ export function parseOomKills(events: string): number | undefined {
  * follows. Read from always-loaded instructions, so a nested `claude -p` sees it as the session does.
  */
 export const memoryBudget = (capMb: number) =>
-  `Memory budget: Sky's work on this sandbox, yours included, runs under a ${capMb} MB memory cap. Past the cap the kernel kills the process that grew; past its host's limit the whole sandbox is killed, with every run on it and their uncommitted work. That budget is shared with the parent session if you are a nested one, every other run on this environment and any preview. So dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once.`;
+  `Memory budget: Sky's work on this sandbox, yours included, runs under a ${capMb} MB memory cap. Past the cap the kernel kills the process that grew; past its host's limit the whole sandbox is killed, with every run on it and their uncommitted work. That budget is shared with the parent session if you are a nested one and every other run on this environment. So dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once.`;
