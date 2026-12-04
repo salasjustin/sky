@@ -9164,7 +9164,7 @@ describe("the memory cap", () => {
       "at the sprite's memory cap (7424 MB for Sky's work)",
     );
     expect(error).toContain(
-      `share; running then: "pnpm build". Run fewer heavy jobs`,
+      `shares; running then: "pnpm build". Run fewer heavy jobs`,
     );
     expect(error).not.toContain("runner_lost");
   });
