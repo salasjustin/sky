@@ -25,9 +25,9 @@ const DROP_CACHES = "/proc/sys/vm/drop_caches";
 // The kernel leaves memory charged to the group that first used it, so when this setup moved any
 // process, the clean page cache is dropped once afterwards, releasing the cache charged outside `capped`
 // before the move (slab, anonymous and mapped memory stay where they were charged); a failure to drop
-// it is ignored. It runs from an EXIT trap, so a setup that moved processes and then failed a later step
-// still releases that cache; the file is read into `drop` first, as `fail` exits from inside a function,
-// where `$4` is no longer the script's.
+// it is ignored. The drop runs from an EXIT trap, so a setup that moved processes and then failed a later
+// step still releases that cache; the file's path is kept in `drop` at the top, as `fail` exits from inside
+// a function, where `$4` is no longer the script's.
 // $1 is `sky`'s `memory.max` in bytes, $2 `capped`'s, $3 the cgroup mount, $4 the file that drops the
 // page cache. A failure prints `<step>: <error>` and exits 1; a value already in place is not written
 // again, so a second run changes nothing.
