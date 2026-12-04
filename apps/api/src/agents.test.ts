@@ -4967,16 +4967,14 @@ const CONTAINER_STARTING_STDERR =
  */
 function instantWakeRetries() {
   const realSetTimeout = globalThis.setTimeout;
-  return vi.spyOn(globalThis, "setTimeout").mockImplementation(((
-    fn: () => void,
-    ms?: number,
-    ...args: unknown[]
-  ) =>
-    Reflect.apply(realSetTimeout, globalThis, [
-      fn,
-      ms === WAKE_RETRY_MS ? 0 : ms,
-      ...args,
-    ])) as unknown as typeof setTimeout);
+  return vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation(((fn: () => void, ms?: number, ...args: unknown[]) =>
+      Reflect.apply(realSetTimeout, globalThis, [
+        fn,
+        ms === WAKE_RETRY_MS ? 0 : ms,
+        ...args,
+      ])) as unknown as typeof setTimeout);
 }
 
 test("a sprite whose container is still starting is read again until it answers, and is capped", async () => {
