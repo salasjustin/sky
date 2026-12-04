@@ -32,6 +32,7 @@ import { DIFF, DIFF_MAX_BYTES } from "./agents.js";
 import { createApp } from "./app.js";
 import { BASE_ENV_NAMES } from "./base-profile.js";
 import { boot } from "./boot.js";
+import { CGROUP_RESET } from "./cgroup.js";
 import type { Config } from "./config.js";
 import { envSecretAad, seal } from "./crypto.js";
 import { holdArgv, releaseArgv } from "./launch.js";
@@ -207,6 +208,8 @@ test("launch uploads the bundle, then starts the runner as a detached session an
   const { agent, run } = await launchedCreatedAgo(envId, 0);
   const sprite = spriteNameFor(envId);
   expect(wire.calls).toEqual([
+    // with the cap off, a cap an earlier setup left on the sprite is lifted first
+    expect.stringContaining(`exec ${sprite} - sudo -n bash -c `),
     // the sprite's free memory is checked before anything is written to it
     `exec ${sprite} - free -m`,
     `exec ${sprite} - sha256sum /opt/sky/runner.mjs`,
@@ -4768,7 +4771,8 @@ test("a launch on a sprite with memory at or above the floor goes ahead", async 
   freeAnswers(config.spriteMinFreeMb);
   const { run } = await launched(envId);
   await sessionOpened();
-  expect(wire.calls[0]).toBe(`exec ${spriteNameFor(envId)} - free -m`);
+  // the cap is off in these tests, so the only exec before the floor is the lift of an old cap
+  expect(wire.calls[1]).toBe(`exec ${spriteNameFor(envId)} - free -m`);
   expect(runStatus(run.id)).toEqual({ status: "starting" });
 });
 
@@ -4855,12 +4859,13 @@ test("a launch on a sprite whose guest reports more than the limit caps the cgro
   const { run } = await launched(envId);
   await sessionOpened();
   expect(setups).toHaveLength(1);
-  const [sudo, n, bash, c, script, , max, high, root] = setups[0] ?? [];
+  const [sudo, n, bash, c, script, , max, parent, root] = setups[0] ?? [];
   expect([sudo, n, bash, c]).toEqual(["sudo", "-n", "bash", "-c"]);
   expect(script).toContain("memory.max");
-  expect([max, high, root]).toEqual([
+  // sky at the limit less the reserve, the cgroup holding it and the rest of the sprite at the limit less 256
+  expect([max, parent, root]).toEqual([
     String(7424 * MB),
-    String(Math.floor(7424 * 0.95) * MB),
+    String(7936 * MB),
     "/sys/fs/cgroup",
   ]);
   expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe("7424");
@@ -4889,10 +4894,11 @@ test("a guest that reports less memory than the limit is capped below its own to
   await launched(envId);
   await sessionOpened();
   expect(setups[0]?.[6]).toBe(String((4096 - 768) * MB));
+  expect(setups[0]?.[7]).toBe(String((4096 - 256) * MB));
   expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe(String(4096 - 768));
 });
 
-test("a memory limit of 0 turns the cap off: no cgroup is touched and the runner is given no cap", async () => {
+test("a memory limit of 0 turns the cap off: the caps an earlier setup left are lifted, no cgroup is set up and the runner is given no cap", async () => {
   const envId = readyEnv();
   const setups = cappedSprite({
     memTotalKb: 16379764,
@@ -4900,7 +4906,7 @@ test("a memory limit of 0 turns the cap off: no cgroup is touched and the runner
   });
   await launched(envId);
   await sessionOpened();
-  expect(setups).toEqual([]);
+  expect(setups.map((argv) => argv[4])).toEqual([CGROUP_RESET]);
   expect(wire.calls.some((c) => c.includes("/proc/meminfo"))).toBe(false);
   expect(wire.sessions[0]?.env).not.toHaveProperty("SKY_MEMORY_CAP_MB");
 });

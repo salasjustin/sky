@@ -18,6 +18,7 @@ import {
   readOomKills,
   removeMemoryBudget,
   watchCap,
+  watchJoined,
   writeMemoryBudget,
 } from "./memory-cap.js";
 
@@ -103,6 +104,26 @@ test("kills are counted from the run's start, not the cgroup's", () => {
   expect(killsSince(watch)).toBe(2);
   now = undefined;
   expect(killsSince(watch)).toBe(0);
+});
+
+test("a runner that did not join the cgroup is not watched, whatever its kill count says", () => {
+  const read = () => 4;
+  expect(
+    watchJoined(
+      7424,
+      ["join the memory cap's cgroup: write error: No such file"],
+      read,
+    ),
+  ).toBeUndefined();
+  // a failure of another step leaves the runner in the cgroup, so it is still watched
+  expect(
+    watchJoined(
+      7424,
+      ["lower the runner's oom_score_adj: sudo: a password is required"],
+      read,
+    ),
+  ).toMatchObject({ capMb: 7424, killsAtStart: 4 });
+  expect(watchJoined(7424, [], read)).toMatchObject({ killsAtStart: 4 });
 });
 
 test("a cgroup whose kills can't be read at the start gives no watch, so no kill is claimed", () => {

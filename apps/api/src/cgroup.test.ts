@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -23,7 +24,10 @@ let root: string;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "sky-cgroup-"));
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+  rmSync(`${root}-bin`, { recursive: true, force: true });
+});
 
 /** A cgroup mount as the sprite has it before Sky: the controller listed, none enabled, pids in the root. */
 function sprite(controllers = "cpuset cpu io memory pids") {
@@ -32,16 +36,32 @@ function sprite(controllers = "cpuset cpu io memory pids") {
   writeFileSync(join(root, "cgroup.procs"), "1\n2\n");
 }
 
-const run = (max = 7783743488, high = 7394556928) =>
+// `rmdir` of a cgroup directory works where it holds only the kernel's own files; the stand-in's hold
+// plain ones, so a shim removes them
+function rmdirShim() {
+  const bin = `${root}-bin`;
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "rmdir"), '#!/bin/sh\nrm -rf "$@"\n', {
+    mode: 0o755,
+  });
+  return bin;
+}
+
+const run = (max = 7783743488, parent = 8321499136, shim?: string) =>
   spawnSync(
     "bash",
-    ["-c", CGROUP_SETUP, "_", String(max), String(high), root],
+    ["-c", CGROUP_SETUP, "_", String(max), String(parent), root],
     {
       encoding: "utf8",
       // bash's error text is localized; the tests match its English
-      env: { ...process.env, LC_ALL: "C" },
+      env: {
+        ...process.env,
+        LC_ALL: "C",
+        ...(shim && { PATH: `${shim}:${process.env.PATH}` }),
+      },
     },
   );
+const read = (path: string) => readFileSync(join(root, path), "utf8").trim();
 
 /** Every file under the mount with its content and modification time. */
 function snapshot(dir = root): Record<string, string> {
@@ -55,24 +75,60 @@ function snapshot(dir = root): Record<string, string> {
   return out;
 }
 
-test("the setup moves the root's processes into an unlimited child, enables the memory controller and caps the sky cgroup", () => {
+test("the setup puts the root's processes in capped/base, turns the memory controller on in the root and in capped, and caps capped and capped/sky", () => {
   sprite();
   const out = run();
   expect(out.status).toBe(0);
   expect(out.stdout).toBe("");
-  expect(readFileSync(join(root, "cgroup.subtree_control"), "utf8")).toContain(
-    "+memory",
-  );
+  expect(read("cgroup.subtree_control")).toContain("+memory");
+  expect(read("capped/cgroup.subtree_control")).toContain("+memory");
   // the last pid moved lands in base; the real cgroup file appends, this stand-in overwrites
-  expect(readFileSync(join(root, "base/cgroup.procs"), "utf8").trim()).toBe(
-    "2",
-  );
-  expect(readFileSync(join(root, "sky/memory.max"), "utf8").trim()).toBe(
-    "7783743488",
-  );
-  expect(readFileSync(join(root, "sky/memory.high"), "utf8").trim()).toBe(
-    "7394556928",
-  );
+  expect(read("capped/base/cgroup.procs")).toBe("2");
+  expect(read("capped/memory.max")).toBe("8321499136");
+  expect(read("capped/sky/memory.max")).toBe("7783743488");
+  // base holds what was in the root, with no limit of its own below capped's
+  expect(existsSync(join(root, "capped/base/memory.max"))).toBe(false);
+  // no memory.high: with no swap it would stall processes instead of killing one
+  expect(read("capped/sky/memory.high")).toBe("max");
+  expect(existsSync(join(root, "capped/memory.high"))).toBe(false);
+  // nothing at the root's level but capped
+  expect(existsSync(join(root, "sky"))).toBe(false);
+  expect(existsSync(join(root, "base"))).toBe(false);
+});
+
+/** A sprite an earlier version set up: `base` and `sky` at the root, sky capped with a memory.high. */
+function oldLayout() {
+  sprite();
+  writeFileSync(join(root, "cgroup.subtree_control"), "+memory\n");
+  writeFileSync(join(root, "cgroup.procs"), "");
+  mkdirSync(join(root, "base"));
+  writeFileSync(join(root, "base/cgroup.procs"), "10\n11\n");
+  mkdirSync(join(root, "sky"));
+  writeFileSync(join(root, "sky/cgroup.procs"), "20\n");
+  writeFileSync(join(root, "sky/memory.max"), "7783743488\n");
+  writeFileSync(join(root, "sky/memory.high"), "7394556928\n");
+}
+
+test("a sprite with the old base and sky at the root has their processes moved under capped, and the empty groups removed", async () => {
+  oldLayout();
+  const shim = rmdirShim();
+  const out = run(7783743488, 8321499136, shim);
+  expect(out.status).toBe(0);
+  expect(out.stdout).toBe("");
+  expect(read("capped/base/cgroup.procs")).toBe("11");
+  expect(read("capped/sky/cgroup.procs")).toBe("20");
+  expect(existsSync(join(root, "base"))).toBe(false);
+  expect(existsSync(join(root, "sky"))).toBe(false);
+  // the old memory.high is gone from the group the processes now run in
+  expect(read("capped/sky/memory.high")).toBe("max");
+  expect(read("capped/sky/memory.max")).toBe("7783743488");
+  expect(read("capped/memory.max")).toBe("8321499136");
+  expect(read("capped/cgroup.subtree_control")).toContain("+memory");
+  // and a run after the migration changes nothing
+  const first = snapshot();
+  await new Promise((r) => setTimeout(r, 25));
+  expect(run(7783743488, 8321499136, shim).status).toBe(0);
+  expect(snapshot()).toEqual(first);
 });
 
 test("a second run changes nothing: no file is rewritten", async () => {
@@ -91,17 +147,18 @@ test("a changed cap is written on the next run, and only the changed values", as
   expect(run().status).toBe(0);
   const first = snapshot();
   await new Promise((r) => setTimeout(r, 25));
-  expect(run(3000000000, 2850000000).status).toBe(0);
+  expect(run(3000000000, 3500000000).status).toBe(0);
   const second = snapshot();
-  expect(readFileSync(join(root, "sky/memory.max"), "utf8").trim()).toBe(
-    "3000000000",
-  );
-  expect(second[join(root, "base/cgroup.procs")]).toBe(
-    first[join(root, "base/cgroup.procs")],
-  );
-  expect(second[join(root, "cgroup.subtree_control")]).toBe(
-    first[join(root, "cgroup.subtree_control")],
-  );
+  expect(read("capped/sky/memory.max")).toBe("3000000000");
+  expect(read("capped/memory.max")).toBe("3500000000");
+  for (const unchanged of [
+    "capped/base/cgroup.procs",
+    "capped/sky/memory.high",
+    "capped/cgroup.subtree_control",
+    "cgroup.subtree_control",
+  ]) {
+    expect(second[join(root, unchanged)]).toBe(first[join(root, unchanged)]);
+  }
 });
 
 test("a kernel without the memory controller fails naming that step", () => {
@@ -122,21 +179,40 @@ test("a controller that can't be enabled fails naming that step and the error", 
   expect(out.stdout).toMatch(/^enable memory controller: .*Is a directory/);
 });
 
-const reset = () =>
-  spawnSync("bash", ["-c", CGROUP_RESET, "_", root], { encoding: "utf8" });
+test("a controller that can't be enabled in capped fails naming that step and the error", () => {
+  sprite();
+  mkdirSync(join(root, "capped"));
+  mkdirSync(join(root, "capped/cgroup.subtree_control"));
+  const out = run();
+  expect(out.status).toBe(1);
+  expect(out.stdout).toMatch(
+    /^enable memory controller in capped: .*Is a directory/,
+  );
+});
 
-test("with the cap off, the reset lifts both limits off a sky cgroup an earlier setup capped", () => {
+const reset = () =>
+  spawnSync("bash", ["-c", CGROUP_RESET, "_", root], {
+    encoding: "utf8",
+    env: { ...process.env, LC_ALL: "C" },
+  });
+
+test("with the cap off, the reset lifts every limit off the cgroups an earlier setup capped", () => {
   sprite();
   expect(run().status).toBe(0);
   const out = reset();
   expect(out.status).toBe(0);
   expect(out.stdout).toBe("");
-  expect(readFileSync(join(root, "sky/memory.max"), "utf8").trim()).toBe(
-    "max",
-  );
-  expect(readFileSync(join(root, "sky/memory.high"), "utf8").trim()).toBe(
-    "max",
-  );
+  expect(read("capped/memory.max")).toBe("max");
+  expect(read("capped/sky/memory.max")).toBe("max");
+  expect(read("capped/sky/memory.high")).toBe("max");
+});
+
+test("with the cap off, the reset also lifts the sky cgroup an older layout left at the root", () => {
+  oldLayout();
+  const out = reset();
+  expect(out.status).toBe(0);
+  expect(read("sky/memory.max")).toBe("max");
+  expect(read("sky/memory.high")).toBe("max");
 });
 
 test("with the cap off, the reset leaves a sprite with no sky cgroup untouched", () => {
@@ -164,9 +240,9 @@ test("the cap's usage is memory.current less the inactive file cache", () => {
 });
 
 test("the join snippet writes the shell's own pid to the sky cgroup only when it exists, and never fails", () => {
-  expect(JOIN_SKY_CGROUP).toContain("[ ! -d /sys/fs/cgroup/sky ]");
+  expect(JOIN_SKY_CGROUP).toContain("[ ! -d /sys/fs/cgroup/capped/sky ]");
   expect(JOIN_SKY_CGROUP).toContain(
-    "echo $$ | sudo -n tee /sys/fs/cgroup/sky/cgroup.procs",
+    "echo $$ | sudo -n tee /sys/fs/cgroup/capped/sky/cgroup.procs",
   );
   // `|| true` ends the group, so a sprite with no cgroup or no sudo goes on uncapped
   expect(JOIN_SKY_CGROUP).toMatch(/\|\| true; \}$/);

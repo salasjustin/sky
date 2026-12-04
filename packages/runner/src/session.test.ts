@@ -9071,6 +9071,30 @@ describe("the memory cap", () => {
     });
   });
 
+  test.each([
+    "Claude Code process killed by the user's hook",
+    "the task was killed: stale lock",
+    "request 13700 failed",
+    "Claude Code process exited with code 1370",
+  ])(
+    "an unrelated error (%s) is not out_of_memory, even with a kill in the cap",
+    async (message) => {
+      const kills = { n: 0 };
+      const { posted, post } = recorder();
+      await runSession(config, {
+        query: scripted([init, killedBy(kills), new Error(message)]),
+        post,
+        signal: new AbortController().signal,
+        awaitDecision: noDecision,
+        memoryCap: capped(kills),
+      });
+      expect(posted.at(-1)).toMatchObject({
+        type: "run.failed",
+        payload: { error: message },
+      });
+    },
+  );
+
   test("a session that fails for another reason keeps its own error, kills in the cap or not", async () => {
     const kills = { n: 0 };
     const { posted, post } = recorder();
@@ -9231,9 +9255,9 @@ describe("the memory cap", () => {
       "the user's own rule\n",
     );
     await run(CAP_MB);
-    expect(
-      readFileSync(join(rules, "sky-memory-budget.md"), "utf8"),
-    ).toContain("7424 MB");
+    expect(readFileSync(join(rules, "sky-memory-budget.md"), "utf8")).toContain(
+      "7424 MB",
+    );
   });
 
   test("a run with no cap writes no budget anywhere", async () => {

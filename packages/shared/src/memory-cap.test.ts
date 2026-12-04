@@ -3,18 +3,32 @@ import { memoryBudget, memoryCap, parseOomKills } from "./memory-cap.js";
 
 const reserveMb = 768;
 
-test("a guest that reports more than the limit is capped at the limit less the reserve, with memory.high a little under", () => {
+test("a guest that reports more than the limit is capped at the limit: sky less the reserve, its parent less 256 MB", () => {
   expect(memoryCap({ memTotalMb: 16_000, limitMb: 8192, reserveMb })).toEqual({
     maxMb: 7424,
-    highMb: 7052,
+    parentMb: 7936,
   });
 });
 
 test("a guest that reports less than the limit is capped below its own total", () => {
   expect(memoryCap({ memTotalMb: 4096, limitMb: 8192, reserveMb })).toEqual({
     maxMb: 3328,
-    highMb: 3161,
+    parentMb: 3840,
   });
+});
+
+test("the cap has no memory.high, which with no swap would stall processes instead of killing one", () => {
+  expect(
+    Object.keys(
+      memoryCap({ memTotalMb: 16_000, limitMb: 8192, reserveMb }) ?? {},
+    ),
+  ).toEqual(["maxMb", "parentMb"]);
+});
+
+test("sky is never capped above its parent, whatever the reserve", () => {
+  expect(
+    memoryCap({ memTotalMb: 16_000, limitMb: 8192, reserveMb: 0 }),
+  ).toEqual({ maxMb: 7936, parentMb: 7936 });
 });
 
 test("a limit of 0 turns the cap off, whatever the guest reports", () => {
@@ -24,9 +38,10 @@ test("a limit of 0 turns the cap off, whatever the guest reports", () => {
 });
 
 test("a limit at or below the reserve still leaves a cap the work can start in", () => {
-  expect(
-    memoryCap({ memTotalMb: 16_000, limitMb: 512, reserveMb })?.maxMb,
-  ).toBe(256);
+  expect(memoryCap({ memTotalMb: 16_000, limitMb: 512, reserveMb })).toEqual({
+    maxMb: 256,
+    parentMb: 256,
+  });
 });
 
 test("memory.events' oom_kill is read, and absent when the file has none", () => {

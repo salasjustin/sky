@@ -62,6 +62,9 @@ export function childArgv(
 
 const WRITE = 'echo "$1" > "$2"';
 
+/** The name of the step that puts the runner in the cgroup, which starts that step's failure message. */
+export const JOIN_STEP = "join the memory cap's cgroup";
+
 /**
  * The steps of putting the runner under the cap that failed, one message each, naming the step.
  * Once its score is lowered, `childArgv` and `execScript` start its children through the reset.
@@ -74,7 +77,7 @@ export async function enterMemoryCap(
   const failures: string[] = [];
   const steps: [string, string[], (() => void)?][] = [
     [
-      "join the memory cap's cgroup",
+      JOIN_STEP,
       ["sh", "-c", WRITE, "sh", String(pid), join(cgroup, "cgroup.procs")],
     ],
     [
@@ -128,6 +131,20 @@ export function watchCap(
 ): CapWatch | undefined {
   const killsAtStart = read();
   return killsAtStart === undefined ? undefined : { capMb, killsAtStart, read };
+}
+
+/**
+ * `watchCap` for a runner whose `enterMemoryCap` returned `failures`: no watch when it did not join
+ * the cgroup, since its commands aren't in it and the cgroup's kill count says nothing of the run.
+ */
+export function watchJoined(
+  capMb: number,
+  failures: readonly string[],
+  read?: () => number | undefined,
+): CapWatch | undefined {
+  return failures.some((failure) => failure.startsWith(JOIN_STEP))
+    ? undefined
+    : watchCap(capMb, read);
 }
 
 /** How many processes the cgroup has killed for memory since `after` (the run's start by default). */

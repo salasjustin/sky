@@ -1,19 +1,30 @@
 /** The cgroup v2 mount on a sprite. */
 export const CGROUP_ROOT = "/sys/fs/cgroup";
+/**
+ * The cgroup that holds everything on a sprite (its `base` child for the processes that were in the
+ * root, and `sky`), so the kernel reclaims file cache before the machine passes its host's limit.
+ */
+export const CAPPED_CGROUP = `${CGROUP_ROOT}/capped`;
 /** The cgroup Sky's work on a sprite runs in, with the memory cap on it. */
-export const SKY_CGROUP = `${CGROUP_ROOT}/sky`;
+export const SKY_CGROUP = `${CAPPED_CGROUP}/sky`;
 
 // the least a cap may come to, so a limit set below the reserve still leaves the work room to start
 const MIN_CAP_MB = 256;
-// `memory.high` as a share of `memory.max`: the kernel reclaims from here, before it kills at the max
-const HIGH_SHARE = 0.95;
+// what the parent cgroup leaves free of the effective limit, for the kernel's own memory
+const PARENT_HEADROOM_MB = 256;
 
-export type MemoryCap = { maxMb: number; highMb: number };
+export type MemoryCap = {
+  /** `memory.max` of the `sky` cgroup. */
+  maxMb: number;
+  /** `memory.max` of the `capped` cgroup that holds it and the processes that were in the root. */
+  parentMb: number;
+};
 
 /**
- * The memory cap of Sky's cgroup: the smaller of what the guest reports (`memTotalMb`) and the
- * configured `limitMb`, less `reserveMb` for the sprite's own processes. `memory.high` sits a little
- * under `memory.max`. Undefined when `limitMb` is 0, which turns the cap off.
+ * The memory caps of a sprite's cgroups. The effective limit is the smaller of what the guest reports
+ * (`memTotalMb`) and the configured `limitMb`; `sky` gets it less `reserveMb` for the sprite's own
+ * processes, and the parent holding both gets it less a small headroom, which `sky` never exceeds.
+ * Undefined when `limitMb` is 0, which turns the cap off.
  */
 export function memoryCap(options: {
   memTotalMb: number;
@@ -23,8 +34,9 @@ export function memoryCap(options: {
   const { memTotalMb, limitMb, reserveMb } = options;
   if (limitMb <= 0) return undefined;
   const effective = Math.min(memTotalMb, limitMb);
-  const maxMb = Math.max(effective - reserveMb, MIN_CAP_MB);
-  return { maxMb, highMb: Math.floor(maxMb * HIGH_SHARE) };
+  const parentMb = Math.max(effective - PARENT_HEADROOM_MB, MIN_CAP_MB);
+  const maxMb = Math.min(Math.max(effective - reserveMb, MIN_CAP_MB), parentMb);
+  return { maxMb, parentMb };
 }
 
 /** The `oom_kill` count in a cgroup's `memory.events`; undefined when it holds none. */

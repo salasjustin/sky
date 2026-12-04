@@ -1963,8 +1963,9 @@ export async function runSession(
 
 const warnStderr = (line: string) => process.stderr.write(`${line}\n`);
 
-// how the SDK reports a Claude process the kernel killed: by signal, or as exit 137
-const SESSION_KILLED = /SIGKILL|\b137\b|\bkilled\b/i;
+// how the SDK reports a Claude process the kernel killed: by SIGKILL, or as exit 137 (128 + 9); no
+// other word, so an unrelated error that says "killed" or holds the number 137 stays its own
+const SESSION_KILLED = /SIGKILL|\b(?:exit|code|status) 137\b/i;
 
 // a SIGKILLed command's own result: exit status 137 (128 + 9), or the shell's report of the signal,
 // "<pid> Killed <command>" or a "Killed" line

@@ -7,41 +7,55 @@ import {
 import type { Config } from "./config.js";
 import { execInSprite, type SpriteOps } from "./sprites.js";
 
-// Sky's work on a sprite runs in a child cgroup with a memory cap, because the sprite's host kills the
-// whole machine at its limit while the guest kernel, told it has more, never feels pressure. A boot
-// resets all of it, so the setup runs before every runner starts.
+// Everything on a sprite runs under one parent cgroup, `capped`, with two children: `base` for the
+// processes that were in the root, and `sky` for Sky's work. The sprite's host kills the whole machine
+// at its limit while the guest kernel, told it has more, never feels pressure, so `capped` is limited a
+// little under that limit (the kernel then reclaims file cache before the machine passes it) and `sky`
+// lower still. `memory.high` is left at `max`: with no swap, a process held between it and `memory.max`
+// stalls instead of being killed. A boot resets all of it, so the setup runs before every runner starts.
 //
 // The memory controller can only be turned on in the root's `subtree_control` once no process sits in
-// the root cgroup, so the root's processes move to an unlimited `base` child first. $1 and $2 are
-// `memory.max` and `memory.high` in bytes, $3 the cgroup mount. A failure prints `<step>: <error>` and
-// exits 1; a value already in place is not written again, so a second run changes nothing.
-export const CGROUP_SETUP = `R="\${3:-${CGROUP_ROOT}}"; S="$R/sky"
+// the root cgroup, so the root's processes move to `base` first. A sprite set up by an earlier version
+// has `base` and `sky` at the root: their processes move to the new ones and the empty groups go.
+// $1 is `sky`'s `memory.max` in bytes, $2 `capped`'s, $3 the cgroup mount. A failure prints
+// `<step>: <error>` and exits 1; a value already in place is not written again, so a second run
+// changes nothing.
+export const CGROUP_SETUP = `R="\${3:-${CGROUP_ROOT}}"; C="$R/capped"; S="$C/sky"; B="$C/base"
 fail() { printf '%s: %s\\n' "$1" "$2"; exit 1; }
 put() { [ "$(cat "$2" 2>/dev/null)" = "$1" ] && return 0; o=$( { echo "$1" > "$2"; } 2>&1 ) || fail "$3" "$o"; }
+move() { for _ in 1 2 3; do pids=$(cat "$1/cgroup.procs" 2>/dev/null); [ -n "$pids" ] || return 0; for p in $pids; do { echo "$p" > "$2/cgroup.procs"; } 2>/dev/null; done; done; }
 grep -qw memory "$R/cgroup.controllers" || fail "memory controller" "not listed in cgroup.controllers"
+o=$(mkdir -p "$B" "$S" 2>&1) || fail "create capped cgroups" "$o"
 if ! grep -qw memory "$R/cgroup.subtree_control"; then
-  o=$(mkdir -p "$R/base" 2>&1) || fail "create base cgroup" "$o"
-  for _ in 1 2 3; do
-    pids=$(cat "$R/cgroup.procs")
-    [ -n "$pids" ] || break
-    for p in $pids; do { echo "$p" > "$R/base/cgroup.procs"; } 2>/dev/null; done
-  done
+  move "$R" "$B"
   o=$( { echo +memory > "$R/cgroup.subtree_control"; } 2>&1 ) || fail "enable memory controller" "$o"
 fi
-o=$(mkdir -p "$S" 2>&1) || fail "create sky cgroup" "$o"
+if ! grep -qw memory "$C/cgroup.subtree_control"; then
+  o=$( { echo +memory > "$C/cgroup.subtree_control"; } 2>&1 ) || fail "enable memory controller in capped" "$o"
+fi
+for g in base sky; do
+  [ -d "$R/$g" ] || continue
+  move "$R/$g" "$C/$g"
+  rmdir "$R/$g" 2>/dev/null
+done
+put "$2" "$C/memory.max" "set capped memory.max"
 put "$1" "$S/memory.max" "set memory.max"
-put "$2" "$S/memory.high" "set memory.high"`;
+put max "$S/memory.high" "set memory.high"`;
 
 /**
- * Shell that lifts the cap off a `sky` cgroup an earlier setup left, for when the cap is turned off:
- * previews keep joining that cgroup while it exists, and only a boot removes it. A sprite with no `sky`
- * cgroup is left as it is. $1 is the cgroup mount; a failure prints `reset <file>: <error>` and exits 1.
+ * Shell that lifts the caps off the cgroups an earlier setup left (`capped`, `sky`, and the root-level
+ * `sky` of an older layout), for when the cap is turned off: previews keep joining `sky` while it
+ * exists, and only a boot removes it. A sprite with none of them is left as it is. $1 is the cgroup
+ * mount; a failure prints `reset <file>: <error>` and exits 1.
  */
-export const CGROUP_RESET = `S="\${1:-${CGROUP_ROOT}}/sky"
-[ -d "$S" ] || exit 0
-for f in memory.max memory.high; do
-  [ "$(cat "$S/$f" 2>/dev/null)" = max ] && continue
-  o=$( { echo max > "$S/$f"; } 2>&1 ) || { printf 'reset %s: %s\\n' "$f" "$o"; exit 1; }
+export const CGROUP_RESET = `R="\${1:-${CGROUP_ROOT}}"
+for d in "$R/capped" "$R/capped/sky" "$R/sky"; do
+  [ -d "$d" ] || continue
+  for f in memory.max memory.high; do
+    [ -e "$d/$f" ] || continue
+    [ "$(cat "$d/$f" 2>/dev/null)" = max ] && continue
+    o=$( { echo max > "$d/$f"; } 2>&1 ) || { printf 'reset %s: %s\\n' "\${d#$R/}/$f" "$o"; exit 1; }
+  done
 done`;
 
 /**
@@ -128,7 +142,7 @@ export async function ensureMemoryCap(
         CGROUP_SETUP,
         "_",
         String(cap.maxMb * MB),
-        String(cap.highMb * MB),
+        String(cap.parentMb * MB),
         CGROUP_ROOT,
       ],
       { op: "cgroup-setup" },
@@ -170,8 +184,8 @@ const CAP_USAGE = `cat ${SKY_CGROUP}/memory.current && grep '^inactive_file ' ${
 
 /**
  * The memory Sky's cgroup holds that the kernel can't simply drop, in MB: `memory.current` less its
- * inactive file cache, which `memory.high` keeps reclaiming rather than killing for, so a cgroup that
- * has read a lot of files isn't counted full. Undefined when it can't be read, as when the cgroup
+ * inactive file cache, which the kernel reclaims rather than kills for, so a cgroup that has read a lot
+ * of files isn't counted full. Undefined when it can't be read, as when the cgroup
  * doesn't exist. Throws when the sprite can't answer.
  */
 export async function readCapUsage(
