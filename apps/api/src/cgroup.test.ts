@@ -269,13 +269,13 @@ test("a page cache drop that can't be written still leaves the setup done, with 
   expect(read("capped/sky/memory.max")).toBe("7783743488");
 });
 
-test("a setup that moved processes and then fails a later step still drops the page cache, and still fails naming the step", () => {
+test("a setup that moved processes and then fails a later step still drops the page cache, and prints only the step line", () => {
   sprite();
-  mkdirSync(join(root, "capped"));
-  mkdirSync(join(root, "capped/cgroup.subtree_control"));
+  mkdirSync(join(root, "capped/memory.max"), { recursive: true });
   const out = run();
   expect(out.status).toBe(1);
-  expect(out.stdout).toMatch(/^enable memory controller in capped: /);
+  // the trap's sync and drop add nothing to stdout
+  expect(out.stdout).toMatch(/^set capped memory\.max: [^\n]*Is a directory\n$/);
   // the root's processes had moved before the step failed
   expect(read("capped/base/cgroup.procs")).toBe("2");
   expect(syncCalls()).toBe(1);
@@ -285,6 +285,17 @@ test("a setup that moved processes and then fails a later step still drops the p
 test("a setup that fails before moving any process drops no cache", () => {
   sprite("cpuset cpu io pids");
   expect(run().status).toBe(1);
+  expect(dropped()).toBe(false);
+  expect(syncCalls()).toBe(0);
+});
+
+test("a setup that moved nothing and then fails a later step drops no cache", () => {
+  sprite();
+  writeFileSync(join(root, "cgroup.procs"), "1\n");
+  mkdirSync(join(root, "capped/memory.max"), { recursive: true });
+  const out = run(7783743488, 8321499136, pid1WontMove());
+  expect(out.status).toBe(1);
+  expect(out.stdout).toMatch(/^set capped memory\.max: [^\n]*Is a directory\n$/);
   expect(dropped()).toBe(false);
   expect(syncCalls()).toBe(0);
 });
@@ -367,15 +378,20 @@ test("a controller that can't be enabled fails naming that step and the error", 
   expect(out.stdout).toMatch(/^enable memory controller: .*Is a directory/);
 });
 
-test("a controller that can't be enabled in capped fails naming that step and the error", () => {
+test("a controller that can't be enabled in capped fails naming that step and the error, and the processes it moved still get the page cache dropped", () => {
   sprite();
   mkdirSync(join(root, "capped"));
   mkdirSync(join(root, "capped/cgroup.subtree_control"));
   const out = run();
   expect(out.status).toBe(1);
+  // the whole stdout is the one step line: the EXIT trap's sync and drop print nothing
   expect(out.stdout).toMatch(
-    /^enable memory controller in capped: .*Is a directory/,
+    /^enable memory controller in capped: [^\n]*Is a directory\n$/,
   );
+  // the root's processes had moved before the step failed
+  expect(read("capped/base/cgroup.procs")).toBe("2");
+  expect(syncCalls()).toBe(1);
+  expect(dropped()).toBe("1");
 });
 
 const reset = () =>
