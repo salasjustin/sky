@@ -318,7 +318,7 @@ describe("createSeal", () => {
     );
 
     // the session inherits the runner's lowered oom_score_adj on fork; it puts itself back at 0
-    // before the copy runs, so the agent's commands don't outrank a preview at the cap
+    // before the copy runs, since a child that kept -500 would be shielded like the runner
     test("once the runner's oom_score_adj is lowered, the shell resets the session's to 0 before it execs the copy", async () => {
       vi.resetModules();
       const cap = await import("./memory-cap.js");
