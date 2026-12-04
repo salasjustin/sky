@@ -325,6 +325,22 @@ describe("codexInstructions", () => {
     ).not.toContain("sky_publish");
   });
 
+  test("carries the memory budget only on a capped run", () => {
+    const capped = codexInstructions({
+      broker: false,
+      checks: [],
+      notes: [],
+      memoryCapMb: 7424,
+    });
+    expect(capped).toContain("7424 MB");
+    expect(capped).toContain(
+      "dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once",
+    );
+    expect(
+      codexInstructions({ broker: false, checks: [], notes: [] }),
+    ).not.toContain("Memory budget");
+  });
+
   test("lists the checks, and says a `claude` check can't run", () => {
     const text = codexInstructions({
       broker: false,

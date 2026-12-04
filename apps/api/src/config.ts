@@ -57,6 +57,14 @@ const configSchema = z
      * `free -m` reports it) than this; 0 turns the check off.
      */
     SPRITE_MIN_FREE_MB: z.coerce.number().int().min(0).default(1024),
+    /**
+     * The memory (MB) the sprite's host lets a machine use, which the guest is not told: Sky's work on a
+     * sprite is capped below the smaller of this and the guest's own total, so the kernel kills a runaway
+     * process before the host kills the whole sprite. 0 turns the cap off.
+     */
+    SPRITE_MEMORY_LIMIT_MB: z.coerce.number().int().min(0).default(8192),
+    /** MB of the limit kept back from the cap for the sprite's own processes. */
+    SPRITE_MEMORY_RESERVE_MB: z.coerce.number().int().min(0).default(768),
     /** How long a runner waits on a question or approval before giving up; the runner gets it at launch. */
     WAIT_TIMEOUT_MINUTES: z.coerce.number().positive().default(120),
     /** The bound on a sprite's clone, installs, setup script, store steps and checkpoint. */
@@ -99,6 +107,8 @@ export type Config = {
   runProbeMs: number;
   launchDeadlineMs: number;
   spriteMinFreeMb: number;
+  spriteMemoryLimitMb: number;
+  spriteMemoryReserveMb: number;
   waitTimeoutMs: number;
   spritesLongTimeoutMs: number;
   baseProfiles: BaseProfiles;
@@ -183,6 +193,8 @@ export function loadConfig(
           60_000,
         launchDeadlineMs: e.LAUNCH_DEADLINE_MINUTES * 60_000,
         spriteMinFreeMb: e.SPRITE_MIN_FREE_MB,
+        spriteMemoryLimitMb: e.SPRITE_MEMORY_LIMIT_MB,
+        spriteMemoryReserveMb: e.SPRITE_MEMORY_RESERVE_MB,
         waitTimeoutMs: e.WAIT_TIMEOUT_MINUTES * 60_000,
         spritesLongTimeoutMs: e.SPRITES_LONG_TIMEOUT_MINUTES * 60_000,
         baseProfiles: e.SKY_BASE_PROFILES,

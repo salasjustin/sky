@@ -23,6 +23,9 @@ export const testConfig = (overrides: Partial<Config> = {}): Config => ({
   runProbeMs: 5 * 60_000,
   launchDeadlineMs: 15 * 60_000,
   spriteMinFreeMb: 1024,
+  // off, so a launch test sees no cgroup execs unless it asks for the cap
+  spriteMemoryLimitMb: 0,
+  spriteMemoryReserveMb: 768,
   spritesLongTimeoutMs: 30 * 60_000,
   waitTimeoutMs: 120 * 60_000,
   baseProfiles: {},

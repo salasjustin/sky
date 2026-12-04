@@ -54,6 +54,7 @@ import {
   type AutoApproved,
   type Decision,
   type EnvRefresh,
+  memoryBudget,
   type PendingRequest,
   parseCommandEntry,
   type RequestId,
@@ -415,11 +416,15 @@ export function codexInstructions(options: {
   refreshed?: Refreshed;
   checks: string[];
   notes: string[];
+  /** The memory cap the run's work is under, in MB; none when it is not capped. */
+  memoryCapMb?: number;
 }): string {
   const { refreshed } = options;
   const parts: string[] = [
     "Some of your commands and file changes wait for the person watching this run to approve them. A step that comes back declined was refused: don't retry it in another form. When the person gives a reason, it follows as a message: do what it says.",
   ];
+  if (options.memoryCapMb !== undefined)
+    parts.push(memoryBudget(options.memoryCapMb));
   if (options.broker)
     parts.push(
       [
@@ -1204,6 +1209,9 @@ export async function runCodexSession(
       refreshed,
       checks: config.checks,
       notes,
+      ...(config.memoryCapMb !== undefined && {
+        memoryCapMb: config.memoryCapMb,
+      }),
     });
     const threadParams = {
       cwd,

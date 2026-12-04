@@ -101,6 +101,14 @@ const Env = z.object({
     .string()
     .optional()
     .transform((s) => s || undefined),
+  // the memory cap in MB of the sprite's Sky cgroup, which the API set up before starting this runner;
+  // absent when the cap is off or could not be set, and then the run is not capped
+  SKY_MEMORY_CAP_MB: z.coerce
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .or(z.literal("").transform(() => undefined)),
 });
 
 /**
@@ -164,6 +172,8 @@ export type Config = {
   storeHome?: string | undefined;
   /** An existing GitHub branch the agent's work continues; `publish` updates it instead of `claude/<agentId>`. */
   startBranch: string | undefined;
+  /** The memory cap in MB of the cgroup the run's work is in, from `SKY_MEMORY_CAP_MB`; none when the run is not capped. */
+  memoryCapMb?: number;
 };
 
 export class ConfigError extends Error {}
@@ -218,5 +228,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     launchDeadlineMs: e.LAUNCH_DEADLINE_MINUTES * 60_000,
     storeHome: e.SKY_STORE_HOME,
     startBranch: e.START_BRANCH,
+    ...(e.SKY_MEMORY_CAP_MB !== undefined && {
+      memoryCapMb: e.SKY_MEMORY_CAP_MB,
+    }),
   };
 }

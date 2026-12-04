@@ -297,6 +297,23 @@ describe("updateText, modelOf, gatewayUnavailable, fxInstructions", () => {
     expect(withBroker).toContain("- pnpm test");
     expect(withBroker).toContain("- rebased");
   });
+
+  test("the instructions carry the memory budget only on a capped run", () => {
+    const capped = fxInstructions({
+      broker: false,
+      holdMs: 60_000,
+      checks: [],
+      notes: [],
+      memoryCapMb: 7424,
+    });
+    expect(capped).toContain("7424 MB");
+    expect(capped).toContain(
+      "dispatch at most 2 subagents at a time, and never run two builds, type checks or test suites at once",
+    );
+    expect(
+      fxInstructions({ broker: false, holdMs: 60_000, checks: [], notes: [] }),
+    ).not.toContain("Memory budget");
+  });
 });
 
 describe("AcpConnection framing", () => {

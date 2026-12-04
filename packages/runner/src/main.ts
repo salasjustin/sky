@@ -23,6 +23,7 @@ import { removeSkyLogin } from "./credentials.js";
 import { createPoster, warningReporter } from "./events.js";
 import { runFxSession } from "./fx.js";
 import { holdSprite, spriteApiFrom } from "./keepalive.js";
+import { enterMemoryCap, watchCap } from "./memory-cap.js";
 import {
   killRefreshCommands,
   type PluginRefreshRecord,
@@ -204,6 +205,22 @@ async function main(): Promise<void> {
     signal: controller.signal,
   });
   await step("sprite hold", () => hold.ready);
+  // the runner, and so everything the run starts, goes into the capped cgroup the API set up; a step that
+  // fails is a warning, never the run's failure. The kill count is read after, so a kill that predates
+  // the run isn't counted against it
+  const memoryCap =
+    config.memoryCapMb === undefined
+      ? undefined
+      : await step("memory cap", async () => {
+          const report = warningReporter(post, config.runId);
+          for (const failure of await enterMemoryCap(process.pid)) {
+            warn(`runner: memory cap: ${failure}`);
+            report(
+              `memory cap: ${failure}; this run's work is not fully capped`,
+            );
+          }
+          return watchCap(config.memoryCapMb as number);
+        });
   // a stop while the hold was landing skips setup; the session reports it as run.failed. Agents on one
   // sprite share the Kru store; a failed sync is logged, never the run's failure
   const codex = config.runtime === "codex";
@@ -308,6 +325,7 @@ async function main(): Promise<void> {
             pluginRefresh,
             envRefresh,
             connector,
+            memoryCap,
           });
   } finally {
     // the run is over, whatever way: nothing it started may keep its memory on a sprite other runs share

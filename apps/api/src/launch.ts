@@ -8,6 +8,7 @@ import {
   type DrainStatus,
   EnvironmentId,
   isApiKeyCredential,
+  type MemoryCap,
   POOL_CREDENTIAL,
   REPO_LOCK_FILE,
   REPO_LOCK_TIMED_OUT,
@@ -32,6 +33,7 @@ import {
 import { z } from "zod";
 import { mintAgentToken } from "./agent-token.js";
 import { runEnv } from "./base-profile.js";
+import { ensureMemoryCap, readCapUsage } from "./cgroup.js";
 import {
   ALL_KEYS_OUT,
   type ApiKeyCredit,
@@ -603,9 +605,32 @@ export function createLauncher({
    * started there is killed mid-build, and the work since its last commit with it. A sprite whose
    * memory can't be read is launched on, as the floor is a guard, not a gate.
    */
-  async function checkMemory(launch: Launch): Promise<void> {
+  async function checkMemory(
+    launch: Launch,
+    cap: MemoryCap | undefined,
+  ): Promise<void> {
     const floorMb = config.spriteMinFreeMb;
     if (floorMb <= 0) return;
+    // what is left under the cap is what a run can claim, whatever the guest reports of its own total
+    if (cap) {
+      const usedMb = await readCapUsage(sprites, launch.spriteName).catch(
+        (err: unknown) => {
+          log(
+            `launching ${launch.runId}: reading the memory cap usage of ${launch.spriteName} failed: ${err}`,
+          );
+          return undefined;
+        },
+      );
+      if (usedMb !== undefined) {
+        const leftMb = Math.floor(cap.maxMb - usedMb);
+        if (leftMb < floorMb) {
+          throw new LowMemoryError(
+            `sprite_low_memory: sprite ${launch.spriteName} has ${leftMb} MB of memory left under its ${cap.maxMb} MB cap, below the ${floorMb} MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
+          );
+        }
+        return;
+      }
+    }
     const memory = await readMemory(sprites, launch.spriteName).catch(
       (err: unknown) => {
         log(
@@ -932,7 +957,21 @@ export function createLauncher({
       runtime,
       effectiveRuntime(null, runtimeVariable),
     );
-    await step(launch, "memory check", () => checkMemory(launch));
+    // the cgroup first, so the check below counts against its cap; a sprite that can't take it is
+    // launched on uncapped, with one warning on the run
+    const { cap, warning } = await step(launch, "memory cap", () =>
+      ensureMemoryCap(sprites, launch.spriteName, config),
+    );
+    if (warning) {
+      log(`launching ${launch.runId}: ${warning}`);
+      db.transaction(
+        (tx) =>
+          recordEvent(tx, launch.runId, "runner.warning", { message: warning }),
+        { behavior: "immediate" },
+      );
+      nudgeDeliveries();
+    }
+    await step(launch, "memory check", () => checkMemory(launch, cap));
     await step(launch, "bundle", () =>
       ensureBundle(launch.spriteName, launch.runId),
     );
@@ -1050,6 +1089,7 @@ export function createLauncher({
             APPROVAL_POLICY: JSON.stringify(launch.approvalPolicy),
             AUTO_APPROVE: JSON.stringify(launch.autoApprove),
             WAIT_TIMEOUT_MINUTES: String(config.waitTimeoutMs / 60_000),
+            ...(cap ? { SKY_MEMORY_CAP_MB: String(cap.maxMb) } : {}),
             LAUNCH_DEADLINE_MINUTES: String(launchMinutesLeft(launch.runId)),
             ...(session.sessionId ? { SESSION_ID: session.sessionId } : {}),
             ...(launch.remoteBranch

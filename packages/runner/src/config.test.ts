@@ -120,6 +120,24 @@ test.each([
 });
 
 test.each([
+  ["set", "7424", 7424],
+  ["empty", "", undefined],
+])("reads the memory cap when %s", (_, value, expected) => {
+  expect(loadConfig({ ...env, SKY_MEMORY_CAP_MB: value }).memoryCapMb).toBe(
+    expected,
+  );
+});
+
+test("a memory cap that isn't a positive whole number is refused", () => {
+  expect(() => loadConfig({ ...env, SKY_MEMORY_CAP_MB: "0" })).toThrow(
+    ConfigError,
+  );
+  expect(() => loadConfig({ ...env, SKY_MEMORY_CAP_MB: "lots" })).toThrow(
+    ConfigError,
+  );
+});
+
+test.each([
   ["set", ".kru", ".kru"],
   ["empty", "", undefined],
 ])("reads the store home when %s", (_, value, expected) => {
