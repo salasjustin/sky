@@ -1353,7 +1353,7 @@ export function createLauncher({
       };
     }
     const next = nextInPool(
-      { db, config },
+      { db, config, usage },
       env,
       credentialsTried(db, failedId),
     );

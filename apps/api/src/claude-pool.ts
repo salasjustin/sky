@@ -179,30 +179,38 @@ export async function resolvePoolAuth(
 }
 
 /**
- * The subscription a pool run that hit its limit goes on to: the highest-weight one, the earlier
- * with the most headroom within a weight (from the stored usage, with no new probe; one never read
- * ranks after those that were), then the earlier in the pool's order, that isn't limited and that
- * the run's chain hasn't tried, so no subscription is tried twice.
+ * The subscription a pool run that hit its limit goes on to: the highest-weight one, the one with
+ * the most headroom within a weight (from the stored usage, with no new probe; one never read, or
+ * whose last probe failed, ranks after those that were), then the earlier in the pool's order, that
+ * isn't limited, whose token the probe didn't find refused, and that the run's chain hasn't tried,
+ * so no subscription is tried twice.
  */
 export function nextInPool(
-  deps: { db: Db; config: Config },
+  deps: { db: Db; config: Config; usage: UsageProbe },
   env: PoolAssignment,
   tried: Set<string>,
   now: Date = new Date(),
 ): string | undefined {
-  const weights = subscriptionWeights(deps.db);
-  return poolMembers(deps.config, env.claudePool)
+  const { db, config, usage } = deps;
+  const weights = subscriptionWeights(db);
+  return poolMembers(config, env.claudePool)
     .filter(
       (name) =>
-        !tried.has(name) && limitedUntil(deps.db, name, now) === undefined,
+        !tried.has(name) &&
+        limitedUntil(db, name, now) === undefined &&
+        !usage.refusedRecently(name, now),
     )
-    .map((name, order) => ({
-      name,
-      order,
-      weight: weights.get(name) ?? DEFAULT_WEIGHT,
-      // the stored reading only: a retry asks for no new probe; an unread one ranks after the read ones
-      score: usageScore(storedUsage(deps.db, name), now) ?? 2,
-    }))
+    .map((name, order) => {
+      const reading = usage.failedRecently(name, now)
+        ? undefined
+        : storedUsage(db, name);
+      return {
+        name,
+        order,
+        weight: weights.get(name) ?? DEFAULT_WEIGHT,
+        score: usageScore(reading, now) ?? 2,
+      };
+    })
     .sort(
       (a, b) => b.weight - a.weight || a.score - b.score || a.order - b.order,
     )[0]?.name;

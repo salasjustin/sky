@@ -1663,6 +1663,41 @@ test("a retry ranks a member with no stored reading after those that have one", 
   expect(credentialsUsed()).toEqual(["personal", "work"]);
 });
 
+/** default keeps an old reading of no use, too old to reuse, so the launch probes it afresh. */
+const staleUnusedDefault = () =>
+  db.insert(claudeUsage)
+    .values({
+      credential: "default",
+      fiveHourUtilization: 0,
+      sevenDayUtilization: 0,
+      probedAt: new Date(Date.now() - 5 * 60_000 - 1_000).toISOString(),
+    })
+    .run();
+
+test("a retry skips a member whose token was refused, however little its older reading used", async () => {
+  staleUnusedDefault();
+  readings[DEFAULT_TOKEN] = "revoked";
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  const r = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("a retry ranks a member whose probe failed after one that answered, not by its older, lower reading", async () => {
+  staleUnusedDefault();
+  readings[DEFAULT_TOKEN] = "broken";
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  const r = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
 test("a stored weight for a subscription the server no longer holds can be cleared, and nothing stored for one it doesn't hold is a 404", async () => {
   setWeight(db, "gone", 6);
   const cleared = await call(
