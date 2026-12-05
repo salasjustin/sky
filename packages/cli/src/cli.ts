@@ -131,10 +131,10 @@ const help = (io: Io) => `Usage:
       weight. Values are never printed. Needs the admin key.
   sky claude-credentials set-weight <name> <weight> [options]
       Set a subscription's weight, a whole number from 1 to 100: a pool uses
-      its highest-weight subscriptions that aren't limited first, the way
-      they are, and a lower weight only when every higher one is limited or
-      refused. One with no weight counts as 1. Subscriptions only, not API
-      keys. Needs the admin key.
+      the highest-weight subscription that isn't limited or refused; among
+      equal weights, the one with the most headroom, then pool order. One
+      with no weight counts as 1. Subscriptions only, not API keys. Needs
+      the admin key.
   sky claude-credentials clear-weight <name> [options]
       Take a subscription back to weight 1. Needs the admin key.
   sky claude-credentials clear-credit <name> [options]
