@@ -1426,6 +1426,7 @@ const raceSetup = async () => {
     sha: first,
     previous: null,
     walked: expect.any(Map),
+    anchors: [],
   });
   const next = pushToGitHub("feature/race", "a.txt", "2\n");
   const newer = pushToGitHub("feature/race", "a.txt", "3\n");
@@ -1462,6 +1463,7 @@ test("a ref another run moved past this tip meanwhile is left at the newer tip",
     sha: next,
     previous: first,
     walked: expect.any(Map),
+    anchors: [],
   });
   expect(originRef("feature/race")).toBe(newer);
 });
@@ -3395,8 +3397,9 @@ test("a fresh launch on a branch an earlier fetch cut off joins its history inst
   expect(git(cwd, "rev-parse", "HEAD~2")).toBe(one);
   expect(git(cwd, "rev-list", "--count", "HEAD")).toBe("4");
   expect(shallowNow()).not.toContain(two);
-  // only the missing commit came over the gateway
+  // the cut-off root is read for its parents, then the commit under it
   expect(requests.filter((r) => r.startsWith("GET /git/commits/"))).toEqual([
+    `GET /git/commits/${two}`,
     `GET /git/commits/${one}`,
   ]);
   expect(await dryPublish(cwd)).toBe("review reached");
@@ -3443,7 +3446,7 @@ test("the follow-up start sync on a worktree whose branch an earlier fetch cut o
   expect(await dryPublish(cwd, "claude/x")).toBe("review reached");
 });
 
-test("a branch cut off more than 100 commits down fails as too far, and changes nothing", async () => {
+test("a branch cut off with more than 100 commits missing fails as too far, and changes nothing", async () => {
   const base = git(repoDir, "rev-parse", "origin/trunk");
   git(seed, "fetch", "-q", remote, "+refs/heads/*:refs/remotes/gh/*");
   const chain = emptyCommits(seed, 120, base);
@@ -3631,14 +3634,15 @@ test("a follow-up start whose cut-off history can't be mended still knows its br
     expect.stringContaining(
       "couldn't be joined to the default branch here: claude/agt_1's history here is cut off",
     ),
-    "Your worktree is 1 commit behind `origin/trunk`; it wasn't rebased because its branch is already published to GitHub, and rewriting published commits would rewrite its pull request.",
+    // the cut-off head reaches neither the base nor the commit pushed on it, so both count as behind
+    "Your worktree is 2 commits behind `origin/trunk`; it wasn't rebased because its branch is already published to GitHub, and rewriting published commits would rewrite its pull request.",
   ]);
   expect(warnings).toEqual([]);
 });
 
 /**
  * A worktree on `claude/agt_1` at the tip of a 120-commit chain GitHub's branch of that name is at
- * too, its history cut off two commits down by an earlier fetch, with the 118 under it missing:
+ * too, holding only its top two commits from an earlier fetch, the 118 under them missing:
  * more than a mend walks.
  */
 async function cutOffDeep() {
@@ -3649,7 +3653,7 @@ async function cutOffDeep() {
   const log = git(seed, "rev-list", "--reverse", chain).split("\n");
   pushTo("claude/agt_1", chain);
   const call = gh();
-  await fetchCommit(runnerGit(repoDir), call, log[118] as string);
+  await fetchCommit(runnerGit(repoDir), call, log[119] as string);
   await fetchCommit(runnerGit(repoDir), call, chain);
   git(cwd, "checkout", "-q", "-B", "claude/agt_1", chain);
   requests = [];
