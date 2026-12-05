@@ -22,17 +22,17 @@ import {
 import { poolMembers } from "./claude-pool.js";
 import { storedUsage } from "./claude-usage.js";
 import { apiError } from "./errors.js";
-import { factory } from "./factory.js";
+import { type AppEnv, factory } from "./factory.js";
 import type { Launcher } from "./launch.js";
 import { body, jsonBody } from "./validation.js";
 
 /** The refusal for a weight on a name that isn't a subscription this server holds (an API key's included). */
-const noSubscription = (c: Context, name: string) =>
+const noSubscription = (c: Context<AppEnv>, name: string) =>
   apiError(
     c,
     404,
     "not_found",
-    `this server holds no subscription token named ${JSON.stringify(name)}; weights are for subscriptions, and it has: ${subscriptionNames(c.var.config).join(", ")}`,
+    `this server holds no subscription token named ${JSON.stringify(name)}; weights are for subscriptions, and it has: ${subscriptionNames(c.var.config).join(", ") || "none"}`,
   );
 
 /**
