@@ -402,6 +402,23 @@ test("the claude_limits and claude_usage timestamps reject any form but UTC ISO-
   }
 });
 
+test("claude_weights accepts whole weights 1 to 100 and rejects 0, 101 and a fraction", () => {
+  migrate(db);
+  const insert = (weight: number) =>
+    run(
+      "insert or replace into claude_weights (credential, weight) values ('work', ?)",
+      weight,
+    );
+  for (const weight of [1, 100]) expect(() => insert(weight)).not.toThrow();
+  for (const weight of [0, 101, 1.5])
+    expect(() => insert(weight)).toThrow(
+      /CHECK constraint failed|cannot store REAL value in INTEGER column/,
+    );
+  expect(
+    db.$client.prepare("select weight from claude_weights").all(),
+  ).toEqual([{ weight: 100 }]);
+});
+
 test("environment failure columns accept the provisioning steps and stderr up to 4000 chars", () => {
   migrate(db);
   seedRun();

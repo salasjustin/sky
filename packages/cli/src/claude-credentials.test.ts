@@ -192,6 +192,69 @@ test("set-weight puts the weight and prints it; a weight outside 1 to 100 or not
   expect(sent).toHaveLength(1);
 });
 
+test("set-weight accepts the bounds 1 and 100, and extra arguments are a usage error for set-weight and clear-weight", async () => {
+  const sent: unknown[] = [];
+  server.use(
+    http.put(
+      `${apiUrl}/v1/claude-credentials/:name/weight`,
+      async ({ request }) => {
+        sent.push(await request.json());
+        return HttpResponse.json({ name: "work", weight: 1, wasSet: true });
+      },
+    ),
+  );
+  for (const weight of ["1", "100"]) {
+    expect(
+      (await runCli(["claude-credentials", "set-weight", "work", weight])).code,
+    ).toBe(0);
+  }
+  expect(sent).toEqual([{ weight: 1 }, { weight: 100 }]);
+  expect(
+    (await runCli(["claude-credentials", "set-weight", "work", "4", "extra"]))
+      .code,
+  ).toBe(2);
+  expect(
+    (await runCli(["claude-credentials", "clear-weight", "work", "extra"]))
+      .code,
+  ).toBe(2);
+  expect(sent).toHaveLength(2);
+});
+
+test("set-weight and clear-weight URL-encode the name, and set-weight --json prints the API's answer", async () => {
+  const paths: string[] = [];
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/:name/weight`, ({ request }) => {
+      paths.push(new URL(request.url).pathname);
+      return HttpResponse.json({ name: "a:b", weight: 4, wasSet: true });
+    }),
+    http.delete(
+      `${apiUrl}/v1/claude-credentials/:name/weight`,
+      ({ request }) => {
+        paths.push(new URL(request.url).pathname);
+        return HttpResponse.json({ name: "a:b", weight: 1, wasSet: true });
+      },
+    ),
+  );
+  const set = await runCli([
+    "claude-credentials",
+    "set-weight",
+    "a:b",
+    "4",
+    "--json",
+  ]);
+  expect(set.code).toBe(0);
+  expect(JSON.parse(set.stdout)).toEqual({
+    name: "a:b",
+    weight: 4,
+    wasSet: true,
+  });
+  await runCli(["claude-credentials", "clear-weight", "a:b"]);
+  expect(paths).toEqual([
+    "/v1/claude-credentials/a%3Ab/weight",
+    "/v1/claude-credentials/a%3Ab/weight",
+  ]);
+});
+
 test("clear-weight deletes the weight and says whether one was set", async () => {
   let wasSet = true;
   server.use(

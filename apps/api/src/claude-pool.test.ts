@@ -1544,3 +1544,97 @@ test("a weight on a name with no subscription token, or on an API key, is refuse
     n: 0,
   });
 });
+
+const putWeight = (name: string, body: unknown) =>
+  call(admin, "PUT", `/v1/claude-credentials/${name}/weight`, body);
+
+const listedWeight = async (name: string) => {
+  const res = await call(admin, "GET", "/v1/claude-credentials");
+  const data = ((await res.json()) as { data: Record<string, unknown>[] }).data;
+  return data.find((c) => c.name === name)?.weight;
+};
+
+test("a set weight is echoed, a second one replaces it, and clearing returns the list to 1", async () => {
+  const first = await putWeight("work", { weight: 4 });
+  expect(first.status).toBe(200);
+  expect(await first.json()).toMatchObject({ name: "work", weight: 4 });
+  expect(await listedWeight("work")).toBe(4);
+  const second = await putWeight("work", { weight: 5 });
+  expect(await second.json()).toMatchObject({ name: "work", weight: 5 });
+  expect(await listedWeight("work")).toBe(5);
+  const cleared = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/work/weight",
+  );
+  expect(await cleared.json()).toEqual({
+    name: "work",
+    weight: 1,
+    wasSet: true,
+  });
+  expect(await listedWeight("work")).toBe(1);
+  expect(await listedWeight("api-key")).toBeNull();
+});
+
+test("weights 1 and 100 are accepted", async () => {
+  for (const weight of [1, 100]) {
+    const res = await putWeight("personal", { weight });
+    expect(res.status).toBe(200);
+    expect(await listedWeight("personal")).toBe(weight);
+  }
+});
+
+test("a weight body with an unknown key, or a fractional weight, is refused and sets nothing", async () => {
+  for (const body of [{ weight: 3, extra: true }, { weight: 1.5 }]) {
+    expect((await putWeight("work", body)).status).toBe(400);
+  }
+  expect(await listedWeight("work")).toBe(1);
+});
+
+test("a high-weight subscription outside the environment's pool is picked neither at launch nor on retry", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.2, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0, d7: 0 };
+  await setWeights({ work: 9, default: 2, personal: 2 });
+  const r = await launchedRun(poolEnv(["default", "personal"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("default");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["default", "personal"]);
+});
+
+test("a retry falls past a limited higher-weight member to a lower one", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.1, d7: 0.1 };
+  await setWeights({ work: 5, personal: 4, default: 2 });
+  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("work");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["work", "default"]);
+});
+
+test("a retry among members of equal weight takes them in the pool's order", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.4, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.4, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  await setWeights({ work: 3, default: 3, personal: 3 });
+  const r = await launchedRun(poolEnv(["work", "default", "personal"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("at launch, equal weight and equal headroom fall back to the pool's order", async () => {
+  for (const token of [DEFAULT_TOKEN, PERSONAL_TOKEN, WORK_TOKEN]) {
+    readings[token] = { h5: 0.2, d7: 0.1 };
+  }
+  const first = await launchedRun(poolEnv(["work", "personal", "default"]));
+  expect(runRow(first.run.id)?.claudeCredential).toBe("work");
+  db.delete(claudeUsage).run();
+  const second = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(second.run.id)?.claudeCredential).toBe("personal");
+});
