@@ -124,11 +124,19 @@ const help = (io: Io) => `Usage:
   sky claude-credentials [options]
       Print "<name> <subscription|api-key>
       <limited-until=<time>|out-of-credit|-> <runs today> <env ids|->
-      <5h=N%|-> <7d=N%|-> <pool env ids|->" per credential: its limit or,
-      for an API key (api-key, or api-key:<name> for a named one), whether
-      it is marked out of credit, its environments, its last-seen usage and
-      the pool environments that may use it. Values are never printed. Needs
-      the admin key.
+      <5h=N%|-> <7d=N%|-> <pool env ids|-> <weight=N|->" per credential: its
+      limit or, for an API key (api-key, or api-key:<name> for a named one),
+      whether it is marked out of credit, its environments, its last-seen
+      usage, the pool environments that may use it and a subscription's
+      weight. Values are never printed. Needs the admin key.
+  sky claude-credentials set-weight <name> <weight> [options]
+      Set a subscription's weight, a whole number from 1 to 100: a pool uses
+      its highest-weight subscriptions that aren't limited first, the way
+      they are, and a lower weight only when every higher one is limited or
+      refused. One with no weight counts as 1. Subscriptions only, not API
+      keys. Needs the admin key.
+  sky claude-credentials clear-weight <name> [options]
+      Take a subscription back to weight 1. Needs the admin key.
   sky claude-credentials clear-credit <name> [options]
       Clear an API key's out-of-credit mark once it is topped up; <name> is
       as the list prints it (api-key:backup) or the bare name (backup,

@@ -17,6 +17,7 @@ const data = [
       probedAt: "2026-11-12T08:00:00.000Z",
     },
     poolEnvironments: [{ id: "env_4", name: "pooled" }],
+    weight: 4,
   },
   {
     name: "personal",
@@ -30,6 +31,7 @@ const data = [
     runsToday: 2,
     usage: null,
     poolEnvironments: [],
+    weight: 1,
   },
   {
     name: "api-key",
@@ -40,6 +42,7 @@ const data = [
     runsToday: 1,
     usage: null,
     poolEnvironments: [],
+    weight: null,
   },
   {
     name: "api-key:backup",
@@ -50,6 +53,7 @@ const data = [
     runsToday: 3,
     usage: null,
     poolEnvironments: [],
+    weight: null,
   },
 ];
 
@@ -63,10 +67,10 @@ test("claude-credentials prints name, kind, limit, runs today and env ids per cr
   expect(r.code).toBe(0);
   expect(r.stdout).toBe(
     [
-      "default subscription - 4 env_1 5h=42% 7d=10% env_4",
-      "personal subscription limited-until=2026-11-12T10:20:00.000Z 2 env_2,env_3 - - -",
-      "api-key api-key - 1 - - - -",
-      "api-key:backup api-key out-of-credit 3 - - - -",
+      "default subscription - 4 env_1 5h=42% 7d=10% env_4 weight=4",
+      "personal subscription limited-until=2026-11-12T10:20:00.000Z 2 env_2,env_3 - - - weight=1",
+      "api-key api-key - 1 - - - - -",
+      "api-key:backup api-key out-of-credit 3 - - - - -",
       "",
     ].join("\n"),
   );
@@ -155,6 +159,68 @@ test("clear-credit on a key the server doesn't hold is the CLI's failure", async
   const r = await runCli(["claude-credentials", "clear-credit", "nope"]);
   expect(r.code).toBe(1);
   expect(r.stderr).toContain("this server holds no key");
+});
+
+test("set-weight puts the weight and prints it; a weight outside 1 to 100 or not whole is a usage error", async () => {
+  const sent: { path: string; body: unknown }[] = [];
+  server.use(
+    http.put(
+      `${apiUrl}/v1/claude-credentials/:name/weight`,
+      async ({ request }) => {
+        sent.push({
+          path: new URL(request.url).pathname,
+          body: await request.json(),
+        });
+        return HttpResponse.json({ name: "work", weight: 4, wasSet: true });
+      },
+    ),
+  );
+  const r = await runCli(["claude-credentials", "set-weight", "work", "4"]);
+  expect(r.code).toBe(0);
+  expect(r.stdout).toBe("work: weight 4\n");
+  expect(sent).toEqual([
+    { path: "/v1/claude-credentials/work/weight", body: { weight: 4 } },
+  ]);
+  for (const bad of ["0", "101", "2.5", "x", "-1"]) {
+    expect(
+      (await runCli(["claude-credentials", "set-weight", "work", bad])).code,
+    ).toBe(2);
+  }
+  expect(
+    (await runCli(["claude-credentials", "set-weight", "work"])).code,
+  ).toBe(2);
+  expect(sent).toHaveLength(1);
+});
+
+test("clear-weight deletes the weight and says whether one was set", async () => {
+  let wasSet = true;
+  server.use(
+    http.delete(`${apiUrl}/v1/claude-credentials/:name/weight`, () =>
+      HttpResponse.json({ name: "work", weight: 1, wasSet }),
+    ),
+  );
+  const r = await runCli(["claude-credentials", "clear-weight", "work"]);
+  expect(r.code).toBe(0);
+  expect(r.stdout).toBe("work: weight cleared, back to 1\n");
+  wasSet = false;
+  expect(
+    (await runCli(["claude-credentials", "clear-weight", "work"])).stdout,
+  ).toBe("work: had no weight set, so it counts as 1\n");
+  expect((await runCli(["claude-credentials", "clear-weight"])).code).toBe(2);
+});
+
+test("set-weight on a name the server holds no subscription for is the CLI's failure", async () => {
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/:name/weight`, () =>
+      HttpResponse.json(
+        { error: { code: "not_found", message: "this server holds no sub" } },
+        { status: 404 },
+      ),
+    ),
+  );
+  const r = await runCli(["claude-credentials", "set-weight", "nope", "2"]);
+  expect(r.code).toBe(1);
+  expect(r.stderr).toContain("this server holds no sub");
 });
 
 test("an unknown subcommand is a usage error", async () => {

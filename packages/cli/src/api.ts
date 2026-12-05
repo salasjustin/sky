@@ -3,6 +3,7 @@ import {
   ApiKey,
   ClaudeCredentialSummary,
   ClaudeCreditCleared,
+  ClaudeWeightSet,
   CreatedApiKey,
   DrainStatus,
   Environment,
@@ -635,6 +636,23 @@ export function createApi(config: Config) {
         `/v1/claude-credentials/${encodeURIComponent(name)}/clear-credit`,
       );
       return parseKey(ClaudeCreditCleared, status, json, "a cleared API key");
+    },
+    /** Admin only: sets a subscription's weight (1 to 100); 404 for a name the server holds no subscription token for. */
+    async setWeight(name: string, weight: number) {
+      const { status, json } = await request(
+        "PUT",
+        `/v1/claude-credentials/${encodeURIComponent(name)}/weight`,
+        { weight },
+      );
+      return parseKey(ClaudeWeightSet, status, json, "a subscription weight");
+    },
+    /** Admin only: takes a subscription back to weight 1. */
+    async clearWeight(name: string) {
+      const { status, json } = await request(
+        "DELETE",
+        `/v1/claude-credentials/${encodeURIComponent(name)}/weight`,
+      );
+      return parseKey(ClaudeWeightSet, status, json, "a subscription weight");
     },
     async listSecrets(envId: string): Promise<SecretSummary[]> {
       const { status, json } = await request(

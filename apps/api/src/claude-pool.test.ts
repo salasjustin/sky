@@ -1384,3 +1384,163 @@ test("the event stream carries the first run's raw challenge and the retry's ups
   expect(await streamedFailure(r.agent.id, r.run.id)).toBe(CHALLENGE);
   expect(await streamedFailure(r.agent.id, retryId)).toBe(UPSTREAM_BLOCKED);
 });
+
+// --- weights ----------------------------------------------------------------------------------------
+
+const setWeights = async (weights: Record<string, number>) => {
+  for (const [name, weight] of Object.entries(weights)) {
+    const res = await call(
+      admin,
+      "PUT",
+      `/v1/claude-credentials/${name}/weight`,
+      { weight },
+    );
+    expect(res.status).toBe(200);
+  }
+};
+
+/** personal and work weigh 4, default 3; default has the most headroom, work more than personal. */
+const weighted = async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0, d7: 0 };
+  readings[PERSONAL_TOKEN] = { h5: 0.6, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.3, d7: 0.1 };
+  await setWeights({ personal: 4, work: 4, default: 3 });
+};
+
+test("a higher weight is picked even when a lower one has more headroom, and within a weight the most headroom wins", async () => {
+  await weighted();
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("work");
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  db.delete(claudeUsage).run();
+  const again = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(again.run.id)?.claudeCredential).toBe("personal");
+});
+
+test("the lower weight is picked once both higher ones are limited", async () => {
+  await weighted();
+  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("default");
+});
+
+test("the lower weight is picked once both higher ones are refused", async () => {
+  await weighted();
+  readings[PERSONAL_TOKEN] = "revoked";
+  readings[WORK_TOKEN] = "revoked";
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("default");
+});
+
+test("with no weights set the most headroom still decides, and clearing weights goes back to it", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.6, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.3, d7: 0.1 };
+  const first = await launchedRun(poolEnv());
+  expect(runRow(first.run.id)?.claudeCredential).toBe("default");
+  await setWeights({ personal: 5 });
+  db.delete(claudeUsage).run();
+  const weighted = await launchedRun(poolEnv());
+  expect(runRow(weighted.run.id)?.claudeCredential).toBe("personal");
+  const cleared = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/personal/weight",
+  );
+  expect(await cleared.json()).toEqual({
+    name: "personal",
+    weight: 1,
+    wasSet: true,
+  });
+  db.delete(claudeUsage).run();
+  const after = await launchedRun(poolEnv());
+  expect(runRow(after.run.id)?.claudeCredential).toBe("default");
+});
+
+test("a retry after a usage limit moves to the next member by weight, not by the pool's order", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.2, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.3, d7: 0.1 };
+  await setWeights({ work: 5, personal: 5, default: 2 });
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  // default heads the list and has the most headroom, but work weighs more
+  expect(tokenOfFile(envFileOf(wire, wire.sessions[1]))).toBe(WORK_TOKEN);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("the credential list shows each subscription's weight, 1 when unset, and none for an API key", async () => {
+  await setWeights({ work: 7 });
+  const res = await call(admin, "GET", "/v1/claude-credentials");
+  const data = ((await res.json()) as { data: Record<string, unknown>[] }).data;
+  const weights = Object.fromEntries(data.map((c) => [c.name, c.weight]));
+  expect(weights).toEqual({
+    default: 1,
+    personal: 1,
+    work: 7,
+    "api-key": null,
+  });
+});
+
+test("weights are set and cleared by the admin key only, and a bad weight is refused", async () => {
+  const id = readyEnv();
+  const minted = await call(admin, "POST", "/v1/keys", {
+    name: "ci",
+    role: "runs",
+    environmentIds: [id],
+  });
+  const key = `Bearer ${CreatedApiKey.parse(await minted.json()).secret}`;
+  expect(
+    (
+      await call(key, "PUT", "/v1/claude-credentials/work/weight", {
+        weight: 3,
+      })
+    ).status,
+  ).toBe(403);
+  expect(
+    (await call(key, "DELETE", "/v1/claude-credentials/work/weight")).status,
+  ).toBe(403);
+  for (const weight of [0, 101, 2.5, "3", null]) {
+    expect(
+      (
+        await call(admin, "PUT", "/v1/claude-credentials/work/weight", {
+          weight,
+        })
+      ).status,
+    ).toBe(400);
+  }
+  expect(
+    (await call(admin, "PUT", "/v1/claude-credentials/work/weight", {})).status,
+  ).toBe(400);
+  const none = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/work/weight",
+  );
+  expect(await none.json()).toEqual({ name: "work", weight: 1, wasSet: false });
+});
+
+test("a weight on a name with no subscription token, or on an API key, is refused naming the subscriptions held", async () => {
+  for (const name of ["nope", "api-key", "api-key%3Abackup"]) {
+    for (const method of ["PUT", "DELETE"]) {
+      const res = await call(
+        admin,
+        method,
+        `/v1/claude-credentials/${name}/weight`,
+        method === "PUT" ? { weight: 2 } : undefined,
+      );
+      expect(res.status).toBe(404);
+      const message = ((await res.json()) as { error: { message: string } })
+        .error.message;
+      expect(message).toContain("default, personal, work");
+    }
+  }
+  expect(
+    db.$client.prepare("select count(*) as n from claude_weights").get(),
+  ).toEqual({
+    n: 0,
+  });
+});

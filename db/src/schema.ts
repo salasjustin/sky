@@ -539,6 +539,20 @@ export const claudeUsage = sqliteTable(
   (t) => [check("claude_usage_probed_at", isoUtc(t.probedAt))],
 );
 
+// a subscription's weight: a pool uses the higher-weight subscriptions up first; no row counts as 1
+export const claudeWeights = sqliteTable(
+  "claude_weights",
+  {
+    credential: text().primaryKey(),
+    weight: integer().notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    check("claude_weights_weight", sql`${t.weight} between 1 and 100`),
+    check("claude_weights_created_at", isoUtc(t.createdAt)),
+  ],
+);
+
 // a run's own env values, encrypted by the API like secrets and purged once expired
 export const runEnvVars = sqliteTable(
   "run_env_vars",

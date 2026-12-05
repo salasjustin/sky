@@ -2,26 +2,45 @@ import { environments, runs } from "@sky/db";
 import {
   type ClaudeCredentialSummary,
   type ClaudeCreditCleared,
+  ClaudeWeightInput,
+  type ClaudeWeightSet,
   POOL_CREDENTIAL,
 } from "@sky/shared";
 import { asc, gte, sql } from "drizzle-orm";
+import type { Context } from "hono";
 import { adminOnly } from "./auth.js";
 import {
   apiKeyCredentials,
+  clearWeight,
   credentialNameOf,
+  DEFAULT_WEIGHT,
   limitedUntil,
+  setWeight,
   subscriptionNames,
+  subscriptionWeights,
 } from "./claude-credentials.js";
 import { poolMembers } from "./claude-pool.js";
 import { storedUsage } from "./claude-usage.js";
 import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
 import type { Launcher } from "./launch.js";
+import { body, jsonBody } from "./validation.js";
+
+/** The refusal for a weight on a name that isn't a subscription this server holds (an API key's included). */
+const noSubscription = (c: Context, name: string) =>
+  apiError(
+    c,
+    404,
+    "not_found",
+    `this server holds no subscription token named ${JSON.stringify(name)}; weights are for subscriptions, and it has: ${subscriptionNames(c.var.config).join(", ")}`,
+  );
 
 /**
- * `GET /v1/claude-credentials`: every credential this server holds, who uses it and whether it is
- * limited or out of credit; `POST /v1/claude-credentials/:name/clear-credit` clears an API key's
- * out-of-credit mark once it is topped up. Admin only.
+ * `GET /v1/claude-credentials`: every credential this server holds, who uses it, whether it is
+ * limited or out of credit, and a subscription's weight; `POST /v1/claude-credentials/:name/clear-credit`
+ * clears an API key's out-of-credit mark once it is topped up; `PUT` and `DELETE`
+ * `/v1/claude-credentials/:name/weight` set a subscription's weight (1 to 100) and take it back to 1.
+ * Admin only.
  */
 export function claudeCredentialRoutes(launcher: Launcher) {
   return factory
@@ -42,6 +61,29 @@ export function claudeCredentialRoutes(launcher: Launcher) {
           outOfCredit: false,
           wasOutOfCredit: cleared.wasOut,
         } satisfies ClaudeCreditCleared,
+        200,
+      );
+    })
+    .put("/:name/weight", adminOnly, jsonBody, body(ClaudeWeightInput), (c) => {
+      const name = c.req.param("name");
+      if (!subscriptionNames(c.var.config).includes(name)) {
+        return noSubscription(c, name);
+      }
+      const { weight } = c.req.valid("json");
+      setWeight(c.var.db, name, weight);
+      return c.json(
+        { name, weight, wasSet: true } satisfies ClaudeWeightSet,
+        200,
+      );
+    })
+    .delete("/:name/weight", adminOnly, (c) => {
+      const name = c.req.param("name");
+      if (!subscriptionNames(c.var.config).includes(name)) {
+        return noSubscription(c, name);
+      }
+      const wasSet = clearWeight(c.var.db, name);
+      return c.json(
+        { name, weight: DEFAULT_WEIGHT, wasSet } satisfies ClaudeWeightSet,
         200,
       );
     })
@@ -73,6 +115,7 @@ export function claudeCredentialRoutes(launcher: Launcher) {
           .all()
           .map((r) => [r.credential, Number(r.n)]),
       );
+      const weights = subscriptionWeights(db);
       const summary = (
         name: string,
         kind: ClaudeCredentialSummary["kind"],
@@ -89,6 +132,10 @@ export function claudeCredentialRoutes(launcher: Launcher) {
             : null,
         runsToday: todays.get(name) ?? 0,
         usage: kind === "subscription" ? (storedUsage(db, name) ?? null) : null,
+        weight:
+          kind === "subscription"
+            ? (weights.get(name) ?? DEFAULT_WEIGHT)
+            : null,
         poolEnvironments:
           kind === "subscription"
             ? assigned
