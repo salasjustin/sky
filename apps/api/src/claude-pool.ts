@@ -179,11 +179,11 @@ export async function resolvePoolAuth(
 }
 
 /**
- * The subscription a pool run that hit its limit goes on to: the highest-weight one, the one with
- * the most headroom within a weight (from the stored usage, with no new probe; one never read, or
- * whose last probe failed, ranks after those that were), then the earlier in the pool's order, that
- * isn't limited, whose token the probe didn't find refused, and that the run's chain hasn't tried,
- * so no subscription is tried twice.
+ * The subscription a pool run that hit its limit goes on to. Candidates are those not limited,
+ * whose token the probe didn't find refused, and that the run's chain hasn't tried, so none is
+ * tried twice. Of them, the highest weight wins, then the most headroom within a weight (from the
+ * stored usage, with no new probe; one never read, or whose last probe failed, ranks after those
+ * that were), then the earlier in the pool's order.
  */
 export function nextInPool(
   deps: { db: Db; config: Config; usage: UsageProbe },
