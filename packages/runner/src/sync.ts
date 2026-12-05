@@ -39,6 +39,13 @@ export class BranchNotFoundError extends Error {
 /** The branch is more commits ahead of anything here than a fetch takes. */
 export class TooFarError extends Error {}
 
+/**
+ * Commits a start branch's fetch took alone, their history left out, other than the merge base it
+ * records under `FETCHED_BASES`: join points for a later fetch's walk. Kept out of publish's bases,
+ * where two of them unconnected here would give the branch two merge bases.
+ */
+const FETCHED_JOINS = "refs/sky/joins/";
+
 export const DEFAULT_MAX_COMMITS = 100;
 /** Pages of the default branch's listing `fetchStartBranch` reads before calling a branch too far. */
 const MAX_LISTING_PAGES = 10;
@@ -119,10 +126,11 @@ export function cachingCommits(call: Call): Call {
  * when it is written and the history stays connected rather than shallow. A commit `shallow` lists
  * (a base a publish fetched alone, say) counts as here only where it is an ancestor of a sha in
  * `connected`, the history the caller needs to stay joined to; elsewhere it is walked through, and
- * leaves `shallow` once its parents are written. A sha in `stopAt` is fetched but its parents are
- * not walked; `tipOnly` fetches the tip alone, shallow. More than `maxCommits` to walk throws
- * `TooFarError` before anything is written. Every write converges, so another agent's run fetching
- * the same branch at once does no harm.
+ * leaves `shallow` once its parents are written. With `joinTo` the same goes for a present commit
+ * whose own history ends at such a commit. A sha in `stopAt` is fetched but its parents are
+ * not walked, and one the walk ends at is returned in `anchors`; `tipOnly` fetches the tip alone,
+ * shallow. More than `maxCommits` to walk throws `TooFarError` before anything is written. Every
+ * write converges, so another agent's run fetching the same branch at once does no harm.
  */
 export async function fetchBranch(options: {
   repoDir: string;
@@ -134,12 +142,24 @@ export async function fetchBranch(options: {
   connected?: string[];
   maxCommits?: number;
   tipOnly?: boolean;
+  /**
+   * The default branch's tips, for a run's own branch: the fetch then leaves the tip's history
+   * joined to one of them or to a commit a fetch recorded (`FETCHED_BASES`, `FETCHED_JOINS`), or
+   * ended at a commit of `stopAt`, or throws. A present commit whose history ends at a `shallow`
+   * commit that none of those reach is walked through, as a missing one is, and `connected` is
+   * ignored: a worktree's own head can hold the cut-off history that is being mended.
+   */
+  joinTo?: string[];
+  /** Leaves `origin/<branch>` where it is: for a `tip` that is the worktree's own, not GitHub's. */
+  keepRef?: boolean;
 }): Promise<{
   branch: string;
   sha: string;
   previous: string | null;
   /** Each commit the walk met that wasn't here, with its parents; none for one in `stopAt`. */
   walked: Map<string, string[]>;
+  /** Each commit of `stopAt` the walk or a cut-off root ended at, its history left out. */
+  anchors: string[];
 }> {
   const { repoDir, branch } = options;
   const g = git(repoDir);
@@ -148,7 +168,10 @@ export async function fetchBranch(options: {
   const maxCommits = options.maxCommits ?? DEFAULT_MAX_COMMITS;
   const stopAt = new Set(options.stopAt ?? []);
   const shallow = await shallowCommits(g);
-  const connected = options.connected ?? [];
+  const joinPoints = options.joinTo
+    ? [...options.joinTo, ...(await recordedBases(g))]
+    : undefined;
+  const connected = joinPoints ?? options.connected ?? [];
   const here = async (commit: string) => {
     if (!(await present(g, commit))) return false;
     if (!shallow.has(commit)) return true;
@@ -157,36 +180,68 @@ export async function fetchBranch(options: {
     }
     return false;
   };
+  // where a walk or a cut-off root ends at a commit of `stopAt`, which a caller fetched alone on purpose
+  const anchors = new Set<string>();
+  /** The `shallow` commits under `commit` that no join point reaches: where its history is cut off. */
+  const cutOffUnder = async (commit: string) => {
+    if (!joinPoints) return [];
+    const listed = await g([
+      "rev-list",
+      commit,
+      ...(joinPoints.length > 0 ? ["--not", ...joinPoints] : []),
+    ]);
+    const roots: string[] = [];
+    for (const root of listed.split("\n")) {
+      if (!shallow.has(root)) continue;
+      if (stopAt.has(root)) anchors.add(root);
+      else roots.push(root);
+    }
+    return roots;
+  };
 
   const parentsOf = new Map<string, string[]>();
+  const looked = new Set<string>();
+  // set once the walk goes under a cut-off root, so the cap counts the mending too
+  let belowCut = false;
   let bodies = 0;
-  if (!(await here(sha))) {
-    const queue = [sha];
-    while (queue.length > 0) {
-      const next = queue.shift() as string;
-      if (parentsOf.has(next) || (await here(next))) continue;
-      if (options.tipOnly || stopAt.has(next)) {
-        parentsOf.set(next, []);
-        continue;
+  const queue = [sha];
+  while (queue.length > 0) {
+    const next = queue.shift() as string;
+    if (parentsOf.has(next)) continue;
+    if (await here(next)) {
+      // its own history may be cut off further down, where only a commit's parents are missing
+      if (!looked.has(next)) {
+        looked.add(next);
+        const roots = await cutOffUnder(next);
+        if (roots.length > 0) belowCut = true;
+        queue.push(...roots);
       }
-      if (bodies >= maxCommits) {
-        throw new TooFarError(
-          `${branch} on GitHub is more than ${maxCommits} commits past anything this clone has`,
-        );
-      }
-      bodies++;
-      const { parents } = await call<{ parents: { sha: string }[] }>(
-        "GET",
-        `/git/commits/${next}`,
-      );
-      parentsOf.set(
-        next,
-        parents.map((p) => p.sha),
-      );
-      queue.push(...parents.map((p) => p.sha));
+      continue;
     }
+    if (options.tipOnly || stopAt.has(next)) {
+      parentsOf.set(next, []);
+      if (stopAt.has(next)) anchors.add(next);
+      continue;
+    }
+    if (bodies >= maxCommits) {
+      throw new TooFarError(
+        belowCut
+          ? `${branch}'s history here is cut off, and joining it to the default branch or a commit this clone recorded takes more than ${maxCommits} commits`
+          : `${branch} on GitHub is more than ${maxCommits} commits past anything this clone has`,
+      );
+    }
+    bodies++;
+    const { parents } = await call<{ parents: { sha: string }[] }>(
+      "GET",
+      `/git/commits/${next}`,
+    );
+    parentsOf.set(
+      next,
+      parents.map((p) => p.sha),
+    );
+    queue.push(...parents.map((p) => p.sha));
   }
-  for (const commit of oldestFirst(sha, parentsOf)) {
+  for (const commit of oldestFirst([...parentsOf.keys()], parentsOf)) {
     // a shallow commit walked through is already written; only its parents were missing
     if (!(await present(g, commit))) await fetchCommit(g, call, commit);
   }
@@ -200,18 +255,54 @@ export async function fetchBranch(options: {
     });
   }
 
+  if (joinPoints && joinPoints.length > 0 && anchors.size === 0) {
+    if (!(await mergeBaseOf(g, [sha, ...joinPoints]))) {
+      throw new Error(
+        `${branch} (${short(sha)}) shares no commit with the default branch or any base this clone has fetched, even with its history fetched down to its first commit, so there is no base to publish it onto`,
+      );
+    }
+  }
+
   const ref = `refs/remotes/origin/${branch}`;
   const previous = (await resolved(g, ref)) || null;
-  await moveRef(g, ref, sha, previous);
-  return { branch, sha, previous, walked: parentsOf };
+  if (!options.keepRef) await moveRef(g, ref, sha, previous);
+  return { branch, sha, previous, walked: parentsOf, anchors: [...anchors] };
+}
+
+/** Every commit a fetch or publish recorded under `FETCHED_BASES` or `FETCHED_JOINS`. */
+async function recordedBases(g: Git): Promise<string[]> {
+  const listed = await g([
+    "for-each-ref",
+    "--format=%(objectname)",
+    FETCHED_BASES,
+    FETCHED_JOINS,
+  ]);
+  return listed.split("\n").filter(Boolean);
+}
+
+/**
+ * A commit the history of `commits[0]` shares with that of any other of `commits`, or "" when it
+ * shares none. Only git's "no common ancestor" answer (exit status 1) is "", so a broken ref or a
+ * missing object throws git's own message rather than reading as no base.
+ */
+async function mergeBaseOf(g: Git, commits: string[]): Promise<string> {
+  try {
+    return await g(["merge-base", ...commits]);
+  } catch (error) {
+    if ((error as { code?: number }).code === 1) return "";
+    throw error;
+  }
 }
 
 /** The walked commits, each after every walked parent of it. */
-function oldestFirst(tip: string, parentsOf: Map<string, string[]>): string[] {
+function oldestFirst(
+  starts: string[],
+  parentsOf: Map<string, string[]>,
+): string[] {
   const order: string[] = [];
   const done = new Set<string>();
   // iterative post-order: a long history would overflow a recursive one
-  const stack: [string, boolean][] = [[tip, false]];
+  const stack: [string, boolean][] = starts.map((sha) => [sha, false]);
   while (stack.length > 0) {
     const [sha, expanded] = stack.pop() as [string, boolean];
     if (!parentsOf.has(sha) || done.has(sha)) continue;
@@ -264,6 +355,39 @@ export type DefaultSync = {
   moved: boolean;
   tooFar: boolean;
 };
+
+/**
+ * Nothing is to be brought in, but the worktree's own history may have been cut off by an earlier
+ * fetch: walks from `head` through any such cut, leaving the clone's refs alone. Returns a note
+ * saying why when that fails, rather than throwing: a sync with nothing to bring in still succeeds.
+ */
+async function mendHistory(options: {
+  repoDir: string;
+  call: Call;
+  branch: string;
+  head: string;
+  joinTo: string[];
+}): Promise<string | undefined> {
+  try {
+    await fetchBranch({
+      repoDir: options.repoDir,
+      call: options.call,
+      branch: options.branch,
+      tip: options.head,
+      joinTo: options.joinTo,
+      keepRef: true,
+    });
+    return undefined;
+  } catch (error) {
+    return `The history under your worktree's head (${short(options.head)}) couldn't be joined to the default branch here: ${messageOf(error)}. Your worktree was not touched.`;
+  }
+}
+
+/** The clone's tip of the default branch `name`, as the list `fetchBranch`'s `joinTo` takes. */
+async function defaultTips(g: Git, name: string): Promise<string[]> {
+  const tip = await resolved(g, `refs/remotes/origin/${name}`);
+  return tip ? [tip] : [];
+}
 
 /** The clone's default branch: where `origin/HEAD` points. */
 async function defaultBranchOf(g: Git): Promise<string> {
@@ -347,9 +471,13 @@ async function fetchStartBranchOverGit(options: {
     throw error;
   });
   const onDefault = await resolved(g, `refs/remotes/origin/${defaultBranch}`);
-  const mergeBase = onDefault
-    ? await g(["merge-base", onDefault, tip]).catch(() => "")
-    : "";
+  const mergeBase = onDefault ? await mergeBaseOf(g, [onDefault, tip]) : "";
+  if (onDefault && !mergeBase) {
+    // a fetch into a shallow clone stops where the clone does; the connector's walk goes on
+    throw new Error(
+      `${startBranch} came over git with no commit shared with ${defaultBranch} here`,
+    );
+  }
   if (mergeBase) {
     await g(["update-ref", `${FETCHED_BASES}${mergeBase}`, mergeBase]);
   }
@@ -677,7 +805,17 @@ export async function syncAgentBranch(options: {
   });
   if (tip === null) return { published: false, notes: [] };
   const { head, outside, match } = await locateOnGitHub({ ...options, tip });
-  if (match && outside.length === 0) return { published: true, notes: [] };
+  const joinTo = await defaultTips(git(options.repoDir), options.defaultBranch);
+  if (match && outside.length === 0) {
+    const unmended = await mendHistory({
+      repoDir: options.repoDir,
+      call,
+      branch,
+      head,
+      joinTo,
+    });
+    return { published: true, notes: unmended ? [unmended] : [] };
+  }
 
   const pushed = `${commits(outside.length)} pushed from outside this sandbox`;
   const untouched = (detail: string) => ({
@@ -716,8 +854,9 @@ export async function syncAgentBranch(options: {
     call,
     branch,
     tip,
-    stopAt: [match.sha],
-    connected: [head],
+    // no stop at the match: when it is GitHub's copy of a local commit, its own parents come too, or
+    // it would be a shallow root that no history here joins
+    joinTo,
   });
   const oldest = outside.map(({ sha }) => sha).reverse();
   try {
@@ -825,8 +964,16 @@ export async function syncOwnBranch(options: {
       `none of the ${commits(outside.length)} seen walking back from it matches this worktree, so sync can't tell what is new`,
     );
   }
+  const joinTo = await defaultTips(git(options.repoDir), options.defaultBranch);
   // GitHub's head is HEAD or under it, and nothing is on top of it from outside
   if (outside.length === 0 && match.sha === match.local) {
+    const unmended = await mendHistory({
+      repoDir: options.repoDir,
+      call,
+      branch,
+      head,
+      joinTo,
+    });
     const ahead = Number(
       await inTree(cwd, "rev-list", "--count", `${tip}..HEAD`),
     );
@@ -834,6 +981,7 @@ export async function syncOwnBranch(options: {
       ok: true,
       lines: [
         `${at}, and your worktree already has it${ahead > 0 ? ` with ${commits(ahead)} on top not yet published` : ""}; nothing to bring in.`,
+        ...(unmended ? [unmended] : []),
       ],
     };
   }
@@ -876,7 +1024,7 @@ export async function syncOwnBranch(options: {
       call,
       branch,
       tip,
-      connected: [head],
+      joinTo,
     });
   } catch (error) {
     if (error instanceof TooFarError) return refuse(messageOf(error));
@@ -1014,7 +1162,9 @@ export async function syncOwnBranch(options: {
  * down the default branch's history. Which commits are the default branch's comes from its commit
  * listing, a page at a time, not from a compare: the gateway refuses `..` in a path. Records the
  * newest of them the branch was cut from or merged, its merge base, under `FETCHED_BASES` so
- * publish finds the base it was cut from. Returns the branch's tip.
+ * publish finds the base it was cut from, and every other one fetched alone under `FETCHED_JOINS`,
+ * so a later fetch's walk stops there rather than walking down the default branch's history.
+ * Returns the branch's tip.
  */
 async function fetchStartBranch(options: {
   repoDir: string;
@@ -1038,7 +1188,7 @@ async function fetchStartBranch(options: {
   // newest first. A branch cut further back than the pages read so far walks the default branch's
   // history as its own until it hits the cap; the listing is then read a page deeper and the walk redone
   const onDefaultBranch: string[] = [];
-  let walked: Map<string, string[]>;
+  let fetched: { walked: Map<string, string[]>; anchors: string[] };
   for (let page = 1; ; page++) {
     const listed = await call<{ sha: string }[]>(
       "GET",
@@ -1046,14 +1196,14 @@ async function fetchStartBranch(options: {
     );
     onDefaultBranch.push(...listed.map(({ sha }) => sha));
     try {
-      ({ walked } = await fetchBranch({
+      fetched = await fetchBranch({
         repoDir: options.repoDir,
         call: cached,
         branch: startBranch,
         tip,
         stopAt: onDefaultBranch,
-        connected: onDefault ? [onDefault] : [],
-      }));
+        joinTo: onDefault ? [onDefault] : [],
+      });
       break;
     } catch (error) {
       if (!(error instanceof TooFarError)) throw error;
@@ -1065,15 +1215,20 @@ async function fetchStartBranch(options: {
     }
   }
   const touching = new Set(
-    [tip, ...[...walked.values()].flat()].filter((sha) =>
+    [tip, ...[...fetched.walked.values()].flat()].filter((sha) =>
       onDefaultBranch.includes(sha),
     ),
   );
   const mergeBase =
     onDefaultBranch.find((sha) => touching.has(sha)) ??
-    (onDefault ? await g(["merge-base", onDefault, tip]).catch(() => "") : "");
+    (onDefault ? await mergeBaseOf(g, [onDefault, tip]) : "");
   if (mergeBase) {
     await g(["update-ref", `${FETCHED_BASES}${mergeBase}`, mergeBase]);
+  }
+  for (const anchor of fetched.anchors) {
+    if (anchor !== mergeBase) {
+      await g(["update-ref", `${FETCHED_JOINS}${anchor}`, anchor]);
+    }
   }
   return tip;
 }

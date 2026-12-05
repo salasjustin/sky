@@ -1426,6 +1426,7 @@ const raceSetup = async () => {
     sha: first,
     previous: null,
     walked: expect.any(Map),
+    anchors: [],
   });
   const next = pushToGitHub("feature/race", "a.txt", "2\n");
   const newer = pushToGitHub("feature/race", "a.txt", "3\n");
@@ -1462,6 +1463,7 @@ test("a ref another run moved past this tip meanwhile is left at the newer tip",
     sha: next,
     previous: first,
     walked: expect.any(Map),
+    anchors: [],
   });
   expect(originRef("feature/race")).toBe(newer);
 });
@@ -3333,4 +3335,461 @@ test("an archive that can't be read is reported as that, even where the call can
   );
   expect(lines.join("\n")).not.toContain("is not a function");
   expect(git(repoDir, "cat-file", "-p", `${tip}:file-3.txt`)).toBe("content 3");
+});
+
+/** The commits `shallow` lists; none once the file is gone. */
+const shallowNow = () => {
+  try {
+    return shallowFile();
+  } catch {
+    return [];
+  }
+};
+
+/** What a publish finds out before it sends anything: stops at the review, so only the base was needed. */
+const dryPublish = (cwd: string, branch?: string) => {
+  githubWrites();
+  return publish({
+    cwd,
+    gatewayUrl: GATEWAY,
+    connectorId: CONNECTOR,
+    title: "t",
+    ...(branch && { branch }),
+    review: async () => {
+      throw new Error("review reached");
+    },
+  }).then(
+    () => "sent",
+    (error: unknown) => (error as Error).message,
+  );
+};
+
+/**
+ * GitHub's `claude/x`, three commits on the clone's base, and the clone holding the last two with the
+ * first missing: an earlier fetch that stopped at a commit it trusted leaves it so, the tip not
+ * listed in `shallow` and the commit under it listed with its parent absent.
+ */
+const cutOffClone = async () => {
+  const base = git(repoDir, "rev-parse", "origin/trunk");
+  const [one, two, tip] = [1, 2, 3].map((n) =>
+    pushToGitHub("claude/x", `x${n}.txt`, `${n}\n`),
+  ) as [string, string, string];
+  const call = gh();
+  await fetchCommit(runnerGit(repoDir), call, two);
+  await fetchCommit(runnerGit(repoDir), call, tip);
+  git(repoDir, "update-ref", "refs/remotes/origin/claude/x", tip);
+  expect(shallowNow()).toContain(two);
+  expect(() => git(repoDir, "merge-base", "origin/trunk", tip)).toThrow();
+  requests = [];
+  return { base, one, two, tip };
+};
+
+test("a fresh launch on a branch an earlier fetch cut off joins its history instead of trusting the tip", async () => {
+  const { base, one, two, tip } = await cutOffClone();
+
+  const { cwd } = await prepare({
+    startBranch: "claude/x",
+    agentId: "agt_2",
+  });
+
+  expect(git(cwd, "rev-parse", "HEAD")).toBe(tip);
+  expect(git(cwd, "merge-base", "HEAD", "origin/trunk")).toBe(base);
+  expect(git(cwd, "rev-parse", "HEAD~2")).toBe(one);
+  expect(git(cwd, "rev-list", "--count", "HEAD")).toBe("4");
+  expect(shallowNow()).not.toContain(two);
+  // the cut-off root is read for its parents, then the commit under it
+  expect(requests.filter((r) => r.startsWith("GET /git/commits/"))).toEqual([
+    `GET /git/commits/${two}`,
+    `GET /git/commits/${one}`,
+  ]);
+  expect(await dryPublish(cwd)).toBe("review reached");
+});
+
+test("a launch after another agent's launch finds the history already joined and fetches nothing for it", async () => {
+  const { base } = await cutOffClone();
+  await prepare({ startBranch: "claude/x", agentId: "agt_2" });
+  requests = [];
+
+  const { cwd } = await prepare({ startBranch: "claude/x" });
+
+  expect(git(cwd, "merge-base", "HEAD", "origin/trunk")).toBe(base);
+  expect(requests.filter((r) => /\/git\/(commits|trees)\//.test(r))).toEqual(
+    [],
+  );
+});
+
+test("sync on a worktree whose branch an earlier fetch cut off joins the history", async () => {
+  const { base, tip } = await cutOffClone();
+  const { cwd } = await prepare();
+  git(cwd, "checkout", "-q", "-B", "claude/agt_1", tip);
+
+  const result = await syncRun(cwd, ENV, ["--branch", "claude/x"]);
+
+  expect(result.code).toBe(0);
+  expect(result.err).toBe("");
+  expect(git(cwd, "merge-base", "HEAD", "origin/trunk")).toBe(base);
+  expect(git(cwd, "rev-list", "--count", "HEAD")).toBe("4");
+  expect(await dryPublish(cwd, "claude/x")).toBe("review reached");
+});
+
+test("the follow-up start sync on a worktree whose branch an earlier fetch cut off joins the history", async () => {
+  const { base, tip } = await cutOffClone();
+  const { cwd } = await prepare();
+  git(cwd, "checkout", "-q", "-B", "claude/agt_1", tip);
+
+  const { notes } = await prepare({ startBranch: "claude/x" });
+
+  expect(notes).toEqual([
+    "This worktree continues the existing GitHub branch `claude/x`; `publish` updates that branch (and its open pull request), not `claude/agt_1`.",
+  ]);
+  expect(git(cwd, "merge-base", "HEAD", "origin/trunk")).toBe(base);
+  expect(await dryPublish(cwd, "claude/x")).toBe("review reached");
+});
+
+test("a branch cut off with more than 100 commits missing fails as too far, and changes nothing", async () => {
+  const base = git(repoDir, "rev-parse", "origin/trunk");
+  git(seed, "fetch", "-q", remote, "+refs/heads/*:refs/remotes/gh/*");
+  const chain = emptyCommits(seed, 120, base);
+  const log = git(seed, "rev-list", "--reverse", chain).split("\n");
+  pushTo("claude/long", chain);
+  const call = gh();
+  await fetchCommit(runnerGit(repoDir), call, log[118] as string);
+  await fetchCommit(runnerGit(repoDir), call, chain);
+  git(repoDir, "update-ref", "refs/remotes/origin/claude/long", chain);
+  // off the tip, so a fetch that moved the ref would show
+  git(repoDir, "update-ref", "refs/remotes/origin/claude/long", base);
+  const shallowBefore = shallowNow();
+  const refsBefore = git(
+    repoDir,
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+  );
+
+  await expect(
+    prepare({ startBranch: "claude/long", agentId: "agt_2" }),
+  ).rejects.toThrow(/more than 100 commits/);
+
+  expect(shallowNow()).toEqual(shallowBefore);
+  expect(
+    git(repoDir, "for-each-ref", "--format=%(refname) %(objectname)"),
+  ).toBe(refsBefore);
+  expect(() => git(repoDir, "rev-parse", `${log[1]}^{commit}`)).toThrow();
+});
+
+/**
+ * An agent's two commits as publish recreates them on GitHub, another sha each, and one commit
+ * pushed on top from outside: the follow-up start and `sync` both match GitHub's second copy to the
+ * worktree's by tree and subject, so its own parent, the first copy, is what has to come over.
+ */
+const rebasedThenPushed = async () => {
+  const { cwd } = await earlierRun();
+  commitIn(cwd, "second.txt", "second\n", "agent second.txt");
+  git(seed, "fetch", "-q", remote, `+refs/heads/*:refs/remotes/gh/*`);
+  git(seed, "checkout", "-q", "-B", "claude/agt_1", "gh/trunk");
+  const first = recreate("agent.txt", "agent work\n");
+  const second = recreate("second.txt", "second\n");
+  git(seed, "push", "-q", remote, "claude/agt_1:refs/heads/claude/agt_1");
+  const outside = pushToGitHub("claude/agt_1", "review.txt", "fix\n");
+  requests = [];
+  return { cwd, first, second, outside };
+};
+
+test("the follow-up start sync brings in the parent of a commit it matched to a local one", async () => {
+  const { cwd, first, second, outside } = await rebasedThenPushed();
+
+  const { notes } = await prepare();
+
+  expect(notes.join("\n")).toContain("1 commit pushed to `claude/agt_1`");
+  const ref = "refs/remotes/origin/claude/agt_1";
+  expect(git(repoDir, "rev-parse", ref)).toBe(outside);
+  expect(git(repoDir, "rev-parse", `${outside}~2`)).toBe(first);
+  expect(git(repoDir, "merge-base", ref, "origin/trunk")).toBe(
+    git(repoDir, "rev-parse", "origin/trunk"),
+  );
+  expect(shallowNow()).not.toContain(second);
+  expect(await dryPublish(cwd)).toBe("review reached");
+});
+
+test("sync after outside pushes on a rebased-then-pushed branch leaves its history joined", async () => {
+  const { cwd, first, outside } = await rebasedThenPushed();
+
+  const result = await syncRun(cwd);
+
+  expect(result.code).toBe(0);
+  expect(git(cwd, "rev-parse", "HEAD")).toBe(outside);
+  expect(git(cwd, "rev-parse", "HEAD~2")).toBe(first);
+  expect(git(cwd, "merge-base", "HEAD", "origin/trunk")).toBe(
+    git(repoDir, "rev-parse", "origin/trunk"),
+  );
+  expect(shallowNow()).not.toContain(first);
+  expect(await dryPublish(cwd)).toBe("review reached");
+});
+
+test("a branch with no history in common with the default branch fails the fetch with a clear error", async () => {
+  git(seed, "checkout", "-q", "--orphan", "unrelated");
+  commitIn(seed, "other.txt", "other\n", "unrelated root");
+  pushTo("claude/unrelated", git(seed, "rev-parse", "HEAD"));
+
+  await expect(
+    prepare({ startBranch: "claude/unrelated", agentId: "agt_2" }),
+  ).rejects.toThrow(/shares no commit with the default branch/);
+});
+
+test("publish reports a merge-base git fails on, not 'no base'", async () => {
+  const { cwd } = await earlierRun();
+  // a base ref naming a blob: `merge-base` refuses it with an error, which is no answer about history
+  const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd: repoDir,
+    input: "not a commit\n",
+    encoding: "utf8",
+  }).trim();
+  git(repoDir, "update-ref", "refs/sky/bases/blob", blob);
+  githubWrites();
+
+  const message = await publish({
+    cwd,
+    gatewayUrl: GATEWAY,
+    connectorId: CONNECTOR,
+    title: "t",
+  }).then(
+    () => "sent",
+    (error: unknown) => (error as Error).message,
+  );
+
+  expect(message).toMatch(
+    /^can't find claude\/agt_1's base: git merge-base failed \(/,
+  );
+});
+
+test("publish keeps the no-base message when git finds no common ancestor", async () => {
+  const { cwd } = await earlierRun();
+  // the branch's history unrelated to the clone's default branch: `merge-base` exits 1
+  git(cwd, "checkout", "-q", "--orphan", "solo");
+  commitIn(cwd, "solo.txt", "alone\n", "unrelated root");
+  git(cwd, "branch", "-f", "claude/agt_1", "solo");
+  git(cwd, "checkout", "-q", "claude/agt_1");
+  githubWrites();
+
+  const message = await publish({
+    cwd,
+    gatewayUrl: GATEWAY,
+    connectorId: CONNECTOR,
+    title: "t",
+  }).then(
+    () => "sent",
+    (error: unknown) => (error as Error).message,
+  );
+
+  expect(message).toMatch(
+    /^claude\/agt_1 shares no commit here with \S+ or any base a publish fetched, so there is no base to publish it onto/,
+  );
+});
+
+test("publish with no base ref to look under says there is no base, without asking git", async () => {
+  const { cwd } = await earlierRun();
+  // the default branch's ref gone and no base recorded: nothing for `merge-base` to be given
+  git(repoDir, "update-ref", "-d", "refs/remotes/origin/trunk");
+  githubWrites();
+
+  const message = await publish({
+    cwd,
+    gatewayUrl: GATEWAY,
+    connectorId: CONNECTOR,
+    title: "t",
+    base: "trunk",
+  }).then(
+    () => "sent",
+    (error: unknown) => (error as Error).message,
+  );
+
+  expect(message).toMatch(
+    /^claude\/agt_1 shares no commit here with trunk or any base a publish fetched, so there is no base to publish it onto/,
+  );
+  expect(message).not.toContain("git merge-base failed");
+});
+
+test("sync with nothing to bring in still succeeds when the worktree's cut-off history can't be mended, and says so", async () => {
+  const { cwd, chain } = await cutOffDeep();
+
+  const result = await syncRun(cwd);
+
+  expect(result.code).toBe(0);
+  expect(result.out).toContain(
+    `claude/agt_1 on GitHub is at ${sevenOf(chain)}, and your worktree already has it; nothing to bring in.`,
+  );
+  expect(result.out).toContain(
+    `The history under your worktree's head (${sevenOf(chain)}) couldn't be joined to the default branch here: claude/agt_1's history here is cut off`,
+  );
+  expect(git(cwd, "rev-parse", "HEAD")).toBe(chain);
+});
+
+test("a follow-up start whose cut-off history can't be mended still knows its branch is published", async () => {
+  const { cwd, chain } = await cutOffDeep();
+  pushToGitHub("trunk", "new.txt", "from outside\n");
+
+  const { notes } = await prepare();
+
+  expect(git(cwd, "rev-parse", "HEAD")).toBe(chain);
+  expect(notes).toEqual([
+    expect.stringContaining(
+      "couldn't be joined to the default branch here: claude/agt_1's history here is cut off",
+    ),
+    // the cut-off head reaches neither the base nor the commit pushed on it, so both count as behind
+    "Your worktree is 2 commits behind `origin/trunk`; it wasn't rebased because its branch is already published to GitHub, and rewriting published commits would rewrite its pull request.",
+  ]);
+  expect(warnings).toEqual([]);
+});
+
+/**
+ * A worktree on `claude/agt_1` at the tip of a 120-commit chain GitHub's branch of that name is at
+ * too, holding only its top two commits from an earlier fetch, the 118 under them missing:
+ * more than a mend walks.
+ */
+async function cutOffDeep() {
+  const { cwd } = await prepare();
+  const base = git(repoDir, "rev-parse", "origin/trunk");
+  git(seed, "fetch", "-q", remote, "+refs/heads/*:refs/remotes/gh/*");
+  const chain = emptyCommits(seed, 120, base);
+  const log = git(seed, "rev-list", "--reverse", chain).split("\n");
+  pushTo("claude/agt_1", chain);
+  const call = gh();
+  await fetchCommit(runnerGit(repoDir), call, log[119] as string);
+  await fetchCommit(runnerGit(repoDir), call, chain);
+  git(cwd, "checkout", "-q", "-B", "claude/agt_1", chain);
+  requests = [];
+  return { cwd, chain };
+}
+
+test("sync with nothing to bring in leaves origin's ref for the branch at GitHub's tip, not the worktree's head", async () => {
+  const { cwd } = await earlierRun();
+  publishAsIs(cwd);
+  const published = git(cwd, "rev-parse", "HEAD");
+  commitIn(cwd, "more.txt", "more\n", "agent more");
+  git(repoDir, "update-ref", "refs/remotes/origin/claude/agt_1", published);
+
+  const result = await syncRun(cwd);
+
+  expect(result.code).toBe(0);
+  expect(result.out).toContain(
+    "with 1 commit on top not yet published; nothing to bring in.",
+  );
+  expect(git(repoDir, "rev-parse", "refs/remotes/origin/claude/agt_1")).toBe(
+    published,
+  );
+});
+
+test("a follow-up start with nothing to bring in leaves origin's ref for the branch at GitHub's tip, not the worktree's head", async () => {
+  const { cwd } = await earlierRun();
+  publishAsIs(cwd);
+  const published = git(cwd, "rev-parse", "HEAD");
+  const local = commitIn(cwd, "more.txt", "more\n", "agent more");
+  git(repoDir, "update-ref", "refs/remotes/origin/claude/agt_1", published);
+
+  await prepare();
+
+  expect(git(cwd, "rev-parse", "HEAD")).toBe(local);
+  expect(git(repoDir, "rev-parse", "refs/remotes/origin/claude/agt_1")).toBe(
+    published,
+  );
+});
+
+test("a start branch cut before provisioning that later merged the default branch syncs and publishes without walking down the default branch", async () => {
+  const first = git(repoDir, "rev-parse", "origin/trunk");
+  // the branch is cut from `cut`, then merges `later`; the clone is provisioned after both, at a newer tip
+  const cut = pushToGitHub("trunk", "cut.txt", "cut\n");
+  git(seed, "checkout", "-q", "-B", "claude/merged", cut);
+  commitIn(seed, "branch.txt", "branch\n", "branch work");
+  git(seed, "checkout", "-q", "trunk");
+  const later = commitIn(seed, "later.txt", "later\n", "trunk moves");
+  git(seed, "push", "-q", remote, "trunk:refs/heads/trunk");
+  git(seed, "checkout", "-q", "claude/merged");
+  git(seed, "merge", "-q", "--no-ff", "-m", "merge trunk", later);
+  git(seed, "push", "-q", remote, "claude/merged:refs/heads/claude/merged");
+  pushToGitHub("trunk", "provisioned.txt", "provisioned\n");
+  rmSync(repoDir, { recursive: true, force: true });
+  await pullRepo({
+    repo: "acme/private",
+    dir: repoDir,
+    gatewayUrl: GATEWAY,
+    connectorId: CONNECTOR,
+  });
+
+  const { cwd } = await prepare({
+    startBranch: "claude/merged",
+    agentId: "agt_2",
+  });
+
+  // the merged commit is the branch's merge base; the one it was cut from is only a join point
+  expect(git(repoDir, "rev-parse", `refs/sky/bases/${later}`)).toBe(later);
+  expect(
+    git(repoDir, "for-each-ref", "--format=%(refname)", "refs/sky/joins/"),
+  ).toBe(`refs/sky/joins/${cut}`);
+  requests = [];
+
+  const result = await syncRun(cwd);
+
+  expect(result.code).toBe(0);
+  expect(result.out).not.toContain("couldn't be joined");
+  // the commit under `cut` is never fetched to join it
+  expect(requests).not.toContain(`GET /git/commits/${first}`);
+  expect(await dryPublish(cwd)).toBe("review reached");
+});
+
+/** A commit no history here reaches, for a fetch to be asked to join to. */
+const islandCommit = () => {
+  const emptyTree = execFileSync("git", ["mktree"], {
+    cwd: repoDir,
+    input: "",
+    encoding: "utf8",
+  }).trim();
+  return git(repoDir, "commit-tree", emptyTree, "-m", "island");
+};
+
+test("a fetch refuses a cut-off branch that neither the default branch's tip nor a recorded commit joins", async () => {
+  const { tip } = await cutOffClone();
+
+  await expect(
+    fetchBranch({
+      repoDir,
+      call: gh(),
+      branch: "claude/x",
+      tip,
+      joinTo: [islandCommit()],
+    }),
+  ).rejects.toThrow(/shares no commit with the default branch or any base/);
+});
+
+test.each(["bases", "joins"])(
+  "a fetch joins a cut-off branch through a commit recorded under refs/sky/%s/",
+  async (kind) => {
+    const { base, tip } = await cutOffClone();
+    git(repoDir, "update-ref", `refs/sky/${kind}/${base}`, base);
+
+    const fetched = await fetchBranch({
+      repoDir,
+      call: gh(),
+      branch: "claude/x",
+      tip,
+      joinTo: [islandCommit()],
+    });
+
+    expect(fetched.sha).toBe(tip);
+    expect(git(repoDir, "merge-base", tip, base)).toBe(base);
+  },
+);
+
+test("a fetch with no default-branch tip to join to asks for no join", async () => {
+  git(seed, "checkout", "-q", "--orphan", "unrelated");
+  commitIn(seed, "other.txt", "other\n", "unrelated root");
+  const root = git(seed, "rev-parse", "HEAD");
+  pushTo("claude/unrelated", root);
+
+  const fetched = await fetchBranch({
+    repoDir,
+    call: gh(),
+    branch: "claude/unrelated",
+    joinTo: [],
+  });
+
+  expect(fetched.sha).toBe(root);
 });
