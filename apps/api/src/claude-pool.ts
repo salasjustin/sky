@@ -8,10 +8,12 @@ import {
   type ClaudeAssignment,
   type ClaudeAuth,
   ClaudeCredentialError,
+  DEFAULT_WEIGHT,
   limitedUntil,
   nextApiKey,
   subscriptionAuth,
   subscriptionNames,
+  subscriptionWeights,
 } from "./claude-credentials.js";
 import { storedUsage, type UsageProbe, usageScore } from "./claude-usage.js";
 import type { Config } from "./config.js";
@@ -33,7 +35,7 @@ export function poolProblem(
   const unknown = pool.filter((name) => !held.includes(name));
   return unknown.length === 0
     ? undefined
-    : `the pool names ${unknown.map((n) => JSON.stringify(n)).join(", ")}, which this server holds no subscription token for; it has: ${held.join(", ")}`;
+    : `the pool names ${unknown.map((n) => JSON.stringify(n)).join(", ")}, which this server holds no subscription token for; it has: ${held.join(", ") || "none"}`;
 }
 
 /** The subscriptions a pool environment may use, in order; one the server no longer holds is skipped. */
@@ -97,13 +99,14 @@ export function poolExhausted(
 }
 
 /**
- * The credential a launch in a pool environment runs on: the subscription in its pool that isn't
- * limited and has the most headroom (the lowest of the larger of its 5-hour and 7-day use), from
- * usage no older than `USAGE_STALE_MS`; ties go to the earlier in the list, and a subscription
- * never probed, or whose last probe failed, ranks after those that answered. One whose token the
- * probe found refused is left out, like a limited one. With every subscription out, an API key with
- * credit when the environment allows it and the server has one, else an error naming the earliest
- * reset in UTC.
+ * The credential a launch in a pool environment runs on: of the subscriptions in its pool that
+ * aren't limited, the highest weight (1 when none is set; see `setWeight`), so a lower weight is
+ * used only when every higher one is out. Within a weight, the one with the most headroom (the
+ * lowest of the larger of its 5-hour and 7-day use), from usage no older than `USAGE_STALE_MS`;
+ * ties go to the earlier in the list, and a subscription never probed, or whose last probe failed,
+ * ranks after those that answered. One whose token the probe found refused is left out, like a
+ * limited one. With every subscription out, an API key with credit when the environment allows it
+ * and the server has one, else an error naming the earliest reset in UTC.
  */
 export async function resolvePoolAuth(
   deps: { db: Db; config: Config; usage: UsageProbe; credit?: ApiKeyCredit },
@@ -122,19 +125,27 @@ export async function resolvePoolAuth(
       .map((name) => usage.refresh(name)),
   );
   const now = new Date();
+  const weights = subscriptionWeights(db);
   const best = members
     .map((name, order) => {
       const reading = usage.failedRecently(name, now)
         ? undefined
         : storedUsage(db, name);
-      return { name, order, score: usageScore(reading, now) ?? 2 };
+      return {
+        name,
+        order,
+        weight: weights.get(name) ?? DEFAULT_WEIGHT,
+        score: usageScore(reading, now) ?? 2,
+      };
     })
     .filter(
       ({ name }) =>
         limitedUntil(db, name, now) === undefined &&
         !usage.refusedRecently(name, now),
     )
-    .sort((a, b) => a.score - b.score || a.order - b.order)[0];
+    .sort(
+      (a, b) => b.weight - a.weight || a.score - b.score || a.order - b.order,
+    )[0];
   if (best) return subscriptionAuth(config, best.name);
   const refused = members.filter((name) => usage.refusedRecently(name, now));
   if (env.claudeFallback === "none") {
@@ -168,17 +179,39 @@ export async function resolvePoolAuth(
 }
 
 /**
- * The subscription a pool run that hit its limit goes on to: the next in the pool's order that
- * isn't limited and that the run's chain hasn't tried, so no subscription is tried twice.
+ * The subscription a pool run that hit its limit goes on to. Candidates are those not limited,
+ * whose token the probe didn't find refused, and that the run's chain hasn't tried, so none is
+ * tried twice. Of them, the highest weight wins, then the most headroom within a weight (from the
+ * stored usage, with no new probe; one never read, or whose last probe failed, ranks after those
+ * that were), then the earlier in the pool's order.
  */
 export function nextInPool(
-  deps: { db: Db; config: Config },
+  deps: { db: Db; config: Config; usage: UsageProbe },
   env: PoolAssignment,
   tried: Set<string>,
   now: Date = new Date(),
 ): string | undefined {
-  return poolMembers(deps.config, env.claudePool).find(
-    (name) =>
-      !tried.has(name) && limitedUntil(deps.db, name, now) === undefined,
-  );
+  const { db, config, usage } = deps;
+  const weights = subscriptionWeights(db);
+  return poolMembers(config, env.claudePool)
+    .filter(
+      (name) =>
+        !tried.has(name) &&
+        limitedUntil(db, name, now) === undefined &&
+        !usage.refusedRecently(name, now),
+    )
+    .map((name, order) => {
+      const reading = usage.failedRecently(name, now)
+        ? undefined
+        : storedUsage(db, name);
+      return {
+        name,
+        order,
+        weight: weights.get(name) ?? DEFAULT_WEIGHT,
+        score: usageScore(reading, now) ?? 2,
+      };
+    })
+    .sort(
+      (a, b) => b.weight - a.weight || a.score - b.score || a.order - b.order,
+    )[0]?.name;
 }

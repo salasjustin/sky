@@ -1,4 +1,4 @@
-import { claudeLimits, type Db } from "@sky/db";
+import { claudeLimits, claudeWeights, type Db } from "@sky/db";
 import {
   API_KEY_CREDENTIAL,
   apiKeyCredential,
@@ -160,6 +160,41 @@ export function limitedUntil(
   if (!row) return undefined;
   const until = new Date(row.until);
   return until > now ? until : undefined;
+}
+
+/** A subscription's weight when none is set. */
+export const DEFAULT_WEIGHT = 1;
+
+/** The weight of every subscription with one set, by name; the rest count as `DEFAULT_WEIGHT`. */
+export function subscriptionWeights(db: Db): Map<string, number> {
+  return new Map(
+    db
+      .select({
+        credential: claudeWeights.credential,
+        weight: claudeWeights.weight,
+      })
+      .from(claudeWeights)
+      .all()
+      .map((r) => [r.credential, r.weight]),
+  );
+}
+
+/** Sets a subscription's weight, persisted so a restart keeps it. */
+export function setWeight(db: Db, credential: string, weight: number): void {
+  db.insert(claudeWeights)
+    .values({ credential, weight })
+    .onConflictDoUpdate({ target: claudeWeights.credential, set: { weight } })
+    .run();
+}
+
+/** Takes a subscription back to `DEFAULT_WEIGHT`; whether it had one set. */
+export function clearWeight(db: Db, credential: string): boolean {
+  return (
+    db
+      .delete(claudeWeights)
+      .where(eq(claudeWeights.credential, credential))
+      .run().changes > 0
+  );
 }
 
 /** The furthest a reset can be: no Claude window resets later than its weekly one. */

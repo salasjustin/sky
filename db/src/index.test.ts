@@ -109,6 +109,7 @@ const TABLES = [
   "api_keys",
   "claude_limits",
   "claude_usage",
+  "claude_weights",
   "environments",
   "events",
   "previews",
@@ -266,6 +267,7 @@ test("migrating a populated 0000 file keeps every row, cascade children included
       t !== "api_keys" &&
       t !== "claude_limits" &&
       t !== "claude_usage" &&
+      t !== "claude_weights" &&
       t !== "previews",
   );
   for (const table of atInit) expect([table, count(table)]).toEqual([table, 1]);
@@ -398,6 +400,23 @@ test("the claude_limits and claude_usage timestamps reject any form but UTC ISO-
       /CHECK constraint failed/,
     );
   }
+});
+
+test("claude_weights accepts whole weights 1 to 100 and rejects 0, 101 and a fraction", () => {
+  migrate(db);
+  const insert = (weight: number) =>
+    run(
+      "insert or replace into claude_weights (credential, weight) values ('work', ?)",
+      weight,
+    );
+  for (const weight of [1, 100]) expect(() => insert(weight)).not.toThrow();
+  for (const weight of [0, 101, 1.5])
+    expect(() => insert(weight)).toThrow(
+      /CHECK constraint failed|cannot store REAL value in INTEGER column/,
+    );
+  expect(db.$client.prepare("select weight from claude_weights").all()).toEqual(
+    [{ weight: 100 }],
+  );
 });
 
 test("environment failure columns accept the provisioning steps and stderr up to 4000 chars", () => {
@@ -1520,7 +1539,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 

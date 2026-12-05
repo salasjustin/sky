@@ -17,8 +17,8 @@ import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
-import { limitedUntil, markLimited } from "./claude-credentials.js";
-import { credentialsTried } from "./claude-pool.js";
+import { limitedUntil, markLimited, setWeight } from "./claude-credentials.js";
+import { credentialsTried, poolProblem } from "./claude-pool.js";
 import {
   PROBE_MODEL,
   parseUsageHeaders,
@@ -1383,4 +1383,350 @@ test("the event stream carries the first run's raw challenge and the retry's ups
 
   expect(await streamedFailure(r.agent.id, r.run.id)).toBe(CHALLENGE);
   expect(await streamedFailure(r.agent.id, retryId)).toBe(UPSTREAM_BLOCKED);
+});
+
+// --- weights ----------------------------------------------------------------------------------------
+
+const setWeights = async (weights: Record<string, number>) => {
+  for (const [name, weight] of Object.entries(weights)) {
+    const res = await call(
+      admin,
+      "PUT",
+      `/v1/claude-credentials/${name}/weight`,
+      { weight },
+    );
+    expect(res.status).toBe(200);
+  }
+};
+
+/** personal and work weigh 4, default 3; default has the most headroom, work more than personal. */
+const weighted = async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0, d7: 0 };
+  readings[PERSONAL_TOKEN] = { h5: 0.6, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.3, d7: 0.1 };
+  await setWeights({ personal: 4, work: 4, default: 3 });
+};
+
+test("a higher weight is picked even when a lower one has more headroom, and within a weight the most headroom wins", async () => {
+  await weighted();
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("work");
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  db.delete(claudeUsage).run();
+  const again = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(again.run.id)?.claudeCredential).toBe("personal");
+});
+
+test("the lower weight is picked once both higher ones are limited", async () => {
+  await weighted();
+  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("default");
+});
+
+test("the lower weight is picked once both higher ones are refused", async () => {
+  await weighted();
+  readings[PERSONAL_TOKEN] = "revoked";
+  readings[WORK_TOKEN] = "revoked";
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("default");
+});
+
+test("with no weights set the most headroom still decides, and clearing weights goes back to it", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.6, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.3, d7: 0.1 };
+  const first = await launchedRun(poolEnv());
+  expect(runRow(first.run.id)?.claudeCredential).toBe("default");
+  await setWeights({ personal: 5 });
+  db.delete(claudeUsage).run();
+  const weighted = await launchedRun(poolEnv());
+  expect(runRow(weighted.run.id)?.claudeCredential).toBe("personal");
+  const cleared = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/personal/weight",
+  );
+  expect(await cleared.json()).toEqual({
+    name: "personal",
+    weight: 1,
+    wasSet: true,
+  });
+  db.delete(claudeUsage).run();
+  const after = await launchedRun(poolEnv());
+  expect(runRow(after.run.id)?.claudeCredential).toBe("default");
+});
+
+test("a retry after a usage limit moves to the next member by weight, not by the pool's order", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.2, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.3, d7: 0.1 };
+  await setWeights({ work: 5, personal: 5, default: 2 });
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  // default heads the list and has the most headroom, but work weighs more
+  expect(tokenOfFile(envFileOf(wire, wire.sessions[1]))).toBe(WORK_TOKEN);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("the credential list shows each subscription's weight, 1 when unset, and none for an API key", async () => {
+  await setWeights({ work: 7 });
+  const res = await call(admin, "GET", "/v1/claude-credentials");
+  const data = ((await res.json()) as { data: Record<string, unknown>[] }).data;
+  const weights = Object.fromEntries(data.map((c) => [c.name, c.weight]));
+  expect(weights).toEqual({
+    default: 1,
+    personal: 1,
+    work: 7,
+    "api-key": null,
+  });
+});
+
+test("weights are set and cleared by the admin key only, and a bad weight is refused", async () => {
+  const id = readyEnv();
+  const minted = await call(admin, "POST", "/v1/keys", {
+    name: "ci",
+    role: "runs",
+    environmentIds: [id],
+  });
+  const key = `Bearer ${CreatedApiKey.parse(await minted.json()).secret}`;
+  expect(
+    (
+      await call(key, "PUT", "/v1/claude-credentials/work/weight", {
+        weight: 3,
+      })
+    ).status,
+  ).toBe(403);
+  expect(
+    (await call(key, "DELETE", "/v1/claude-credentials/work/weight")).status,
+  ).toBe(403);
+  for (const weight of [0, 101, 2.5, "3", null]) {
+    expect(
+      (
+        await call(admin, "PUT", "/v1/claude-credentials/work/weight", {
+          weight,
+        })
+      ).status,
+    ).toBe(400);
+  }
+  expect(
+    (await call(admin, "PUT", "/v1/claude-credentials/work/weight", {})).status,
+  ).toBe(400);
+  const none = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/work/weight",
+  );
+  expect(await none.json()).toEqual({ name: "work", weight: 1, wasSet: false });
+});
+
+test("a weight on a name with no subscription token, or on an API key, is refused naming the subscriptions held", async () => {
+  for (const name of ["nope", "api-key", "api-key%3Abackup"]) {
+    for (const method of ["PUT", "DELETE"]) {
+      const res = await call(
+        admin,
+        method,
+        `/v1/claude-credentials/${name}/weight`,
+        method === "PUT" ? { weight: 2 } : undefined,
+      );
+      expect(res.status).toBe(404);
+      const message = ((await res.json()) as { error: { message: string } })
+        .error.message;
+      expect(message).toContain("default, personal, work");
+    }
+  }
+  expect(
+    db.$client.prepare("select count(*) as n from claude_weights").get(),
+  ).toEqual({
+    n: 0,
+  });
+});
+
+const putWeight = (name: string, body: unknown) =>
+  call(admin, "PUT", `/v1/claude-credentials/${name}/weight`, body);
+
+const listedWeight = async (name: string) => {
+  const res = await call(admin, "GET", "/v1/claude-credentials");
+  const data = ((await res.json()) as { data: Record<string, unknown>[] }).data;
+  return data.find((c) => c.name === name)?.weight;
+};
+
+test("a set weight is echoed, a second one replaces it, and clearing returns the list to 1", async () => {
+  const first = await putWeight("work", { weight: 4 });
+  expect(first.status).toBe(200);
+  expect(await first.json()).toMatchObject({ name: "work", weight: 4 });
+  expect(await listedWeight("work")).toBe(4);
+  const second = await putWeight("work", { weight: 5 });
+  expect(await second.json()).toMatchObject({ name: "work", weight: 5 });
+  expect(await listedWeight("work")).toBe(5);
+  const cleared = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/work/weight",
+  );
+  expect(await cleared.json()).toEqual({
+    name: "work",
+    weight: 1,
+    wasSet: true,
+  });
+  expect(await listedWeight("work")).toBe(1);
+  expect(await listedWeight("api-key")).toBeNull();
+});
+
+test("weights 1 and 100 are accepted", async () => {
+  for (const weight of [1, 100]) {
+    const res = await putWeight("personal", { weight });
+    expect(res.status).toBe(200);
+    expect(await listedWeight("personal")).toBe(weight);
+  }
+});
+
+test("a weight body with an unknown key, or a fractional weight, is refused and sets nothing", async () => {
+  for (const body of [{ weight: 3, extra: true }, { weight: 1.5 }]) {
+    expect((await putWeight("work", body)).status).toBe(400);
+  }
+  expect(await listedWeight("work")).toBe(1);
+});
+
+test("a high-weight subscription outside the environment's pool is picked neither at launch nor on retry", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.2, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0, d7: 0 };
+  await setWeights({ work: 9, default: 2, personal: 2 });
+  const r = await launchedRun(poolEnv(["default", "personal"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("default");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["default", "personal"]);
+});
+
+test("a retry falls past a limited higher-weight member to a lower one", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.1, d7: 0.1 };
+  await setWeights({ work: 5, personal: 4, default: 2 });
+  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  const r = await launchedRun(poolEnv(["default", "personal", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("work");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["work", "default"]);
+});
+
+test("a retry among members of equal weight takes them in the pool's order", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.4, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.4, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  await setWeights({ work: 3, default: 3, personal: 3 });
+  const r = await launchedRun(poolEnv(["work", "default", "personal"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("at launch, equal weight and equal headroom fall back to the pool's order", async () => {
+  for (const token of [DEFAULT_TOKEN, PERSONAL_TOKEN, WORK_TOKEN]) {
+    readings[token] = { h5: 0.2, d7: 0.1 };
+  }
+  const first = await launchedRun(poolEnv(["work", "personal", "default"]));
+  expect(runRow(first.run.id)?.claudeCredential).toBe("work");
+  db.delete(claudeUsage).run();
+  const second = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(second.run.id)?.claudeCredential).toBe("personal");
+});
+
+test("a retry among members of equal weight takes the one with more headroom, ahead of the pool's order", async () => {
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.5, d7: 0.1 };
+  readings[DEFAULT_TOKEN] = { h5: 0.2, d7: 0.1 };
+  await setWeights({ work: 3, default: 3, personal: 3 });
+  const r = await launchedRun(poolEnv(["personal", "work", "default"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "default"]);
+});
+
+test("a retry ranks a member with no stored reading after those that have one", async () => {
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  const r = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  // default was probed at launch and answered nothing, so it has no reading
+  expect(storedUsage(db, "default")).toBeUndefined();
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+/** default keeps an old reading of no use, too old to reuse, so the launch probes it afresh. */
+const staleUnusedDefault = () =>
+  db
+    .insert(claudeUsage)
+    .values({
+      credential: "default",
+      fiveHourUtilization: 0,
+      sevenDayUtilization: 0,
+      probedAt: new Date(Date.now() - 5 * 60_000 - 1_000).toISOString(),
+    })
+    .run();
+
+test("a retry skips a member whose token was refused, however little its older reading used", async () => {
+  staleUnusedDefault();
+  readings[DEFAULT_TOKEN] = "revoked";
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  const r = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("a retry ranks a member whose probe failed after one that answered, not by its older, lower reading", async () => {
+  staleUnusedDefault();
+  readings[DEFAULT_TOKEN] = "broken";
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  const r = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("a stored weight for a subscription the server no longer holds can be cleared, and nothing stored for one it doesn't hold is a 404", async () => {
+  setWeight(db, "gone", 6);
+  const cleared = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/gone/weight",
+  );
+  expect(cleared.status).toBe(200);
+  expect(await cleared.json()).toEqual({
+    name: "gone",
+    weight: 1,
+    wasSet: true,
+  });
+  const again = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/gone/weight",
+  );
+  expect(again.status).toBe(404);
+  expect(
+    db.$client.prepare("select count(*) as n from claude_weights").get(),
+  ).toEqual({ n: 0 });
+});
+
+test("the pool-validation message names the subscriptions the server holds, the default token always among them", () => {
+  expect(poolProblem(config, "pool", ["personal", "work"])).toBeUndefined();
+  const bare = testConfig({ claudeOauthTokens: {} });
+  expect(poolProblem(bare, "pool", ["gone"])).toBe(
+    'the pool names "gone", which this server holds no subscription token for; it has: default',
+  );
 });

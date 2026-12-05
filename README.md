@@ -205,6 +205,13 @@ A `<NAME>` is up to 64 letters, digits and `_`, and not `DEFAULT` or `POOL`, for
 
 **Only a `pool` environment moves work between subscriptions, and pools are off by default.** An environment assigned a subscription, `api-key` or the default token uses that credential alone: Sky does not balance its runs across tokens, and a run that fails on its subscription is never retried on another. Its only fallback is the API key. Moving between subscriptions is something you opt an environment into, with `claudeCredential: pool` ([below](#opt-in-subscription-pool)).
 
+**Weights make a pool use its bigger subscriptions up first.** Give a subscription a whole-number weight from 1 to 100 and a pool launch picks, among its members that are neither limited nor refused, the highest weight; a lower weight is used only when every higher-weight member is limited or refused. Within one weight the choice is the one above (most headroom first, a subscription never probed or whose last probe failed after those that answered, then the pool's order), and a retry after a usage limit goes to the next member in the same order, headroom aside. A subscription with no weight counts as 1, so until you set one, pools choose exactly as before. Weights apply to subscriptions only (the default token included), not to API keys, and are kept in the database, so changing one needs no secret and no restart. Admin only:
+
+- `sky claude-credentials set-weight <name> <weight>` (`PUT /v1/claude-credentials/:name/weight` with `{ "weight": 4 }`) sets it;
+- `sky claude-credentials clear-weight <name>` (`DELETE` on the same path) takes it back to 1.
+
+A name the server holds no subscription token for, or an API key's name, is refused with the subscriptions it does hold. `GET /v1/claude-credentials` and `sky claude-credentials` show each subscription's weight (`weight=N`).
+
 **When a subscription reaches its usage limit** (the 5-hour or the weekly one), Sky marks it limited until the reset time Claude reports, kept across restarts, and:
 
 - a run that fails with the limit is retried once, as a new run on the same agent (its `retryOf` names the failed one), resuming the same session so its worktree isn't lost, on the first API key with credit (a pool run tries its pool's next subscription first);
