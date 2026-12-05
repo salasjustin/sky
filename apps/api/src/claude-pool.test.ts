@@ -18,7 +18,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import { limitedUntil, markLimited, setWeight } from "./claude-credentials.js";
-import { credentialsTried } from "./claude-pool.js";
+import { credentialsTried, poolProblem } from "./claude-pool.js";
 import {
   PROBE_MODEL,
   parseUsageHeaders,
@@ -1665,7 +1665,8 @@ test("a retry ranks a member with no stored reading after those that have one", 
 
 /** default keeps an old reading of no use, too old to reuse, so the launch probes it afresh. */
 const staleUnusedDefault = () =>
-  db.insert(claudeUsage)
+  db
+    .insert(claudeUsage)
     .values({
       credential: "default",
       fiveHourUtilization: 0,
@@ -1720,4 +1721,12 @@ test("a stored weight for a subscription the server no longer holds can be clear
   expect(
     db.$client.prepare("select count(*) as n from claude_weights").get(),
   ).toEqual({ n: 0 });
+});
+
+test("the pool-validation message names the subscriptions the server holds, the default token always among them", () => {
+  expect(poolProblem(config, "pool", ["personal", "work"])).toBeUndefined();
+  const bare = testConfig({ claudeOauthTokens: {} });
+  expect(poolProblem(bare, "pool", ["gone"])).toBe(
+    'the pool names "gone", which this server holds no subscription token for; it has: default',
+  );
 });
