@@ -78,10 +78,11 @@ export function claudeCredentialRoutes(launcher: Launcher) {
     })
     .delete("/:name/weight", adminOnly, (c) => {
       const name = c.req.param("name");
-      if (!subscriptionNames(c.var.config).includes(name)) {
+      // a weight stored for a subscription the server no longer holds can still be cleared
+      const wasSet = clearWeight(c.var.db, name);
+      if (!wasSet && !subscriptionNames(c.var.config).includes(name)) {
         return noSubscription(c, name);
       }
-      const wasSet = clearWeight(c.var.db, name);
       return c.json(
         { name, weight: DEFAULT_WEIGHT, wasSet } satisfies ClaudeWeightSet,
         200,

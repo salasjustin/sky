@@ -17,7 +17,7 @@ import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
-import { limitedUntil, markLimited } from "./claude-credentials.js";
+import { limitedUntil, markLimited, setWeight } from "./claude-credentials.js";
 import { credentialsTried } from "./claude-pool.js";
 import {
   PROBE_MODEL,
@@ -1637,4 +1637,52 @@ test("at launch, equal weight and equal headroom fall back to the pool's order",
   db.delete(claudeUsage).run();
   const second = await launchedRun(poolEnv(["personal", "default", "work"]));
   expect(runRow(second.run.id)?.claudeCredential).toBe("personal");
+});
+
+test("a retry among members of equal weight takes the one with more headroom, ahead of the pool's order", async () => {
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.5, d7: 0.1 };
+  readings[DEFAULT_TOKEN] = { h5: 0.2, d7: 0.1 };
+  await setWeights({ work: 3, default: 3, personal: 3 });
+  const r = await launchedRun(poolEnv(["personal", "work", "default"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "default"]);
+});
+
+test("a retry ranks a member with no stored reading after those that have one", async () => {
+  readings[PERSONAL_TOKEN] = { h5: 0, d7: 0 };
+  readings[WORK_TOKEN] = { h5: 0.9, d7: 0.1 };
+  const r = await launchedRun(poolEnv(["personal", "default", "work"]));
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  // default was probed at launch and answered nothing, so it has no reading
+  expect(storedUsage(db, "default")).toBeUndefined();
+  await failWith(r, FIVE_HOUR);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
+});
+
+test("a stored weight for a subscription the server no longer holds can be cleared, and nothing stored for one it doesn't hold is a 404", async () => {
+  setWeight(db, "gone", 6);
+  const cleared = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/gone/weight",
+  );
+  expect(cleared.status).toBe(200);
+  expect(await cleared.json()).toEqual({
+    name: "gone",
+    weight: 1,
+    wasSet: true,
+  });
+  const again = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/gone/weight",
+  );
+  expect(again.status).toBe(404);
+  expect(
+    db.$client.prepare("select count(*) as n from claude_weights").get(),
+  ).toEqual({ n: 0 });
 });

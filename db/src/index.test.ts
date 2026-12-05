@@ -414,9 +414,9 @@ test("claude_weights accepts whole weights 1 to 100 and rejects 0, 101 and a fra
     expect(() => insert(weight)).toThrow(
       /CHECK constraint failed|cannot store REAL value in INTEGER column/,
     );
-  expect(
-    db.$client.prepare("select weight from claude_weights").all(),
-  ).toEqual([{ weight: 100 }]);
+  expect(db.$client.prepare("select weight from claude_weights").all()).toEqual(
+    [{ weight: 100 }],
+  );
 });
 
 test("environment failure columns accept the provisioning steps and stderr up to 4000 chars", () => {

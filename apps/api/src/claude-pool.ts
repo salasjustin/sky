@@ -35,7 +35,7 @@ export function poolProblem(
   const unknown = pool.filter((name) => !held.includes(name));
   return unknown.length === 0
     ? undefined
-    : `the pool names ${unknown.map((n) => JSON.stringify(n)).join(", ")}, which this server holds no subscription token for; it has: ${held.join(", ")}`;
+    : `the pool names ${unknown.map((n) => JSON.stringify(n)).join(", ")}, which this server holds no subscription token for; it has: ${held.join(", ") || "none"}`;
 }
 
 /** The subscriptions a pool environment may use, in order; one the server no longer holds is skipped. */
@@ -180,8 +180,9 @@ export async function resolvePoolAuth(
 
 /**
  * The subscription a pool run that hit its limit goes on to: the highest-weight one, the earlier
- * in the pool's order within a weight, that isn't limited and that the run's chain hasn't tried,
- * so no subscription is tried twice.
+ * with the most headroom within a weight (from the stored usage, with no new probe; one never read
+ * ranks after those that were), then the earlier in the pool's order, that isn't limited and that
+ * the run's chain hasn't tried, so no subscription is tried twice.
  */
 export function nextInPool(
   deps: { db: Db; config: Config },
@@ -191,14 +192,18 @@ export function nextInPool(
 ): string | undefined {
   const weights = subscriptionWeights(deps.db);
   return poolMembers(deps.config, env.claudePool)
+    .filter(
+      (name) =>
+        !tried.has(name) && limitedUntil(deps.db, name, now) === undefined,
+    )
     .map((name, order) => ({
       name,
       order,
       weight: weights.get(name) ?? DEFAULT_WEIGHT,
+      // the stored reading only: a retry asks for no new probe; an unread one ranks after the read ones
+      score: usageScore(storedUsage(deps.db, name), now) ?? 2,
     }))
-    .filter(
-      ({ name }) =>
-        !tried.has(name) && limitedUntil(deps.db, name, now) === undefined,
-    )
-    .sort((a, b) => b.weight - a.weight || a.order - b.order)[0]?.name;
+    .sort(
+      (a, b) => b.weight - a.weight || a.score - b.score || a.order - b.order,
+    )[0]?.name;
 }
