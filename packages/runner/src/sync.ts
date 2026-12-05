@@ -39,6 +39,13 @@ export class BranchNotFoundError extends Error {
 /** The branch is more commits ahead of anything here than a fetch takes. */
 export class TooFarError extends Error {}
 
+/**
+ * Commits a start branch's fetch took alone, their history left out, other than the merge base it
+ * records under `FETCHED_BASES`: join points for a later fetch's walk. Kept out of publish's bases,
+ * where two of them unconnected here would give the branch two merge bases.
+ */
+const FETCHED_JOINS = "refs/sky/joins/";
+
 export const DEFAULT_MAX_COMMITS = 100;
 /** Pages of the default branch's listing `fetchStartBranch` reads before calling a branch too far. */
 const MAX_LISTING_PAGES = 10;
@@ -121,9 +128,9 @@ export function cachingCommits(call: Call): Call {
  * `connected`, the history the caller needs to stay joined to; elsewhere it is walked through, and
  * leaves `shallow` once its parents are written. With `joinTo` the same goes for a present commit
  * whose own history ends at such a commit. A sha in `stopAt` is fetched but its parents are
- * not walked; `tipOnly` fetches the tip alone, shallow. More than `maxCommits` to walk throws
- * `TooFarError` before anything is written. Every write converges, so another agent's run fetching
- * the same branch at once does no harm.
+ * not walked, and one the walk ends at is returned in `anchors`; `tipOnly` fetches the tip alone,
+ * shallow. More than `maxCommits` to walk throws `TooFarError` before anything is written. Every
+ * write converges, so another agent's run fetching the same branch at once does no harm.
  */
 export async function fetchBranch(options: {
   repoDir: string;
@@ -137,10 +144,11 @@ export async function fetchBranch(options: {
   tipOnly?: boolean;
   /**
    * The default branch's tips, for a run's own branch: the fetch then leaves the tip's history
-   * joined to one of them or to a base a fetch recorded (`FETCHED_BASES`), or throws. A present
-   * commit whose history ends at a `shallow` commit that none of those reach is walked through,
-   * as a missing one is, and `connected` no longer counts as a join for a `shallow` commit: a
-   * worktree's own head can hold the cut-off history that is being mended.
+   * joined to one of them or to a commit a fetch recorded (`FETCHED_BASES`, `FETCHED_JOINS`), or
+   * ended at a commit of `stopAt`, or throws. A present commit whose history ends at a `shallow`
+   * commit that none of those reach is walked through, as a missing one is, and `connected` no
+   * longer counts as a join for a `shallow` commit: a worktree's own head can hold the cut-off
+   * history that is being mended.
    */
   joinTo?: string[];
   /** Leaves `origin/<branch>` where it is: for a `tip` that is the worktree's own, not GitHub's. */
@@ -151,6 +159,8 @@ export async function fetchBranch(options: {
   previous: string | null;
   /** Each commit the walk met that wasn't here, with its parents; none for one in `stopAt`. */
   walked: Map<string, string[]>;
+  /** Each commit of `stopAt` the walk or a cut-off root ended at, its history left out. */
+  anchors: string[];
 }> {
   const { repoDir, branch } = options;
   const g = git(repoDir);
@@ -171,8 +181,8 @@ export async function fetchBranch(options: {
     }
     return false;
   };
-  // set when a walk or a cut-off root ends at a commit of `stopAt`, which a caller fetched alone on purpose
-  let anchored = false;
+  // where a walk or a cut-off root ends at a commit of `stopAt`, which a caller fetched alone on purpose
+  const anchors = new Set<string>();
   /** The `shallow` commits under `commit` that no join point reaches: where its history is cut off. */
   const cutOffUnder = async (commit: string) => {
     if (!joinPoints) return [];
@@ -184,7 +194,7 @@ export async function fetchBranch(options: {
     const roots: string[] = [];
     for (const root of listed.split("\n")) {
       if (!shallow.has(root)) continue;
-      if (stopAt.has(root)) anchored = true;
+      if (stopAt.has(root)) anchors.add(root);
       else roots.push(root);
     }
     return roots;
@@ -207,7 +217,7 @@ export async function fetchBranch(options: {
     }
     if (options.tipOnly || stopAt.has(next)) {
       parentsOf.set(next, []);
-      if (stopAt.has(next)) anchored = true;
+      if (stopAt.has(next)) anchors.add(next);
       continue;
     }
     if (bodies >= maxCommits) {
@@ -240,7 +250,7 @@ export async function fetchBranch(options: {
     });
   }
 
-  if (joinPoints && joinPoints.length > 0 && !anchored) {
+  if (joinPoints && joinPoints.length > 0 && anchors.size === 0) {
     if (!(await mergeBaseOf(g, [sha, ...joinPoints]))) {
       throw new Error(
         `${branch} (${short(sha)}) shares no commit with the default branch or any base this clone has fetched, even with its history fetched down to its first commit, so there is no base to publish it onto`,
@@ -251,15 +261,16 @@ export async function fetchBranch(options: {
   const ref = `refs/remotes/origin/${branch}`;
   const previous = (await resolved(g, ref)) || null;
   if (!options.keepRef) await moveRef(g, ref, sha, previous);
-  return { branch, sha, previous, walked: parentsOf };
+  return { branch, sha, previous, walked: parentsOf, anchors: [...anchors] };
 }
 
-/** Every commit a fetch or publish recorded under `FETCHED_BASES`. */
+/** Every commit a fetch or publish recorded under `FETCHED_BASES` or `FETCHED_JOINS`. */
 async function recordedBases(g: Git): Promise<string[]> {
   const listed = await g([
     "for-each-ref",
     "--format=%(objectname)",
     FETCHED_BASES,
+    FETCHED_JOINS,
   ]);
   return listed.split("\n").filter(Boolean);
 }
@@ -828,7 +839,6 @@ export async function syncAgentBranch(options: {
     tip,
     // no stop at the match: when it is GitHub's copy of a local commit, its own parents come too, or
     // it would be a shallow root that no history here joins
-    connected: [head],
     joinTo,
   });
   const oldest = outside.map(({ sha }) => sha).reverse();
@@ -990,7 +1000,6 @@ export async function syncOwnBranch(options: {
       call,
       branch,
       tip,
-      connected: [head],
       joinTo,
     });
   } catch (error) {
@@ -1129,7 +1138,9 @@ export async function syncOwnBranch(options: {
  * down the default branch's history. Which commits are the default branch's comes from its commit
  * listing, a page at a time, not from a compare: the gateway refuses `..` in a path. Records the
  * newest of them the branch was cut from or merged, its merge base, under `FETCHED_BASES` so
- * publish finds the base it was cut from. Returns the branch's tip.
+ * publish finds the base it was cut from, and every other one fetched alone under `FETCHED_JOINS`,
+ * so a later fetch's walk stops there rather than walking down the default branch's history.
+ * Returns the branch's tip.
  */
 async function fetchStartBranch(options: {
   repoDir: string;
@@ -1153,7 +1164,7 @@ async function fetchStartBranch(options: {
   // newest first. A branch cut further back than the pages read so far walks the default branch's
   // history as its own until it hits the cap; the listing is then read a page deeper and the walk redone
   const onDefaultBranch: string[] = [];
-  let walked: Map<string, string[]>;
+  let fetched: { walked: Map<string, string[]>; anchors: string[] };
   for (let page = 1; ; page++) {
     const listed = await call<{ sha: string }[]>(
       "GET",
@@ -1161,15 +1172,14 @@ async function fetchStartBranch(options: {
     );
     onDefaultBranch.push(...listed.map(({ sha }) => sha));
     try {
-      ({ walked } = await fetchBranch({
+      fetched = await fetchBranch({
         repoDir: options.repoDir,
         call: cached,
         branch: startBranch,
         tip,
         stopAt: onDefaultBranch,
-        connected: onDefault ? [onDefault] : [],
         joinTo: onDefault ? [onDefault] : [],
-      }));
+      });
       break;
     } catch (error) {
       if (!(error instanceof TooFarError)) throw error;
@@ -1181,7 +1191,7 @@ async function fetchStartBranch(options: {
     }
   }
   const touching = new Set(
-    [tip, ...[...walked.values()].flat()].filter((sha) =>
+    [tip, ...[...fetched.walked.values()].flat()].filter((sha) =>
       onDefaultBranch.includes(sha),
     ),
   );
@@ -1190,6 +1200,11 @@ async function fetchStartBranch(options: {
     (onDefault ? await mergeBaseOf(g, [onDefault, tip]) : "");
   if (mergeBase) {
     await g(["update-ref", `${FETCHED_BASES}${mergeBase}`, mergeBase]);
+  }
+  for (const anchor of fetched.anchors) {
+    if (anchor !== mergeBase) {
+      await g(["update-ref", `${FETCHED_JOINS}${anchor}`, anchor]);
+    }
   }
   return tip;
 }
