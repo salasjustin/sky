@@ -360,7 +360,7 @@
       "checkConstraints": {
         "claude_weights_weight": {
           "name": "claude_weights_weight",
-          "value": "\"claude_weights\".\"weight\" between 1 and 100"
+          "value": "\"weight\" between 1 and 100"
         },
         "claude_weights_created_at": {
           "name": "claude_weights_created_at",

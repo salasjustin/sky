@@ -548,7 +548,7 @@ export const claudeWeights = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [
-    check("claude_weights_weight", sql`${t.weight} between 1 and 100`),
+    check("claude_weights_weight", sql`${c(t.weight)} between 1 and 100`),
     check("claude_weights_created_at", isoUtc(t.createdAt)),
   ],
 );
