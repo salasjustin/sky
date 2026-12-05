@@ -146,9 +146,8 @@ export async function fetchBranch(options: {
    * The default branch's tips, for a run's own branch: the fetch then leaves the tip's history
    * joined to one of them or to a commit a fetch recorded (`FETCHED_BASES`, `FETCHED_JOINS`), or
    * ended at a commit of `stopAt`, or throws. A present commit whose history ends at a `shallow`
-   * commit that none of those reach is walked through, as a missing one is, and `connected` no
-   * longer counts as a join for a `shallow` commit: a worktree's own head can hold the cut-off
-   * history that is being mended.
+   * commit that none of those reach is walked through, as a missing one is, and `connected` is
+   * ignored: a worktree's own head can hold the cut-off history that is being mended.
    */
   joinTo?: string[];
   /** Leaves `origin/<branch>` where it is: for a `tip` that is the worktree's own, not GitHub's. */
@@ -202,7 +201,7 @@ export async function fetchBranch(options: {
 
   const parentsOf = new Map<string, string[]>();
   const looked = new Set<string>();
-  // set once the walk goes under a cut-off root: the cap then counts history already here, not only what GitHub added
+  // set once the walk goes under a cut-off root, so the cap counts the mending too
   let belowCut = false;
   let bodies = 0;
   const queue = [sha];
@@ -282,8 +281,8 @@ async function recordedBases(g: Git): Promise<string[]> {
 }
 
 /**
- * A commit `first`'s history shares with that of any other `commits` has, or "" when it shares
- * none. Only git's "no common ancestor" answer (exit status 1) is "", so a broken ref or a
+ * A commit the history of `commits[0]` shares with that of any other of `commits`, or "" when it
+ * shares none. Only git's "no common ancestor" answer (exit status 1) is "", so a broken ref or a
  * missing object throws git's own message rather than reading as no base.
  */
 async function mergeBaseOf(g: Git, commits: string[]): Promise<string> {

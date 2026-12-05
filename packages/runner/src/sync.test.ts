@@ -3638,7 +3638,8 @@ test("a follow-up start whose cut-off history can't be mended still knows its br
 
 /**
  * A worktree on `claude/agt_1` at the tip of a 120-commit chain GitHub's branch of that name is at
- * too, its history cut off 118 commits down by an earlier fetch: more than a mend walks.
+ * too, its history cut off two commits down by an earlier fetch, with the 118 under it missing:
+ * more than a mend walks.
  */
 async function cutOffDeep() {
   const { cwd } = await prepare();
