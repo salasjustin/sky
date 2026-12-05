@@ -202,6 +202,8 @@ export async function fetchBranch(options: {
 
   const parentsOf = new Map<string, string[]>();
   const looked = new Set<string>();
+  // set once the walk goes under a cut-off root: the cap then counts history already here, not only what GitHub added
+  let belowCut = false;
   let bodies = 0;
   const queue = [sha];
   while (queue.length > 0) {
@@ -211,7 +213,9 @@ export async function fetchBranch(options: {
       // its own history may be cut off further down, where only a commit's parents are missing
       if (!looked.has(next)) {
         looked.add(next);
-        queue.push(...(await cutOffUnder(next)));
+        const roots = await cutOffUnder(next);
+        if (roots.length > 0) belowCut = true;
+        queue.push(...roots);
       }
       continue;
     }
@@ -222,7 +226,9 @@ export async function fetchBranch(options: {
     }
     if (bodies >= maxCommits) {
       throw new TooFarError(
-        `${branch} on GitHub is more than ${maxCommits} commits past anything this clone has`,
+        belowCut
+          ? `${branch}'s history here is cut off, and joining it to the default branch or a commit this clone recorded takes more than ${maxCommits} commits`
+          : `${branch} on GitHub is more than ${maxCommits} commits past anything this clone has`,
       );
     }
     bodies++;
@@ -353,7 +359,8 @@ export type DefaultSync = {
 
 /**
  * Nothing is to be brought in, but the worktree's own history may have been cut off by an earlier
- * fetch: walks from `head` through any such cut, leaving the clone's refs alone.
+ * fetch: walks from `head` through any such cut, leaving the clone's refs alone. Returns a note
+ * saying why when that fails, rather than throwing: a sync with nothing to bring in still succeeds.
  */
 async function mendHistory(options: {
   repoDir: string;
@@ -361,15 +368,20 @@ async function mendHistory(options: {
   branch: string;
   head: string;
   joinTo: string[];
-}): Promise<void> {
-  await fetchBranch({
-    repoDir: options.repoDir,
-    call: options.call,
-    branch: options.branch,
-    tip: options.head,
-    joinTo: options.joinTo,
-    keepRef: true,
-  });
+}): Promise<string | undefined> {
+  try {
+    await fetchBranch({
+      repoDir: options.repoDir,
+      call: options.call,
+      branch: options.branch,
+      tip: options.head,
+      joinTo: options.joinTo,
+      keepRef: true,
+    });
+    return undefined;
+  } catch (error) {
+    return `The history under your worktree's head (${short(options.head)}) couldn't be joined to the default branch here: ${messageOf(error)}. Your worktree was not touched.`;
+  }
 }
 
 /** The clone's tip of the default branch `name`, as the list `fetchBranch`'s `joinTo` takes. */
@@ -796,8 +808,14 @@ export async function syncAgentBranch(options: {
   const { head, outside, match } = await locateOnGitHub({ ...options, tip });
   const joinTo = await defaultTips(git(options.repoDir), options.defaultBranch);
   if (match && outside.length === 0) {
-    await mendHistory({ repoDir: options.repoDir, call, branch, head, joinTo });
-    return { published: true, notes: [] };
+    const unmended = await mendHistory({
+      repoDir: options.repoDir,
+      call,
+      branch,
+      head,
+      joinTo,
+    });
+    return { published: true, notes: unmended ? [unmended] : [] };
   }
 
   const pushed = `${commits(outside.length)} pushed from outside this sandbox`;
@@ -950,7 +968,13 @@ export async function syncOwnBranch(options: {
   const joinTo = await defaultTips(git(options.repoDir), options.defaultBranch);
   // GitHub's head is HEAD or under it, and nothing is on top of it from outside
   if (outside.length === 0 && match.sha === match.local) {
-    await mendHistory({ repoDir: options.repoDir, call, branch, head, joinTo });
+    const unmended = await mendHistory({
+      repoDir: options.repoDir,
+      call,
+      branch,
+      head,
+      joinTo,
+    });
     const ahead = Number(
       await inTree(cwd, "rev-list", "--count", `${tip}..HEAD`),
     );
@@ -958,6 +982,7 @@ export async function syncOwnBranch(options: {
       ok: true,
       lines: [
         `${at}, and your worktree already has it${ahead > 0 ? ` with ${commits(ahead)} on top not yet published` : ""}; nothing to bring in.`,
+        ...(unmended ? [unmended] : []),
       ],
     };
   }
