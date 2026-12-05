@@ -83,6 +83,9 @@ export const ClaudeUsage = z.object({
 });
 export type ClaudeUsage = z.infer<typeof ClaudeUsage>;
 
+/** A subscription's weight: a pool uses up the higher weights first. A subscription with none set counts as 1. */
+export const ClaudeWeight = z.int().min(1).max(100);
+
 /** One credential as `GET /v1/claude-credentials` lists it. */
 export const ClaudeCredentialSummary = z.object({
   /** A subscription's name, or an API key's credential: `api-key`, or `api-key:<name>` for a named one. */
@@ -99,7 +102,7 @@ export const ClaudeCredentialSummary = z.object({
   /** A subscription's last-seen usage; null before it has been probed, and for an API key. */
   usage: ClaudeUsage.nullable().default(null),
   /** A subscription's weight, 1 when none is set; null for an API key. */
-  weight: z.int().min(1).max(100).nullable().default(null),
+  weight: ClaudeWeight.nullable().default(null),
   /** The pool environments that may use this subscription. */
   poolEnvironments: z
     .array(z.object({ id: EnvironmentId, name: z.string() }))
@@ -115,11 +118,8 @@ export const ClaudeCreditCleared = z.object({
 });
 export type ClaudeCreditCleared = z.infer<typeof ClaudeCreditCleared>;
 
-/** A subscription's weight: a pool uses up the higher weights first. A subscription with none set counts as 1. */
-export const ClaudeWeight = z.int().min(1).max(100);
-
 /** The body of `PUT /v1/claude-credentials/:name/weight`. */
-export const ClaudeWeightInput = z.object({ weight: ClaudeWeight });
+export const ClaudeWeightInput = z.strictObject({ weight: ClaudeWeight });
 export type ClaudeWeightInput = z.infer<typeof ClaudeWeightInput>;
 
 /** What `PUT` and `DELETE /v1/claude-credentials/:name/weight` answer: the subscription and the weight it now has. */
