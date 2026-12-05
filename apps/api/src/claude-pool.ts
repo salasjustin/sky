@@ -105,9 +105,8 @@ export function poolExhausted(
  * lowest of the larger of its 5-hour and 7-day use), from usage no older than `USAGE_STALE_MS`;
  * ties go to the earlier in the list, and a subscription never probed, or whose last probe failed,
  * ranks after those that answered. One whose token the probe found refused is left out, like a
- * limited one. With equal weights, headroom decides alone. With every subscription out, an API
- * key with credit when the environment allows it and the server has one, else an error naming the
- * earliest reset in UTC.
+ * limited one. With every subscription out, an API key with credit when the environment allows it
+ * and the server has one, else an error naming the earliest reset in UTC.
  */
 export async function resolvePoolAuth(
   deps: { db: Db; config: Config; usage: UsageProbe; credit?: ApiKeyCredit },
