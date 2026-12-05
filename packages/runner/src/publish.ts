@@ -1010,9 +1010,21 @@ export async function publish(options: {
       git(cwd, "for-each-ref", "--format=%(objectname)", FETCHED_BASES),
     ]);
     const bases = [cloned, ...lines(fetched)].filter(Boolean);
-    const found = lines(
-      await git(cwd, "merge-base", "--all", "HEAD", ...bases).catch(() => ""),
-    );
+    // git's status 1 is "no common ancestor"; any other failure (a broken ref, a missing object) is
+    // not an answer about the history, so it is reported as git said it
+    const found =
+      bases.length === 0
+        ? []
+        : lines(
+            await git(cwd, "merge-base", "--all", "HEAD", ...bases).catch(
+              (error: unknown) => {
+                if ((error as { code?: number }).code === 1) return "";
+                throw new PublishError(
+                  `can't find ${localBranch}'s base: git merge-base failed (${gitSaid(error)})`,
+                );
+              },
+            ),
+          );
     if (found.length > 1) {
       // without --all git outputs an unspecified one of these; from any one, the rebase and the
       // commit list would take the others' history as this branch's own

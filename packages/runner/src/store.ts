@@ -138,7 +138,12 @@ const gitBytes =
         if (timer) clearTimeout(timer);
         if (code === 0) return resolve(Buffer.concat(out));
         const stderr = Buffer.concat(err).toString().trim();
-        reject(new Error(`git ${args[0]} failed: ${stderr || `exit ${code}`}`));
+        reject(
+          Object.assign(
+            new Error(`git ${args[0]} failed: ${stderr || `exit ${code}`}`),
+            { code },
+          ),
+        );
       });
       child.stdin.on("error", () => {});
       child.stdin.end(options.input);
