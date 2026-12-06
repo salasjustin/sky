@@ -162,7 +162,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         deps,
         signOut,
       };
-      if (match?.[1]) runPage(ctx, match[1], match[2]);
+      // the hash holds each id percent-encoded; decode once here so every later use encodes once
+      if (match?.[1])
+        runPage(ctx, fromHash(match[1]), match[2] ? fromHash(match[2]) : undefined);
       else overviewPage(ctx);
     };
     window.addEventListener("hashchange", route);
@@ -399,6 +401,14 @@ function overviewPage({
       },
     }),
   );
+}
+
+function fromHash(segment: string) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
 }
 
 function runPage(

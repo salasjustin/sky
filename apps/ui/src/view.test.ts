@@ -354,3 +354,26 @@ test("a run with no usage yet reads n/a for cost and turns, and with usage shows
   expect(full).toContain("cost$0.50");
   expect(full).toContain("turns4");
 });
+
+test("an attention link encodes the agent and run ids into the hash once", () => {
+  const strip = attentionStrip(
+    [
+      agent("agt/a b", {
+        id: "run/1",
+        state: "waiting_approval",
+        status: "waiting",
+        waitingSince: "2026-12-06T11:30:00.000Z",
+        pending: {
+          kind: "approval",
+          requestId: "req_9",
+          toolName: "Bash",
+          toolSummary: "ls",
+        },
+      }),
+    ],
+    NOW,
+  );
+  expect(strip.querySelector("a")?.getAttribute("href")).toBe(
+    "#/agent/agt%2Fa%20b/run%2F1",
+  );
+});

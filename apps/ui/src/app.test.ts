@@ -199,10 +199,10 @@ test("the subscriptions panel shows for a key that can read it", async () => {
   expect(root.querySelector("#subs")?.textContent).toContain("work");
 });
 
-test("an agent id from the URL is encoded into every /v1 path, so it can't reach another route", async () => {
-  const evil = "..%2F..%2Fadmin";
-  const encoded = encodeURIComponent(evil);
-  location.hash = `#/agent/${evil}/run_x`;
+test("an agent id from the URL is decoded once and encoded once into every /v1 path", async () => {
+  // the hash holds the id percent-encoded; the id itself is "../../admin"
+  location.hash = "#/agent/..%2F..%2Fadmin/run_x";
+  const encoded = "..%2F..%2Fadmin";
   const { fn, calls } = fakeFetch((path, h) =>
     h.get("authorization") === `Bearer ${KEY}` &&
     path === `/v1/agents/${encoded}/runs`
@@ -232,12 +232,7 @@ test("an agent id from the URL is encoded into every /v1 path, so it can't reach
   );
   const paths = calls.map((c) => c.path);
   expect(paths).toContain(`/v1/agents/${encoded}/runs`);
-  for (const path of paths) {
-    expect(path).not.toContain("/../");
-    expect(path).not.toContain("..%2F");
-    // the id stays one path segment, whatever it holds
-    if (path.includes("%252F")) {
-      expect(path.split("/")[3]).toBe(encoded);
-    }
-  }
+  // never double-encoded, and never a bare "../" segment
+  expect(paths.some((p) => p.includes("%25"))).toBe(false);
+  expect(paths.some((p) => p.includes("/../"))).toBe(false);
 });

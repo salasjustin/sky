@@ -93,7 +93,7 @@ export function attentionStrip(rows: AgentRow[], now: number) {
         { class: "attention-head" },
         badge(badgeOf(row)),
         h("strong", {}, row.envName),
-        h("a", { href: `#/agent/${row.id}/${run.id}` }, row.id),
+        h("a", { href: `#/agent/${encodeURIComponent(row.id)}/${encodeURIComponent(run.id)}` }, row.id),
         h(
           "span",
           { class: "muted" },
@@ -155,7 +155,7 @@ export function agentLine(row: AgentRow, now: number, changes?: string) {
         "a",
         {
           class: "agent-id",
-          href: `#/agent/${row.id}${run ? `/${run.id}` : ""}`,
+          href: `#/agent/${encodeURIComponent(row.id)}${run ? `/${encodeURIComponent(run.id)}` : ""}`,
         },
         row.id,
       ),
