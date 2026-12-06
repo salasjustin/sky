@@ -1,0 +1,382 @@
+:root {
+  --bg: #f6f7f9;
+  --card: #fff;
+  --text: #1c2026;
+  --muted: #5f6b7a;
+  --line: #d9dee5;
+  --accent: #2459d3;
+  --running: #1b7f3b;
+  --wait: #b45f06;
+  --done: #4b5563;
+  --fail: #b3261e;
+  --idle: #6b7280;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151a;
+    --card: #1b2028;
+    --text: #e6e9ee;
+    --muted: #9aa5b4;
+    --line: #2d3541;
+    --accent: #7ba5ff;
+    --running: #4cc46f;
+    --wait: #f0a54a;
+    --done: #a3adbb;
+    --fail: #ff7d73;
+    --idle: #9aa5b4;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font:
+    15px / 1.45 system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+}
+a {
+  color: var(--accent);
+}
+code,
+pre {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+h1,
+h2,
+h3 {
+  margin: 0 0 8px;
+}
+h2 {
+  font-size: 17px;
+}
+h3 {
+  font-size: 15px;
+}
+.muted {
+  color: var(--muted);
+}
+.wrap {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.error {
+  color: var(--fail);
+}
+#page,
+.top {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 12px;
+}
+.top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.top .title {
+  font-weight: 700;
+  font-size: 18px;
+  text-decoration: none;
+  color: var(--text);
+}
+.top .ghost {
+  margin-left: auto;
+}
+button,
+select,
+input {
+  font: inherit;
+  color: inherit;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  min-height: 40px;
+}
+button {
+  cursor: pointer;
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 12px;
+}
+.login {
+  max-width: 420px;
+  margin: 12vh auto 0;
+  display: grid;
+  gap: 10px;
+}
+.indicator {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}
+.indicator-none {
+  display: none;
+}
+.indicator-live {
+  color: var(--running);
+}
+.indicator-reconnecting,
+.indicator-polling {
+  color: var(--wait);
+}
+.filters {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+.attention {
+  margin-bottom: 16px;
+}
+.attention-item {
+  border-left: 4px solid var(--wait);
+}
+.attention-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.request {
+  margin: 8px 0;
+}
+.command {
+  margin-top: 6px;
+}
+.command code {
+  display: block;
+  padding: 6px 8px;
+  background: var(--bg);
+  border-radius: 6px;
+  overflow-x: auto;
+  user-select: all;
+}
+.overview {
+  display: grid;
+  gap: 12px;
+}
+.env-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.env-status {
+  font-size: 12px;
+  color: var(--muted);
+}
+.env-failed {
+  color: var(--fail);
+}
+.env-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 4px 0 8px;
+}
+.env-facts dt {
+  color: var(--muted);
+}
+.env-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.count {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.agents {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.agent {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.agent-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.agent-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 13px;
+  margin-top: 2px;
+}
+.badge {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 10px;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+.badge-running {
+  color: var(--running);
+}
+.badge-waiting_approval,
+.badge-waiting_answer {
+  color: var(--wait);
+}
+.badge-finished {
+  color: var(--done);
+}
+.badge-failed {
+  color: var(--fail);
+}
+.badge-stopped,
+.badge-idle {
+  color: var(--idle);
+}
+.subs {
+  margin-top: 20px;
+  display: grid;
+  gap: 12px;
+}
+.bar-row {
+  display: grid;
+  grid-template-columns: 36px 1fr;
+  gap: 2px 8px;
+  align-items: center;
+  margin: 4px 0;
+}
+.bar-value {
+  grid-column: 2;
+  font-size: 12px;
+  color: var(--muted);
+}
+.bar {
+  height: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.fill {
+  height: 100%;
+  background: var(--running);
+}
+.fill.hot {
+  background: var(--fail);
+}
+.run-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.follow {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.follow input {
+  min-height: 0;
+}
+.run-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+}
+.run-facts dt {
+  color: var(--muted);
+}
+.run-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.feed {
+  margin-top: 12px;
+  display: grid;
+  gap: 6px;
+}
+.msg {
+  margin: 0;
+}
+.tool {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: var(--card);
+}
+.tool summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.tool.failed {
+  border-color: var(--fail);
+}
+.tool-name {
+  font-weight: 600;
+}
+.output {
+  margin: 6px 0 0;
+  max-height: 360px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.note {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border-left: 4px solid var(--line);
+  background: var(--card);
+}
+.note-wait {
+  border-color: var(--wait);
+}
+.note-warn {
+  border-color: var(--wait);
+}
+.note-ok {
+  border-color: var(--running);
+}
+.note-fail {
+  border-color: var(--fail);
+}
+details.more summary {
+  cursor: pointer;
+  list-style: none;
+}
+@media (min-width: 760px) {
+  .filters {
+    grid-template-columns: 1fr 1fr 2fr;
+  }
+  .overview {
+    grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
+    align-items: start;
+  }
+  .subs {
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  }
+  .subs h2 {
+    grid-column: 1 / -1;
+    margin: 0;
+  }
+}

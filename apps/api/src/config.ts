@@ -12,6 +12,9 @@ const bundledRunner = fileURLToPath(new URL("./runner.mjs", import.meta.url));
 // likewise the CLI bundle, which GET /cli/sky.mjs serves
 const bundledCli = fileURLToPath(new URL("./sky.mjs", import.meta.url));
 
+// and the dashboard's files, which GET /ui serves
+const bundledUi = fileURLToPath(new URL("./ui", import.meta.url));
+
 const json = z.string().transform((s, ctx) => {
   try {
     return JSON.parse(s) as unknown;
@@ -36,6 +39,7 @@ const configSchema = z
     PUBLIC_BASE_URL: z.url({ protocol: /^https?$/ }),
     RUNNER_BUNDLE_PATH: z.string().min(1).default(bundledRunner),
     CLI_BUNDLE_PATH: z.string().min(1).default(bundledCli),
+    UI_DIR: z.string().min(1).default(bundledUi),
     /** A run with no event for this long is failed with `runner_timeout`. */
     RUN_TIMEOUT_MINUTES: z.coerce.number().positive().default(30),
     /**
@@ -104,6 +108,7 @@ export type Config = {
   publicBaseUrl: string;
   runnerBundlePath: string;
   cliBundlePath: string;
+  uiDir: string;
   runTimeoutMs: number;
   runProbeMs: number;
   launchDeadlineMs: number;
@@ -188,6 +193,7 @@ export function loadConfig(
         publicBaseUrl: e.PUBLIC_BASE_URL,
         runnerBundlePath: e.RUNNER_BUNDLE_PATH,
         cliBundlePath: e.CLI_BUNDLE_PATH,
+        uiDir: e.UI_DIR,
         runTimeoutMs: e.RUN_TIMEOUT_MINUTES * 60_000,
         runProbeMs:
           (e.RUN_PROBE_MINUTES ?? Math.min(5, e.RUN_TIMEOUT_MINUTES / 2)) *

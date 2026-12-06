@@ -2,6 +2,7 @@
   "files": [],
   "references": [
     { "path": "apps/api" },
+    { "path": "apps/ui" },
     { "path": "packages/runner" },
     { "path": "packages/mcp" },
     { "path": "packages/cli" },

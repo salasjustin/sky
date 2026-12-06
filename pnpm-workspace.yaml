@@ -1,5 +1,6 @@
 packages:
   - apps/api
+  - apps/ui
   - packages/runner
   - packages/mcp
   - packages/cli

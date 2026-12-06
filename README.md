@@ -579,6 +579,19 @@ The API answers at once (`202`), as soon as the link works, and the build goes o
 
 Over REST it is `POST`, `GET` and `DELETE /v1/agents/:id/preview` (`{ "port", "build"?, "start"?, "ttlSeconds"? }` to start), and over MCP the `preview` tool. A `runs` key can preview only the agents it started.
 
+## Dashboard
+
+`https://<your-app>.fly.dev/ui` is a read-only page for watching what every environment and agent is doing. It changes nothing: there are no buttons to approve, answer, start or stop.
+
+- **Sign in.** Paste a Sky API key, admin or issued. The page keeps it in the tab's `sessionStorage`, so it is gone when the tab closes or you press Sign out; it is never put in a URL, a cookie or `localStorage`. The page's files are public like `/cli/sky.mjs` and hold no data; everything shown is read from `/v1` with your key. A key that can't read a section shows "not allowed for this key" there.
+- **Overview.** One card per environment (repo, status, runtime, Claude credential, agent counts by state) with its agents underneath, newest first: state, branch, when the latest run started, and a link to the branch's changes on GitHub once a run has published. Filter by environment or state (by default, everything except what finished over 24 hours ago) or search environment, agent id and branch.
+- **Needs attention.** Agents waiting on an approval or a question, with the tool and request, how long they have waited, and the `sky approve` or `sky answer` command to run.
+- **Live.** The page follows `/v1/stream`, and if it drops, reconnects and falls back to polling every 15 seconds; the corner shows live, reconnecting or polling.
+- **A run.** Click an agent to see its runs, the run's state, credential, duration, cost and turns, and its live feed: messages, one collapsed line per tool call (output on expand), and approvals, answers and warnings highlighted.
+- **Subscriptions.** With the admin key, each subscription's 5-hour and 7-day use, weight, limit and runs today.
+
+Times show in your browser's local time. `UI_DIR` overrides where the server reads the page's files from.
+
 ## REST API
 
 All routes live under `/v1`. Ids are prefixed: `env_…`, `agent_…`, `run_…`.

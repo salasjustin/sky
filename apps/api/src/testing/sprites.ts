@@ -19,6 +19,7 @@ export const testConfig = (overrides: Partial<Config> = {}): Config => ({
   publicBaseUrl: "https://sky.test",
   runnerBundlePath: "/unused/runner.mjs",
   cliBundlePath: "/unused/sky.mjs",
+  uiDir: "/unused/ui",
   runTimeoutMs: 30 * 60_000,
   runProbeMs: 5 * 60_000,
   launchDeadlineMs: 15 * 60_000,
