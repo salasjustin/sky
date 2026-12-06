@@ -564,8 +564,8 @@ export function runHeader(run: RunSummary, pr: string | null) {
       "duration",
       usage ? span(usage.durationMs) : ended ? "unknown" : "running",
     ),
-    ...fact("cost", usage ? `$${usage.costUsd.toFixed(2)}` : "—"),
-    ...fact("turns", usage ? String(usage.turns) : "—"),
+    ...fact("cost", usage ? `$${usage.costUsd.toFixed(2)}` : "n/a"),
+    ...fact("turns", usage ? String(usage.turns) : "n/a"),
     ...(pr
       ? fact("pull request", link(pr, pr.replace("https://github.com/", "")))
       : []),

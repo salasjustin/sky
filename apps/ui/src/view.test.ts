@@ -14,6 +14,7 @@ import {
   OUTPUT_MAX,
   overview,
   RunFeed,
+  runHeader,
   subscriptionsPanel,
 } from "./view.js";
 
@@ -319,4 +320,37 @@ test("subscriptions show 5-hour and 7-day bars, weight, limit and runs; API keys
   expect(
     panel.querySelector("[data-credential='api-key']")?.textContent,
   ).toContain("out of credit");
+});
+
+test("a run with no usage yet reads n/a for cost and turns, and with usage shows both", () => {
+  const run = {
+    id: "run_1",
+    status: "running",
+    summary: null,
+    usage: null,
+    error: null,
+    claudeCredential: null,
+    createdAt: "2026-12-06T11:00:00.000Z",
+    compareUrl: null,
+    rollup: null,
+    pendingRequest: null,
+  };
+  const empty = runHeader(run, null).textContent ?? "";
+  expect(empty).toContain("costn/a");
+  expect(empty).toContain("turnsn/a");
+  const full = runHeader(
+    {
+      ...run,
+      usage: {
+        costUsd: 0.5,
+        turns: 4,
+        durationMs: 60_000,
+        inputTokens: 1,
+        outputTokens: 1,
+      },
+    },
+    null,
+  ).textContent;
+  expect(full).toContain("cost$0.50");
+  expect(full).toContain("turns4");
 });
