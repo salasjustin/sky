@@ -146,3 +146,53 @@ test("a refused key stops the feed and says so, with no retry", async () => {
   await new Promise((r) => setTimeout(r, 20));
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
+
+test("a reconnect that fails again inside one poll interval leaves one poll loop, not two", async () => {
+  const held: (() => void)[] = [];
+  // the poll interval's sleeps wait for the test; every other wait is a tick
+  const sleep = (ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      if (signal.aborted) return resolve();
+      signal.addEventListener("abort", () => resolve(), { once: true });
+      if (ms === 15_000) held.push(resolve);
+      else setTimeout(resolve, 1);
+    });
+  let calls = 0;
+  // connect fails x3, connects, fails x3, then waits for the stop
+  const fetchMock = async (_path: string, init?: RequestInit) => {
+    calls++;
+    if (calls === 4) return sse(": ping\n\n");
+    if (calls <= 7) throw new TypeError("network down");
+    return new Promise<Response>((_, reject) =>
+      init?.signal?.addEventListener("abort", () =>
+        reject(new Error("aborted")),
+      ),
+    );
+  };
+  let polls = 0;
+  const stop = followStream({
+    path: "/v1/stream",
+    key: "k",
+    fetch: fetchMock as unknown as typeof fetch,
+    sleep,
+    random: () => 1,
+    pollMs: 15_000,
+    failuresBeforePolling: 3,
+    poll: async () => {
+      polls++;
+    },
+    onFrame: () => undefined,
+  });
+  // the second poll loop starts while the first still sleeps out its interval
+  await vi.waitFor(() => expect(held).toHaveLength(2));
+  expect(polls).toBe(2);
+  for (const wake of held.splice(0)) wake();
+  // the older loop ends on waking; the newer polls and sleeps again
+  await vi.waitFor(() => expect(held).toHaveLength(1));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(polls).toBe(3);
+  for (const wake of held.splice(0)) wake();
+  await vi.waitFor(() => expect(polls).toBe(4));
+  await vi.waitFor(() => expect(held).toHaveLength(1));
+  stop();
+});

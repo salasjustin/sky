@@ -135,8 +135,12 @@ export function followStream(options: FeedOptions): () => void {
     onStatus(next);
   };
 
+  // each poll loop holds the generation it started under; a reconnect or a newer loop moves it on,
+  // so a loop still sleeping out its interval ends instead of running beside the next one
+  let generation = 0;
   const pollLoop = async () => {
-    while (polling && !signal.aborted) {
+    const mine = ++generation;
+    while (polling && generation === mine && !signal.aborted) {
       try {
         await poll?.();
       } catch {
@@ -167,6 +171,7 @@ export function followStream(options: FeedOptions): () => void {
         connected = true;
         failures = 0;
         polling = false;
+        generation++;
         setStatus("live");
         const parser = new SseParser();
         const decoder = new TextDecoder();
@@ -211,6 +216,7 @@ export function followStream(options: FeedOptions): () => void {
   void run();
   return () => {
     polling = false;
+    generation++;
     abort.abort();
   };
 }
