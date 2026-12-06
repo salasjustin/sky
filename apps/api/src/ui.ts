@@ -10,7 +10,7 @@ import { apiError } from "./errors.js";
 export const UI_CSP =
   "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-// the files the build puts in the dashboard directory; a request names one of these or the page
+// the files the build puts in the dashboard directory; any other name is a 404
 // a Map, not an object literal: a name like "constructor" must miss, not find Object.prototype
 const FILES = new Map([
   ["app.js", { file: "app.js", type: "text/javascript; charset=utf-8" }],
