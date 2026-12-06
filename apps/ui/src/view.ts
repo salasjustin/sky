@@ -93,7 +93,13 @@ export function attentionStrip(rows: AgentRow[], now: number) {
         { class: "attention-head" },
         badge(badgeOf(row)),
         h("strong", {}, row.envName),
-        h("a", { href: `#/agent/${encodeURIComponent(row.id)}/${encodeURIComponent(run.id)}` }, row.id),
+        h(
+          "a",
+          {
+            href: `#/agent/${encodeURIComponent(row.id)}/${encodeURIComponent(run.id)}`,
+          },
+          row.id,
+        ),
         h(
           "span",
           { class: "muted" },
