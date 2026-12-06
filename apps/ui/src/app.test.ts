@@ -198,3 +198,46 @@ test("the subscriptions panel shows for a key that can read it", async () => {
   await vi.waitFor(() => expect(root.querySelector("#subs")).not.toBeNull());
   expect(root.querySelector("#subs")?.textContent).toContain("work");
 });
+
+test("an agent id from the URL is encoded into every /v1 path, so it can't reach another route", async () => {
+  const evil = "..%2F..%2Fadmin";
+  const encoded = encodeURIComponent(evil);
+  location.hash = `#/agent/${evil}/run_x`;
+  const { fn, calls } = fakeFetch((path, h) =>
+    h.get("authorization") === `Bearer ${KEY}` &&
+    path === `/v1/agents/${encoded}/runs`
+      ? json({
+          data: [
+            {
+              id: "run_x",
+              status: "running",
+              summary: null,
+              usage: null,
+              error: null,
+              claudeCredential: null,
+              createdAt: "2026-12-06T09:00:00.000Z",
+              compareUrl: null,
+              rollup: null,
+              pendingRequest: null,
+            },
+          ],
+        })
+      : undefined,
+  );
+  await signIn(fn);
+  await vi.waitFor(() =>
+    expect(
+      calls.some((c) => c.path === `/v1/agents/${encoded}/runs/run_x/stream`),
+    ).toBe(true),
+  );
+  const paths = calls.map((c) => c.path);
+  expect(paths).toContain(`/v1/agents/${encoded}/runs`);
+  for (const path of paths) {
+    expect(path).not.toContain("/../");
+    expect(path).not.toContain("..%2F");
+    // the id stays one path segment, whatever it holds
+    if (path.includes("%252F")) {
+      expect(path.split("/")[3]).toBe(encoded);
+    }
+  }
+});

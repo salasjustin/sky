@@ -84,7 +84,11 @@ export function createApi(
       return rows;
     },
     runs: async (agentId: string) =>
-      (await get<{ data: RunSummary[] }>(`/v1/agents/${agentId}/runs`)).data,
+      (
+        await get<{ data: RunSummary[] }>(
+          `/v1/agents/${encodeURIComponent(agentId)}/runs`,
+        )
+      ).data,
     credentials: async () =>
       (await get<{ data: Credential[] }>("/v1/claude-credentials")).data,
   };

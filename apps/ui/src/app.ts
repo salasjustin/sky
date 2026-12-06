@@ -481,7 +481,7 @@ function runPage(
   }
 
   picker.addEventListener("change", () => {
-    location.hash = `#/agent/${agentId}/${picker.value}`;
+    location.hash = `#/agent/${encodeURIComponent(agentId)}/${encodeURIComponent(picker.value)}`;
   });
 
   void load().then((ok) => {
@@ -489,7 +489,7 @@ function runPage(
     const run = current;
     stops.push(
       followStream({
-        path: `/v1/agents/${agentId}/runs/${run}/stream`,
+        path: `/v1/agents/${encodeURIComponent(agentId)}/runs/${encodeURIComponent(run)}/stream`,
         key,
         fetch: doFetch,
         pollMs: deps.pollMs ?? 15_000,
