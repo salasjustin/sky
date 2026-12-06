@@ -30,6 +30,7 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
       publicBaseUrl: "https://sky.example.com",
       runnerBundlePath: expect.stringMatching(/\/runner\.mjs$/),
       cliBundlePath: expect.stringMatching(/\/sky\.mjs$/),
+      uiDir: expect.stringMatching(/\/ui$/),
       runTimeoutMs: 30 * 60_000,
       runProbeMs: 5 * 60_000,
       launchDeadlineMs: 15 * 60_000,

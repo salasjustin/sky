@@ -26,6 +26,7 @@ import { createBundleInstaller } from "./runner-bundle.js";
 import { registerStoredValues, secretRoutes } from "./secrets.js";
 import { createSpriteHealth, type SpriteHealth } from "./sprite-health.js";
 import { SPRITES_TIMEOUT_MS, type SpriteOps } from "./sprites.js";
+import { uiRoutes } from "./ui.js";
 import { webhookRoutes } from "./webhooks.js";
 
 export type AppDeps = {
@@ -202,6 +203,8 @@ export function createApp({
         return apiError(c, 404, "not_found", "this server has no CLI bundle");
       }
     })
+    // public like the CLI bundle: the files hold nothing, and the page reads /v1 with the key typed into it
+    .route("/", uiRoutes(config.uiDir))
     .get("/healthz", (c) => {
       try {
         db.$client.prepare("select 1").get();

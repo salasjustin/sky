@@ -14,7 +14,7 @@ COPY . .
 # scripts skipped: the bundle needs only esbuild, and the runtime better-sqlite3 is installed below
 RUN pnpm install --frozen-lockfile --offline --ignore-scripts \
   && pnpm --filter '@sky/api...' build
-# runtime tree: the bundle, migrations at ../drizzle from it, and the bundle's one external
+# runtime tree: the bundle (runner, CLI and dashboard files beside it), migrations at ../drizzle from it, and the bundle's one external
 WORKDIR /out
 RUN cp -R /repo/apps/api/dist/bundle /repo/apps/api/dist/drizzle . \
   && echo '{"private":true,"type":"module"}' > package.json \

@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "pnpm --filter @sky/api --filter @sky/runner --filter @sky/cli build",
+    "build": "pnpm --filter @sky/api --filter @sky/runner --filter @sky/cli --filter @sky/ui build",
     "typecheck": "tsc -b",
     "lint": "biome check && node lint/check-fixtures.mjs",
     "test": "vitest run"
