@@ -4366,7 +4366,14 @@ test("a runner gone from a sprite whose pid 1 started after the probe began, tho
   );
 });
 
-test("a runner gone after a decision resumed its run, from a sprite that booted while the run waited, fails as runner_lost asking for the decision again, not sandbox_restarted", async () => {
+/**
+ * Lets a run started 600 s ago wait from 500 s ago, a person's decision resume it 320 s ago, then
+ * `afterDecision` record what the runner did since, and its runner be found gone on a sprite that
+ * booted `RESTART_SEC` ago.
+ */
+async function sweepGoneAfterDecision(
+  afterDecision: (runId: string) => void = () => {},
+) {
   const envId = readyEnv();
   const { agent, run, token } = await runningRun(envId);
   await postEvent(token, {
@@ -4381,10 +4388,9 @@ test("a runner gone after a decision resumed its run, from a sprite that booted 
     payload: { request: { kind: "question", requestId, prompt: "which?" } },
   });
   beganAgo(run.id, 600_000);
-  // the wait began 400 s ago; the sprite booted 300 s ago, waking cold for the decision
   db.$client
     .prepare("update run_requests set created_at = ? where id = ?")
-    .run(new Date(Date.now() - 400_000).toISOString(), requestId);
+    .run(new Date(Date.now() - 500_000).toISOString(), requestId);
   const decided = db.transaction((tx) =>
     decideRequest(tx, agent.id as AgentId, {
       requestId: requestId as RequestId,
@@ -4393,17 +4399,37 @@ test("a runner gone after a decision resumed its run, from a sprite that booted 
     }),
   );
   expect(decided.kind).toBe("decided");
+  db.$client
+    .prepare(
+      "update events set ts = ? where run_id = ? and type = 'run.resumed'",
+    )
+    .run(new Date(Date.now() - 320_000).toISOString(), run.id);
+  afterDecision(run.id);
   pgrepAnswers(1);
   diagnosticsAnswer(
     diagnosticsReport({ availableMb: 5_000, bootSec: RESTART_SEC }),
   );
   const { prober } = proberOver();
   await prober.sweep(silentFor(config.runProbeMs + 1000));
-  const sprite = spriteNameFor(envId);
+  return { run, sprite: spriteNameFor(envId) };
+}
+
+test("a runner gone after a decision resumed its run, from a sprite that booted while the run waited, fails as runner_lost asking for the decision again, not sandbox_restarted", async () => {
+  const { run, sprite } = await sweepGoneAfterDecision();
   expect(runFailure(run.id)).toBe(waitRunnerGoneError(sprite));
   expect(logs).toContain(
     `run ${run.id} failed: runner_lost on sprite ${sprite}`,
   );
+});
+
+test("a runner gone from a sprite that booted after the runner reported past a decision fails as sandbox_restarted, not as the decision's lost runner", async () => {
+  const { run } = await sweepGoneAfterDecision((runId) => {
+    insertEvent(runId, "claude.PreToolUse", Date.now() - 310_000, {
+      ...bashCall("pnpm test:e2e"),
+      toolUseId: "t1",
+    });
+  });
+  expect(runFailure(run.id)).toMatch(/^sandbox_restarted: /);
 });
 
 /** Lets a started run's runner be found gone on a restarted sprite, its Bash call put in the store by `store`. */
