@@ -36,7 +36,12 @@ import { boot } from "./boot.js";
 import { CGROUP_RESET, WAKE_ATTEMPTS, WAKE_RETRY_MS } from "./cgroup.js";
 import type { Config } from "./config.js";
 import { envSecretAad, seal } from "./crypto.js";
-import { holdArgv, releaseArgv, waitRunnerGoneError } from "./launch.js";
+import {
+  holdArgv,
+  releaseArgv,
+  wakeFileOf,
+  waitRunnerGoneError,
+} from "./launch.js";
 import { createRunProber } from "./probe.js";
 import { KnownSecrets } from "./redact.js";
 import { decideRequest } from "./requests.js";
@@ -251,6 +256,10 @@ test("launch uploads the bundle, then starts the runner as a detached session an
     PUBLISH_WAIT_MINUTES: "60",
     LAUNCH_DEADLINE_MINUTES: "15",
   });
+  // the file the API touches to wake the runner is the one the runner derives from PROMPT_FILE: `.wake` for `.prompt`
+  expect(wakeFileOf(run.id)).toBe(
+    String(session?.env.PROMPT_FILE).replace(/\.prompt$/, ".wake"),
+  );
   // the secrets ride in a file only the sprite user can read, which the command sources and deletes
   expect(envFileOf(wire, session)).toEqual({
     SKY_RUNTIME: "claude-code",

@@ -571,6 +571,41 @@ test("a decision whose sprite can't be woken is still recorded, and the run is l
   );
 });
 
+test("a decision whose wake hangs past the wake limit still answers 200 with the run running and the decision stored, and the late wake's failure is logged", async () => {
+  const { requestId } = await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  wire.hangs = (call) => call.includes(" pgrep ");
+  // the hung look answers 503 five seconds after the API stopped waiting on it
+  wire.hangMs = 20_000;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const deciding = decide("answers", { requestId, answer: "main" });
+  const isSettled = settled(deciding);
+  // the wake is under way once its exec reached the sprite; the limit counts from there
+  await expect.poll(() => wire.calls.includes(lookForRunner())).toBe(true);
+  await vi.advanceTimersByTimeAsync(14_999);
+  expect(isSettled()).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  const res = await deciding;
+  expect(res.status).toBe(200);
+  expect((await decidedRun(res)).status).toBe("running");
+  expect(statuses().run).toBe("running");
+  expect(storedDecision()).toEqual({
+    requestId,
+    decision: "answer",
+    answer: "main",
+  });
+  expect(logged).not.toContainEqual(expect.stringMatching(/^waking /));
+  // the abandoned look fails on its own once the sprite's 503 comes
+  await vi.advanceTimersByTimeAsync(5_000);
+  await expect
+    .poll(() => logged)
+    .toContainEqual(
+      expect.stringMatching(/^waking sky-env_test for run_test failed: /),
+    );
+  // nothing found the runner gone, so nothing failed the run
+  expect(statuses().run).toBe("running");
+});
+
 const errorCode = async (res: Response) =>
   ((await res.json()) as { error: { code: string } }).error.code;
 

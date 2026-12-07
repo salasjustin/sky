@@ -3071,27 +3071,39 @@ describe("the Claude credential of a run", () => {
   });
 });
 
-test("the PreToolUse hook outlasts the longest wait, so a late approval still reaches the tool call", async () => {
-  const query = scripted([init, success]);
-  const publishWaitMs = 120 * 60_000;
-  await runSession(
-    { ...config, publishWaitMs },
-    {
-      query,
-      post: recorder().post,
-      signal: new AbortController().signal,
-      awaitDecision: noDecision,
-    },
-  );
-  const matchers = query.calls[0]?.options.hooks?.PreToolUse ?? [];
-  expect(matchers).not.toHaveLength(0);
-  for (const { timeout } of matchers) {
-    // seconds; a call queued behind other waits needs several wait timeouts
-    expect(timeout).toBeGreaterThanOrEqual((10 * publishWaitMs) / 1000);
-    // past 2^31-1 ms a Node timer fires at once; a tenth of that leaves room for drift in the SDK
-    expect((timeout ?? 0) * 1000).toBeLessThan(2 ** 31 / 10);
-  }
-});
+test.each([
+  [
+    "the publish limit the longer",
+    { approvalWaitMs: 60_000, publishWaitMs: 120 * 60_000 },
+  ],
+  [
+    "the approval limit the longer",
+    { approvalWaitMs: 120 * 60_000, publishWaitMs: 2 * 60_000 },
+  ],
+])(
+  "the PreToolUse hook outlasts the longest wait, so a late approval still reaches the tool call, with %s",
+  async (_, limits) => {
+    const query = scripted([init, success]);
+    const longestMs = Math.max(limits.approvalWaitMs, limits.publishWaitMs);
+    await runSession(
+      { ...config, ...limits },
+      {
+        query,
+        post: recorder().post,
+        signal: new AbortController().signal,
+        awaitDecision: noDecision,
+      },
+    );
+    const matchers = query.calls[0]?.options.hooks?.PreToolUse ?? [];
+    expect(matchers).not.toHaveLength(0);
+    for (const { timeout } of matchers) {
+      // seconds; a call queued behind other waits needs several wait timeouts
+      expect(timeout).toBeGreaterThanOrEqual((10 * longestMs) / 1000);
+      // past 2^31-1 ms a Node timer fires at once; a tenth of that leaves room for drift in the SDK
+      expect((timeout ?? 0) * 1000).toBeLessThan(2 ** 31 / 10);
+    }
+  },
+);
 
 test("a stop before setup ends the run without making the worktree or starting the session", async () => {
   const { posted, post } = recorder();
@@ -9549,5 +9561,68 @@ describe("each kind of wait gets its own limit", () => {
     ]);
     expect(near(recorded.waits[0]?.leftMs, publishWaitMs)).toBe(true);
     expect(near(recorded.waits[0]?.leftMs, approvalWaitMs)).toBe(false);
+  });
+});
+
+describe("which call a wait ignores as its own", () => {
+  /** Whether other work was live as each wait opened, from the `work` the wait is given. */
+  const busyAtEachWait = (deps: ReturnType<typeof api>["deps"]) => {
+    const busy: (boolean | undefined)[] = [];
+    return {
+      busy,
+      deps: {
+        ...deps,
+        awaitDecision: ((id, signal, deadline, work) => {
+          busy.push(work?.busy());
+          return deps.awaitDecision(id, signal, deadline, work);
+        }) as typeof deps.awaitDecision,
+      },
+    };
+  };
+
+  test("a publish or sync wait with nothing else running lets the sprite sleep: its own call is no other work", async () => {
+    const { deps } = api(decided({ decision: "approve" }));
+    const recorded = busyAtEachWait(deps);
+    const query = scripted([
+      init,
+      async (options: Options) => {
+        const token = await callWithToken(options, SYNC_CALL, "t1");
+        await askBroker(options, { op: "sync", token });
+      },
+      success,
+    ]);
+    await runSession(
+      { ...config, approvalPolicy: [] },
+      {
+        ...recorded.deps,
+        query,
+        connector: { GITHUB_CONNECTOR: "conn_123" },
+      },
+    );
+    expect(recorded.busy).toEqual([false]);
+  });
+
+  test("a permission wait while another tool call runs keeps the sprite awake", async () => {
+    const { sent, deps } = api(decided({ decision: "approve" }));
+    const recorded = busyAtEachWait(deps);
+    const query = scripted([
+      init,
+      async (options: Options) => {
+        // not held by the policy, so it runs and stays in flight
+        await fire(options, "PreToolUse", {
+          tool_name: "Bash",
+          tool_input: { command: "git status" },
+          tool_use_id: "t0",
+        });
+        await fire(options, "PreToolUse", gitPush);
+      },
+      success,
+    ]);
+    await runSession(
+      { ...config, approvalPolicy: ["Bash(git push:*)"] },
+      { ...recorded.deps, query },
+    );
+    expect(waitingSummaries(sent)).toEqual(["git push origin main"]);
+    expect(recorded.busy).toEqual([true]);
   });
 });

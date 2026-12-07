@@ -292,16 +292,21 @@ describe("a wait that lets the sprite sleep", () => {
 
   test("a touch that landed before the runner began to watch is not missed", async () => {
     answering(2);
-    const waiter = sleepingWaiter();
     // the file is removed when the wait begins, so touch it in the pause, which is after the first look
-    hold.pause = async () => {
-      steps.push("pause");
-      writeFileSync(wakeFile, "");
+    const touchingHold = {
+      pause: async () => {
+        steps.push("pause");
+        writeFileSync(wakeFile, "");
+      },
+      resume: hold.resume,
     };
+    const waiter = createDecisionWaiter({
+      ...options,
+      sleeping: { hold: touchingHold, wakeFile, recheckMs: 60_000 },
+    });
     expect(
       await waiter("req_1", new AbortController().signal, inAMinute()),
     ).toEqual(decision);
-    hold.pause = async () => void steps.push("pause");
   });
 
   test("looks again by itself every recheck, a short request each time and never a held one", async () => {

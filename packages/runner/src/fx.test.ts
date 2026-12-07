@@ -495,6 +495,18 @@ const scenarios = {
     note({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "failed", content: [], command_result: { exit_code: null, signal: 15 } });
     finish("cancelled");
   },
+  // a call approved and still running when a second one asks for approval
+  async parallel() {
+    const one = { action: "run", command: "touch one.txt" };
+    call("call_1", "shell", "execute", one);
+    await permission("call_1", "shell", "execute", one);
+    const two = { action: "run", command: "touch two.txt" };
+    call("call_2", "shell", "execute", two);
+    await permission("call_2", "shell", "execute", two);
+    completed("call_2", "ok");
+    completed("call_1", "ok");
+    finish("end_turn");
+  },
   async nonzero() {
     call("call_1", "shell", "execute", { action: "run", command: "false" });
     await permission("call_1", "shell", "execute", { action: "run", command: "false" });
@@ -590,6 +602,8 @@ describe("runFxSession", () => {
   let events: RunnerEventPost[];
   /** The tool each wait was for, and the time it was given to be answered in, from when it was asked. */
   let waitLeft: { tool: string; leftMs: number }[];
+  /** Whether other work was live as each wait opened, from the `work` the wait is given. */
+  let waitBusy: (boolean | undefined)[];
   let warnings: string[];
   let decide: (request: {
     toolName?: string;
@@ -627,6 +641,7 @@ describe("runFxSession", () => {
     logFile = join(root, "fx.log");
     events = [];
     waitLeft = [];
+    waitBusy = [];
     warnings = [];
     decide = () => "approve";
     config = {
@@ -670,7 +685,7 @@ describe("runFxSession", () => {
       PendingRequest.parse(event.payload.request);
     events.push(event);
   };
-  const awaitDecision: AwaitDecision = async (id, _signal, deadline) => {
+  const awaitDecision: AwaitDecision = async (id, _signal, deadline, work) => {
     const requestId = id as RequestId;
     const waiting = events.find(
       (e) =>
@@ -682,6 +697,7 @@ describe("runFxSession", () => {
       tool: request && "toolName" in request ? request.toolName : "",
       leftMs: deadline - Date.now(),
     });
+    waitBusy.push(work?.busy());
     const verdict = decide(request && "toolName" in request ? request : {});
     if (verdict === "nobody") return { kind: "expired" };
     if (verdict === "deny-with-reason")
@@ -1257,6 +1273,12 @@ describe("runFxSession", () => {
     expect(existsSync(logFile)).toBe(false);
   });
 
+  test("a permission wait while another call runs reads busy: only a wait's own call is no other work", async () => {
+    expect(await run("parallel")).toBe(0);
+    // the first call's wait had nothing else running; the second's has the first
+    expect(waitBusy).toEqual([false, true]);
+  });
+
   describe("publish through the broker", () => {
     const plan = {
       localBranch: "claude/agt_1",
@@ -1297,6 +1319,12 @@ describe("runFxSession", () => {
       expect(await publishing()).toBe(0);
       expect(waitLeft.map((w) => w.tool)).toEqual(["Publish"]);
       expect(nearLimit(waitLeft[0]?.leftMs, 3_600_000)).toBe(true);
+    });
+
+    test("a publish wait with nothing else running reads idle: its own call is no other work", async () => {
+      expect(await publishing()).toBe(0);
+      expect(approvals()).toEqual(["Publish"]);
+      expect(waitBusy).toEqual([false]);
     });
 
     test("the runner's own publish command asks nothing as a Bash call, gets its token through a file, and opens the broker's one approval", async () => {

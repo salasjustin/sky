@@ -282,3 +282,16 @@ test("waitMsFor gives a publish or sync the publish limit and every other reques
   );
   expect(longestWaitMs(limits)).toBe(3_600_000);
 });
+
+test("longestWaitMs is the approval limit when an operator sets it above the publish limit", () => {
+  const config = loadConfig({
+    ...env,
+    APPROVAL_WAIT_MINUTES: "10",
+    PUBLISH_WAIT_MINUTES: "2",
+  });
+  expect(waitMsFor(config, { kind: "question" })).toBe(600_000);
+  expect(waitMsFor(config, { kind: "approval", toolName: "Sync" })).toBe(
+    120_000,
+  );
+  expect(longestWaitMs(config)).toBe(600_000);
+});
