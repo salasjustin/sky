@@ -581,7 +581,7 @@ test("a decision whose wake hangs past the wake limit still answers 200 with the
   const deciding = decide("answers", { requestId, answer: "main" });
   const isSettled = settled(deciding);
   // the wake is under way once its exec reached the sprite; the limit counts from there
-  // not expect.poll: under fake timers it advances them itself, past the limit
+  // not expect.poll: under fake timers each failed check advances them by its interval, eating into the limit
   while (!wire.calls.includes(lookForRunner()))
     await new Promise((resolve) => setImmediate(resolve));
   await vi.advanceTimersByTimeAsync(14_999);
