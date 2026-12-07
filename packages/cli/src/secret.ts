@@ -11,6 +11,16 @@ const readValue = (name: string, io: Io) =>
     empty: `the value for ${name} is empty`,
   });
 
+/** `--connector=-`: the connection id comes from stdin, like a value, so it never sits in argv. */
+const CONNECTOR_FROM_STDIN = "-";
+
+const readConnector = (name: string, io: Io) =>
+  readStdinValue(io, {
+    prompt: `Connection id for ${name}: `,
+    noun: "connection id",
+    empty: `the connection id for ${name} is empty`,
+  });
+
 /** Always lists: a name may itself be shaped like an id, so an id-shaped ref matches an id first, then a name. */
 export async function resolveEnv(
   api: Api,
@@ -82,7 +92,12 @@ export async function secretSet(
   const body =
     connector === undefined
       ? { value: await readValue(name, io) }
-      : { connector };
+      : {
+          connector:
+            connector === CONNECTOR_FROM_STDIN
+              ? await readConnector(name, io)
+              : connector,
+        };
   const envId = await resolveEnvId(api, envRef, out);
   if (envId === undefined) return 1;
   const result = await api.putSecret(envId, name, body);

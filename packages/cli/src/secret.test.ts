@@ -95,6 +95,29 @@ test("--connector sets a connector secret without reading stdin", async () => {
   expect(r.stdout).toBe("set GH (connector)\n");
 });
 
+test("--connector=- reads the connection id from stdin and never prints it", async () => {
+  const id = "conn-github-do-not-print";
+  server.use(list, putSecret({ name: "GH", kind: "connector" }));
+  const r = await runCli(["secret", "set", "env_1", "GH", "--connector=-"], {
+    stdin: { readAll: async () => `${id}\n` },
+  });
+  expect(r.code).toBe(0);
+  expect(puts).toEqual([{ path: "env_1/GH", body: { connector: id } }]);
+  expect(r.stdout).toBe("set GH (connector)\n");
+  expect(r.stdout).not.toContain(id);
+  expect(r.stderr).not.toContain(id);
+});
+
+test("--connector=- with nothing on stdin is a usage error", async () => {
+  server.use(list, putSecret({ name: "GH", kind: "connector" }));
+  const r = await runCli(["secret", "set", "env_1", "GH", "--connector=-"], {
+    stdin: { readAll: async () => "\n" },
+  });
+  expect(r.code).not.toBe(0);
+  expect(puts).toEqual([]);
+  expect(r.stderr).toMatch(/connection id for GH is empty/);
+});
+
 test("on a terminal the value comes from a hidden prompt", async () => {
   server.use(list, putSecret({ name: "TOKEN", kind: "value" }));
   const prompts: string[] = [];
