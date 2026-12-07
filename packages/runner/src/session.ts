@@ -67,7 +67,7 @@ import {
   prepareNestedLogin,
   runnerDirs,
 } from "./claude-auth.js";
-import type { Config } from "./config.js";
+import { type Config, longestWaitMs, waitMsFor } from "./config.js";
 import { withoutConnector } from "./connector.js";
 import { ATTEMPT_TIMEOUT_MS, type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
@@ -152,12 +152,12 @@ export const BACKGROUND_HOLD_MS = 28 * 60_000;
 
 /**
  * Seconds before the SDK cancels a PreToolUse hook, and with it the approval gate (its default is
- * 600). `waitTimeoutMs` bounds each wait, but this clock also runs while a call queues behind
- * other waits, so it covers ten waits, and a day at least; kept far below a Node timer's
- * 2^31-1 ms, past which a timer fires at once.
+ * 600). The wait limits bound each wait, but this clock also runs while a call queues behind
+ * other waits, so it covers ten of the longest (the publish limit), and a day at least; kept far
+ * below a Node timer's 2^31-1 ms, past which a timer fires at once.
  */
-const gateTimeoutS = (waitTimeoutMs: number) =>
-  Math.max(86_400, Math.ceil((10 * waitTimeoutMs) / 1000));
+const gateTimeoutS = (longestWaitMs: number) =>
+  Math.max(86_400, Math.ceil((10 * longestWaitMs) / 1000));
 /**
  * Who the session's own commits are by; in the env, so a commit never needs `git config`. An
  * author set in the environment (`GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`, as environment secrets)
@@ -322,7 +322,7 @@ export function sessionOptions(
         ...LEAD_GATE_OFF.env,
         HOME: sessionHomeOf(config),
         ...(publishing && {
-          BASH_MAX_TIMEOUT_MS: String(publishHoldMs(config.waitTimeoutMs)),
+          BASH_MAX_TIMEOUT_MS: String(publishHoldMs(config.publishWaitMs)),
         }),
       },
       ...(commandEnvHooks && { hooks: commandEnvHooks }),
@@ -337,7 +337,7 @@ export function sessionOptions(
           ? [
               publishInstructions(
                 refreshed,
-                publishHoldMs(config.waitTimeoutMs),
+                publishHoldMs(config.publishWaitMs),
               ),
             ]
           : []),
@@ -366,14 +366,14 @@ export function sessionOptions(
 }
 
 /**
- * How long a `publish` or `sync` call is allowed to hold: the run's own wait for the approval, plus
- * a margin so the runner's answer at that limit arrives before the call is cut. The Bash tool's
+ * How long a `publish` or `sync` call is allowed to hold: the run's own wait for the publish or sync
+ * (`PUBLISH_WAIT_MINUTES`, `publishWaitMs`), plus a margin so the runner's answer at that limit arrives before the call is cut. The Bash tool's
  * stock ceiling is ten minutes, which is less than a person may take to answer, so a run that holds
  * the connector raises it (`BASH_MAX_TIMEOUT_MS`, in the session's settings) to this value, and the
  * prompt gives the call this timeout. Codex's tool timeout carries the same margin (`codex.ts`,
  * `toolTimeoutSec`).
  */
-export const publishHoldMs = (waitTimeoutMs: number) => waitTimeoutMs + 600_000;
+export const publishHoldMs = (publishWaitMs: number) => publishWaitMs + 600_000;
 
 /**
  * The sprite has no git transport and holds no GitHub credential, so `git fetch`/`pull`/`push` and
@@ -747,7 +747,7 @@ const startBudgetMs = (config: Config, elapsedMs: number) =>
   Math.max(
     ATTEMPT_TIMEOUT_MS,
     Math.min(
-      config.waitTimeoutMs,
+      longestWaitMs(config),
       config.launchDeadlineMs - elapsedMs - LAUNCH_MARGIN_MS,
     ),
   );
@@ -963,7 +963,7 @@ export async function runSession(
       await startLanded;
       // one budget for opening the request and polling it, from when the start is stored, so a
       // start still retrying takes none of the person's window
-      const deadline = Date.now() + config.waitTimeoutMs;
+      const deadline = Date.now() + waitMsFor(config, request);
       posting = true;
       await post(
         {
@@ -1493,7 +1493,7 @@ export async function runSession(
       );
     }
   };
-  const hooks = sessionHooks(gateTimeoutS(config.waitTimeoutMs), {
+  const hooks = sessionHooks(gateTimeoutS(longestWaitMs(config)), {
     // a failed post must not fail the tool call that triggered it
     event: (event) => void post(event, progress).catch(() => {}),
     stop: (lastMessage) => {

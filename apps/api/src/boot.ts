@@ -60,6 +60,11 @@ export function boot(
   log: (line: string) => void,
   migrateOptions?: MigrateOptions,
 ) {
+  for (const name of config.retiredSettings) {
+    log(
+      `${name} is ignored: set APPROVAL_WAIT_MINUTES (permission requests and questions) and PUBLISH_WAIT_MINUTES (publish and sync) instead`,
+    );
+  }
   const dbPath = join(config.dataDir, "sky.db");
   const db = openDb(dbPath);
   let applied: string[];
@@ -139,7 +144,7 @@ export function boot(
     void sweepExpiredPreviews(db, spriteOps, log).catch((err: unknown) => {
       log(`sweeping expired previews failed: ${err}`);
     });
-    const abandoned = failAbandonedWaits(db, config.waitTimeoutMs);
+    const abandoned = failAbandonedWaits(db, config);
     for (const id of abandoned) log(`run ${id} failed: waiting_timeout`);
     signalAll(spritesOfRuns(db, abandoned));
     if (late.length + stale.length + abandoned.length > 0) dispatcher.nudge();

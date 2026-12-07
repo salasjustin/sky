@@ -106,7 +106,7 @@ import {
   type ToolReply,
   toolsSocketIn,
 } from "./codex-tools.js";
-import { CODEX_KEY_ENV, type Config } from "./config.js";
+import { CODEX_KEY_ENV, type Config, waitMsFor } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
@@ -891,7 +891,7 @@ export async function runCodexSession(
     let posting = false;
     try {
       await startLanded;
-      const deadline = Date.now() + config.waitTimeoutMs;
+      const deadline = Date.now() + waitMsFor(config, request);
       posting = true;
       await post(
         {
@@ -1140,7 +1140,7 @@ export async function runCodexSession(
             baseUrl: gateway.baseUrl,
             plugins,
             ...(toolsChannel && {
-              toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
+              toolTimeoutSec: config.publishWaitMs / 1000 + 600,
             }),
             disabledServers: mcp.unresolved.map((u) => u.server),
             logDir: logsDir.dir,

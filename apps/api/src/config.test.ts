@@ -37,7 +37,9 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
       spriteMinFreeMb: 1024,
       spriteMemoryLimitMb: 8192,
       spriteMemoryReserveMb: 768,
-      waitTimeoutMs: 15 * 60_000,
+      approvalWaitMs: 5 * 60_000,
+      publishWaitMs: 60 * 60_000,
+      retiredSettings: [],
       baseProfiles: {},
       spritesLongTimeoutMs: 30 * 60_000,
       webhookSigningKey: "w".repeat(32),
@@ -46,13 +48,14 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
   });
 });
 
-test("RUNNER_BUNDLE_PATH, RUN_TIMEOUT_MINUTES, LAUNCH_DEADLINE_MINUTES, WAIT_TIMEOUT_MINUTES and SPRITES_LONG_TIMEOUT_MINUTES override their defaults", () => {
+test("RUNNER_BUNDLE_PATH, RUN_TIMEOUT_MINUTES, LAUNCH_DEADLINE_MINUTES, APPROVAL_WAIT_MINUTES, PUBLISH_WAIT_MINUTES and SPRITES_LONG_TIMEOUT_MINUTES override their defaults", () => {
   const result = loadConfig({
     ...required,
     RUNNER_BUNDLE_PATH: "/opt/api/runner.mjs",
     RUN_TIMEOUT_MINUTES: "5",
     LAUNCH_DEADLINE_MINUTES: "3",
-    WAIT_TIMEOUT_MINUTES: "20",
+    APPROVAL_WAIT_MINUTES: "2",
+    PUBLISH_WAIT_MINUTES: "20",
     SPRITES_LONG_TIMEOUT_MINUTES: "45",
   });
   expect(result).toMatchObject({
@@ -61,10 +64,34 @@ test("RUNNER_BUNDLE_PATH, RUN_TIMEOUT_MINUTES, LAUNCH_DEADLINE_MINUTES, WAIT_TIM
       runnerBundlePath: "/opt/api/runner.mjs",
       runTimeoutMs: 300_000,
       launchDeadlineMs: 180_000,
-      waitTimeoutMs: 1_200_000,
+      approvalWaitMs: 120_000,
+      publishWaitMs: 1_200_000,
       spritesLongTimeoutMs: 2_700_000,
     },
   });
+});
+
+test("a retired WAIT_TIMEOUT_MINUTES is read for nothing and named as ignored", () => {
+  const result = loadConfig({ ...required, WAIT_TIMEOUT_MINUTES: "120" });
+  expect(result).toMatchObject({
+    ok: true,
+    config: {
+      approvalWaitMs: 5 * 60_000,
+      publishWaitMs: 60 * 60_000,
+      retiredSettings: ["WAIT_TIMEOUT_MINUTES"],
+    },
+  });
+});
+
+test.each([
+  ["APPROVAL_WAIT_MINUTES", "0"],
+  ["APPROVAL_WAIT_MINUTES", "soon"],
+  ["PUBLISH_WAIT_MINUTES", "0"],
+  ["PUBLISH_WAIT_MINUTES", "soon"],
+])("rejects %s=%s", (key, value) => {
+  const result = loadConfig({ ...required, [key]: value });
+  expect(result.ok).toBe(false);
+  expect(result.ok ? "" : result.message).toContain(key);
 });
 
 test("SPRITE_MIN_FREE_MB overrides its default, and 0 turns the launch memory check off", () => {

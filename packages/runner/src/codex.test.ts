@@ -665,6 +665,8 @@ describe("runCodexSession", () => {
   let bin: string;
   let logFile: string;
   let events: RunnerEventPost[];
+  /** The tool each wait was for, and the time it was given to be answered in, from when it was asked. */
+  let waitLeft: { tool: string; leftMs: number }[];
   // the seal a run gets: starts the process as it is asked to, and records what it was asked
   let spawned: SpawnOptions[];
   let seal: Seal;
@@ -699,6 +701,7 @@ describe("runCodexSession", () => {
     chmodSync(bin, 0o755);
     logFile = join(root, "codex.log");
     events = [];
+    waitLeft = [];
     spawned = [];
     seal = {
       problem: undefined,
@@ -737,7 +740,8 @@ describe("runCodexSession", () => {
       },
       checks: [],
       mcpServers: {},
-      waitTimeoutMs: 60_000,
+      approvalWaitMs: 60_000,
+      publishWaitMs: 60_000,
       launchDeadlineMs: 15 * 60_000,
       storeHome: undefined,
       startBranch: undefined,
@@ -756,7 +760,7 @@ describe("runCodexSession", () => {
   const post: PostEvent = async (event) => {
     events.push(event);
   };
-  const awaitDecision: AwaitDecision = async (id) => {
+  const awaitDecision: AwaitDecision = async (id, _signal, deadline) => {
     const requestId = id as RequestId;
     const waiting = events.find(
       (e) =>
@@ -764,6 +768,10 @@ describe("runCodexSession", () => {
     );
     const request =
       waiting?.type === "run.waiting" ? waiting.payload.request : undefined;
+    waitLeft.push({
+      tool: request && "toolName" in request ? request.toolName : "",
+      leftMs: deadline - Date.now(),
+    });
     const verdict = decide(request && "toolName" in request ? request : {});
     if (verdict === "nobody") return { kind: "expired" };
     if (verdict === "deny-with-reason")
@@ -1768,6 +1776,27 @@ describe("runCodexSession", () => {
       expect(approvals()).toEqual(["Publish", "Sync", "Publish"]);
     });
 
+    const nearLimit = (leftMs: number | undefined, wantedMs: number) =>
+      Math.abs((leftMs ?? 0) - wantedMs) < 10_000;
+
+    test("a publish and a sync wait the publish limit, not the approval one", async () => {
+      config.approvalWaitMs = 100_000;
+      config.publishWaitMs = 3_600_000;
+      expect(await withTools()).toBe(0);
+      expect(waitLeft.map((w) => w.tool)).toEqual(["Publish", "Sync"]);
+      for (const wait of waitLeft)
+        expect(nearLimit(wait.leftMs, 3_600_000)).toBe(true);
+    });
+
+    test("a held command waits the approval limit", async () => {
+      config.approvalWaitMs = 100_000;
+      config.publishWaitMs = 3_600_000;
+      expect(await run()).toBe(0);
+      expect(waitLeft.length).toBeGreaterThan(0);
+      for (const wait of waitLeft)
+        expect(nearLimit(wait.leftMs, 100_000)).toBe(true);
+    });
+
     test("a denial declines the call with the person's reason and sends nothing", async () => {
       decide = () => "deny-with-reason";
       expect(await withTools()).toBe(0);
@@ -2567,7 +2596,8 @@ describe("runCodexSession", () => {
   });
 
   test("with the tools channel, the run's Codex is given the sky tool's timeout: the longest approval wait plus ten minutes", async () => {
-    config.waitTimeoutMs = 120_000;
+    config.approvalWaitMs = 120_000;
+    config.publishWaitMs = 120_000;
     const ran = await runCodexSession(config, {
       post,
       awaitDecision,

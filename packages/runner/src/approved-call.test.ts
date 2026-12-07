@@ -265,7 +265,8 @@ async function heldRun(
     // a check gives the prompt its nested claude command, and the run its login file
     checks: ["claude -p /kru:reflect"],
     mcpServers: {},
-    waitTimeoutMs: 60_000,
+    approvalWaitMs: 60_000,
+    publishWaitMs: 60_000,
     launchDeadlineMs: 15 * 60_000,
     startBranch: undefined,
   };

@@ -678,3 +678,27 @@ test("a sweep with nothing to prune logs nothing about pruning", () => {
   db = booted((line) => lines.push(line)).db;
   expect(lines.filter((l) => l.includes("pruned"))).toEqual([]);
 });
+
+test("booting with WAIT_TIMEOUT_MINUTES still set logs one line saying it is ignored and naming the two settings that replace it", () => {
+  const lines: string[] = [];
+  const b = boot(
+    testConfig({
+      dataDir: dir,
+      runTimeoutMs: 60_000,
+      retiredSettings: ["WAIT_TIMEOUT_MINUTES"],
+    }),
+    (line) => lines.push(line),
+    roomy,
+  );
+  stops.push(b.stopSweeping, b.stopDelivering);
+  db = b.db;
+  expect(lines.filter((l) => l.includes("WAIT_TIMEOUT_MINUTES"))).toEqual([
+    "WAIT_TIMEOUT_MINUTES is ignored: set APPROVAL_WAIT_MINUTES (permission requests and questions) and PUBLISH_WAIT_MINUTES (publish and sync) instead",
+  ]);
+});
+
+test("booting without a retired setting logs no such line", () => {
+  const lines: string[] = [];
+  db = booted((line) => lines.push(line)).db;
+  expect(lines.some((l) => l.includes("is ignored"))).toBe(false);
+});

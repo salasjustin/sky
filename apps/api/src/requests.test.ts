@@ -109,6 +109,20 @@ const postEvent = (event: unknown) =>
     body: JSON.stringify(event),
   });
 
+const postWaiting = (id: RunId, request: unknown) =>
+  app.request("/internal/events", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${mintAgentToken(config.apiKey, id)}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      runId: id,
+      type: "run.waiting",
+      payload: { request },
+    }),
+  });
+
 const question = () => ({
   kind: "question" as const,
   requestId: mintId("req"),
@@ -876,17 +890,19 @@ test("the inactivity sweep leaves a waiting run alone", async () => {
   expect(statuses().run).toBe("waiting");
 });
 
-test("a run waiting past the wait timeout plus 5 minutes is failed with waiting_timeout", async () => {
+const limits = { approvalWaitMs: 10 * 60_000, publishWaitMs: 50 * 60_000 };
+const grace = 5 * 60_000;
+
+test("a run waiting past its approval limit plus 5 minutes is failed with waiting_timeout", async () => {
   await subscribe(["run.failed"]);
   const received = subscriber();
-  const { requestId } = await waitingOn(question());
-  const wait = 10 * 60_000;
-  const grace = 5 * 60_000;
+  const { requestId } = await waitingOn(approval());
+  const wait = limits.approvalWaitMs;
   expect(
-    failAbandonedWaits(db, wait, Date.now() + wait + grace - 1000),
+    failAbandonedWaits(db, limits, Date.now() + wait + grace - 1000),
   ).toEqual([]);
   expect(
-    failAbandonedWaits(db, wait, Date.now() + wait + grace + 1000),
+    failAbandonedWaits(db, limits, Date.now() + wait + grace + 1000),
   ).toEqual([runId]);
   expect(statuses()).toEqual({ run: "failed", agent: "idle" });
   await dispatcher.drain();
@@ -894,8 +910,59 @@ test("a run waiting past the wait timeout plus 5 minutes is failed with waiting_
     expect.objectContaining({ payload: { error: "waiting_timeout" } }),
   ]);
   // the request stays undecided; a late answer finds the run closed
-  const res = await decide("answers", { requestId, answer: "a" });
+  const res = await decide("approvals", { requestId, decision: "approve" });
   expect(res.status).toBe(409);
+});
+
+test("a question follows the approval limit", async () => {
+  await waitingOn(question());
+  const at = Date.now() + limits.approvalWaitMs + grace + 1000;
+  // well short of the publish limit, so only the approval limit can fail it
+  expect(at).toBeLessThan(Date.now() + limits.publishWaitMs);
+  expect(failAbandonedWaits(db, limits, at)).toEqual([runId]);
+});
+
+test.each(["Publish", "Sync"])(
+  "a %s waiting as long as an approval is left alone until its own limit plus 5 minutes",
+  async (toolName) => {
+    await waitingOn({ ...approval(), toolName });
+    const pastApproval = Date.now() + limits.approvalWaitMs + grace + 1000;
+    expect(failAbandonedWaits(db, limits, pastApproval)).toEqual([]);
+    expect(statuses().run).toBe("waiting");
+    const wait = limits.publishWaitMs;
+    expect(
+      failAbandonedWaits(db, limits, Date.now() + wait + grace - 1000),
+    ).toEqual([]);
+    expect(
+      failAbandonedWaits(db, limits, Date.now() + wait + grace + 1000),
+    ).toEqual([runId]);
+    expect(statuses()).toEqual({ run: "failed", agent: "idle" });
+  },
+);
+
+test("the sweep fails each waiting run by its own kind's limit", async () => {
+  // a second run, waiting on a publish, beside the first, waiting on an approval
+  await waitingOn(approval());
+  db.insert(agents)
+    .values({
+      id: "agt_two" as AgentId,
+      envId: "env_test" as EnvironmentId,
+      branch: "claude/agt_two",
+      status: "running",
+    })
+    .run();
+  db.insert(runs)
+    .values({ id: "run_two" as RunId, agentId: "agt_two", status: "running" })
+    .run();
+  const second = await postWaiting("run_two" as RunId, {
+    ...approval(),
+    toolName: "Publish",
+  });
+  expect(second.status).toBe(201);
+  const at = Date.now() + limits.approvalWaitMs + grace + 1000;
+  expect(failAbandonedWaits(db, limits, at)).toEqual([runId]);
+  const later = Date.now() + limits.publishWaitMs + grace + 1000;
+  expect(failAbandonedWaits(db, limits, later)).toEqual(["run_two"]);
 });
 
 const pendingOf = async () => {

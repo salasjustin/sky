@@ -59,7 +59,6 @@ import {
 } from "./secrets.js";
 import {
   execCapped,
-  execInSprite,
   SpriteExecStreamError,
   type SpriteOps,
 } from "./sprites.js";

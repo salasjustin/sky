@@ -122,7 +122,8 @@ beforeEach(() => {
     sessionEnv: {},
     checks: [],
     mcpServers: {},
-    waitTimeoutMs: 60_000,
+    approvalWaitMs: 60_000,
+    publishWaitMs: 60_000,
     launchDeadlineMs: 15 * 60_000,
     storeHome: undefined,
     startBranch: undefined,
@@ -1230,11 +1231,11 @@ test("with a GitHub connector held by the runner, the session is told to publish
 test("a run that can publish raises the Bash tool's ceiling to the wait a publish call holds, and names that timeout in the instruction", async () => {
   // the stock ceiling is ten minutes, and a person may take longer than that to answer a `publish`
   // ask: the call would be cut, withdrawing the request, while the runner would still have held it
-  const waitTimeoutMs = 120 * 60_000;
-  const holdMs = waitTimeoutMs + 600_000;
+  const publishWaitMs = 120 * 60_000;
+  const holdMs = publishWaitMs + 600_000;
   const query = scripted([init, success]);
   await runSession(
-    { ...config, waitTimeoutMs },
+    { ...config, publishWaitMs },
     {
       query,
       post: recorder().post,
@@ -3072,9 +3073,9 @@ describe("the Claude credential of a run", () => {
 
 test("the PreToolUse hook outlasts the longest wait, so a late approval still reaches the tool call", async () => {
   const query = scripted([init, success]);
-  const waitTimeoutMs = 120 * 60_000;
+  const publishWaitMs = 120 * 60_000;
   await runSession(
-    { ...config, waitTimeoutMs },
+    { ...config, publishWaitMs },
     {
       query,
       post: recorder().post,
@@ -3086,7 +3087,7 @@ test("the PreToolUse hook outlasts the longest wait, so a late approval still re
   expect(matchers).not.toHaveLength(0);
   for (const { timeout } of matchers) {
     // seconds; a call queued behind other waits needs several wait timeouts
-    expect(timeout).toBeGreaterThanOrEqual((10 * waitTimeoutMs) / 1000);
+    expect(timeout).toBeGreaterThanOrEqual((10 * publishWaitMs) / 1000);
     // past 2^31-1 ms a Node timer fires at once; a tenth of that leaves room for drift in the SDK
     expect((timeout ?? 0) * 1000).toBeLessThan(2 ** 31 / 10);
   }
@@ -4566,7 +4567,12 @@ test("a wait past the max aborts the session, commits, and fails the run with wa
     writeFileSync(join(cwd, "partial.txt"), "x\n"),
   );
   const code = await runSession(
-    { ...config, approvalPolicy: ["Bash"], waitTimeoutMs: 50 },
+    {
+      ...config,
+      approvalPolicy: ["Bash"],
+      approvalWaitMs: 50,
+      publishWaitMs: 50,
+    },
     { ...deps, query: timed },
   );
   expect(code).toBe(1);
@@ -4613,7 +4619,7 @@ function virtualTiming() {
  * failed attempts (dropped connections and proxy 502/503s) before one lands; a poll for a request
  * the API never stored is a 404, and polls for a stored one get `pollReplies` in turn, the last
  * repeating. `virtualTime` freezes `Date` and lets each backoff pause advance it, so a small
- * `waitTimeoutMs` is spent by pauses alone and never races the real clock.
+ * the wait limit is spent by pauses alone and never races the real clock.
  */
 function restartingApi(options: {
   outage: number;
@@ -4781,7 +4787,12 @@ test("a run.started that meets an outage longer than three attempts lands, and t
     success,
   ]);
   const code = await runSession(
-    { ...config, approvalPolicy: ["Bash"], waitTimeoutMs: 600_000 },
+    {
+      ...config,
+      approvalPolicy: ["Bash"],
+      approvalWaitMs: 600_000,
+      publishWaitMs: 600_000,
+    },
     { ...deps, query },
   );
   expect(code).toBe(0);
@@ -4803,7 +4814,7 @@ test("a run.started that never lands by the run's wait deadline fails the run, n
   });
   const startedAt = Date.now();
   const code = await runSession(
-    { ...config, waitTimeoutMs: 100_000 },
+    { ...config, approvalWaitMs: 100_000, publishWaitMs: 100_000 },
     { ...deps, query: scripted([init, success]) },
   );
   expect(code).toBe(1);
@@ -4836,7 +4847,8 @@ test.each([
         ...config,
         sessionId,
         launchDeadlineMs: 90_000,
-        waitTimeoutMs: 600_000,
+        approvalWaitMs: 600_000,
+        publishWaitMs: 600_000,
       },
       { ...deps, elapsedMs: () => 20_000, query: scripted([init, success]) },
     );
@@ -4864,7 +4876,12 @@ test("a run.started whose launch is already past its deadline still gets one att
   });
   const startedAt = Date.now();
   const code = await runSession(
-    { ...config, launchDeadlineMs: 90_000, waitTimeoutMs: 600_000 },
+    {
+      ...config,
+      launchDeadlineMs: 90_000,
+      approvalWaitMs: 600_000,
+      publishWaitMs: 600_000,
+    },
     { ...deps, elapsedMs: () => 100_000, query: scripted([init, success]) },
   );
   expect(code).toBe(1);
@@ -4893,7 +4910,7 @@ test("a lost run.started stops the session, so a hook event queued behind it get
     success,
   ]);
   const code = await runSession(
-    { ...config, waitTimeoutMs: 100_000 },
+    { ...config, approvalWaitMs: 100_000, publishWaitMs: 100_000 },
     { ...deps, query },
   );
   expect(code).toBe(1);
@@ -4964,7 +4981,7 @@ test("a stop during the run.started retry cuts its attempt in flight and fails t
     }),
   );
   const code = await runSession(
-    { ...config, waitTimeoutMs: 600_000 },
+    { ...config, approvalWaitMs: 600_000, publishWaitMs: 600_000 },
     {
       query: scripted([init, success]),
       post: createPoster({
@@ -5008,7 +5025,12 @@ test("a gated call fired while run.started is still retrying sends run.waiting o
     success,
   ]);
   const code = await runSession(
-    { ...config, approvalPolicy: ["Bash"], waitTimeoutMs: 600_000 },
+    {
+      ...config,
+      approvalPolicy: ["Bash"],
+      approvalWaitMs: 600_000,
+      publishWaitMs: 600_000,
+    },
     { ...deps, query },
   );
   expect(code).toBe(0);
@@ -5055,7 +5077,7 @@ test("a gated call fired while run.started is still retrying gets a full wait bu
     success,
   ]);
   const code = await runSession(
-    { ...config, approvalPolicy: ["Bash"], waitTimeoutMs },
+    { ...config, approvalPolicy: ["Bash"], approvalWaitMs: waitTimeoutMs },
     {
       ...deps,
       post: async (event, options) => {
@@ -5106,7 +5128,12 @@ test("a gated call fired while run.started is retrying gets a denial when the st
   process.on("unhandledRejection", onUnhandled);
   try {
     const code = await runSession(
-      { ...config, approvalPolicy: ["Bash"], waitTimeoutMs: 100_000 },
+      {
+        ...config,
+        approvalPolicy: ["Bash"],
+        approvalWaitMs: 100_000,
+        publishWaitMs: 100_000,
+      },
       { ...deps, query },
     );
     expect(code).toBe(1);
@@ -5376,7 +5403,12 @@ test("an API unreachable for the whole wait fails the run naming it, and stops t
     success,
   ]);
   const code = await runSession(
-    { ...config, approvalPolicy: ["Bash"], waitTimeoutMs: 100 },
+    {
+      ...config,
+      approvalPolicy: ["Bash"],
+      approvalWaitMs: 100,
+      publishWaitMs: 100,
+    },
     { ...deps, query },
   );
   expect(code).toBe(1);
@@ -5409,7 +5441,12 @@ test("a run.waiting that never lands fails the run before any poll, and stops th
     success,
   ]);
   const code = await runSession(
-    { ...config, approvalPolicy: ["Bash"], waitTimeoutMs: 100 },
+    {
+      ...config,
+      approvalPolicy: ["Bash"],
+      approvalWaitMs: 100,
+      publishWaitMs: 100,
+    },
     { ...deps, query },
   );
   expect(code).toBe(1);
@@ -5473,7 +5510,10 @@ test("Claude's question with the API unreachable interrupts the session rather t
     success,
   ]);
   expect(
-    await runSession({ ...config, waitTimeoutMs: 100 }, { ...deps, query }),
+    await runSession(
+      { ...config, approvalWaitMs: 100, publishWaitMs: 100 },
+      { ...deps, query },
+    ),
   ).toBe(1);
   expect(permission).toEqual({
     behavior: "deny",
@@ -9415,5 +9455,99 @@ describe("the memory cap", () => {
     );
     expect(existsSync(join(home, ".claude"))).toBe(false);
     expect(promptAppend(query)).not.toContain("Memory budget");
+  });
+});
+
+describe("each kind of wait gets its own limit", () => {
+  const approvalWaitMs = 100_000;
+  const publishWaitMs = 3_600_000;
+  const limits = () => ({ ...config, approvalWaitMs, publishWaitMs });
+
+  /** The kind, the tool and the time each `run.waiting` was given to be answered in, from when it was posted. */
+  const recordWaits = (deps: ReturnType<typeof api>["deps"]) => {
+    const waits: { kind: string; tool?: string; leftMs: number }[] = [];
+    return {
+      waits,
+      deps: {
+        ...deps,
+        post: async (
+          event: Parameters<typeof deps.post>[0],
+          options?: Parameters<typeof deps.post>[1],
+        ) => {
+          if (event.type === "run.waiting") {
+            const request = event.payload.request;
+            waits.push({
+              kind: request.kind,
+              ...(request.kind === "approval" && { tool: request.toolName }),
+              leftMs: (options?.deadline ?? 0) - Date.now(),
+            });
+          }
+          await deps.post(event, options);
+        },
+      },
+    };
+  };
+  const near = (actual: number | undefined, wanted: number) =>
+    Math.abs((actual ?? 0) - wanted) < 10_000;
+
+  test("a permission request and a question wait the approval limit", async () => {
+    const { deps } = api(
+      decided({ decision: "approve" }),
+      decided({ decision: "answer", answer: "SQLite" }),
+    );
+    const recorded = recordWaits(deps);
+    const query = scripted([
+      init,
+      async (options: Options) => {
+        await fire(options, "PreToolUse", {
+          tool_name: "AskUserQuestion",
+          tool_input: { questions },
+          tool_use_id: "q1",
+        });
+        await options.canUseTool?.(
+          "AskUserQuestion",
+          { questions },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "q1",
+            requestId: "perm_1",
+          },
+        );
+      },
+      success,
+    ]);
+    await runSession(
+      { ...limits(), approvalPolicy: ["AskUserQuestion"] },
+      { ...recorded.deps, query },
+    );
+    expect(recorded.waits.map((w) => w.kind)).toEqual(["approval", "question"]);
+    for (const wait of recorded.waits)
+      expect(near(wait.leftMs, approvalWaitMs)).toBe(true);
+  });
+
+  test("a sync waits the publish limit, not the approval one", async () => {
+    const { deps } = api(decided({ decision: "approve" }));
+    const recorded = recordWaits(deps);
+    const query = scripted([
+      init,
+      async (options: Options) => {
+        const token = await callWithToken(options, SYNC_CALL, "t1");
+        await askBroker(options, { op: "sync", token });
+      },
+      success,
+    ]);
+    await runSession(
+      { ...limits(), approvalPolicy: [] },
+      {
+        ...recorded.deps,
+        query,
+        connector: { GITHUB_CONNECTOR: "conn_123" },
+      },
+    );
+    expect(recorded.waits).toEqual([
+      { kind: "approval", tool: "Sync", leftMs: expect.any(Number) },
+    ]);
+    expect(near(recorded.waits[0]?.leftMs, publishWaitMs)).toBe(true);
+    expect(near(recorded.waits[0]?.leftMs, approvalWaitMs)).toBe(false);
   });
 });

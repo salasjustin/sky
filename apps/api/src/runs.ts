@@ -13,6 +13,7 @@ import {
   type EnvRefresh,
   type EventType,
   HEARTBEAT_INTERVAL_MS,
+  isPublishRequest,
   type PluginRefresh,
   type RunId,
   RunStatus,
@@ -610,34 +611,51 @@ export function failLostRun(
   );
 }
 
-// past the runner's own wait timeout, so a runner that is awake gives up first
+// past the runner's own wait limit, so a runner that is awake gives up first
 const WAIT_GRACE_MS = 5 * 60_000;
 
 /**
- * Fails, with `waiting_timeout`, every waiting run whose open request is older than the runner's
- * `waitTimeoutMs` plus a grace: its runner died while waiting, or slept with its sprite and so
- * never timed out. Returns the ids it failed.
+ * Fails, with `waiting_timeout`, every waiting run whose open request is older than the runner's limit
+ * for that kind of request plus a grace: its runner died while waiting, or slept with its sprite and
+ * so never timed out. A publish or sync has `publishWaitMs`, any other request `approvalWaitMs`.
+ * Returns the ids it failed.
  */
 export function failAbandonedWaits(
   db: Db,
-  waitTimeoutMs: number,
+  limits: { approvalWaitMs: number; publishWaitMs: number },
   now = Date.now(),
 ) {
-  const cutoff = new Date(now - waitTimeoutMs - WAIT_GRACE_MS).toISOString();
+  const cutoffOf = (waitMs: number) =>
+    new Date(now - waitMs - WAIT_GRACE_MS).toISOString();
+  const approvalCutoff = cutoffOf(limits.approvalWaitMs);
+  const publishCutoff = cutoffOf(limits.publishWaitMs);
   return db.transaction(
     (tx) => {
       const abandoned = tx
-        .select({ id: runs.id })
+        .select({
+          id: runs.id,
+          request: runRequests.request,
+          createdAt: runRequests.createdAt,
+        })
         .from(runs)
         .innerJoin(runRequests, eq(runRequests.runId, runs.id))
         .where(
           and(
             eq(runs.status, "waiting"),
             isNull(runRequests.decidedAt),
-            lt(runRequests.createdAt, cutoff),
+            // the shorter limit's cutoff takes in every row either limit could fail; each row is held to its own below
+            lt(
+              runRequests.createdAt,
+              cutoffOf(Math.min(limits.approvalWaitMs, limits.publishWaitMs)),
+            ),
           ),
         )
         .all()
+        .filter(
+          (r) =>
+            r.createdAt <
+            (isPublishRequest(r.request) ? publishCutoff : approvalCutoff),
+        )
         .map((r) => r.id);
       for (const id of abandoned) failRun(tx, id, "waiting_timeout");
       return abandoned;

@@ -3,6 +3,7 @@ import {
   type AutoApprove,
   AutoApproveConfig,
   BaseProfileMcpServer,
+  isPublishRequest,
   RunId,
 } from "@sky/shared";
 import { z } from "zod";
@@ -82,7 +83,9 @@ const Env = z.object({
     defaults: true,
     commands: [],
   }),
-  WAIT_TIMEOUT_MINUTES: z.coerce.number().positive().default(15),
+  // a permission request or a question waits this long; a publish or sync, the second
+  APPROVAL_WAIT_MINUTES: z.coerce.number().positive().default(5),
+  PUBLISH_WAIT_MINUTES: z.coerce.number().positive().default(60),
   // what is left of the launch's deadline when the API starts the runner; the API fails a run that hasn't
   // reported by then, so worktree setup's wait for the repo lock ends inside it
   LAUNCH_DEADLINE_MINUTES: z.coerce.number().positive().default(15),
@@ -161,8 +164,10 @@ export type Config = {
   checks: string[];
   /** The base profile's MCP servers, secrets as names; passed to every session whatever the sprite's config holds. */
   mcpServers: Record<string, BaseProfileMcpServer>;
-  /** How long one wait for an answer or approval may last before the run fails. */
-  waitTimeoutMs: number;
+  /** How long one wait for an answer or a permission request may last before the run fails. */
+  approvalWaitMs: number;
+  /** How long one wait for the person on the agent's own publish or sync may last before the run fails. */
+  publishWaitMs: number;
   /**
    * The time the launch has left, counted from this process's start, before the API fails the run
    * as `launch_timeout`; the wait for the repo lock ends early enough inside it to report its own failure.
@@ -224,7 +229,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     sessionEnv: e.SKY_SESSION_ENV,
     checks: e.SKY_CHECKS,
     mcpServers: e.SKY_MCP_SERVERS,
-    waitTimeoutMs: e.WAIT_TIMEOUT_MINUTES * 60_000,
+    approvalWaitMs: e.APPROVAL_WAIT_MINUTES * 60_000,
+    publishWaitMs: e.PUBLISH_WAIT_MINUTES * 60_000,
     launchDeadlineMs: e.LAUNCH_DEADLINE_MINUTES * 60_000,
     storeHome: e.SKY_STORE_HOME,
     startBranch: e.START_BRANCH,
@@ -233,3 +239,14 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     }),
   };
 }
+
+/** How long a wait on this request may last: a publish or sync has its own, longer limit. */
+export const waitMsFor = (
+  config: Pick<Config, "approvalWaitMs" | "publishWaitMs">,
+  request: { kind: string; toolName?: string },
+) => (isPublishRequest(request) ? config.publishWaitMs : config.approvalWaitMs);
+
+/** The longest any one wait may last, which bounds what must outlast every wait. */
+export const longestWaitMs = (
+  config: Pick<Config, "approvalWaitMs" | "publishWaitMs">,
+) => Math.max(config.approvalWaitMs, config.publishWaitMs);

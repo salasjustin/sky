@@ -58,7 +58,7 @@ import {
   brokerSocketIn,
   startBroker,
 } from "./broker.js";
-import { CODEX_KEY_ENV, type Config } from "./config.js";
+import { CODEX_KEY_ENV, type Config, waitMsFor } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
@@ -633,7 +633,7 @@ export async function runFxSession(
     let posting = false;
     try {
       await startLanded;
-      const deadline = Date.now() + config.waitTimeoutMs;
+      const deadline = Date.now() + waitMsFor(config, request);
       posting = true;
       await post(
         {
@@ -1155,7 +1155,7 @@ export async function runFxSession(
 
     const instructions = fxInstructions({
       broker: broker !== undefined,
-      holdMs: publishHoldMs(config.waitTimeoutMs),
+      holdMs: publishHoldMs(config.publishWaitMs),
       refreshed,
       checks: config.checks,
       notes,
