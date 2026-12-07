@@ -988,15 +988,22 @@ export async function runCodexSession(
   let toolsChannel: { close: () => Promise<void> } | undefined;
   // the socket and secret only the `sky` tools server is passed; never in the agent's commands' env
   let toolsEnv: NodeJS.ProcessEnv = {};
+  // the Codex item a `sky` server call over the tools channel is for, which the channel doesn't name;
+  // set once the thread's calls are tracked
+  let skyItemOf: (tool: string, args: unknown) => string | undefined = () =>
+    undefined;
 
   /**
    * One `sky_publish` or `sky_sync` call, from the `sky` MCP server's channel (or a dynamic tool call a
    * thread started before the tools moved there still makes): the runner asks its own broker, which
-   * opens the one approval and does the sending, with a token issued for this call alone.
+   * opens the one approval and does the sending, with a token issued for this call alone. `itemId` is
+   * the Codex item the call is, which the heartbeat tracks it by: its approval's wait doesn't count it
+   * as other work.
    */
   const callSkyTool = async (
     tool: string,
     rawArgs: unknown,
+    itemId?: string,
   ): Promise<ToolReply> => {
     if (tool !== PUBLISH_TOOL && tool !== SYNC_TOOL)
       return { text: `No tool named ${tool} here.`, success: false };
@@ -1015,7 +1022,7 @@ export async function runCodexSession(
         text: `Invalid arguments: ${parsed.error.message}`,
         success: false,
       };
-    const callId = `tool_${randomUUID().replaceAll("-", "")}`;
+    const callId = itemId ?? `tool_${randomUUID().replaceAll("-", "")}`;
     const token = broker.issue(callId, op);
     let out = "";
     try {
@@ -1061,7 +1068,7 @@ export async function runCodexSession(
         startToolsChannel({
           socketPath: toolsSocketIn(scratch),
           secret,
-          call: callSkyTool,
+          call: (tool, args) => callSkyTool(tool, args, skyItemOf(tool, args)),
         }),
       );
       toolsEnv = {
@@ -1296,6 +1303,8 @@ export async function runCodexSession(
       timer?: NodeJS.Timeout;
       // an MCP tool call's own server, raw tool name and arguments, for matching Codex's ask to it
       mcp?: { server: string; tool: string; arguments: unknown };
+      // a `sky` server call the tools channel has already been matched to
+      served?: boolean;
     };
     const calls = new Map<string, Call>();
     // file changes, by item, for their approval request: it names the item, not the change
@@ -1352,6 +1361,20 @@ export async function runCodexSession(
       call.timer = setTimeout(() => {
         if (!call.asked) emitPre(itemId);
       }, 250);
+    };
+    // Codex starts the item before it calls the server, and identical calls are interchangeable, so
+    // the oldest unserved one of this tool with these arguments is taken
+    skyItemOf = (tool, args) => {
+      const [itemId, found] =
+        [...calls].find(
+          ([, call]) =>
+            !call.served &&
+            call.mcp?.server === SKY_TOOLS_SERVER &&
+            call.mcp.tool === tool &&
+            isDeepStrictEqual(call.mcp.arguments, args),
+        ) ?? [];
+      if (found) found.served = true;
+      return itemId;
     };
     const settle = (
       itemId: string,
@@ -1785,7 +1808,8 @@ export async function runCodexSession(
     /** A dynamic tool call, which only a thread started before the tools moved to the `sky` server still makes. */
     const runTool = async (raw: unknown): Promise<unknown> => {
       const call = ToolCallParams.parse(raw);
-      const reply = await callSkyTool(call.tool, call.arguments);
+      // its call id is the dynamicToolCall item's id
+      const reply = await callSkyTool(call.tool, call.arguments, call.callId);
       return {
         contentItems: [{ type: "inputText", text: reply.text }],
         success: reply.success,
