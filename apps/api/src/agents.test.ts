@@ -245,7 +245,7 @@ test("launch uploads the bundle, then starts the runner as a detached session an
     WORKTREES_DIR: "/workspace/worktrees",
     APPROVAL_POLICY: "[]",
     AUTO_APPROVE: JSON.stringify({ defaults: true, commands: [] }),
-    WAIT_TIMEOUT_MINUTES: "120",
+    WAIT_TIMEOUT_MINUTES: "30",
     LAUNCH_DEADLINE_MINUTES: "15",
   });
   // the secrets ride in a file only the sprite user can read, which the command sources and deletes
@@ -3364,6 +3364,36 @@ test("only a running run is probed: a waiting or starting one is left to its own
   });
   await prober.sweep(silentFor(config.runProbeMs + 1000));
   expect(pgreps()).toEqual([]);
+});
+
+test("a waiting run, quiet for hours while its sprite sleeps, is neither probed nor failed", async () => {
+  const { agent, run, token } = await runningRun();
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.started",
+    payload: { sessionId: "s" },
+  });
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.waiting",
+    payload: {
+      request: {
+        kind: "approval",
+        requestId: `req_${"b".repeat(22)}`,
+        toolName: "Bash",
+        toolSummary: "ls",
+      },
+    },
+  });
+  pgrepAnswers(1);
+  const { prober, nudges } = proberOver();
+  const quiet = silentFor(10 * config.runTimeoutMs);
+  await prober.sweep(quiet);
+  await prober.sweep(quiet + config.runProbeMs);
+  expect(pgreps()).toEqual([]);
+  expect(failStaleRuns(db, config.runTimeoutMs, quiet)).toEqual([]);
+  expect(nudges.count).toBe(0);
+  expect((await getRun(agent.id, run.id)).body.status).toBe("waiting");
 });
 
 test("a run is probed at most once per window, however many sweeps, and again in the next", async () => {

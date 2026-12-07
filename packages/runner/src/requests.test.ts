@@ -1,6 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { expect, test } from "vitest";
 import { server } from "../../../test/msw.js";
+import { sleepingWhileWaiting } from "./keepalive.js";
 import { createDecisionWaiter } from "./requests.js";
 
 const url = "https://api.test/internal/runs/run_1/requests/req_1";
@@ -221,4 +222,90 @@ test("a status the API won't change its mind on fails the wait at once", async (
     waitFor("req_1", new AbortController().signal, inAMinute()),
   ).rejects.toThrow("decision poll failed: HTTP 403");
   expect(calls).toBe(1);
+});
+
+/** A hold that records when the sprite may sleep and when it is held again. */
+const recordingHold = () => {
+  const steps: string[] = [];
+  return {
+    steps,
+    pause: async () => {
+      steps.push("pause");
+    },
+    resume: async () => {
+      steps.push("resume");
+    },
+  };
+};
+
+test("a poll cut by the sprite's pause reconnects after the resume and acts on the decision once", async () => {
+  // the first poll's connection died with the pause; the decision, stored meanwhile, is read by the second
+  let polls = 0;
+  server.use(
+    http.get(url, async () => {
+      polls++;
+      if (polls === 1) return HttpResponse.error();
+      return approved();
+    }),
+  );
+  const hold = recordingHold();
+  const awaitDecision = sleepingWhileWaiting(
+    hold,
+    createDecisionWaiter(options),
+  );
+  const decisions: unknown[] = [];
+  decisions.push(
+    await awaitDecision("req_1", new AbortController().signal, inAMinute()),
+  );
+  expect(decisions).toEqual([
+    { kind: "decided", decision: { requestId: "req_1", decision: "approve" } },
+  ]);
+  expect(polls).toBe(2);
+  expect(hold.steps).toEqual(["pause", "resume"]);
+});
+
+test.each([
+  ["a withdrawn wait", () => Promise.reject(new Error("withdrawn"))],
+  ["a timeout", async () => ({ kind: "expired" as const })],
+])("%s takes the hold again too", async (_, inner) => {
+  const hold = recordingHold();
+  const awaitDecision = sleepingWhileWaiting(hold, inner);
+  await awaitDecision("req_1", new AbortController().signal, inAMinute()).catch(
+    () => {},
+  );
+  expect(hold.steps).toEqual(["pause", "resume"]);
+});
+
+test("overlapping waits pause once and resume when the last ends", async () => {
+  const hold = recordingHold();
+  let finish: (() => void)[] = [];
+  const awaitDecision = sleepingWhileWaiting(
+    hold,
+    () =>
+      new Promise((resolve) => {
+        finish.push(() => resolve({ kind: "expired" }));
+      }),
+  );
+  const signal = new AbortController().signal;
+  const first = awaitDecision("req_1", signal, inAMinute());
+  const second = awaitDecision("req_2", signal, inAMinute());
+  await Promise.resolve();
+  finish[0]?.();
+  await first;
+  expect(hold.steps).not.toContain("resume");
+  finish[1]?.();
+  await second;
+  expect(hold.steps.filter((s) => s === "resume")).toHaveLength(1);
+  finish = [];
+});
+
+test("a wait already stopped never lets the sprite sleep", async () => {
+  const hold = recordingHold();
+  const controller = new AbortController();
+  controller.abort(new Error("stopped"));
+  const awaitDecision = sleepingWhileWaiting(hold, async () => ({
+    kind: "run_ended",
+  }));
+  await awaitDecision("req_1", controller.signal, inAMinute());
+  expect(hold.steps).not.toContain("pause");
 });

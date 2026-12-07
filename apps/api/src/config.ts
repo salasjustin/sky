@@ -71,7 +71,7 @@ const configSchema = z
     /** MB of the limit kept back from the cap for the sprite's own processes. */
     SPRITE_MEMORY_RESERVE_MB: z.coerce.number().int().min(0).default(768),
     /** How long a runner waits on a question or approval before giving up; the runner gets it at launch. */
-    WAIT_TIMEOUT_MINUTES: z.coerce.number().positive().default(120),
+    WAIT_TIMEOUT_MINUTES: z.coerce.number().positive().default(30),
     /** The bound on a sprite's clone, installs, setup script, store steps and checkpoint. */
     SPRITES_LONG_TIMEOUT_MINUTES: z.coerce.number().positive().default(30),
     /** Base profiles by name, as JSON; an environment's `base` names one. Holds no secret values. */

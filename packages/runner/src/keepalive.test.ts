@@ -542,3 +542,57 @@ test("a stop abandons a first PUT the sprite API is stalling on", async () => {
   api = undefined;
   await hold.release();
 });
+
+test("pause deletes the task and stops refreshing it; resume takes it again and refreshes", async () => {
+  const { calls, socketPath } = await spriteApi();
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath,
+    refreshMs: 20,
+    warn: () => {},
+  });
+  await hold.ready;
+  await hold.pause();
+  const methods = () => calls.map((c) => c.method);
+  expect(methods().at(-1)).toBe("DELETE");
+  const paused = calls.length;
+  await sleep(80);
+  // nothing refreshes a paused hold, so the sprite is free to sleep
+  expect(calls.length).toBe(paused);
+  await hold.pause();
+  expect(calls.length).toBe(paused);
+
+  await hold.resume();
+  expect(methods().at(-1)).toBe("PUT");
+  const resumed = calls.length;
+  await sleep(70);
+  expect(calls.length).toBeGreaterThan(resumed);
+  await hold.resume();
+  await hold.release();
+  expect(methods().at(-1)).toBe("DELETE");
+});
+
+test("release of a paused hold deletes nothing more", async () => {
+  const { calls, socketPath } = await spriteApi();
+  const hold = holdSprite({ runId: "run_1", socketPath, warn: () => {} });
+  await hold.ready;
+  await hold.pause();
+  const paused = calls.length;
+  await hold.release();
+  expect(calls.length).toBe(paused);
+});
+
+test("pause and resume do nothing without a sprite API", async () => {
+  const warnings: string[] = [];
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath: join(dir, "missing.sock"),
+    onSprite: false,
+    warn: (m) => warnings.push(m),
+  });
+  await hold.ready;
+  await hold.pause();
+  await hold.resume();
+  await hold.release();
+  expect(warnings).toHaveLength(1);
+});

@@ -102,7 +102,8 @@ export async function wakeLaunch(
 }
 
 /**
- * Checks the runner of each `running` run silent for `probeMs`, so a sprite that slept through a
+ * Checks the runner of each `running` run silent for `probeMs` (never a `waiting` one: its runner let
+ * the sprite sleep and sends nothing until a decision wakes it), so a sprite that slept through a
  * run is found in minutes, not at `runner_timeout`. The check wakes the sprite: a live runner gets a
  * `run.probed` event (which also starts its next window), a gone one fails the run, as does a sprite
  * that no longer exists. A sprite that can't answer is logged and retried a window later, never held

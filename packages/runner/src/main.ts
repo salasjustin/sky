@@ -22,7 +22,11 @@ import { takeConnector } from "./connector.js";
 import { removeSkyLogin } from "./credentials.js";
 import { createPoster, warningReporter } from "./events.js";
 import { runFxSession } from "./fx.js";
-import { holdSprite, spriteApiFrom } from "./keepalive.js";
+import {
+  holdSprite,
+  sleepingWhileWaiting,
+  spriteApiFrom,
+} from "./keepalive.js";
 import { enterMemoryCap, watchJoined } from "./memory-cap.js";
 import {
   killRefreshCommands,
@@ -193,8 +197,8 @@ async function main(): Promise<void> {
     controller.abort(signal);
   };
   for (const stop of STOPS) process.on(stop, onSignal);
-  // first, so the sprite can't pause and freeze the run before it is held; held through waits for a
-  // decision too: a paused sprite drops the long-poll and the event posts
+  // first, so the sprite can't pause and freeze the run before it is held; let go while a request waits on
+  // a person (`sleepingWhileWaiting`), and taken again on the decision
   const post = createPoster({ ...config, warn });
   const hold = holdSprite({
     runId: config.runId,
@@ -298,7 +302,10 @@ async function main(): Promise<void> {
     process.exitCode = fx
       ? await runFxSession(config, {
           post,
-          awaitDecision: createDecisionWaiter(config),
+          awaitDecision: sleepingWhileWaiting(
+            hold,
+            createDecisionWaiter(config),
+          ),
           signal: controller.signal,
           warn,
           gatewayEnv: codexEnv,
@@ -308,7 +315,10 @@ async function main(): Promise<void> {
       : codex
         ? await runCodexSession(config, {
             post,
-            awaitDecision: createDecisionWaiter(config),
+            awaitDecision: sleepingWhileWaiting(
+              hold,
+              createDecisionWaiter(config),
+            ),
             signal: controller.signal,
             warn,
             codexEnv,
@@ -319,7 +329,10 @@ async function main(): Promise<void> {
         : await runSession(config, {
             query,
             post,
-            awaitDecision: createDecisionWaiter(config),
+            awaitDecision: sleepingWhileWaiting(
+              hold,
+              createDecisionWaiter(config),
+            ),
             signal: controller.signal,
             warn,
             credentialEnv,

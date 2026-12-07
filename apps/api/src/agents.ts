@@ -28,6 +28,8 @@ import {
   removeWorktree,
   signalRunner,
   stopLingeringRunner,
+  waitRunnerGoneError,
+  wakeDecidedRun,
 } from "./launch.js";
 import type { Previews, StartResult } from "./previews.js";
 import { REPO_DIR } from "./provision.js";
@@ -38,6 +40,7 @@ import {
   activeRunOf,
   activeRunStatuses,
   agentUsage,
+  failRun,
   isActive,
   presentRun,
   runError,
@@ -379,13 +382,27 @@ async function decide(
   if (outcome.enqueued > 0) c.var.nudgeDeliveries();
   requestDecisions.publish(decision.requestId);
   // a failed wake is only logged: the decision is already recorded
-  try {
-    await execInSprite(sprites, outcome.spriteName, ["true"], {
-      op: "wake",
-      timeoutMs: WAKE_TIMEOUT_MS,
-    });
-  } catch (err) {
-    log(`waking ${outcome.spriteName} for ${outcome.run.id} failed: ${err}`);
+  const woken = await within(
+    WAKE_TIMEOUT_MS,
+    wakeDecidedRun(sprites, outcome.spriteName, outcome.run.id, log),
+    "unknown" as const,
+  );
+  if (woken === "gone") {
+    // a sprite that slept cold lost the runner: nothing will read the decision, so the run ends now,
+    // in words a follow-up can act on, not at a timeout
+    const error = waitRunnerGoneError(outcome.spriteName);
+    const failed = c.var.db.transaction(
+      (tx) => {
+        if (!failRun(tx, outcome.run.id, error)) return undefined;
+        return tx.select().from(runs).where(eq(runs.id, outcome.run.id)).get();
+      },
+      { behavior: "immediate" },
+    );
+    if (failed) {
+      log(`run ${failed.id} failed: runner gone from ${outcome.spriteName}`);
+      c.var.nudgeDeliveries();
+      return c.json({ run: presentRun(failed, error) }, 200);
+    }
   }
   return c.json({ run: presentRun(outcome.run, null) }, 200);
 }
