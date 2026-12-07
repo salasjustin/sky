@@ -32,6 +32,7 @@ import {
   wakeDecidedRun,
 } from "./launch.js";
 import type { Previews, StartResult } from "./previews.js";
+import { failGoneRun } from "./probe.js";
 import { REPO_DIR } from "./provision.js";
 import { redact } from "./redact.js";
 import { decideRequest, openRequestOf, requestDecisions } from "./requests.js";
@@ -40,7 +41,6 @@ import {
   activeRunOf,
   activeRunStatuses,
   agentUsage,
-  failRun,
   isActive,
   presentRun,
   runError,
@@ -313,6 +313,9 @@ function within<T>(ms: number, work: Promise<T>, late: T): Promise<T> {
 
 // a wake still running past this is abandoned: the runner asks again once its sprite is up
 const WAKE_TIMEOUT_MS = 15_000;
+// diagnostics past this finish unawaited, failing the run after the response; with the wake it stays
+// inside the CLI's 30 s request timeout
+const DIAGNOSE_TIMEOUT_MS = 10_000;
 
 /**
  * Decides one of the agent's requests, wakes the runner long-polling for it, then execs a no-op in
@@ -387,24 +390,42 @@ async function decide(
     wakeDecidedRun(sprites, outcome.spriteName, outcome.run.id, log),
     "unknown" as const,
   );
-  if (woken === "gone") {
-    // a sprite that slept cold lost the runner: nothing will read the decision, so the run ends now,
-    // in words a follow-up can act on, not at a timeout
-    const error = waitRunnerGoneError(outcome.spriteName);
-    const failed = c.var.db.transaction(
-      (tx) => {
-        if (!failRun(tx, outcome.run.id, error)) return undefined;
-        return tx.select().from(runs).where(eq(runs.id, outcome.run.id)).get();
-      },
-      { behavior: "immediate" },
-    );
-    if (failed) {
-      log(`run ${failed.id} failed: runner gone from ${outcome.spriteName}`);
-      c.var.nudgeDeliveries();
-      return c.json({ run: presentRun(failed, error) }, 200);
-    }
+  if (woken !== "gone") {
+    return c.json({ run: presentRun(outcome.run, null) }, 200);
   }
-  return c.json({ run: presentRun(outcome.run, null) }, 200);
+  // nothing will read the decision, so the run ends now, in words a follow-up can act on, not at a
+  // timeout. Waiting runs aren't probed, so this is where a runner killed or lost mid-wait is found.
+  // The guard is the `run.resumed` just recorded: any later event means something else moved the run
+  const { db, config } = c.var;
+  await within(
+    DIAGNOSE_TIMEOUT_MS,
+    failGoneRun(
+      {
+        db,
+        sprites,
+        apiKey: config.apiKey,
+        lowMemoryMb: config.spriteMinFreeMb,
+        log,
+        nudgeDeliveries: c.var.nudgeDeliveries,
+      },
+      {
+        runId: outcome.run.id,
+        spriteName: outcome.spriteName,
+        lastEventId: outcome.resumedEventId,
+        spriteIsThere: true,
+        // the runner released its hold when the wait began; a boot since is the sprite waking from sleep
+        heldUntil: Date.parse(outcome.waitingSince),
+        lostError: waitRunnerGoneError(outcome.spriteName),
+      },
+    ).catch((err: unknown) => {
+      log(`failing ${outcome.run.id}, whose runner is gone, failed: ${err}`);
+      return false;
+    }),
+    false,
+  );
+  const run = db.select().from(runs).where(eq(runs.id, outcome.run.id)).get();
+  if (!run) throw new Error(`run ${outcome.run.id} vanished`);
+  return c.json({ run: presentRun(run, runError(db, run.id)) }, 200);
 }
 
 const agentParam = zValidator(

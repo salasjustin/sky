@@ -561,8 +561,8 @@ export function recordProbe(
 
 /**
  * Fails, with `error` (`runner_lost`, `runner_killed` or `sandbox_restarted`), a run that is still
- * `running` and has no event past `lastEventId`, the latest it had when the probe began: the probe
- * found its runner gone.
+ * `running` and has no event past `lastEventId`, the latest it had when its runner was looked for (a
+ * probe's start, or a decision's `run.resumed`) and found gone.
  * A later event means the runner spoke meanwhile, and the sweep's next window judges it. Event ids,
  * not clock times: a fast host can stamp the last event and the probe's start in the same millisecond.
  * The sprite's `diagnostics`, when collected, are recorded as a `runner.warning` just before the
