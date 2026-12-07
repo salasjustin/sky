@@ -382,10 +382,12 @@ test("a limited subscription's 429 probe keeps its limit", async () => {
   readings[DEFAULT_TOKEN] = { h5: 0.9, d7: 0.9 };
   readings[PERSONAL_TOKEN] = { h5: 0.7, d7: 0.7 };
   readings[WORK_TOKEN] = { h5: 0.5, h5Reset: reset, d7: 0.1, status: 429 };
-  markLimited(db, "work", new Date(Date.now() + 4 * 24 * 3_600_000));
+  const until = new Date(Date.now() + 4 * 24 * 3_600_000);
+  markLimited(db, "work", until);
   const r = await launchedRun(poolEnv());
   expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(PERSONAL_TOKEN);
-  expect(limitedUntil(db, "work")).toBeDefined();
+  // the 429's earliest reset is 2 hours out, but it doesn't cut the stored 4 days short
+  expect(limitedUntil(db, "work")?.getTime()).toBe(until.getTime());
   expect(logs.join("\n")).not.toContain("was cleared");
 });
 
@@ -1673,9 +1675,8 @@ test("a high-weight subscription outside the environment's pool is picked neithe
 
 test("a retry falls past a limited higher-weight member to a lower one", async () => {
   readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
-  readings[PERSONAL_TOKEN] = { h5: 0.1, d7: 0.1 };
-  readings[WORK_TOKEN] = { h5: 0.1, d7: 0.1 };
   readings[PERSONAL_TOKEN] = { h5: 1, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 0.1, d7: 0.1 };
   await setWeights({ work: 5, personal: 4, default: 2 });
   markLimited(db, "personal", new Date(Date.now() + 3_600_000));
   const r = await launchedRun(poolEnv(["default", "personal", "work"]));

@@ -5,6 +5,7 @@ import {
   boundedReset,
   clearLimit,
   epochDate,
+  limitedUntil,
   markLimited,
   tokenOf,
   UNKNOWN_RESET_MS,
@@ -179,9 +180,9 @@ export type UsageProbe = ReturnType<typeof createUsageProbe>;
  * Keeps each subscription's last-seen usage fresh: `refresh` probes it when the stored reading is
  * older than `USAGE_STALE_MS`, at most one probe at a time per subscription, and stores the answer.
  * An accepted probe with no window full clears the subscription's stored limit. A subscription the
- * probe finds full is marked limited until its full window resets, or for
- * `UNKNOWN_RESET_MS` when the answer gives no reset. One refused with a 429 and no window full is
- * held until the earliest reset the answer gives, else for `UNKNOWN_RESET_MS`. A probe that fails,
+ * probe finds full is marked limited until its full window resets, or for `UNKNOWN_RESET_MS` when
+ * the answer gives no reset. One refused with a 429 and no window full is held until the earliest
+ * reset the answer gives, else for `UNKNOWN_RESET_MS`, unless it is already limited for longer. A probe that fails,
  * or whose token is refused (401, 403), is logged by name, leaves the stored reading as it was, and
  * is not tried again for `USAGE_STALE_MS`; meanwhile `failedRecently` is true for that
  * subscription, and `refusedRecently` too when its token was refused.
@@ -255,7 +256,8 @@ export function createUsageProbe({
       if (until) {
         markLimited(db, name, until);
       } else if (answer.kind === "usage") {
-        // an accepted probe with no window full: a limit stored from an earlier guess or message is stale
+        // an accepted probe with no window full: a limit stored from an earlier guess or a run's
+        // limit message no longer holds
         if (clearLimit(db, name)) {
           log(
             `the usage limit stored for Claude credential ${name} was cleared: a probe shows headroom`,
@@ -264,12 +266,13 @@ export function createUsageProbe({
       } else {
         // not the latest: that could hold a 5-hour limit for a week, and an early guess costs one
         // failed launch, whose limit message then gives the exact reset
-        markLimited(
-          db,
-          name,
+        const guess =
           soonestReset(windows, now) ??
-            new Date(now.getTime() + UNKNOWN_RESET_MS),
-        );
+          new Date(now.getTime() + UNKNOWN_RESET_MS);
+        // a guess never cuts short a limit already stored, such as the exact reset a run's own
+        // limit message gave
+        const held = limitedUntil(db, name, now);
+        if (!held || held < guess) markLimited(db, name, guess);
       }
     } catch (err) {
       failures.set(name, { at: Date.now(), refused: false });

@@ -100,8 +100,8 @@ export function poolExhausted(
 
 /**
  * The credential a launch in a pool environment runs on, after probing every member whose reading
- * is stale, limited ones too, so one whose limit has lifted rejoins at once: of the subscriptions in its pool that
- * aren't limited, the highest weight (1 when none is set; see `setWeight`), so a lower weight is
+ * is stale, limited ones too, so one whose limit has lifted rejoins at once. Of the subscriptions in
+ * its pool that aren't limited, the highest weight (1 when none is set; see `setWeight`), so a lower weight is
  * used only when every higher one is out. Within a weight, the one with the most headroom (the
  * lowest of the larger of its 5-hour and 7-day use), from usage no older than `USAGE_STALE_MS`;
  * ties go to the earlier in the list, and a subscription never probed, or whose last probe failed,
