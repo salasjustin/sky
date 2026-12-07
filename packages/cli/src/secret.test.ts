@@ -104,7 +104,6 @@ test("--connector=- reads the connection id from stdin and never prints it", asy
   expect(r.code).toBe(0);
   expect(puts).toEqual([{ path: "env_1/GH", body: { connector: id } }]);
   expect(r.stdout).toBe("set GH (connector)\n");
-  expect(r.stdout).not.toContain(id);
   expect(r.stderr).not.toContain(id);
 });
 
@@ -113,9 +112,41 @@ test("--connector=- with nothing on stdin is a usage error", async () => {
   const r = await runCli(["secret", "set", "env_1", "GH", "--connector=-"], {
     stdin: { readAll: async () => "\n" },
   });
-  expect(r.code).not.toBe(0);
+  expect(r.code).toBe(2);
   expect(puts).toEqual([]);
   expect(r.stderr).toMatch(/connection id for GH is empty/);
+});
+
+test("--connector=- on a terminal takes the connection id from a hidden prompt", async () => {
+  const id = "conn-github-do-not-print";
+  server.use(list, putSecret({ name: "GH", kind: "connector" }));
+  const prompts: string[] = [];
+  const r = await runCli(["secret", "set", "env_1", "GH", "--connector=-"], {
+    stderrIsTTY: true,
+    stdin: {
+      isTTY: true,
+      promptHidden: async (p) => {
+        prompts.push(p);
+        return id;
+      },
+    },
+  });
+  expect(r.code).toBe(0);
+  expect(prompts).toEqual(["Connection id for GH: "]);
+  expect(puts).toEqual([{ path: "env_1/GH", body: { connector: id } }]);
+  expect(r.stderr).not.toContain(id);
+});
+
+test("--connector=- on a terminal with CI set refuses to prompt", async () => {
+  server.use(list, putSecret({ name: "GH", kind: "connector" }));
+  const r = await runCli(["secret", "set", "env_1", "GH", "--connector=-"], {
+    env: { CI: "true" },
+    stderrIsTTY: true,
+    stdin: { isTTY: true },
+  });
+  expect(r.code).toBe(2);
+  expect(r.stderr).toMatch(/pipe the connection id on stdin/);
+  expect(puts).toEqual([]);
 });
 
 test("on a terminal the value comes from a hidden prompt", async () => {
