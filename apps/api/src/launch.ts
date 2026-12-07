@@ -265,8 +265,8 @@ export const waitRunnerGoneError = (spriteName: string) =>
  * Wakes the sprite of a run that waited on a person and has just been decided, and takes the run's
  * keep-awake task there, so the sprite stays up until the runner's own hold refreshes it. The runner
  * released that task when its wait began. The look for the runner is the exec that wakes the sprite:
- * `"gone"` means a sprite that slept cold lost the runner (a warm pause keeps it), `"unknown"` that
- * the sprite didn't answer, which says nothing of the runner. Never throws.
+ * `"gone"` means the runner isn't there, most often because the sprite slept cold (a warm pause keeps
+ * it), `"unknown"` that the sprite didn't answer, which says nothing of the runner. Never throws.
  */
 export async function wakeDecidedRun(
   sprites: SpriteOps,

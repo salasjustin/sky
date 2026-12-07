@@ -610,12 +610,13 @@ export function failLostRun(
   );
 }
 
-// past the runner's own wait timeout, so a live runner gives up first
+// past the runner's own wait timeout, so a runner that is awake gives up first
 const WAIT_GRACE_MS = 5 * 60_000;
 
 /**
  * Fails, with `waiting_timeout`, every waiting run whose open request is older than the runner's
- * `waitTimeoutMs` plus a grace: its runner died while waiting. Returns the ids it failed.
+ * `waitTimeoutMs` plus a grace: its runner died while waiting, or slept with its sprite and so
+ * never timed out. Returns the ids it failed.
  */
 export function failAbandonedWaits(
   db: Db,

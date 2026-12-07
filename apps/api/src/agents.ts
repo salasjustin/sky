@@ -318,9 +318,9 @@ const WAKE_TIMEOUT_MS = 15_000;
 const DIAGNOSE_TIMEOUT_MS = 10_000;
 
 /**
- * Decides one of the agent's requests, wakes the runner long-polling for it, then execs a no-op in
- * its sprite: a paused sprite's runner never sees the decision until something resumes the
- * sprite, and any exec does.
+ * Decides one of the agent's requests, wakes the runner long-polling for it, then looks for the
+ * runner in its sprite (`wakeDecidedRun`): a paused sprite's runner never sees the decision until
+ * something resumes the sprite, and any exec does. A runner found gone fails the run.
  */
 async function decide(
   c: Context<AppEnv>,
@@ -384,7 +384,7 @@ async function decide(
   }
   if (outcome.enqueued > 0) c.var.nudgeDeliveries();
   requestDecisions.publish(decision.requestId);
-  // a failed wake is only logged: the decision is already recorded
+  // a sprite that doesn't answer is only logged: the decision is already recorded
   const woken = await within(
     WAKE_TIMEOUT_MS,
     wakeDecidedRun(sprites, outcome.spriteName, outcome.run.id, log),

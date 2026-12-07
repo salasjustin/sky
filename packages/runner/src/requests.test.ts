@@ -238,7 +238,7 @@ const recordingHold = () => {
   };
 };
 
-test("a poll cut by the sprite's pause reconnects after the resume and acts on the decision once", async () => {
+test("a poll cut by the sprite's pause polls again and acts on the decision once", async () => {
   // the first poll's connection died with the pause; the decision, stored meanwhile, is read by the second
   let polls = 0;
   server.use(
