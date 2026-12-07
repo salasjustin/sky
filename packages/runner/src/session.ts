@@ -153,7 +153,7 @@ export const BACKGROUND_HOLD_MS = 28 * 60_000;
 /**
  * Seconds before the SDK cancels a PreToolUse hook, and with it the approval gate (its default is
  * 600). The wait limits bound each wait, but this clock also runs while a call queues behind
- * other waits, so it covers ten of the longest (the publish limit), and a day at least; kept far
+ * other waits, so it covers ten of the longer limit, and a day at least; kept far
  * below a Node timer's 2^31-1 ms, past which a timer fires at once.
  */
 const gateTimeoutS = (longestWaitMs: number) =>

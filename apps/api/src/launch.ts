@@ -311,7 +311,7 @@ export async function wakeDecidedRun(
       throw new Error(`touch exit ${out.exitCode}: ${out.stderr.trim()}`);
     }
   } catch (err) {
-    // the runner's own recheck finds the decision, a few minutes later
+    // the runner's own 2-minute recheck finds the decision while the sprite is awake
     log(`telling the runner of ${runId} its decision failed: ${err}`);
   }
   return "alive";

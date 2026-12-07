@@ -40,9 +40,8 @@ export const RECHECK_MS = 120_000;
 /**
  * What lets the sprite sleep through a wait: no connection stays open (whether an open outbound one
  * counts as activity is not documented), and the hold is let go for it while the session has nothing
- * else running. `wakeFile` is touched by the
- * API's exec when it stores the decision. A stop, an archive or a timeout is a signal to the runner,
- * whose exec wakes the sprite.
+ * else running. The API's exec touches `wakeFile` when it stores the decision. A stop, an archive or a
+ * timeout is a signal to the runner, whose exec wakes the sprite.
  */
 export type SleepingWait = {
   hold: { pause: () => Promise<void>; resume: () => Promise<void> };
