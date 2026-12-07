@@ -580,7 +580,8 @@ const scenarios = {
     const tools = (await rpc("tools/list", {})).result.tools;
     const replies = [];
     for (const c of JSON.parse(process.env.FAKE_CODEX_SKY_CALLS ?? "[]")) {
-      const item = (status) => ({ type: "mcpToolCall", id: "sky_" + replies.length, server: "sky", tool: c.tool, status, arguments: c.arguments, result: null, error: null, durationMs: 5 });
+      const id = "sky_" + replies.length;
+      const item = (status) => ({ type: "mcpToolCall", id, server: "sky", tool: c.tool, status, arguments: c.arguments, result: null, error: null, durationMs: 5 });
       note("item/started", { threadId: thread, turnId: turn, startedAtMs: Date.now(), item: item("inProgress") });
       const reply = (await rpc("tools/call", { name: c.tool, arguments: c.arguments })).result;
       replies.push(reply);

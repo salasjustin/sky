@@ -39,8 +39,8 @@ import { envSecretAad, seal } from "./crypto.js";
 import {
   holdArgv,
   releaseArgv,
-  wakeFileOf,
   waitRunnerGoneError,
+  wakeFileOf,
 } from "./launch.js";
 import { createRunProber } from "./probe.js";
 import { KnownSecrets } from "./redact.js";
@@ -257,7 +257,7 @@ test("launch uploads the bundle, then starts the runner as a detached session an
     LAUNCH_DEADLINE_MINUTES: "15",
   });
   // the file the API touches to wake the runner is the one the runner derives from PROMPT_FILE: `.wake` for `.prompt`
-  expect(wakeFileOf(run.id)).toBe(
+  expect(wakeFileOf(run.id as RunId)).toBe(
     String(session?.env.PROMPT_FILE).replace(/\.prompt$/, ".wake"),
   );
   // the secrets ride in a file only the sprite user can read, which the command sources and deletes
