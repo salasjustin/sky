@@ -1,1 +1,0 @@
-- [Run api tests from repo root](vitest-from-root.md) — from apps/api the MSW setup is skipped and launch tests all fail
