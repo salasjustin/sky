@@ -215,6 +215,44 @@ async function readCommit(
   };
 }
 
+const subjectOf = (message: string) =>
+  message
+    .trim()
+    .split(/\n\s*\n/)[0]
+    ?.split("\n")
+    .join(" ") ?? "";
+
+type CommitBody = {
+  message: string;
+  tree: string;
+  parents: string[];
+  author: Identity;
+  committer: Identity;
+};
+
+/**
+ * The sha git gives the commit `POST /git/commits` is about to create from `body`: its date is in
+ * UTC, as GitHub records the `YYYY-MM-DDTHH:MM:SSZ` form, so the same object, hashed here, is the one
+ * GitHub makes. A sha GitHub answers with that differs means the commit isn't the one this built.
+ */
+async function commitShaFor(cwd: string, body: CommitBody): Promise<string> {
+  const person = (who: Identity) =>
+    `${who.name} <${who.email}> ${Math.floor(Date.parse(who.date) / 1000)} +0000`;
+  const object = [
+    `tree ${body.tree}`,
+    ...body.parents.map((parent) => `parent ${parent}`),
+    `author ${person(body.author)}`,
+    `committer ${person(body.committer)}`,
+    "",
+    body.message,
+  ].join("\n");
+  // --literally: the tree and parents are GitHub's, which this clone may not hold
+  return repoGit(cwd)(
+    ["hash-object", "-t", "commit", "--stdin", "--literally"],
+    { input: object },
+  );
+}
+
 type TreeEntry = {
   path: string;
   mode: string;
@@ -1092,31 +1130,20 @@ export async function publish(options: {
       `the changes on ${localBranch} are already on ${base} on GitHub, so there is nothing left to publish`,
     );
   }
-  if (options.review) {
-    const head = (await git(cwd, "rev-parse", "HEAD")).trim();
-    await options.review({
-      localBranch,
-      branch: remoteBranch,
-      base,
-      head,
-      mergeBase,
-      commits: await subjectsOf(cwd, commits),
-      files: await filesBetween(cwd, mergeBase, head),
-      ...(options.title && { title: options.title }),
-      ...(options.body !== undefined && { body: options.body }),
-      ...(existing && {
-        pullRequest: { number: existing.number, url: existing.html_url },
-      }),
-    });
-    // the approval can take hours; the commits above are objects that can't change, but a new commit,
-    // an amend or a checkout since then is a head nobody was shown
-    const now = (await git(cwd, "rev-parse", "HEAD")).trim();
-    if (now !== head) {
-      throw new PublishError(
-        `${localBranch} moved from ${head} to ${now} while the publish waited for approval; nothing was sent, publish again to ask for the new head`,
-      );
-    }
-  }
+  const localHead = (await git(cwd, "rev-parse", "HEAD")).trim();
+  // the base as GitHub holds it while the commits are built; a review that finds it elsewhere
+  // afterwards refuses, as the chain it approved sits on a base that is no longer the base
+  const baseRefAt = async () =>
+    (
+      await call<{ object: { sha: string } }>(
+        "GET",
+        `/git/ref/heads/${base.split("/").map(encodeURIComponent).join("/")}`,
+      ).catch((error: unknown) => {
+        if (error instanceof GatewayError && error.status === 404) return null;
+        throw error;
+      })
+    )?.object.sha ?? null;
+  const baseBuiltOn = options.review ? await baseRefAt() : null;
   const refPath = `heads/${remoteBranch.split("/").map(encodeURIComponent).join("/")}`;
   const notFastForward = `${remoteBranch} on GitHub isn't an ancestor of this branch and holds a commit this branch never had, as when someone pushed there; it can't be fast-forwarded and isn't overwritten`;
   const treeOf = async (sha: string) =>
@@ -1260,6 +1287,12 @@ export async function publish(options: {
 
   const tip = commits[commits.length - 1] as string;
 
+  // the plan's commits: those GitHub already holds on the way to the chain (the last of them under
+  // GitHub's own sha), then each commit created below
+  const held = await subjectsOf(cwd, known.slice(1, start + 1));
+  if (held.length > 0) (held[held.length - 1] as { sha: string }).sha = parent;
+  const sent: PublishPlan["commits"] = [];
+
   // a blob's sha is the hash of its content, on GitHub as here, so one an earlier or failed publish
   // uploaded is found rather than sent again; a lookup costs less of the rate limit than a create
   const uploadBlob = async (sha: string) => {
@@ -1314,15 +1347,62 @@ export async function publish(options: {
       ).sha;
     }
     const local = await readCommit(cwd, sha, options.identity);
-    parent = (
+    const parents = [parent, ...merged];
+    const expected = await commitShaFor(cwd, {
+      message: local.message,
+      tree,
+      parents,
+      author: local.author,
+      committer: local.committer,
+    });
+    const created = (
       await call<{ sha: string }>("POST", "/git/commits", {
         message: local.message,
         tree,
-        parents: [parent, ...merged],
+        parents,
         author: local.author,
         committer: local.committer,
       })
     ).sha;
+    if (created !== expected) {
+      throw new PublishError(
+        `GitHub created commit ${created} for ${sha}, not the ${expected} this publish built it as; nothing was sent, and no branch or pull request was changed`,
+      );
+    }
+    parent = created;
+    sent.push({ sha: created, subject: subjectOf(local.message) });
+  }
+
+  if (options.review) {
+    await options.review({
+      localBranch,
+      branch: remoteBranch,
+      base,
+      // the head the branch lands on: the last commit GitHub holds for this chain
+      head: parent,
+      mergeBase,
+      commits: [...held, ...sent],
+      files: await filesBetween(cwd, mergeBase, localHead),
+      ...(options.title && { title: options.title }),
+      ...(options.body !== undefined && { body: options.body }),
+      ...(existing && {
+        pullRequest: { number: existing.number, url: existing.html_url },
+      }),
+    });
+    // the approval can take hours; a new commit, an amend or a checkout since then is a head nobody
+    // was shown, and a base that moved on GitHub is a chain nobody approved
+    const now = (await git(cwd, "rev-parse", "HEAD")).trim();
+    if (now !== localHead) {
+      throw new PublishError(
+        `${localBranch} moved from ${localHead} to ${now} while the publish waited for approval; nothing was sent, publish again to ask for the new head`,
+      );
+    }
+    const baseNow = await baseRefAt();
+    if (baseNow !== baseBuiltOn) {
+      throw new PublishError(
+        `${base} moved on GitHub from ${baseBuiltOn ?? "nothing"} to ${baseNow ?? "nothing"} while the publish waited for approval; nothing was sent, publish again to ask for the new head`,
+      );
+    }
   }
 
   // GitHub refuses a ref update that changes .github/workflows/ when the token lacks the `workflow`
