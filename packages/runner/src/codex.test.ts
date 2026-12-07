@@ -54,6 +54,7 @@ import { skyToolsTable } from "./codex-tools.js";
 import { type Config, loadConfig } from "./config.js";
 import { CONNECTOR_ENV } from "./connector.js";
 import type { PostEvent } from "./events.js";
+import type { LiveWork } from "./heartbeat.js";
 import { runEnvRefresh } from "./refresh.js";
 import type { AwaitDecision } from "./requests.js";
 import type { Seal } from "./seal.js";
@@ -579,7 +580,8 @@ const scenarios = {
     const tools = (await rpc("tools/list", {})).result.tools;
     const replies = [];
     for (const c of JSON.parse(process.env.FAKE_CODEX_SKY_CALLS ?? "[]")) {
-      const item = (status) => ({ type: "mcpToolCall", id: "sky_" + replies.length, server: "sky", tool: c.tool, status, arguments: c.arguments, result: null, error: null, durationMs: 5 });
+      const id = "sky_" + replies.length;
+      const item = (status) => ({ type: "mcpToolCall", id, server: "sky", tool: c.tool, status, arguments: c.arguments, result: null, error: null, durationMs: 5 });
       note("item/started", { threadId: thread, turnId: turn, startedAtMs: Date.now(), item: item("inProgress") });
       const reply = (await rpc("tools/call", { name: c.tool, arguments: c.arguments })).result;
       replies.push(reply);
@@ -665,12 +667,19 @@ describe("runCodexSession", () => {
   let bin: string;
   let logFile: string;
   let events: RunnerEventPost[];
+  /** The tool each wait was for, and the time it was given to be answered in, from when it was asked. */
+  let waitLeft: { tool: string; leftMs: number }[];
   // the seal a run gets: starts the process as it is asked to, and records what it was asked
   let spawned: SpawnOptions[];
   let seal: Seal;
   let decide: (request: {
     toolName?: string;
   }) => Decision["decision"] | "deny-with-reason" | "nobody";
+  // runs inside each wait before it is decided, with the work the wait sees; a sleeping wait lets
+  // the sprite sleep only while that work isn't busy
+  let duringWait:
+    | ((request: { toolName?: string }, work?: LiveWork) => Promise<void>)
+    | undefined;
 
   beforeEach(() => {
     vi.stubEnv("GITHUB_CONNECTOR", undefined);
@@ -699,6 +708,7 @@ describe("runCodexSession", () => {
     chmodSync(bin, 0o755);
     logFile = join(root, "codex.log");
     events = [];
+    waitLeft = [];
     spawned = [];
     seal = {
       problem: undefined,
@@ -713,6 +723,7 @@ describe("runCodexSession", () => {
       check: () => undefined,
     };
     decide = () => "approve";
+    duringWait = undefined;
     config = {
       runtime: "codex",
       agentId: "agt_1",
@@ -737,7 +748,8 @@ describe("runCodexSession", () => {
       },
       checks: [],
       mcpServers: {},
-      waitTimeoutMs: 60_000,
+      approvalWaitMs: 60_000,
+      publishWaitMs: 60_000,
       launchDeadlineMs: 15 * 60_000,
       storeHome: undefined,
       startBranch: undefined,
@@ -756,7 +768,7 @@ describe("runCodexSession", () => {
   const post: PostEvent = async (event) => {
     events.push(event);
   };
-  const awaitDecision: AwaitDecision = async (id) => {
+  const awaitDecision: AwaitDecision = async (id, _signal, deadline, work) => {
     const requestId = id as RequestId;
     const waiting = events.find(
       (e) =>
@@ -764,6 +776,11 @@ describe("runCodexSession", () => {
     );
     const request =
       waiting?.type === "run.waiting" ? waiting.payload.request : undefined;
+    waitLeft.push({
+      tool: request && "toolName" in request ? request.toolName : "",
+      leftMs: deadline - Date.now(),
+    });
+    await duringWait?.(request && "toolName" in request ? request : {}, work);
     const verdict = decide(request && "toolName" in request ? request : {});
     if (verdict === "nobody") return { kind: "expired" };
     if (verdict === "deny-with-reason")
@@ -1768,6 +1785,81 @@ describe("runCodexSession", () => {
       expect(approvals()).toEqual(["Publish", "Sync", "Publish"]);
     });
 
+    const nearLimit = (leftMs: number | undefined, wantedMs: number) =>
+      Math.abs((leftMs ?? 0) - wantedMs) < 10_000;
+
+    test("a publish and a sync wait the publish limit, not the approval one", async () => {
+      config.approvalWaitMs = 100_000;
+      config.publishWaitMs = 3_600_000;
+      expect(await withTools()).toBe(0);
+      expect(waitLeft.map((w) => w.tool)).toEqual(["Publish", "Sync"]);
+      for (const wait of waitLeft)
+        expect(nearLimit(wait.leftMs, 3_600_000)).toBe(true);
+    });
+
+    test("a held command waits the approval limit", async () => {
+      config.approvalWaitMs = 100_000;
+      config.publishWaitMs = 3_600_000;
+      expect(await run()).toBe(0);
+      expect(waitLeft.length).toBeGreaterThan(0);
+      for (const wait of waitLeft)
+        expect(nearLimit(wait.leftMs, 100_000)).toBe(true);
+    });
+
+    /** Whether each wait saw other work, read once the call named `callOf(request)` is running. */
+    const busyOnceRunning = (
+      callOf: (request: { toolName?: string }) => string,
+    ) => {
+      const busy: (boolean | undefined)[] = [];
+      duringWait = async (request, work) => {
+        await vi.waitFor(() =>
+          expect(
+            ofType("claude.PreToolUse").map((e) => e.payload.toolName),
+          ).toContain(callOf(request)),
+        );
+        busy.push(work?.busy());
+      };
+      return busy;
+    };
+
+    test("a publish or sync wait with nothing else running lets the sprite sleep: its own call is no other work", async () => {
+      // Codex asks nothing for the sky tools, so the call is running by the time it is read
+      const busy = busyOnceRunning(
+        (request) => `mcp__sky__sky_${request.toolName?.toLowerCase()}`,
+      );
+      expect(await withTools()).toBe(0);
+      expect(approvals()).toEqual(["Publish", "Sync"]);
+      expect(busy).toEqual([false, false]);
+    });
+
+    test("a permission wait while another tool call runs keeps the sprite awake", async () => {
+      config.approvalPolicy = ["mcp__doop__erase"];
+      config.sessionEnv.FAKE_CODEX_MCP = JSON.stringify({
+        calls: [
+          { id: "m1", server: "doop", tool: "draw", arguments: {} },
+          { id: "m2", server: "doop", tool: "erase", arguments: {} },
+        ],
+        asks: [
+          {
+            serverName: "doop",
+            mode: "form",
+            message: "Allow the doop MCP server to run tool erase?",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: {
+              codex_approval_kind: "mcp_tool_call",
+              tool_name: "erase",
+              tool_params: {},
+            },
+          },
+        ],
+      });
+      // draw is never asked about, so it runs while erase waits on the person
+      const busy = busyOnceRunning(() => "mcp__doop__draw");
+      expect(await run(undefined, "mcpAsks")).toBe(0);
+      expect(approvals()).toEqual(["mcp__doop__erase"]);
+      expect(busy).toEqual([true]);
+    });
+
     test("a denial declines the call with the person's reason and sends nothing", async () => {
       decide = () => "deny-with-reason";
       expect(await withTools()).toBe(0);
@@ -2567,7 +2659,8 @@ describe("runCodexSession", () => {
   });
 
   test("with the tools channel, the run's Codex is given the sky tool's timeout: the longest approval wait plus ten minutes", async () => {
-    config.waitTimeoutMs = 120_000;
+    config.approvalWaitMs = 120_000;
+    config.publishWaitMs = 120_000;
     const ran = await runCodexSession(config, {
       post,
       awaitDecision,

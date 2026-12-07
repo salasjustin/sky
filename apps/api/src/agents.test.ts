@@ -12,6 +12,7 @@ import {
   HEARTBEAT_INTERVAL_MS,
   REPO_LOCK_FILE,
   REPO_LOCK_TIMED_OUT,
+  type RequestId,
   type RunId,
   spriteTaskNameFor,
   truncationMarker,
@@ -35,9 +36,15 @@ import { boot } from "./boot.js";
 import { CGROUP_RESET, WAKE_ATTEMPTS, WAKE_RETRY_MS } from "./cgroup.js";
 import type { Config } from "./config.js";
 import { envSecretAad, seal } from "./crypto.js";
-import { holdArgv, releaseArgv } from "./launch.js";
+import {
+  holdArgv,
+  releaseArgv,
+  waitRunnerGoneError,
+  wakeFileOf,
+} from "./launch.js";
 import { createRunProber } from "./probe.js";
 import { KnownSecrets } from "./redact.js";
+import { decideRequest } from "./requests.js";
 import {
   failLostRun,
   failStaleRuns,
@@ -245,9 +252,14 @@ test("launch uploads the bundle, then starts the runner as a detached session an
     WORKTREES_DIR: "/workspace/worktrees",
     APPROVAL_POLICY: "[]",
     AUTO_APPROVE: JSON.stringify({ defaults: true, commands: [] }),
-    WAIT_TIMEOUT_MINUTES: "120",
+    APPROVAL_WAIT_MINUTES: "5",
+    PUBLISH_WAIT_MINUTES: "60",
     LAUNCH_DEADLINE_MINUTES: "15",
   });
+  // the file the API touches to wake the runner is the one the runner derives from PROMPT_FILE: `.wake` for `.prompt`
+  expect(wakeFileOf(run.id as RunId)).toBe(
+    String(session?.env.PROMPT_FILE).replace(/\.prompt$/, ".wake"),
+  );
   // the secrets ride in a file only the sprite user can read, which the command sources and deletes
   expect(envFileOf(wire, session)).toEqual({
     SKY_RUNTIME: "claude-code",
@@ -3366,6 +3378,36 @@ test("only a running run is probed: a waiting or starting one is left to its own
   expect(pgreps()).toEqual([]);
 });
 
+test("a waiting run, quiet for hours while its sprite sleeps, is neither probed nor failed", async () => {
+  const { agent, run, token } = await runningRun();
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.started",
+    payload: { sessionId: "s" },
+  });
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.waiting",
+    payload: {
+      request: {
+        kind: "approval",
+        requestId: `req_${"b".repeat(22)}`,
+        toolName: "Bash",
+        toolSummary: "ls",
+      },
+    },
+  });
+  pgrepAnswers(1);
+  const { prober, nudges } = proberOver();
+  const quiet = silentFor(10 * config.runTimeoutMs);
+  await prober.sweep(quiet);
+  await prober.sweep(quiet + config.runProbeMs);
+  expect(pgreps()).toEqual([]);
+  expect(failStaleRuns(db, config.runTimeoutMs, quiet)).toEqual([]);
+  expect(nudges.count).toBe(0);
+  expect((await getRun(agent.id, run.id)).body.status).toBe("waiting");
+});
+
 test("a run is probed at most once per window, however many sweeps, and again in the next", async () => {
   const { run, token } = await runningRun();
   await postEvent(token, {
@@ -4331,6 +4373,72 @@ test("a runner gone from a sprite whose pid 1 started after the probe began, tho
   expect(runFailure(run.id)).toBe(
     `runner_lost: its runner is gone from sprite ${sprite}`,
   );
+});
+
+/**
+ * Lets a run started 600 s ago wait from 500 s ago, a person's decision resume it 320 s ago, then
+ * `afterDecision` record what the runner did since, and its runner be found gone on a sprite that
+ * booted `RESTART_SEC` ago.
+ */
+async function sweepGoneAfterDecision(
+  afterDecision: (runId: string) => void = () => {},
+) {
+  const envId = readyEnv();
+  const { agent, run, token } = await runningRun(envId);
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.started",
+    payload: { sessionId: "s" },
+  });
+  const requestId = `req_${"d".repeat(22)}`;
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.waiting",
+    payload: { request: { kind: "question", requestId, prompt: "which?" } },
+  });
+  beganAgo(run.id, 600_000);
+  db.$client
+    .prepare("update run_requests set created_at = ? where id = ?")
+    .run(new Date(Date.now() - 500_000).toISOString(), requestId);
+  const decided = db.transaction((tx) =>
+    decideRequest(tx, agent.id as AgentId, {
+      requestId: requestId as RequestId,
+      decision: "answer",
+      answer: "postgres",
+    }),
+  );
+  expect(decided.kind).toBe("decided");
+  db.$client
+    .prepare(
+      "update events set ts = ? where run_id = ? and type = 'run.resumed'",
+    )
+    .run(new Date(Date.now() - 320_000).toISOString(), run.id);
+  afterDecision(run.id);
+  pgrepAnswers(1);
+  diagnosticsAnswer(
+    diagnosticsReport({ availableMb: 5_000, bootSec: RESTART_SEC }),
+  );
+  const { prober } = proberOver();
+  await prober.sweep(silentFor(config.runProbeMs + 1000));
+  return { run, sprite: spriteNameFor(envId) };
+}
+
+test("a runner gone after a decision resumed its run, from a sprite that booted while the run waited, fails as runner_lost asking for the decision again, not sandbox_restarted", async () => {
+  const { run, sprite } = await sweepGoneAfterDecision();
+  expect(runFailure(run.id)).toBe(waitRunnerGoneError(sprite));
+  expect(logs).toContain(
+    `run ${run.id} failed: runner_lost on sprite ${sprite}`,
+  );
+});
+
+test("a runner gone from a sprite that booted after the runner reported past a decision fails as sandbox_restarted, not as the decision's lost runner", async () => {
+  const { run } = await sweepGoneAfterDecision((runId) => {
+    insertEvent(runId, "claude.PreToolUse", Date.now() - 310_000, {
+      ...bashCall("pnpm test:e2e"),
+      toolUseId: "t1",
+    });
+  });
+  expect(runFailure(run.id)).toMatch(/^sandbox_restarted: /);
 });
 
 /** Lets a started run's runner be found gone on a restarted sprite, its Bash call put in the store by `store`. */

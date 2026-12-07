@@ -56,9 +56,10 @@ const sameDecision = (a: Decision, b: Decision) =>
 
 /**
  * Records `decision` on its request, if it is open on the agent's waiting run, and moves the run and
- * agent back to `running`. Publish the request's decision once `tx` commits. The same decision sent
- * again is `repeated`, with the run as it is now, whatever its status; a different one is
- * `already_decided`.
+ * agent back to `running`. Publish the request's decision once `tx` commits. A decided result carries
+ * the id of the `run.resumed` it records and when the wait began (the request's creation). The same
+ * decision sent again is `repeated`, with the run as it is now, whatever its status; a different one
+ * is `already_decided`.
  */
 export function decideRequest(tx: Tx, agentId: AgentId, decision: Decision) {
   const found = tx
@@ -102,11 +103,22 @@ export function decideRequest(tx: Tx, agentId: AgentId, decision: Decision) {
     .set({ status: "running" })
     .where(eq(agents.id, agentId))
     .run();
-  const { enqueued } = recordEvent(tx, run.id, "run.resumed", {
-    requestId: decision.requestId,
-    decision: resumedAs[decision.decision],
-  });
-  return { kind: "decided", run, enqueued } as const;
+  const { id: resumedEventId, enqueued } = recordEvent(
+    tx,
+    run.id,
+    "run.resumed",
+    {
+      requestId: decision.requestId,
+      decision: resumedAs[decision.decision],
+    },
+  );
+  return {
+    kind: "decided",
+    run,
+    enqueued,
+    resumedEventId,
+    waitingSince: found.request.createdAt,
+  } as const;
 }
 
 /**

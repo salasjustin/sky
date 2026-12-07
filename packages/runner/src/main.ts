@@ -193,8 +193,9 @@ async function main(): Promise<void> {
     controller.abort(signal);
   };
   for (const stop of STOPS) process.on(stop, onSignal);
-  // first, so the sprite can't pause and freeze the run before it is held; held through waits for a
-  // decision too: a paused sprite drops the long-poll and the event posts
+  // first, so the sprite can't pause and freeze the run before it is held; let go while a request waits on
+  // a person with nothing else running (`createDecisionWaiter`'s `sleeping`), and taken again when work
+  // starts or the wait ends
   const post = createPoster({ ...config, warn });
   const hold = holdSprite({
     runId: config.runId,
@@ -205,6 +206,13 @@ async function main(): Promise<void> {
     signal: controller.signal,
   });
   await step("sprite hold", () => hold.ready);
+  // the file the API touches when it stores a decision, beside the prompt file; without one the wait
+  // keeps its connection and its hold
+  const wakeFile = process.env.PROMPT_FILE?.replace(/\.prompt$/, ".wake");
+  const waiterOptions = {
+    ...config,
+    ...(wakeFile && { sleeping: { hold, wakeFile } }),
+  };
   // the runner, and so everything the run starts, goes into the `sky` cgroup the API set up; a step that
   // fails is a warning, never the run's failure. The kill count is read after, so a kill that predates
   // the run isn't counted against it. A runner that did not join the cgroup is watched no further: its
@@ -298,7 +306,7 @@ async function main(): Promise<void> {
     process.exitCode = fx
       ? await runFxSession(config, {
           post,
-          awaitDecision: createDecisionWaiter(config),
+          awaitDecision: createDecisionWaiter(waiterOptions),
           signal: controller.signal,
           warn,
           gatewayEnv: codexEnv,
@@ -308,7 +316,7 @@ async function main(): Promise<void> {
       : codex
         ? await runCodexSession(config, {
             post,
-            awaitDecision: createDecisionWaiter(config),
+            awaitDecision: createDecisionWaiter(waiterOptions),
             signal: controller.signal,
             warn,
             codexEnv,
@@ -319,7 +327,7 @@ async function main(): Promise<void> {
         : await runSession(config, {
             query,
             post,
-            awaitDecision: createDecisionWaiter(config),
+            awaitDecision: createDecisionWaiter(waiterOptions),
             signal: controller.signal,
             warn,
             credentialEnv,

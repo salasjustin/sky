@@ -1,5 +1,13 @@
 import { SpritesClient } from "@fly/sprites";
-import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
+import {
+  agents,
+  type Db,
+  environments,
+  migrate,
+  openDb,
+  runRequests,
+  runs,
+} from "@sky/db";
 import {
   type AgentId,
   type EnvironmentId,
@@ -15,8 +23,10 @@ import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
 import { createDispatcher, type Dispatcher } from "./deliveries.js";
 import { mintId } from "./ids.js";
-import { failAbandonedWaits, failStaleRuns } from "./runs.js";
+import { runnerPattern, wakeFileOf } from "./launch.js";
+import { failAbandonedWaits, failRun, failStaleRuns } from "./runs.js";
 import {
+  type ExecOutcome,
   type SpritesWire,
   spritesToken,
   stubSprites,
@@ -97,6 +107,20 @@ const postEvent = (event: unknown) =>
       "Content-Type": "application/json",
     },
     body: JSON.stringify(event),
+  });
+
+const postWaiting = (id: RunId, request: unknown) =>
+  app.request("/internal/events", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${mintAgentToken(config.apiKey, id)}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      runId: id,
+      type: "run.waiting",
+      payload: { request },
+    }),
   });
 
 const question = () => ({
@@ -219,30 +243,369 @@ test.each([
   },
 );
 
+const lookForRunner = () =>
+  `exec sky-env_test - pgrep -f ${runnerPattern(runId)}`;
+const holdCalls = () =>
+  wire.calls.filter(
+    (c) =>
+      c.includes(" curl ") && c.includes("-X PUT") && c.includes("/v1/tasks/"),
+  );
+
 test.each([
   ["an answer", question, { answer: "main" }, "answers"],
   ["an approval", approval, { decision: "approve" }, "approvals"],
+  [
+    "a denial",
+    approval,
+    { decision: "deny", reason: "too broad" },
+    "approvals",
+  ],
 ] as const)(
-  "%s wakes the run's sprite, so a runner paused mid-wait gets it",
+  "%s wakes the run's sprite and takes its keep-awake task again, which the runner released for the wait",
   async (_, request, extra, verb) => {
     const { requestId } = await waitingOn(request());
     wire.sprites.add("sky-env_test");
     const res = await decide(verb, { requestId, ...extra });
     expect(res.status).toBe(200);
-    expect(wire.calls).toContain("exec sky-env_test - true");
+    // the look for the runner is the exec that wakes the sprite; the hold follows it
+    const at = wire.calls.indexOf(lookForRunner());
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(holdCalls()).toHaveLength(1);
+    expect(wire.calls.indexOf(holdCalls()[0] ?? "")).toBeGreaterThan(at);
+    // then the runner, which watches the file for its decision instead of holding a poll open
+    expect(wire.calls).toContain(
+      `exec sky-env_test - touch ${wakeFileOf(runId)}`,
+    );
+    expect(
+      wire.calls.indexOf(`exec sky-env_test - touch ${wakeFileOf(runId)}`),
+    ).toBeGreaterThan(at);
+    expect(statuses().run).toBe("running");
   },
 );
 
-test("a decision whose sprite can't be woken is still recorded", async () => {
+test("stopping a waiting run wakes its sprite with the signal to its runner", async () => {
+  await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  const stop = await app.request(`/v1/agents/${agentId}/stop`, {
+    method: "POST",
+    headers: auth,
+  });
+  expect(stop.status).toBe(200);
+  expect(wire.calls).toContain(
+    `exec sky-env_test - pkill -TERM -f ${runnerPattern(runId)}`,
+  );
+});
+
+/** Answers each exec `answer` returns an outcome for; the rest fall through to the stub. */
+const onExec = (answer: (argv: string[]) => ExecOutcome | undefined) => {
+  const exec = wire.exec;
+  wire.exec = (argv, sprite) => answer(argv) ?? exec(argv, sprite);
+};
+
+/** pgrep exits `exitCode`: 0 found the runner, 1 found none, 2 an error of its own. */
+const pgrepExits = (exitCode: number) =>
+  onExec((argv) =>
+    argv[0] === "pgrep"
+      ? { exitCode, stderr: exitCode > 1 ? "pgrep: boom\n" : "" }
+      : undefined,
+  );
+
+// the stub sprite's uptime when its diagnostics are taken; `dmesg` stamps kill lines in seconds since boot
+const UPTIME_SEC = 90_000;
+
+/** The diagnostics script's report for a sprite with `availableMb` free, these kernel kill lines, booted `bootSec` ago. */
+const report = (
+  availableMb: number,
+  {
+    kernel = [],
+    bootSec = UPTIME_SEC,
+  }: { kernel?: string[]; bootSec?: number } = {},
+) =>
+  `== free -m
+               total        used        free      shared  buff/cache   available
+Mem:           16000        9019        1500         100        5000        ${availableMb}
+Swap:              0           0           0
+== uptime
+ 17:03:01 up 1 day,  1:00,  0 users,  load average: 9.10, 4.20, 1.70
+== seconds since boot
+${bootSec}.00
+== top processes by RSS (pid ppid rss_kb elapsed command)
+4242 1 3100000 12:03 node server.js
+== kernel kills
+${kernel.join("\n")}
+`;
+
+/** The sprite writes `text` where the diagnostics script is told to. */
+const diagnosed = (text: string) =>
+  onExec((argv) => {
+    if (argv[0] !== "bash" || !argv[2]?.includes("== free -m")) return;
+    wire.files.set(argv[4] ?? "", new TextEncoder().encode(text));
+    return { exitCode: 0 };
+  });
+
+const warnings = () =>
+  (
+    db.$client
+      .prepare("select payload from events where type = 'runner.warning'")
+      .all() as { payload: string }[]
+  ).map((r) => (JSON.parse(r.payload) as { message: string }).message);
+
+const storedDecision = () =>
+  db.select({ decision: runRequests.decision }).from(runRequests).get()
+    ?.decision;
+
+const decidedRun = async (res: Response) =>
+  ((await res.json()) as { run: { status: string; error: string | null } }).run;
+
+test("a decision that finds the runner gone with plenty of memory and no kill fails the run as runner_lost, asking for the decision again", async () => {
+  await subscribe(["run.failed"]);
+  const received = subscriber();
+  const { requestId } = await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  pgrepExits(1);
+  diagnosed(report(5_000));
+  const res = await decide("answers", { requestId, answer: "main" });
+  expect(res.status).toBe(200);
+  const run = await decidedRun(res);
+  expect(run.status).toBe("failed");
+  expect(run.error).toMatch(
+    /^runner_lost: the runner was gone from sprite sky-env_test when the decision came, likely because the sprite slept while the run waited\./,
+  );
+  expect(run.error).toContain("sky agent follow-up");
+  expect(run.error).toContain("give the decision again");
+  expect(statuses()).toEqual({ run: "failed", agent: "idle" });
+  // saved, though nothing acts on it
+  expect(storedDecision()).toEqual({
+    requestId,
+    decision: "answer",
+    answer: "main",
+  });
+  // the sprite's state is kept for whoever reads why
+  expect(warnings()).toEqual([
+    expect.stringMatching(
+      /^diagnostics of sprite sky-env_test, collected when its runner was found gone:\n== free -m\n[\s\S]*5000\n/,
+    ),
+  ]);
+  expect(logged).toContain(
+    "run run_test failed: runner_lost on sprite sky-env_test",
+  );
+  // no hold, and no word to a runner that isn't there
+  expect(holdCalls()).toEqual([]);
+  expect(wire.calls).not.toContain(
+    `exec sky-env_test - touch ${wakeFileOf(runId)}`,
+  );
+  await dispatcher.drain();
+  expect(received).toEqual([
+    expect.objectContaining({ payload: { error: run.error } }),
+  ]);
+});
+
+test.each([
+  [
+    "a kernel kill since the run began",
+    report(5_000, {
+      kernel: [
+        // stamped as the report is taken, inside the run's span however young the run is
+        `[${UPTIME_SEC.toFixed(6)}] Out of memory: Killed process 3912 (node) total-vm:9012344kB`,
+      ],
+    }),
+    "5000 MB of 16000 MB available",
+  ],
+  [
+    "less memory available than the floor",
+    report(config.spriteMinFreeMb - 1),
+    `${config.spriteMinFreeMb - 1} MB of 16000 MB available`,
+  ],
+])(
+  "a decision that finds the runner gone after %s fails the run as runner_killed, with the sprite's diagnostics stored",
+  async (_, text, memory) => {
+    const { requestId } = await waitingOn(question());
+    wire.sprites.add("sky-env_test");
+    pgrepExits(1);
+    diagnosed(text);
+    const res = await decide("answers", { requestId, answer: "main" });
+    expect(res.status).toBe(200);
+    const run = await decidedRun(res);
+    expect(run.status).toBe("failed");
+    expect(run.error).toBe(
+      `runner_killed: the sprite killed the runner, likely out of memory (sprite sky-env_test: ${memory})`,
+    );
+    expect(warnings()).toEqual([
+      expect.stringMatching(
+        /^diagnostics of sprite sky-env_test, collected when its runner was found gone:\n== free -m/,
+      ),
+    ]);
+    expect(storedDecision()).toEqual({
+      requestId,
+      decision: "answer",
+      answer: "main",
+    });
+    expect(eventTypes().slice(-3)).toEqual([
+      "run.resumed",
+      "runner.warning",
+      "run.failed",
+    ]);
+    expect(logged).toContain(
+      "run run_test failed: runner_killed on sprite sky-env_test",
+    );
+  },
+);
+
+const MIN = 60_000;
+
+test.each([
+  // a sprite left to sleep cold by the waiting runner boots again on its next wake, which is no restart
+  [
+    "while it waited",
+    10 * MIN,
+    /^runner_lost: the runner was gone from sprite sky-env_test when the decision came/,
+  ],
+  [
+    "while its runner worked, before the wait",
+    45 * MIN,
+    /^sandbox_restarted: the sandbox restarted at /,
+  ],
+])(
+  "a decision that finds the runner gone from a sprite booted %s judges the boot by the wait",
+  async (_, bootAgo, error) => {
+    const { requestId } = await waitingOn(question());
+    const now = Date.now();
+    db.$client
+      .prepare(
+        "insert into events (run_id, ts, type, payload) values (?, ?, 'run.started', '{}')",
+      )
+      .run(runId, new Date(now - 60 * MIN).toISOString());
+    db.$client
+      .prepare("update run_requests set created_at = ?")
+      .run(new Date(now - 30 * MIN).toISOString());
+    wire.sprites.add("sky-env_test");
+    pgrepExits(1);
+    diagnosed(report(5_000, { bootSec: bootAgo / 1000 }));
+    const res = await decide("answers", { requestId, answer: "main" });
+    expect(res.status).toBe(200);
+    expect((await decidedRun(res)).error).toMatch(error);
+  },
+);
+
+test("a decision whose look for the runner fails in pgrep itself leaves the run running and takes no hold", async () => {
+  const { requestId } = await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  pgrepExits(2);
+  const res = await decide("answers", { requestId, answer: "main" });
+  expect(res.status).toBe(200);
+  expect((await decidedRun(res)).status).toBe("running");
+  expect(statuses()).toEqual({ run: "running", agent: "running" });
+  expect(storedDecision()).toEqual({
+    requestId,
+    decision: "answer",
+    answer: "main",
+  });
+  expect(holdCalls()).toEqual([]);
+  expect(eventTypes()).not.toContain("run.failed");
+  expect(logged).toContainEqual(
+    expect.stringMatching(
+      /^waking sky-env_test for run_test failed: .*pgrep exit 2/,
+    ),
+  );
+});
+
+test("a decision whose runner is alive but whose hold fails leaves the run running, the decision saved, and logs the hold", async () => {
+  const { requestId } = await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  pgrepExits(0);
+  onExec((argv) =>
+    argv[0] === "curl" && argv.includes("PUT")
+      ? { exitCode: 7, stderr: "curl: (7) Couldn't connect\n" }
+      : undefined,
+  );
+  const res = await decide("answers", { requestId, answer: "main" });
+  expect(res.status).toBe(200);
+  expect((await decidedRun(res)).status).toBe("running");
+  expect(statuses().run).toBe("running");
+  expect(storedDecision()).toEqual({
+    requestId,
+    decision: "answer",
+    answer: "main",
+  });
+  expect(holdCalls()).toHaveLength(1);
+  expect(logged).toContain(
+    "holding sky-env_test for run_test after its decision failed: Error: curl exit 7: curl: (7) Couldn't connect",
+  );
+  // the runner is still told its decision is there
+  expect(wire.calls).toContain(
+    `exec sky-env_test - touch ${wakeFileOf(runId)}`,
+  );
+});
+
+test("a decision that finds the runner gone after its run already ended answers 200 with the run as it ended, failing it no second time", async () => {
+  const { requestId } = await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  // the run ends between the decision and the look for its runner, as when the stale sweep fails it
+  onExec((argv) => {
+    if (argv[0] !== "pgrep") return;
+    db.transaction((tx) => failRun(tx, runId, "runner_timeout: silent"));
+    return { exitCode: 1 };
+  });
+  diagnosed(report(5_000));
+  const res = await decide("answers", { requestId, answer: "main" });
+  expect(res.status).toBe(200);
+  expect(await decidedRun(res)).toMatchObject({
+    status: "failed",
+    error: "runner_timeout: silent",
+  });
+  expect(statuses().run).toBe("failed");
+  expect(eventTypes().filter((t) => t === "run.failed")).toHaveLength(1);
+  expect(warnings()).toEqual([]);
+});
+
+test("a decision whose sprite can't be woken is still recorded, and the run is left to its runner", async () => {
   const { requestId } = await waitingOn(question());
   // the stub holds no such sprite, so the wake's exec gets a 404
   const res = await decide("answers", { requestId, answer: "main" });
   expect(res.status).toBe(200);
-  expect(wire.calls).toContain("exec sky-env_test - true");
+  expect(wire.calls).toContain(lookForRunner());
+  expect(statuses().run).toBe("running");
   expect(resumed()).toEqual([{ requestId, decision: "answered" }]);
   expect(logged).toContainEqual(
     expect.stringMatching(/^waking sky-env_test for run_test failed: /),
   );
+});
+
+test("a decision whose wake hangs past the wake limit still answers 200 with the run running and the decision stored, and the late wake's failure is logged", async () => {
+  const { requestId } = await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  wire.hangs = (call) => call.includes(" pgrep ");
+  // the hung look answers 503 five seconds after the API stopped waiting on it
+  wire.hangMs = 20_000;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const deciding = decide("answers", { requestId, answer: "main" });
+  const isSettled = settled(deciding);
+  // the wake is under way once its exec reached the sprite; the limit counts from there
+  // not expect.poll: under fake timers each failed check advances them by its interval, eating into the limit
+  while (!wire.calls.includes(lookForRunner()))
+    await new Promise((resolve) => setImmediate(resolve));
+  await vi.advanceTimersByTimeAsync(14_999);
+  expect(isSettled()).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  const res = await deciding;
+  expect(res.status).toBe(200);
+  expect((await decidedRun(res)).status).toBe("running");
+  expect(statuses().run).toBe("running");
+  expect(storedDecision()).toEqual({
+    requestId,
+    decision: "answer",
+    answer: "main",
+  });
+  expect(logged).not.toContainEqual(expect.stringMatching(/^waking /));
+  // the abandoned look fails on its own once the sprite's 503 comes
+  await vi.advanceTimersByTimeAsync(5_000);
+  await expect
+    .poll(() => logged)
+    .toContainEqual(
+      expect.stringMatching(/^waking sky-env_test for run_test failed: /),
+    );
+  // nothing found the runner gone, so nothing failed the run
+  expect(statuses().run).toBe("running");
 });
 
 const errorCode = async (res: Response) =>
@@ -462,6 +825,31 @@ test("the long-poll answers pending once its wait runs out, and not before", asy
   expect(await res.json()).toEqual({ status: "pending" });
 });
 
+test("a poll with wait=0 answers pending at once, holding no connection open", async () => {
+  const { requestId } = await waitingOn(question());
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const res = await app.request(
+    `/internal/runs/${runId}/requests/${requestId}?wait=0`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  // with no timer advanced: nothing waited
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ status: "pending" });
+});
+
+test("a poll with wait=0 returns a stored decision", async () => {
+  const { requestId } = await waitingOn(question());
+  await decide("answers", { requestId, answer: "main" });
+  const res = await app.request(
+    `/internal/runs/${runId}/requests/${requestId}?wait=0`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  expect(await res.json()).toMatchObject({
+    status: "decided",
+    decision: { requestId, decision: "answer", answer: "main" },
+  });
+});
+
 test("the long-poll returns the decision as soon as it lands, without its wait running out", async () => {
   const { requestId } = await waitingOn(question());
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -539,17 +927,19 @@ test("the inactivity sweep leaves a waiting run alone", async () => {
   expect(statuses().run).toBe("waiting");
 });
 
-test("a run waiting past the wait timeout plus 5 minutes is failed with waiting_timeout", async () => {
+const limits = { approvalWaitMs: 10 * 60_000, publishWaitMs: 50 * 60_000 };
+const grace = 5 * 60_000;
+
+test("a run waiting past its approval limit plus 5 minutes is failed with waiting_timeout", async () => {
   await subscribe(["run.failed"]);
   const received = subscriber();
-  const { requestId } = await waitingOn(question());
-  const wait = 10 * 60_000;
-  const grace = 5 * 60_000;
+  const { requestId } = await waitingOn(approval());
+  const wait = limits.approvalWaitMs;
   expect(
-    failAbandonedWaits(db, wait, Date.now() + wait + grace - 1000),
+    failAbandonedWaits(db, limits, Date.now() + wait + grace - 1000),
   ).toEqual([]);
   expect(
-    failAbandonedWaits(db, wait, Date.now() + wait + grace + 1000),
+    failAbandonedWaits(db, limits, Date.now() + wait + grace + 1000),
   ).toEqual([runId]);
   expect(statuses()).toEqual({ run: "failed", agent: "idle" });
   await dispatcher.drain();
@@ -557,8 +947,59 @@ test("a run waiting past the wait timeout plus 5 minutes is failed with waiting_
     expect.objectContaining({ payload: { error: "waiting_timeout" } }),
   ]);
   // the request stays undecided; a late answer finds the run closed
-  const res = await decide("answers", { requestId, answer: "a" });
+  const res = await decide("approvals", { requestId, decision: "approve" });
   expect(res.status).toBe(409);
+});
+
+test("a question follows the approval limit", async () => {
+  await waitingOn(question());
+  const at = Date.now() + limits.approvalWaitMs + grace + 1000;
+  // well short of the publish limit, so only the approval limit can fail it
+  expect(at).toBeLessThan(Date.now() + limits.publishWaitMs);
+  expect(failAbandonedWaits(db, limits, at)).toEqual([runId]);
+});
+
+test.each(["Publish", "Sync"])(
+  "a %s waiting as long as an approval is left alone until its own limit plus 5 minutes",
+  async (toolName) => {
+    await waitingOn({ ...approval(), toolName });
+    const pastApproval = Date.now() + limits.approvalWaitMs + grace + 1000;
+    expect(failAbandonedWaits(db, limits, pastApproval)).toEqual([]);
+    expect(statuses().run).toBe("waiting");
+    const wait = limits.publishWaitMs;
+    expect(
+      failAbandonedWaits(db, limits, Date.now() + wait + grace - 1000),
+    ).toEqual([]);
+    expect(
+      failAbandonedWaits(db, limits, Date.now() + wait + grace + 1000),
+    ).toEqual([runId]);
+    expect(statuses()).toEqual({ run: "failed", agent: "idle" });
+  },
+);
+
+test("the sweep fails each waiting run by its own kind's limit", async () => {
+  // a second run, waiting on a publish, beside the first, waiting on an approval
+  await waitingOn(approval());
+  db.insert(agents)
+    .values({
+      id: "agt_two" as AgentId,
+      envId: "env_test" as EnvironmentId,
+      branch: "claude/agt_two",
+      status: "running",
+    })
+    .run();
+  db.insert(runs)
+    .values({ id: "run_two" as RunId, agentId: "agt_two", status: "running" })
+    .run();
+  const second = await postWaiting("run_two" as RunId, {
+    ...approval(),
+    toolName: "Publish",
+  });
+  expect(second.status).toBe(201);
+  const at = Date.now() + limits.approvalWaitMs + grace + 1000;
+  expect(failAbandonedWaits(db, limits, at)).toEqual([runId]);
+  const later = Date.now() + limits.publishWaitMs + grace + 1000;
+  expect(failAbandonedWaits(db, limits, later)).toEqual(["run_two"]);
 });
 
 const pendingOf = async () => {

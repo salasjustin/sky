@@ -37,6 +37,17 @@ export const PendingRequest = pendingRequest(
 );
 export type PendingRequest = z.infer<typeof PendingRequest>;
 
+/**
+ * Whether a request is the agent's own publish or sync, which waits on a person reviewing what goes to
+ * GitHub and so has a limit of its own, longer by default. The broker opens it as an approval named for the tool.
+ */
+export const isPublishRequest = (request: {
+  kind: string;
+  toolName?: string;
+}) =>
+  request.kind === "approval" &&
+  (request.toolName === "Publish" || request.toolName === "Sync");
+
 /** Where an event read resumes: `evt_<n>` as events carry it, or the bare row id SSE frames carry. */
 export const EventCursor = z.string().regex(/^(?:evt_)?\d{1,15}$/);
 

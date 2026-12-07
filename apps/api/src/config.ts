@@ -70,8 +70,10 @@ const configSchema = z
     SPRITE_MEMORY_LIMIT_MB: z.coerce.number().int().min(0).default(8192),
     /** MB of the limit kept back from the cap for the sprite's own processes. */
     SPRITE_MEMORY_RESERVE_MB: z.coerce.number().int().min(0).default(768),
-    /** How long a runner waits on a question or approval before giving up; the runner gets it at launch. */
-    WAIT_TIMEOUT_MINUTES: z.coerce.number().positive().default(120),
+    /** How long a runner waits on a permission request or a question before giving up; the runner gets it at launch. */
+    APPROVAL_WAIT_MINUTES: z.coerce.number().positive().default(5),
+    /** How long a runner waits on a publish or sync before giving up; the runner gets it at launch. */
+    PUBLISH_WAIT_MINUTES: z.coerce.number().positive().default(60),
     /** The bound on a sprite's clone, installs, setup script, store steps and checkpoint. */
     SPRITES_LONG_TIMEOUT_MINUTES: z.coerce.number().positive().default(30),
     /** Base profiles by name, as JSON; an environment's `base` names one. Holds no secret values. */
@@ -115,7 +117,12 @@ export type Config = {
   spriteMinFreeMb: number;
   spriteMemoryLimitMb: number;
   spriteMemoryReserveMb: number;
-  waitTimeoutMs: number;
+  /** How long a permission request or a question may wait before its run fails. */
+  approvalWaitMs: number;
+  /** How long a publish or sync may wait before its run fails. */
+  publishWaitMs: number;
+  /** Settings that are set but no longer read, which the boot says it ignores. */
+  retiredSettings: string[];
   spritesLongTimeoutMs: number;
   baseProfiles: BaseProfiles;
   webhookSigningKey: string;
@@ -123,6 +130,9 @@ export type Config = {
 };
 
 type Env = Record<string, string | undefined>;
+
+/** Settings the API once read and no longer does; one that is still set is named at boot. */
+const RETIRED_SETTINGS = ["WAIT_TIMEOUT_MINUTES"];
 
 const NAMED_TOKEN = /^CLAUDE_OAUTH_TOKEN_(.+)$/;
 const NAMED_API_KEY = /^SKY_ANTHROPIC_API_KEY_(.+)$/;
@@ -202,7 +212,9 @@ export function loadConfig(
         spriteMinFreeMb: e.SPRITE_MIN_FREE_MB,
         spriteMemoryLimitMb: e.SPRITE_MEMORY_LIMIT_MB,
         spriteMemoryReserveMb: e.SPRITE_MEMORY_RESERVE_MB,
-        waitTimeoutMs: e.WAIT_TIMEOUT_MINUTES * 60_000,
+        approvalWaitMs: e.APPROVAL_WAIT_MINUTES * 60_000,
+        publishWaitMs: e.PUBLISH_WAIT_MINUTES * 60_000,
+        retiredSettings: RETIRED_SETTINGS.filter((name) => name in env),
         spritesLongTimeoutMs: e.SPRITES_LONG_TIMEOUT_MINUTES * 60_000,
         baseProfiles: e.SKY_BASE_PROFILES,
         webhookSigningKey: e.WEBHOOK_SIGNING_KEY,

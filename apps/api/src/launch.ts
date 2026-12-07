@@ -254,6 +254,69 @@ export async function isRunnerAlive(
   throw new Error(`pgrep exit ${out.exitCode}: ${out.stderr.trim()}`);
 }
 
+/**
+ * The error of a run whose runner was gone when a person's decision came, with no sign of a kill or a
+ * restart. A follow-up starts a new turn and never reads the saved decision, so it has to carry it.
+ */
+export const waitRunnerGoneError = (spriteName: string) =>
+  `runner_lost: the runner was gone from sprite ${spriteName} when the decision came, likely because the sprite slept while the run waited. Nothing acted on the decision: send a follow-up (sky agent follow-up) to resume the session, and give the decision again in its prompt`;
+
+/**
+ * The file the API touches to tell a sleeping runner its decision is stored: the runner holds no
+ * connection open while its sprite may sleep (an open one might count as activity), so it watches
+ * this instead, beside the prompt file it was started with.
+ */
+export const wakeFileOf = (runId: RunId) => `/workspace/runs/${runId}.wake`;
+
+/**
+ * Wakes the sprite of a run that waited on a person and has just been decided, and takes the run's
+ * keep-awake task there, so the sprite stays up until the runner's own hold refreshes it. The runner
+ * released that task when its wait began, and tells it the decision is stored by touching its wake
+ * file. The look for the runner is the exec that wakes the sprite: `"gone"` means the runner isn't
+ * there, most often because the sprite slept cold (a warm pause keeps it), `"unknown"` that the sprite
+ * didn't answer, which says nothing of the runner. Never throws.
+ */
+export async function wakeDecidedRun(
+  sprites: SpriteOps,
+  spriteName: string,
+  runId: RunId,
+  log: (line: string) => void,
+): Promise<"alive" | "gone" | "unknown"> {
+  try {
+    if (!(await isRunnerAlive(sprites, spriteName, runId))) return "gone";
+  } catch (err) {
+    log(`waking ${spriteName} for ${runId} failed: ${err}`);
+    return "unknown";
+  }
+  try {
+    const out = await execInSprite(sprites, spriteName, holdArgv(runId), {
+      op: "hold",
+      timeoutMs: HOLD_TIMEOUT_MS,
+    });
+    if (out.exitCode !== 0) {
+      throw new Error(`curl exit ${out.exitCode}: ${out.stderr.trim()}`);
+    }
+  } catch (err) {
+    // the runner holds the sprite itself once it reads the decision
+    log(`holding ${spriteName} for ${runId} after its decision failed: ${err}`);
+  }
+  try {
+    const out = await execInSprite(
+      sprites,
+      spriteName,
+      ["touch", wakeFileOf(runId)],
+      { op: "touch", timeoutMs: HOLD_TIMEOUT_MS },
+    );
+    if (out.exitCode !== 0) {
+      throw new Error(`touch exit ${out.exitCode}: ${out.stderr.trim()}`);
+    }
+  } catch (err) {
+    // the runner's own 2-minute recheck finds the decision while the sprite is awake
+    log(`telling the runner of ${runId} its decision failed: ${err}`);
+  }
+  return "alive";
+}
+
 // exit 0 once nothing matches, 1 while a runner still does after 30 s; pgrep's own errors exit 2.
 // The wait stays well under `sprites.timeoutMs`, which bounds the exec
 const AWAIT_EXIT_OR_REPORT = `for _ in $(seq 30); do pgrep -f "$1" >/dev/null; case $? in 1) exit 0;; 0) sleep 1;; *) exit 2;; esac; done; exit 1`;
@@ -1095,7 +1158,8 @@ export function createLauncher({
             WORKTREES_DIR,
             APPROVAL_POLICY: JSON.stringify(launch.approvalPolicy),
             AUTO_APPROVE: JSON.stringify(launch.autoApprove),
-            WAIT_TIMEOUT_MINUTES: String(config.waitTimeoutMs / 60_000),
+            APPROVAL_WAIT_MINUTES: String(config.approvalWaitMs / 60_000),
+            PUBLISH_WAIT_MINUTES: String(config.publishWaitMs / 60_000),
             ...(cap ? { SKY_MEMORY_CAP_MB: String(cap.maxMb) } : {}),
             LAUNCH_DEADLINE_MINUTES: String(launchMinutesLeft(launch.runId)),
             ...(session.sessionId ? { SESSION_ID: session.sessionId } : {}),

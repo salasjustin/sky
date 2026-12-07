@@ -209,3 +209,55 @@ test("a task reported again keeps counting from when it was first seen, ahead of
   ]);
   heartbeat.stop();
 });
+
+test("live work is busy while a call other than the excluded one runs or a background task is live", () => {
+  const { heartbeat } = setup();
+  const work = heartbeat.liveWork("held");
+  expect(work.busy()).toBe(false);
+  // the call the wait is for is not other work
+  heartbeat.started("held", "Bash");
+  expect(work.busy()).toBe(false);
+  heartbeat.started("t1", "Bash");
+  expect(work.busy()).toBe(true);
+  expect(heartbeat.liveWork().busy()).toBe(true);
+  heartbeat.ended("t1");
+  expect(work.busy()).toBe(false);
+  heartbeat.setBackground([{ taskId: "b1", taskType: "local_bash" }]);
+  expect(work.busy()).toBe(true);
+  heartbeat.setBackground([]);
+  expect(work.busy()).toBe(false);
+  heartbeat.stop();
+});
+
+test("live work tells a listener each time calls or background tasks change, until it unsubscribes", () => {
+  const { heartbeat } = setup();
+  const seen: boolean[] = [];
+  const work = heartbeat.liveWork();
+  const unsubscribe = work.onChange(() => seen.push(work.busy()));
+  heartbeat.started("t1", "Bash");
+  heartbeat.ended("t1");
+  heartbeat.setBackground([{ taskId: "b1", taskType: "local_agent" }]);
+  heartbeat.setBackground([]);
+  heartbeat.assistantMessage("m1", ["t2"]);
+  heartbeat.started("t2", "Bash");
+  // a new response ends a call whose end hook never fired
+  heartbeat.assistantMessage("m2", []);
+  expect(seen).toEqual([true, false, true, false, false, true, false]);
+  unsubscribe();
+  heartbeat.started("t3", "Bash");
+  expect(seen).toHaveLength(7);
+  heartbeat.stop();
+});
+
+test("a listener that throws doesn't keep the change from the next one", () => {
+  const { heartbeat } = setup();
+  const work = heartbeat.liveWork();
+  work.onChange(() => {
+    throw new Error("listener");
+  });
+  const seen = vi.fn();
+  work.onChange(seen);
+  heartbeat.started("t1", "Bash");
+  expect(seen).toHaveBeenCalledTimes(1);
+  heartbeat.stop();
+});

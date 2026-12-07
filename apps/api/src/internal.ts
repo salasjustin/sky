@@ -457,7 +457,9 @@ export function internalRoutes(
         const first = decisionOf();
         if (!first) return apiError(c, 404, "not_found", "no such request");
         // a withdrawn request is no one's to answer: the runner that withdrew it has stopped asking
-        if (!answered(first.decision)) await woken;
+        // `?wait=0` answers at once: a runner whose sprite is free to sleep holds no connection open
+        if (!answered(first.decision) && c.req.query("wait") !== "0")
+          await woken;
         const decision = answered(first.decision ?? decisionOf()?.decision);
         return decision
           ? c.json({ status: "decided" as const, decision }, 200)

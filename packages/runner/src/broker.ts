@@ -369,8 +369,15 @@ export type BrokerDeps = {
   env: NodeJS.ProcessEnv;
   /** Why the runner can't keep the connector from the repo's commands, or undefined when it can. */
   sealProblem: () => string | undefined;
-  /** Opens the run's one approval for the request and waits for the person; `signal` ends the wait. */
-  approve: (ask: ApprovalAsk, signal: AbortSignal) => Promise<ApprovalAnswer>;
+  /**
+   * Opens the run's one approval for the request and waits for the person; `signal` ends the wait.
+   * `toolUseId` is the agent's call the request came from, which runs until the answer is in.
+   */
+  approve: (
+    ask: ApprovalAsk,
+    signal: AbortSignal,
+    toolUseId: string,
+  ) => Promise<ApprovalAnswer>;
   /** A problem the run's events should show, as a `runner.warning`. */
   warn: (message: string) => void;
   /** Runs `sync`; `syncMain` unless a test stands in. */
@@ -492,6 +499,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
     request: BrokerRequest,
     send: (reply: BrokerReply) => void,
     gone: AbortSignal,
+    toolUseId: string,
   ) => {
     const io = {
       cwd: deps.cwd,
@@ -510,7 +518,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
       return;
     }
     const ask = async (made: ApprovalAsk) => {
-      const answer = await deps.approve(made, gone);
+      const answer = await deps.approve(made, gone, toolUseId);
       if (!answer.approved) {
         throw new PublishError(`${answer.reason}; nothing was sent`);
       }
@@ -638,7 +646,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
       turn = turn.then(async () => {
         // a client that left while it waited its turn, or whose call ended, is never served
         if (!gone.signal.aborted && grant.live) {
-          await serve(request, send, gone.signal);
+          await serve(request, send, gone.signal, grant.toolUseId);
         }
         socket.end();
       });

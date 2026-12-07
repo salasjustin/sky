@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { ConfigError, loadConfig } from "./config.js";
+import { ConfigError, loadConfig, longestWaitMs, waitMsFor } from "./config.js";
 import { sessionMcpServers } from "./mcp.js";
 
 const env = {
@@ -27,7 +27,8 @@ test("reads a run from env, defaulting the sprite paths", () => {
     sessionEnv: {},
     checks: [],
     mcpServers: {},
-    waitTimeoutMs: 120 * 60_000,
+    approvalWaitMs: 5 * 60_000,
+    publishWaitMs: 60 * 60_000,
     launchDeadlineMs: 15 * 60_000,
     storeHome: undefined,
     startBranch: undefined,
@@ -147,15 +148,17 @@ test.each([
   expect(loadConfig(env).storeHome).toBeUndefined();
 });
 
-test("reads the approval policy and the max wait", () => {
+test("reads the approval policy and the two wait limits", () => {
   const config = loadConfig({
     ...env,
     APPROVAL_POLICY: '["Bash(git push:*)", "Write"]',
-    WAIT_TIMEOUT_MINUTES: "5",
+    APPROVAL_WAIT_MINUTES: "2",
+    PUBLISH_WAIT_MINUTES: "20",
   });
   expect(config).toMatchObject({
     approvalPolicy: ["Bash(git push:*)", "Write"],
-    waitTimeoutMs: 300_000,
+    approvalWaitMs: 120_000,
+    publishWaitMs: 1_200_000,
   });
 });
 
@@ -184,8 +187,10 @@ test.each([
   ["APPROVAL_POLICY", '"Bash"'],
   ["APPROVAL_POLICY", '["WebFetch(https:*)"]'],
   ["APPROVAL_POLICY", '["Bash("]'],
-  ["WAIT_TIMEOUT_MINUTES", "0"],
-  ["WAIT_TIMEOUT_MINUTES", "soon"],
+  ["APPROVAL_WAIT_MINUTES", "0"],
+  ["APPROVAL_WAIT_MINUTES", "soon"],
+  ["PUBLISH_WAIT_MINUTES", "0"],
+  ["PUBLISH_WAIT_MINUTES", "soon"],
   ["LAUNCH_DEADLINE_MINUTES", "0"],
   ["LAUNCH_DEADLINE_MINUTES", "soon"],
   ["LAUNCH_DEADLINE_MINUTES", ""],
@@ -261,4 +266,32 @@ test("an unknown SKY_CLAUDE_AUTH is refused, naming the variable only", () => {
   expect(message).toContain("SKY_CLAUDE_AUTH");
   // anywhere in the message, before or after the name
   expect(message).not.toContain("other-secret");
+});
+
+test("waitMsFor gives a publish or sync the publish limit and every other request the approval limit", () => {
+  const limits = { approvalWaitMs: 300_000, publishWaitMs: 3_600_000 };
+  expect(waitMsFor(limits, { kind: "question" })).toBe(300_000);
+  expect(waitMsFor(limits, { kind: "approval", toolName: "Bash" })).toBe(
+    300_000,
+  );
+  expect(waitMsFor(limits, { kind: "approval", toolName: "Publish" })).toBe(
+    3_600_000,
+  );
+  expect(waitMsFor(limits, { kind: "approval", toolName: "Sync" })).toBe(
+    3_600_000,
+  );
+  expect(longestWaitMs(limits)).toBe(3_600_000);
+});
+
+test("longestWaitMs is the approval limit when an operator sets it above the publish limit", () => {
+  const config = loadConfig({
+    ...env,
+    APPROVAL_WAIT_MINUTES: "10",
+    PUBLISH_WAIT_MINUTES: "2",
+  });
+  expect(waitMsFor(config, { kind: "question" })).toBe(600_000);
+  expect(waitMsFor(config, { kind: "approval", toolName: "Sync" })).toBe(
+    120_000,
+  );
+  expect(longestWaitMs(config)).toBe(600_000);
 });

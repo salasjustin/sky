@@ -106,7 +106,7 @@ import {
   type ToolReply,
   toolsSocketIn,
 } from "./codex-tools.js";
-import { CODEX_KEY_ENV, type Config } from "./config.js";
+import { CODEX_KEY_ENV, type Config, waitMsFor } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
@@ -858,14 +858,16 @@ export async function runCodexSession(
     error instanceof Error ? error : new Error(String(error)),
   );
 
-  // the API keeps one open request per run, so parallel asks take turns
+  // the API keeps one open request per run, so parallel asks take turns. `ownCall` is the tool call
+  // the request is for, which the wait doesn't count as other work should it have started
   let turn = Promise.resolve();
   let startLanded: Promise<void> = Promise.resolve();
   const decide = (
     request: DistributiveOmit<PendingRequest, "requestId">,
     signal: AbortSignal,
+    ownCall?: string,
   ) => {
-    const decided = turn.then(() => waitForDecision(request, signal));
+    const decided = turn.then(() => waitForDecision(request, signal, ownCall));
     turn = decided.then(
       () => {},
       () => {},
@@ -876,6 +878,7 @@ export async function runCodexSession(
   const waitForDecision = async (
     request: DistributiveOmit<PendingRequest, "requestId">,
     signal: AbortSignal,
+    ownCall?: string,
   ): Promise<Decision | undefined> => {
     if (abortController.signal.aborted || signal.aborted) return undefined;
     const requestId: RequestId = `req_${randomUUID().replaceAll("-", "")}`;
@@ -888,7 +891,7 @@ export async function runCodexSession(
     let posting = false;
     try {
       await startLanded;
-      const deadline = Date.now() + config.waitTimeoutMs;
+      const deadline = Date.now() + waitMsFor(config, request);
       posting = true;
       await post(
         {
@@ -899,7 +902,12 @@ export async function runCodexSession(
       );
       posting = false;
       openRequest = requestId;
-      const outcome = await deps.awaitDecision(requestId, stop, deadline);
+      const outcome = await deps.awaitDecision(
+        requestId,
+        stop,
+        deadline,
+        heartbeat?.liveWork(ownCall),
+      );
       openRequest = undefined;
       switch (outcome.kind) {
         case "decided":
@@ -938,6 +946,7 @@ export async function runCodexSession(
   const approveBrokered = async (
     ask: ApprovalAsk,
     signal: AbortSignal,
+    toolUseId: string,
   ): Promise<ApprovalAnswer> => {
     const decision = await decide(
       {
@@ -947,6 +956,7 @@ export async function runCodexSession(
         toolInput: ask.toolInput.slice(0, TOOL_INPUT_POST_MAX),
       },
       signal,
+      toolUseId,
     );
     if (decision?.decision === "approve") return { approved: true };
     if (decision === undefined)
@@ -978,15 +988,22 @@ export async function runCodexSession(
   let toolsChannel: { close: () => Promise<void> } | undefined;
   // the socket and secret only the `sky` tools server is passed; never in the agent's commands' env
   let toolsEnv: NodeJS.ProcessEnv = {};
+  // the Codex item a `sky` server call over the tools channel is for, which the channel doesn't name;
+  // set once the thread's calls are tracked
+  let skyItemOf: (tool: string, args: unknown) => string | undefined = () =>
+    undefined;
 
   /**
    * One `sky_publish` or `sky_sync` call, from the `sky` MCP server's channel (or a dynamic tool call a
    * thread started before the tools moved there still makes): the runner asks its own broker, which
-   * opens the one approval and does the sending, with a token issued for this call alone.
+   * opens the one approval and does the sending, with a token issued for this call alone. `itemId` is
+   * the Codex item the call is, which the heartbeat tracks it by: its approval's wait doesn't count it
+   * as other work.
    */
   const callSkyTool = async (
     tool: string,
     rawArgs: unknown,
+    itemId?: string,
   ): Promise<ToolReply> => {
     if (tool !== PUBLISH_TOOL && tool !== SYNC_TOOL)
       return { text: `No tool named ${tool} here.`, success: false };
@@ -1005,7 +1022,7 @@ export async function runCodexSession(
         text: `Invalid arguments: ${parsed.error.message}`,
         success: false,
       };
-    const callId = `tool_${randomUUID().replaceAll("-", "")}`;
+    const callId = itemId ?? `tool_${randomUUID().replaceAll("-", "")}`;
     const token = broker.issue(callId, op);
     let out = "";
     try {
@@ -1051,7 +1068,7 @@ export async function runCodexSession(
         startToolsChannel({
           socketPath: toolsSocketIn(scratch),
           secret,
-          call: callSkyTool,
+          call: (tool, args) => callSkyTool(tool, args, skyItemOf(tool, args)),
         }),
       );
       toolsEnv = {
@@ -1130,7 +1147,7 @@ export async function runCodexSession(
             baseUrl: gateway.baseUrl,
             plugins,
             ...(toolsChannel && {
-              toolTimeoutSec: config.waitTimeoutMs / 1000 + 600,
+              toolTimeoutSec: config.publishWaitMs / 1000 + 600,
             }),
             disabledServers: mcp.unresolved.map((u) => u.server),
             logDir: logsDir.dir,
@@ -1286,6 +1303,8 @@ export async function runCodexSession(
       timer?: NodeJS.Timeout;
       // an MCP tool call's own server, raw tool name and arguments, for matching Codex's ask to it
       mcp?: { server: string; tool: string; arguments: unknown };
+      // a `sky` server call the tools channel has already been matched to
+      served?: boolean;
     };
     const calls = new Map<string, Call>();
     // file changes, by item, for their approval request: it names the item, not the change
@@ -1342,6 +1361,20 @@ export async function runCodexSession(
       call.timer = setTimeout(() => {
         if (!call.asked) emitPre(itemId);
       }, 250);
+    };
+    // Codex starts the item before it calls the server, and identical calls are interchangeable, so
+    // the oldest unserved one of this tool with these arguments is taken
+    skyItemOf = (tool, args) => {
+      const [itemId, found] =
+        [...calls].find(
+          ([, call]) =>
+            !call.served &&
+            call.mcp?.server === SKY_TOOLS_SERVER &&
+            call.mcp.tool === tool &&
+            isDeepStrictEqual(call.mcp.arguments, args),
+        ) ?? [];
+      if (found) found.served = true;
+      return itemId;
     };
     const settle = (
       itemId: string,
@@ -1622,6 +1655,7 @@ export async function runCodexSession(
             toolInput: JSON.stringify(shown).slice(0, TOOL_INPUT_POST_MAX),
           },
           AbortSignal.any([abortController.signal, withdraw.signal]),
+          params.itemId,
         );
         if (decision?.decision === "approve") {
           emitPre(params.itemId);
@@ -1733,6 +1767,7 @@ export async function runCodexSession(
             toolInput: JSON.stringify(input).slice(0, TOOL_INPUT_POST_MAX),
           },
           AbortSignal.any([abortController.signal, withdraw.signal]),
+          itemId,
         );
         if (decision?.decision === "approve") {
           if (itemId) emitPre(itemId);
@@ -1773,7 +1808,8 @@ export async function runCodexSession(
     /** A dynamic tool call, which only a thread started before the tools moved to the `sky` server still makes. */
     const runTool = async (raw: unknown): Promise<unknown> => {
       const call = ToolCallParams.parse(raw);
-      const reply = await callSkyTool(call.tool, call.arguments);
+      // its call id is the dynamicToolCall item's id
+      const reply = await callSkyTool(call.tool, call.arguments, call.callId);
       return {
         contentItems: [{ type: "inputText", text: reply.text }],
         success: reply.success,

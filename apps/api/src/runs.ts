@@ -13,7 +13,9 @@ import {
   type EnvRefresh,
   type EventType,
   HEARTBEAT_INTERVAL_MS,
+  isPublishRequest,
   type PluginRefresh,
+  type RequestId,
   type RunId,
   RunStatus,
   runTransitions,
@@ -450,6 +452,37 @@ export function runnerStartedAt(db: Db, runId: RunId): number | undefined {
   return row ? Date.parse(row.ts) : undefined;
 }
 
+/**
+ * When the wait a person's decision ended began (its request's creation), in epoch ms, for a run whose
+ * latest event, `lastEventId`, is that decision's `run.resumed`: nothing has been heard since, so the
+ * runner never reported after the decision. Undefined for any other run.
+ */
+export function decidedWaitSince(
+  db: Db,
+  runId: RunId,
+  lastEventId: number,
+): number | undefined {
+  const resumed = db
+    .select({ payload: events.payload })
+    .from(events)
+    .where(
+      and(
+        eq(events.id, lastEventId),
+        eq(events.runId, runId),
+        eq(events.type, "run.resumed"),
+      ),
+    )
+    .get();
+  if (!resumed) return undefined;
+  const { requestId } = resumed.payload as { requestId: RequestId };
+  const request = db
+    .select({ createdAt: runRequests.createdAt })
+    .from(runRequests)
+    .where(eq(runRequests.id, requestId))
+    .get();
+  return request ? Date.parse(request.createdAt) : undefined;
+}
+
 // the end of a JSON string cut inside a `\uXXXX` escape; `lastBashCommand`'s pattern never captures a trailing lone `\`
 const SPLIT_ESCAPE = /\\u[0-9a-fA-F]{0,3}$/;
 
@@ -561,8 +594,8 @@ export function recordProbe(
 
 /**
  * Fails, with `error` (`runner_lost`, `runner_killed` or `sandbox_restarted`), a run that is still
- * `running` and has no event past `lastEventId`, the latest it had when the probe began: the probe
- * found its runner gone.
+ * `running` and has no event past `lastEventId`, the latest it had when its runner was looked for (a
+ * probe's start, or a decision's `run.resumed`) and found gone.
  * A later event means the runner spoke meanwhile, and the sweep's next window judges it. Event ids,
  * not clock times: a fast host can stamp the last event and the probe's start in the same millisecond.
  * The sprite's `diagnostics`, when collected, are recorded as a `runner.warning` just before the
@@ -610,33 +643,51 @@ export function failLostRun(
   );
 }
 
-// past the runner's own wait timeout, so a live runner gives up first
+// past the runner's own wait limit, so a runner that is awake gives up first
 const WAIT_GRACE_MS = 5 * 60_000;
 
 /**
- * Fails, with `waiting_timeout`, every waiting run whose open request is older than the runner's
- * `waitTimeoutMs` plus a grace: its runner died while waiting. Returns the ids it failed.
+ * Fails, with `waiting_timeout`, every waiting run whose open request is older than the runner's limit
+ * for that kind of request plus a grace: its runner died while waiting, or slept with its sprite and
+ * so never timed out. A publish or sync has `publishWaitMs`, any other request `approvalWaitMs`.
+ * Returns the ids it failed.
  */
 export function failAbandonedWaits(
   db: Db,
-  waitTimeoutMs: number,
+  limits: { approvalWaitMs: number; publishWaitMs: number },
   now = Date.now(),
 ) {
-  const cutoff = new Date(now - waitTimeoutMs - WAIT_GRACE_MS).toISOString();
+  const cutoffOf = (waitMs: number) =>
+    new Date(now - waitMs - WAIT_GRACE_MS).toISOString();
+  const approvalCutoff = cutoffOf(limits.approvalWaitMs);
+  const publishCutoff = cutoffOf(limits.publishWaitMs);
   return db.transaction(
     (tx) => {
       const abandoned = tx
-        .select({ id: runs.id })
+        .select({
+          id: runs.id,
+          request: runRequests.request,
+          createdAt: runRequests.createdAt,
+        })
         .from(runs)
         .innerJoin(runRequests, eq(runRequests.runId, runs.id))
         .where(
           and(
             eq(runs.status, "waiting"),
             isNull(runRequests.decidedAt),
-            lt(runRequests.createdAt, cutoff),
+            // the shorter limit's cutoff takes in every row either limit could fail; each row is held to its own below
+            lt(
+              runRequests.createdAt,
+              cutoffOf(Math.min(limits.approvalWaitMs, limits.publishWaitMs)),
+            ),
           ),
         )
         .all()
+        .filter(
+          (r) =>
+            r.createdAt <
+            (isPublishRequest(r.request) ? publishCutoff : approvalCutoff),
+        )
         .map((r) => r.id);
       for (const id of abandoned) failRun(tx, id, "waiting_timeout");
       return abandoned;
