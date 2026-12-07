@@ -78,6 +78,8 @@ export type FeedOptions = {
   /** Return true to end the feed: the run it follows is over. */
   onFrame: (frame: Frame & { data: string }) => boolean | undefined;
   onStatus?: (status: FeedStatus) => void;
+  /** Called with the wait before the next connection attempt, in ms. */
+  onWait?: (ms: number) => void;
   /** Reads the same data the stream carries; runs every `pollMs` while the stream is down. */
   poll?: () => Promise<void>;
   /** The key was refused. */
@@ -106,14 +108,17 @@ const defaultSleep = (ms: number, signal: AbortSignal) =>
 /**
  * Follows an SSE endpoint with `fetch`, since an `EventSource` cannot send the bearer header. It
  * resumes from the last id it saw, reconnects with exponential backoff, and polls while the stream
- * is down. Returns a function that stops it.
+ * is down. Returns a function that stops it, with `retryNow` to end the wait before the next attempt.
  */
-export function followStream(options: FeedOptions): () => void {
+export function followStream(
+  options: FeedOptions,
+): (() => void) & { retryNow: () => void } {
   const {
     path,
     key,
     onFrame,
     onStatus = () => {},
+    onWait = () => {},
     poll,
     onUnauthorized,
     pollMs = 15_000,
@@ -148,6 +153,18 @@ export function followStream(options: FeedOptions): () => void {
       }
       await sleep(pollMs, signal);
     }
+  };
+
+  // the wait before a reconnect, which `retryNow` cuts short
+  let wake: AbortController | undefined;
+  const nap = async (ms: number) => {
+    const local = new AbortController();
+    wake = local;
+    const end = () => local.abort();
+    signal.addEventListener("abort", end, { once: true });
+    await sleep(ms, local.signal);
+    signal.removeEventListener("abort", end);
+    wake = undefined;
   };
 
   const run = async () => {
@@ -209,14 +226,16 @@ export function followStream(options: FeedOptions): () => void {
         failures === 0
           ? (serverRetry ?? baseDelayMs)
           : backoff * (0.5 + random() / 2);
-      await sleep(wait, signal);
+      onWait(wait);
+      await nap(wait);
     }
   };
 
   void run();
-  return () => {
+  const stop = () => {
     polling = false;
     generation++;
     abort.abort();
   };
+  return Object.assign(stop, { retryNow: () => wake?.abort() });
 }

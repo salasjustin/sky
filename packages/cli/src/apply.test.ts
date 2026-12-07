@@ -25,6 +25,7 @@ const env = (over: Record<string, unknown> = {}) => ({
   claudePool: null,
   claudeFallback: "api-key",
   runtime: null,
+  owner: null,
   webhook: null,
   status: "ready",
   spriteName: "sky-env-1",
@@ -305,6 +306,83 @@ test("claudeCredential: default moves an env off a named credential back to the 
     { method: "PATCH", body: { claudeCredential: "default" } },
   ]);
   expect(r.stdout).toBe("ready web env_1\n");
+});
+
+test("a changed owner is patched alone, with no create, rebuild or wait", async () => {
+  writeFileSync(file, `${yaml}owner: Ada Lovelace\n`);
+  // only list and PATCH are handled: a create, rebuild or retry is an unhandled request and fails the test
+  server.use(
+    list(env()),
+    http.patch(
+      `${apiUrl}/v1/environments/env_1`,
+      recordWrite(200, env({ owner: "Ada Lovelace" })),
+    ),
+  );
+  const r = await runCli(["apply", file]);
+  expect(r.code).toBe(0);
+  expect(writes).toEqual([
+    { method: "PATCH", body: { owner: "Ada Lovelace" } },
+  ]);
+  expect(r.sleeps).toEqual([]);
+  expect(r.stdout).toBe("ready web env_1\n");
+  expect(lock().specHash).toBe(specHash({ ...spec, owner: "Ada Lovelace" }));
+});
+
+test("a file that omits owner keeps the one the env has: nothing is written", async () => {
+  // no POST/PATCH handler: any write is an unhandled request and fails the test
+  server.use(list(env({ owner: "Ada Lovelace" })));
+  const r = await runCli(["apply", file]);
+  expect(r.code).toBe(0);
+  expect(writes).toEqual([]);
+  expect(r.stdout).toBe("up to date web env_1\n");
+});
+
+test("a file that changes another field leaves an omitted owner out of the patch", async () => {
+  writeFileSync(file, `${yaml}concurrency: 5\n`);
+  server.use(
+    list(env({ owner: "Ada Lovelace" })),
+    http.patch(
+      `${apiUrl}/v1/environments/env_1`,
+      recordWrite(200, env({ owner: "Ada Lovelace", concurrency: 5 })),
+    ),
+  );
+  expect((await runCli(["apply", file])).code).toBe(0);
+  expect(writes).toEqual([{ method: "PATCH", body: { concurrency: 5 } }]);
+});
+
+test.each([
+  ["owner: null", "null"],
+  ['owner: ""', '""'],
+  ["owner: blank", '"   "'],
+])("%s clears the owner the env has", async (_, value) => {
+  writeFileSync(file, `${yaml}owner: ${value}\n`);
+  server.use(
+    list(env({ owner: "Ada Lovelace" })),
+    http.patch(
+      `${apiUrl}/v1/environments/env_1`,
+      recordWrite(200, env({ owner: null })),
+    ),
+  );
+  const r = await runCli(["apply", file]);
+  expect(r.code).toBe(0);
+  expect(writes).toEqual([{ method: "PATCH", body: { owner: null } }]);
+  expect(r.stdout).toBe("ready web env_1\n");
+});
+
+test("an owner that matches once trimmed is up to date", async () => {
+  writeFileSync(file, `${yaml}owner: "  Ada Lovelace "\n`);
+  server.use(list(env({ owner: "Ada Lovelace" })));
+  const r = await runCli(["apply", file]);
+  expect(writes).toEqual([]);
+  expect(r.stdout).toBe("up to date web env_1\n");
+});
+
+test("owner: null on an env with none is up to date", async () => {
+  writeFileSync(file, `${yaml}owner: null\n`);
+  server.use(list(env()));
+  const r = await runCli(["apply", file]);
+  expect(writes).toEqual([]);
+  expect(r.stdout).toBe("up to date web env_1\n");
 });
 
 test("the lock's id finds a renamed env, which is patched rather than created", async () => {

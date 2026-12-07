@@ -24,6 +24,7 @@ export function envYaml(
     claudeCredential: env.claudeCredential ?? "default",
     claudePool: env.claudePool,
     claudeFallback: env.claudeFallback,
+    ...(env.owner !== null && { owner: env.owner }),
     // the id and the signing secret stay out: the secret is the SKY_WEBHOOK_SECRET secret, listed by name below
     ...(env.webhook && {
       webhook: {

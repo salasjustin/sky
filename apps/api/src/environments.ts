@@ -55,6 +55,7 @@ const {
   claudeCredential,
   claudePool,
   claudeFallback,
+  owner,
 } = Environment.shape;
 // the same fields the environment presents, less the id the webhook row gets
 const webhookInput = EnvironmentWebhookSpec.nullable();
@@ -70,6 +71,7 @@ const EnvironmentInput = z.strictObject({
   claudeCredential,
   claudePool,
   claudeFallback,
+  owner,
   webhook: webhookInput.default(null),
 });
 // unwrapped: zod 4 applies a default even inside .optional(), which would reset omitted fields;
@@ -92,12 +94,14 @@ const EnvironmentPatch = z.strictObject({
   claudeCredential: claudeCredential.unwrap().optional(),
   claudePool: claudePool.unwrap().optional(),
   claudeFallback: claudeFallback.unwrap().optional(),
+  // null or blank clears it
+  owner: owner.unwrap().optional(),
   // null deletes the environment's webhook
   webhook: webhookInput.optional(),
 });
 
-/** What a request changes by itself without reprovisioning, so one may land while a run is active: a run reads `refresh` as it launches, and the webhook as each event is delivered. */
-const liveFields = new Set(["refresh", "webhook"]);
+/** What a request changes by itself without reprovisioning, so one may land while a run is active: a run reads `refresh` as it launches, and the webhook as each event is delivered; no run reads `owner`. */
+const liveFields = new Set(["refresh", "webhook", "owner"]);
 
 /** `null` returns the environment to following its `SKY_RUNTIME` secret. */
 const RuntimeInput = z.strictObject({ runtime: Runtime.nullable() });
@@ -140,6 +144,7 @@ const present = (db: Db | Tx, row: EnvRow) => ({
     claudePool: row.claudePool ?? null,
     claudeFallback: row.claudeFallback,
     runtime: row.runtime ?? null,
+    owner: row.owner ?? null,
     webhook: webhookOf(db, row),
   } satisfies Environment),
   // set while the env's sprite isn't answering; `status` stays what provisioning left it

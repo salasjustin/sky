@@ -215,3 +215,20 @@ test("export → apply is a no-op for an env with the defaults too, and one with
   expect(applied.stdout).toBe("up to date web env_1\n");
   expect(patches).toEqual([]);
 });
+
+test("env show --yaml exports a set owner, leaves an unset one out, and apply takes the export as a no-op", async () => {
+  const stored = envJson({ owner: "Ada Lovelace" });
+  serveOnly(stored);
+  const exported = await runCli(["env", "show", "web", "--yaml"]);
+  expect(exported.stdout).toMatch(/^owner: Ada Lovelace$/m);
+  const dir = mkdtempSync(join(tmpdir(), "sky-export-"));
+  const file = join(dir, "env.yaml");
+  writeFileSync(file, exported.stdout);
+  const applied = await runCli(["apply", file]);
+  expect(applied.stdout).toBe("up to date web env_1\n");
+  expect(patches).toEqual([]);
+
+  serveOnly(envJson({ owner: null }));
+  const unset = await runCli(["env", "show", "web", "--yaml"]);
+  expect(unset.stdout).not.toMatch(/^owner:/m);
+});

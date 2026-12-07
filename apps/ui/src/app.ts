@@ -1,56 +1,52 @@
-import {
-  type Api,
-  ApiError,
-  type Credential,
-  createApi,
-  type RunSummary,
-} from "./api.js";
+import { type Api, ApiError, createApi } from "./api.js";
 import { keyStore } from "./auth.js";
 import {
   type AgentRow,
   applyEvent,
   type EnvironmentRow,
-  type Filters,
-  matches,
+  type Item,
   mergeList,
-  newestFirst,
-  type StateFilter,
+  overview,
+  type SeenStatus,
   type StreamEvent,
+  trackStatus,
 } from "./model.js";
 import { type FeedStatus, followStream } from "./sse.js";
 import {
-  attentionStrip,
+  type Credential,
+  clampWeight,
+  saveSummary,
+  finding as subscriptionFinding,
+  subscriptionRows,
+  useFirstWeight,
+} from "./subscriptions.js";
+import { clock, clockSeconds } from "./time.js";
+import {
+  type CopyState,
+  deniedView,
+  environmentsView,
   h,
-  overview,
-  RunFeed,
-  runHeader,
-  subscriptionsPanel,
+  loginView,
+  offlineBanner,
+  shell,
+  subscriptionsView,
+  type Tab,
 } from "./view.js";
 
 export type AppDeps = {
   storage?: Storage;
   fetch?: typeof fetch;
   now?: () => number;
+  clipboard?: { writeText: (text: string) => Promise<void> } | undefined;
+  /** Whether to say Cmd rather than Ctrl when copying by hand. */
+  mac?: boolean;
   /** Shortens the waits a test would otherwise sit through. */
   pollMs?: number;
   baseDelayMs?: number;
 };
 
-const STATE_OPTIONS: [StateFilter, string][] = [
-  ["recent", "Everything but finished over 24 h ago"],
-  ["all", "All states"],
-  ["running", "Running"],
-  ["waiting", "Waiting on a person"],
-  ["finished", "Finished"],
-  ["failed", "Failed or stopped"],
-  ["idle", "Idle"],
-];
-
-const INDICATOR_TEXT: Record<FeedStatus, string> = {
-  live: "live",
-  reconnecting: "reconnecting",
-  polling: "polling",
-};
+const COPIED_MS = 2_000;
+const SELECT_MS = 10_000;
 
 /** Mounts the dashboard in `root`; returns a function that tears it down. */
 export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
@@ -62,62 +58,47 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     for (const stop of stops.splice(0)) stop();
   };
 
+  // what a screen reader hears when a button changes; it lives outside what render replaces
+  const live = h("div", { class: "sr", role: "status" });
+  const screen = h("div", { class: "screen" });
+  root.replaceChildren(screen, live);
+
   function signOut(message?: string) {
-    removeHash();
     stopAll();
     store.clear();
     showLogin(message);
   }
 
-  function showLogin(message?: string) {
+  function showLogin(message = "", checking = false) {
     stopAll();
-    const input = h("input", {
-      type: "password",
-      name: "key",
-      autocomplete: "off",
-      required: true,
-      "aria-label": "Sky API key",
-      placeholder: "Sky API key",
-    }) as HTMLInputElement;
-    const error = h("p", { class: "error", role: "alert" }, message);
-    const form = h(
-      "form",
-      { class: "login card" },
-      h("h1", {}, "Sky"),
-      h(
-        "p",
-        { class: "muted" },
-        "Paste a Sky API key. It stays in this tab until you close it or sign out.",
-      ),
-      input,
-      h("button", { type: "submit" }, "Sign in"),
-      error,
-    ) as HTMLFormElement;
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const key = input.value.trim();
-      if (!key) return;
-      error.textContent = "Checking the key…";
-      const api = createApi(key, () => {}, doFetch);
-      api
-        .environments()
-        .catch((err: unknown) => {
-          // a key that can't list environments is still a key; the page says so where it matters
-          if (err instanceof ApiError && err.notAllowed) return;
-          throw err;
-        })
-        .then(() => {
-          store.save(key);
-          showDashboard(key);
-        })
-        .catch((err: unknown) => {
-          error.textContent =
-            err instanceof ApiError && err.status === 401
-              ? "That key was not accepted."
-              : "Could not reach the API.";
-        });
-    });
-    root.replaceChildren(form);
+    document.title = "Sky";
+    screen.replaceChildren(
+      loginView({
+        message,
+        checking,
+        onSubmit: (key) => {
+          showLogin("", true);
+          void createApi(key, () => {}, doFetch)
+            .environments()
+            .catch((err: unknown) => {
+              // a key that can't list environments is still a key; the page says so where it matters
+              if (err instanceof ApiError && err.notAllowed) return;
+              throw err;
+            })
+            .then(() => {
+              store.save(key);
+              showDashboard(key);
+            })
+            .catch((err: unknown) => {
+              showLogin(
+                err instanceof ApiError && err.status === 401
+                  ? "That key was not accepted."
+                  : "Could not reach Sky.",
+              );
+            });
+        },
+      }),
+    );
   }
 
   function showDashboard(key: string) {
@@ -127,254 +108,337 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       () => signOut("The key was refused. Sign in again."),
       doFetch,
     );
-    const indicator = h("span", { class: "indicator", role: "status" }, "");
-    const setIndicator = (s: FeedStatus | "") => {
-      indicator.textContent = s ? INDICATOR_TEXT[s] : "";
-      indicator.className = `indicator indicator-${s || "none"}`;
-    };
-    const page = h("main", { id: "page" });
-    root.replaceChildren(
-      h(
-        "header",
-        { class: "top" },
-        h("a", { class: "title", href: "#/" }, "Sky"),
-        indicator,
-        h(
-          "button",
-          { type: "button", class: "ghost", click: () => signOut() },
-          "Sign out",
-        ),
-      ),
-      page,
-    );
-    const route = () => {
-      stopAll();
-      setIndicator("");
-      const match = /^#\/agent\/([^/]+)(?:\/([^/]+))?$/.exec(location.hash);
-      const ctx: Ctx = {
-        api,
-        page,
-        setIndicator,
-        stops,
-        now,
-        doFetch,
-        key,
-        deps,
-        signOut,
+    stops.push(dashboard(key, api));
+  }
+
+  function dashboard(key: string, api: Api) {
+    let envs: EnvironmentRow[] = [];
+    let agents: AgentRow[] = [];
+    let seen: SeenStatus = new Map();
+    let creds: Credential[] = [];
+    let envsDenied = false;
+    let agentsDenied = false;
+    let credsState: "loading" | "ok" | "denied" = "loading";
+    let loaded = false;
+    let updatedAt: number | null = null;
+    let offlineAt: number | null = null;
+    let nextAttemptAt: number | null = null;
+    let feedStatus: FeedStatus | "" = "";
+
+    const copies = new Map<string, CopyState>();
+    const copyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    let selected: string | null = null;
+
+    const edits = new Map<string, number>();
+    let saving = false;
+    let failure: string | null = null;
+    let savedAt: number | null = null;
+    let lastSavedAt: number | null = null;
+
+    const tabFromHash = (): Tab =>
+      location.hash === "#/subscriptions" ? "subscriptions" : "environments";
+
+    let stopped = false;
+
+    function render() {
+      if (stopped) return;
+      const t = now();
+      const clockNow = offlineAt ?? t;
+      const tab = tabFromHash();
+      const view = overview(envs, agents, {
+        now: clockNow,
+        offlineAt: offlineAt ?? undefined,
+        seen,
+      });
+      const denied = envsDenied || agentsDenied;
+      document.title =
+        !denied && view.attention > 0 ? `(${view.attention}) Sky` : "Sky";
+      const offline = offlineAt !== null;
+      const banner = offline
+        ? offlineBanner({
+            lastAt: updatedAt === null ? null : clockSeconds(updatedAt),
+            secondsLeft:
+              nextAttemptAt === null
+                ? null
+                : Math.max(0, Math.ceil((nextAttemptAt - t) / 1000)),
+            onRetry: retryNow,
+          })
+        : null;
+      const stamp =
+        updatedAt === null
+          ? null
+          : `${offline ? "Last update" : "Updated"} ${clockSeconds(updatedAt)}`;
+      const base = {
+        keyTail: key.slice(-4),
+        tab,
+        showSubscriptions: credsState === "ok",
+        attention: denied || !loaded ? null : view.attention,
+        banner,
+        onTab: (next: Tab) => {
+          location.hash = next === "subscriptions" ? "#/subscriptions" : "#/";
+          render();
+        },
+        onSignOut: () => signOut(),
       };
-      // the hash holds each id percent-encoded; decode once here so every later use encodes once
-      if (match?.[1])
-        runPage(
-          ctx,
-          fromHash(match[1]),
-          match[2] ? fromHash(match[2]) : undefined,
-        );
-      else overviewPage(ctx);
-    };
-    window.addEventListener("hashchange", route);
-    // the listener outlives a route's own stops, so sign-out and unmount remove it
-    removeHash = () => window.removeEventListener("hashchange", route);
-    route();
-  }
-
-  let removeHash = () => {};
-  const existing = store.load();
-  if (existing) showDashboard(existing);
-  else showLogin();
-  return () => {
-    removeHash();
-    stopAll();
-  };
-}
-
-type Ctx = {
-  api: Api;
-  page: HTMLElement;
-  setIndicator: (s: FeedStatus | "") => void;
-  stops: (() => void)[];
-  now: () => number;
-  doFetch: typeof fetch;
-  key: string;
-  deps: AppDeps;
-  signOut: (message?: string) => void;
-};
-
-function overviewPage({
-  api,
-  page,
-  setIndicator,
-  stops,
-  now,
-  doFetch,
-  key,
-  deps,
-  signOut,
-}: Ctx) {
-  let envs: EnvironmentRow[] = [];
-  let rows: AgentRow[] = [];
-  let creds: Credential[] | null = null;
-  let envsDenied = false;
-  let agentsDenied = false;
-  const changes = new Map<string, string>();
-  const asked = new Set<string>();
-  const filters: Filters = { env: "", state: "recent", text: "" };
-
-  const attentionEl = h("div", {});
-  const filtersEl = h("div", { class: "filters" });
-  const overviewEl = h("div", {});
-  const subsEl = h("div", {});
-  page.replaceChildren(attentionEl, filtersEl, overviewEl, subsEl);
-
-  const envSelect = h("select", {
-    "aria-label": "Environment",
-  }) as HTMLSelectElement;
-  const stateSelect = h(
-    "select",
-    { "aria-label": "State" },
-    ...STATE_OPTIONS.map(([value, label]) => h("option", { value }, label)),
-  ) as HTMLSelectElement;
-  const search = h("input", {
-    type: "search",
-    placeholder: "Search environment, agent or branch",
-    "aria-label": "Search",
-  }) as HTMLInputElement;
-  filtersEl.append(envSelect, stateSelect, search);
-  const onFilter = () => {
-    filters.env = envSelect.value;
-    filters.state = stateSelect.value as StateFilter;
-    filters.text = search.value;
-    render();
-    void lookups();
-  };
-  envSelect.addEventListener("change", onFilter);
-  stateSelect.addEventListener("change", onFilter);
-  search.addEventListener("input", onFilter);
-
-  function render() {
-    const t = now();
-    if (agentsDenied) {
-      attentionEl.replaceChildren(
-        h("p", { class: "muted" }, "Agents: not allowed for this key"),
-      );
-    } else {
-      attentionEl.replaceChildren(attentionStrip(rows, t));
-    }
-    const current = envSelect.value;
-    envSelect.replaceChildren(
-      h("option", { value: "" }, "All environments"),
-      ...envs.map((e) => h("option", { value: e.id }, e.name)),
-    );
-    envSelect.value = envs.some((e) => e.id === current) ? current : "";
-    const visible = newestFirst(rows.filter((r) => matches(r, filters, t)));
-    const shownEnvs = envs.filter((e) => !filters.env || e.id === filters.env);
-    overviewEl.replaceChildren(
-      overview({
-        envs: shownEnvs,
-        rows,
-        visible,
-        now: t,
-        changes,
-        denied: envsDenied,
-      }),
-    );
-    if (creds) subsEl.replaceChildren(subscriptionsPanel(creds));
-    else subsEl.replaceChildren();
-  }
-
-  /** What the list doesn't carry: the open request of a waiting agent, and the link of an ended run. */
-  async function lookups() {
-    const t = now();
-    const wanted = rows.filter((r) => matches(r, filters, t));
-    const jobs: (() => Promise<void>)[] = [];
-    for (const row of wanted) {
-      const run = row.run;
-      if (!run) continue;
-      const waiting =
-        run.state === "waiting_approval" || run.state === "waiting_answer";
-      if (waiting && !run.pending) {
-        jobs.push(async () => {
-          const list = await api.runs(row.id);
-          const found = list.find((r) => r.id === run.id)?.pendingRequest;
-          if (!found) return;
-          rows = rows.map((r) =>
-            r.id === row.id && r.run?.id === run.id
-              ? { ...r, run: { ...r.run, pending: found } }
-              : r,
-          );
+      let page: Node;
+      if (tab === "subscriptions") {
+        const rows = subscriptionRows(creds, edits, clockNow);
+        page = shell({
+          ...base,
+          title: "Subscriptions",
+          stamp: null,
+          finding:
+            credsState === "ok"
+              ? subscriptionFinding(
+                  subscriptionRows(creds, new Map(), clockNow),
+                  clockNow,
+                )
+              : null,
+          figures: null,
+          body:
+            credsState === "denied"
+              ? deniedView()
+              : credsState === "loading"
+                ? h("p", { class: "denied" }, "Loading subscriptions")
+                : subscriptionsView({
+                    rows,
+                    credentials: creds,
+                    now: clockNow,
+                    offline,
+                    footer: footerState(rows),
+                    onStep: step,
+                    onFirst: useFirst,
+                    onCancel: cancel,
+                    onSave: () => void save(),
+                  }),
         });
-      } else if (run.endedAt && !asked.has(run.id)) {
-        asked.add(run.id);
-        jobs.push(async () => {
-          const found = (await api.runs(row.id)).find((r) => r.id === run.id);
-          if (found?.compareUrl && found.rollup?.published)
-            changes.set(run.id, found.compareUrl);
+      } else {
+        page = shell({
+          ...base,
+          title: "Environments",
+          stamp,
+          finding: denied || !loaded ? null : view.finding,
+          figures:
+            denied || !loaded
+              ? null
+              : [
+                  {
+                    label: "Needs attention",
+                    value: view.attention,
+                    lead: true,
+                  },
+                  { label: "Working", value: view.working },
+                  { label: "Idle", value: view.idle.length },
+                  { label: "Environments", value: view.total },
+                ],
+          body: denied
+            ? deniedView()
+            : !loaded
+              ? h("p", { class: "denied" }, "Loading environments")
+              : environmentsView({
+                  overview: view,
+                  now: clockNow,
+                  offline,
+                  copy: (id) => copies.get(id) ?? "idle",
+                  hint: `Press ${(deps.mac ?? isMac()) ? "Cmd" : "Ctrl"}+C to copy`,
+                  onCopy: (item) => void copy(item),
+                }),
         });
       }
-    }
-    // a few at a time, so a long list doesn't open a burst of requests
-    const queue = jobs.slice();
-    await Promise.all(
-      Array.from({ length: Math.min(4, queue.length) }, async () => {
-        for (let job = queue.shift(); job; job = queue.shift()) {
-          try {
-            await job();
-          } catch {
-            // a row without its extra stays without it
+      // a re-render keeps the keyboard where it was
+      const active = document.activeElement as HTMLElement | null;
+      const focusKey = active?.dataset?.key;
+      screen.replaceChildren(page);
+      if (focusKey)
+        for (const el of screen.querySelectorAll<HTMLElement>("[data-key]"))
+          if (el.dataset.key === focusKey && !el.hasAttribute("disabled")) {
+            el.focus();
+            break;
           }
+      if (selected) selectMessage(selected);
+    }
+
+    function selectMessage(envId: string) {
+      for (const el of screen.querySelectorAll("[data-msg]"))
+        if (el.getAttribute("data-msg") === envId) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
         }
-      }),
-    );
-    if (jobs.length > 0) render();
-  }
+    }
 
-  async function refresh() {
-    const [e, a, c] = await Promise.allSettled([
-      api.environments(),
-      api.agents(),
-      api.credentials(),
-    ]);
-    if (e.status === "fulfilled") {
-      envs = e.value;
-      envsDenied = false;
-    } else envsDenied = e.reason instanceof ApiError && e.reason.notAllowed;
-    if (a.status === "fulfilled") {
-      rows = mergeList(rows, a.value);
-      agentsDenied = false;
-    } else agentsDenied = a.reason instanceof ApiError && a.reason.notAllowed;
-    // the panel is for admin keys: any other key hides it
-    creds = c.status === "fulfilled" ? c.value : null;
-    render();
-    await lookups();
-  }
-
-  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  const scheduleRefresh = () => {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => void refresh(), 400);
-  };
-
-  const tick = setInterval(render, 30_000);
-  const slow = setInterval(
-    () =>
-      void api
-        .environments()
-        .then((v) => {
-          envs = v;
+    function setCopy(envId: string, state: CopyState, ms: number) {
+      clearTimeout(copyTimers.get(envId));
+      copies.set(envId, state);
+      selected = state === "select" ? envId : null;
+      copyTimers.set(
+        envId,
+        setTimeout(() => {
+          copies.delete(envId);
+          if (selected === envId) selected = null;
           render();
-        })
-        .catch(() => {}),
-    60_000,
-  );
-  stops.push(() => {
-    clearInterval(tick);
-    clearInterval(slow);
-    clearTimeout(refreshTimer);
-  });
+        }, ms),
+      );
+      render();
+    }
 
-  let wasPolling = false;
-  void refresh();
-  stops.push(
-    followStream({
+    async function copy(item: Item) {
+      const text = item.message;
+      if (text === null) return;
+      const clipboard =
+        "clipboard" in deps ? deps.clipboard : navigator.clipboard;
+      try {
+        if (!clipboard) throw new Error("no clipboard");
+        await clipboard.writeText(text);
+        live.textContent = "Message copied";
+        setCopy(item.env.id, "copied", COPIED_MS);
+      } catch {
+        // without permission, the text is selected for the person to copy
+        setCopy(item.env.id, "select", SELECT_MS);
+      }
+    }
+
+    function footerState(rows: ReturnType<typeof subscriptionRows>) {
+      const changed = rows.some((r) => r.changed);
+      if (failure !== null)
+        return { kind: "failed", message: failure, saving } as const;
+      if (changed)
+        return { kind: "edit", summary: saveSummary(rows), saving } as const;
+      if (savedAt !== null)
+        return { kind: "saved", at: clock(savedAt) } as const;
+      return { kind: "none" } as const;
+    }
+
+    const rowsNow = () => subscriptionRows(creds, edits, offlineAt ?? now());
+
+    function setEdit(name: string, weight: number) {
+      const saved = creds.find((c) => c.name === name)?.weight ?? 1;
+      if (weight === saved) edits.delete(name);
+      else edits.set(name, weight);
+      failure = null;
+      savedAt = null;
+      render();
+    }
+
+    function step(name: string, delta: number) {
+      const row = rowsNow().find((r) => r.credential.name === name);
+      if (row) setEdit(name, clampWeight(row.weight + delta));
+    }
+
+    function useFirst(name: string) {
+      setEdit(name, useFirstWeight(rowsNow(), name));
+    }
+
+    function cancel() {
+      edits.clear();
+      failure = null;
+      render();
+    }
+
+    async function save() {
+      const changed = rowsNow().filter((r) => r.changed);
+      if (changed.length === 0 || saving) return;
+      saving = true;
+      render();
+      const results = await Promise.allSettled(
+        changed.map((r) => api.setWeight(r.credential.name, r.weight)),
+      );
+      // read the server again, so the page never claims a change that didn't land
+      let reread = true;
+      try {
+        creds = await api.credentials();
+      } catch {
+        reread = false;
+      }
+      saving = false;
+      for (const name of [...edits.keys()]) {
+        const c = creds.find((x) => x.name === name);
+        if (!c || c.weight === edits.get(name)) edits.delete(name);
+      }
+      const rows = rowsNow();
+      const left = rows.filter((r) => r.changed).length;
+      const failed = results.some((r) => r.status === "rejected");
+      if (reread && !failed && left === 0) {
+        failure = null;
+        savedAt = lastSavedAt = now();
+      } else {
+        const firstNow = subscriptionRows(creds, new Map(), now()).find(
+          (r) =>
+            !r.credential.limitedUntil ||
+            Date.parse(r.credential.limitedUntil) <= now(),
+        );
+        const landed = changed.length - left;
+        const first = firstNow?.credential.name;
+        failure = !reread
+          ? "Couldn't save the weights, and couldn't read them back, so what this page shows may be out of date."
+          : landed === 0
+            ? `Couldn't save the weights. Nothing changed${first ? `, and ${first} still goes first` : ""}.${lastSavedAt === null ? "" : ` Last saved at ${clock(lastSavedAt)}.`}`
+            : `Couldn't save every weight. ${landed} of ${changed.length} saved${first ? `, and ${first} goes first now` : ""}.`;
+      }
+      render();
+    }
+
+    /** One read of what the page shows. A key without access to a part is told so; a failed read keeps what the page had. */
+    async function refresh() {
+      const [e, a, c] = await Promise.allSettled([
+        api.environments(),
+        api.agents(),
+        api.credentials(),
+      ]);
+      const t = now();
+      const failed = (r: PromiseSettledResult<unknown>) =>
+        r.status === "rejected" &&
+        !(r.reason instanceof ApiError && r.reason.notAllowed);
+      if (e.status === "fulfilled") {
+        envs = e.value;
+        envsDenied = false;
+        seen = trackStatus(seen, envs, t);
+      } else envsDenied = e.reason instanceof ApiError && e.reason.notAllowed;
+      if (a.status === "fulfilled") {
+        agents = mergeList(agents, a.value);
+        agentsDenied = false;
+      } else agentsDenied = a.reason instanceof ApiError && a.reason.notAllowed;
+      // the tab is for admin keys: any other key doesn't see it
+      if (c.status === "fulfilled") {
+        if (!saving) creds = c.value;
+        credsState = "ok";
+      } else if (c.reason instanceof ApiError && c.reason.notAllowed)
+        credsState = "denied";
+      if (failed(e) || failed(a)) {
+        offlineAt ??= updatedAt ?? t;
+      } else {
+        loaded = true;
+        updatedAt = t;
+        offlineAt = null;
+        nextAttemptAt = null;
+      }
+      render();
+    }
+
+    function retryNow() {
+      feed.retryNow();
+      void refresh();
+    }
+
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRefresh = () => {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => void refresh(), 400);
+    };
+
+    // durations move a minute at a time; the offline countdown moves each second
+    let ticks = 0;
+    const tick = setInterval(() => {
+      ticks++;
+      if (offlineAt !== null || ticks % 30 === 0) render();
+    }, 1_000);
+    const onHash = () => render();
+    window.addEventListener("hashchange", onHash);
+
+    let wasDown = false;
+    const feed = followStream({
       path: "/v1/stream",
       key,
       fetch: doFetch,
@@ -382,11 +446,22 @@ function overviewPage({
       baseDelayMs: deps.baseDelayMs ?? 1_000,
       poll: refresh,
       onUnauthorized: () => signOut("The key was refused. Sign in again."),
+      onWait: (ms) => {
+        nextAttemptAt = now() + ms;
+        if (offlineAt !== null) render();
+      },
       onStatus: (s) => {
-        setIndicator(s);
-        // what happened while the stream was down is one read away
-        if (s === "live" && wasPolling) scheduleRefresh();
-        wasPolling = s === "polling";
+        feedStatus = s;
+        if (s === "live") {
+          // what happened while the stream was down is one read away
+          if (wasDown) scheduleRefresh();
+          nextAttemptAt = null;
+          wasDown = false;
+        } else {
+          wasDown = true;
+          // the stream may only have dropped: a read tells that from a lost connection
+          void refresh();
+        }
       },
       onFrame: (frame) => {
         let event: StreamEvent;
@@ -396,139 +471,37 @@ function overviewPage({
           return;
         }
         if (!event.agentId) return;
-        const next = applyEvent(rows, event);
-        rows = next.rows;
+        const next = applyEvent(agents, event);
+        agents = next.rows;
+        updatedAt = now();
+        if (offlineAt !== null) {
+          offlineAt = null;
+          nextAttemptAt = null;
+        }
         render();
         if (next.refetch) scheduleRefresh();
-        else if (event.type === "run.waiting") void lookups();
         return undefined;
       },
-    }),
-  );
+    });
+    void feedStatus;
+    void refresh();
+    render();
+    return () => {
+      stopped = true;
+      feed();
+      clearInterval(tick);
+      clearTimeout(refreshTimer);
+      for (const timer of copyTimers.values()) clearTimeout(timer);
+      window.removeEventListener("hashchange", onHash);
+    };
+  }
+
+  const existing = store.load();
+  if (existing) showDashboard(existing);
+  else showLogin();
+  return stopAll;
 }
 
-function fromHash(segment: string) {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return segment;
-  }
-}
-
-function runPage(
-  { api, page, setIndicator, stops, doFetch, key, deps, signOut }: Ctx,
-  agentId: string,
-  runId: string | undefined,
-) {
-  const headerEl = h("div", { class: "run-header" });
-  const feed = new RunFeed();
-  const follow = h("input", {
-    type: "checkbox",
-    checked: true,
-    id: "follow",
-  }) as HTMLInputElement;
-  follow.checked = true;
-  follow.addEventListener("change", () => {
-    feed.follow = follow.checked;
-    if (feed.follow) feed.scrollToEnd();
-  });
-  const picker = h("select", { "aria-label": "Run" }) as HTMLSelectElement;
-  const summaryEl = h("div", {});
-  page.replaceChildren(
-    h("p", {}, h("a", { href: "#/" }, "← All environments")),
-    h("h2", {}, agentId),
-    h(
-      "div",
-      { class: "run-controls" },
-      picker,
-      h("label", { class: "follow" }, follow, " Follow"),
-    ),
-    headerEl,
-    summaryEl,
-    feed.el,
-  );
-
-  let runs: RunSummary[] = [];
-  let current: string | undefined = runId;
-
-  function renderHeader() {
-    const run = runs.find((r) => r.id === current);
-    if (!run) {
-      headerEl.replaceChildren(h("p", { class: "muted" }, "No such run."));
-      return;
-    }
-    headerEl.replaceChildren(runHeader(run, feed.prUrl));
-    if (run.error) headerEl.append(h("p", { class: "error" }, run.error));
-    if (run.summary && !feed.summary)
-      summaryEl.replaceChildren(h("p", { class: "msg wrap" }, run.summary));
-  }
-
-  async function load() {
-    try {
-      runs = await api.runs(agentId);
-    } catch (err) {
-      headerEl.replaceChildren(
-        h(
-          "p",
-          { class: "muted" },
-          err instanceof ApiError && err.notAllowed
-            ? "Not allowed for this key"
-            : "Could not read this agent's runs.",
-        ),
-      );
-      return false;
-    }
-    const first = runs[0];
-    current ??= first?.id;
-    picker.replaceChildren(
-      ...runs.map((r, i) =>
-        h(
-          "option",
-          { value: r.id },
-          `${i === 0 ? "latest · " : ""}${new Date(r.createdAt).toLocaleString()} · ${r.status}`,
-        ),
-      ),
-    );
-    if (current) picker.value = current;
-    renderHeader();
-    return true;
-  }
-
-  picker.addEventListener("change", () => {
-    location.hash = `#/agent/${encodeURIComponent(agentId)}/${encodeURIComponent(picker.value)}`;
-  });
-
-  void load().then((ok) => {
-    if (!ok || !current) return;
-    const run = current;
-    stops.push(
-      followStream({
-        path: `/v1/agents/${encodeURIComponent(agentId)}/runs/${encodeURIComponent(run)}/stream`,
-        key,
-        fetch: doFetch,
-        pollMs: deps.pollMs ?? 15_000,
-        baseDelayMs: deps.baseDelayMs ?? 1_000,
-        poll: async () => {
-          await load();
-        },
-        onStatus: setIndicator,
-        onUnauthorized: () => signOut("The key was refused. Sign in again."),
-        onFrame: (frame) => {
-          try {
-            feed.add(JSON.parse(frame.data) as StreamEvent);
-          } catch {
-            return undefined;
-          }
-          if (feed.ended) {
-            void load();
-            return true;
-          }
-          return undefined;
-        },
-      }),
-    );
-    // the run's cost and state change as it goes
-    const refresh = setInterval(() => void load(), 30_000);
-    stops.push(() => clearInterval(refresh));
-  });
+function isMac() {
+  return /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 }

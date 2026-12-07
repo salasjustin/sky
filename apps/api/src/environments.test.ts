@@ -196,6 +196,7 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     claudePool: null,
     claudeFallback: "api-key",
     runtime: null,
+    owner: null,
     webhook: null,
     failure: null,
     health: null,
@@ -1850,6 +1851,66 @@ test("PATCH of refresh alone succeeds while a run is active, with any other fiel
   expect(await mixed.json()).toEqual({
     error: { code: "run_active", message: expect.any(String) },
   });
+});
+
+test("POST stores an owner trimmed, which GET and the list return; an env created without one has a null owner", async () => {
+  const id = await ready({ ...kru, owner: "  Ada Lovelace " } as typeof kru);
+  const unowned = await ready({ ...kru, name: "unowned" });
+  expect((await get(id)).body).toMatchObject({ owner: "Ada Lovelace" });
+  const list = await app.request("/v1/environments", { headers: auth });
+  const { data } = (await list.json()) as {
+    data: { id: string; owner: string | null }[];
+  };
+  expect(data.map((e) => [e.id, e.owner])).toEqual([
+    [id, "Ada Lovelace"],
+    [unowned, null],
+  ]);
+});
+
+test("PATCH of owner alone sets, changes and clears it in place with 200 while a run is active, touching no sprite", async () => {
+  const id = await ready();
+  seedRun(id, "running");
+  for (const [sent, stored] of [
+    ["Ada Lovelace", "Ada Lovelace"],
+    ["Grace Hopper", "Grace Hopper"],
+    [null, null],
+    ["Ada Lovelace", "Ada Lovelace"],
+    // an empty or blank owner clears it, like null
+    ["  ", null],
+  ] as const) {
+    const res = await patch(id, { owner: sent });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      owner: stored,
+      status: "ready",
+      checkpointId: "v1",
+    });
+  }
+  expect(wire.calls).toEqual([]);
+  expect((await get(id)).body).toMatchObject({ owner: null });
+  // owner is no pass for another field while a run is active
+  const mixed = await patch(id, { owner: "Ada", concurrency: 2 });
+  expect(mixed.status).toBe(409);
+});
+
+test("an owner over 60 characters is 400 on POST and PATCH and changes nothing", async () => {
+  const tooLong = "x".repeat(61);
+  const created = await post({ ...kru, owner: tooLong });
+  expect(created.status).toBe(400);
+  expect(await created.json()).toEqual({
+    error: {
+      code: "invalid_body",
+      message: expect.stringContaining("owner"),
+    },
+  });
+  const id = await ready({ ...kru, owner: "Ada" } as typeof kru);
+  const res = await patch(id, { owner: tooLong });
+  expect(res.status).toBe(400);
+  expect(await res.json()).toEqual({
+    error: { code: "invalid_body", message: expect.stringContaining("owner") },
+  });
+  expect((await patch(id, { owner: "x".repeat(60) })).status).toBe(200);
+  expect((await get(id)).body).toMatchObject({ owner: "x".repeat(60) });
 });
 
 test("PATCH of repo or setup is 409 while provisioning; a rename is not", async () => {

@@ -33,6 +33,10 @@ function bundle() {
   writeFileSync(join(dir, "index.html"), "<!doctype html><title>Sky</title>");
   writeFileSync(join(dir, "app.js"), "console.log('ui');");
   writeFileSync(join(dir, "style.css"), "body{}");
+  writeFileSync(join(dir, "sofia-sans.woff2"), "font-a");
+  writeFileSync(join(dir, "jetbrains-mono.woff2"), "font-b");
+  writeFileSync(join(dir, "OFL-SofiaSans.txt"), "licence-a");
+  writeFileSync(join(dir, "OFL-JetBrainsMono.txt"), "licence-b");
   return dir;
 }
 
@@ -64,6 +68,10 @@ test.each([
   ["/ui/", "text/html", "<!doctype html><title>Sky</title>"],
   ["/ui/app.js", "text/javascript", "console.log('ui');"],
   ["/ui/style.css", "text/css", "body{}"],
+  ["/ui/sofia-sans.woff2", "font/woff2", "font-a"],
+  ["/ui/jetbrains-mono.woff2", "font/woff2", "font-b"],
+  ["/ui/OFL-SofiaSans.txt", "text/plain", "licence-a"],
+  ["/ui/OFL-JetBrainsMono.txt", "text/plain", "licence-b"],
 ])(
   "GET %s serves the dashboard without a bearer, under the CSP",
   async (path, type, body) => {

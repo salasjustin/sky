@@ -1387,6 +1387,21 @@ test("migrating a populated 0017 file keeps every event, id, index and remaining
   expect(insertEvent("run.brand_new")).toBe(tail + 1);
 });
 
+test("migrating a populated 0029 file adds a null owner to every environment, and owner takes text", () => {
+  migrateThrough("0029_lean_nomad");
+  seedRun();
+
+  migrate(db);
+
+  expect(
+    db.$client.prepare("select owner from environments").pluck().get(),
+  ).toBeNull();
+  run("update environments set owner = 'Ada Lovelace' where id = 'env_1'");
+  expect(
+    db.$client.prepare("select owner from environments").pluck().get(),
+  ).toBe("Ada Lovelace");
+});
+
 test("migrating a populated 0023 file keeps every run column and every child row through the runs rebuild, keeps the agent index, and takes queued", () => {
   migrateThrough("0023_tiny_madame_hydra");
   seedRun();
@@ -1539,7 +1554,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 

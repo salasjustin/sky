@@ -22,18 +22,21 @@ const {
   claudeCredential,
   claudePool,
   claudeFallback,
+  owner,
 } = Environment.shape;
 
 /**
  * These fields have no default here, unlike in the API: a file that omits them leaves the
- * environment's as they are, so `sky apply` never undoes `sky env set-claude` or `sky env
- * set-refresh`. `refresh: ""` in a file still clears the script.
+ * environment's as they are, so `sky apply` never undoes `sky env set-claude`, `sky env
+ * set-refresh` or an owner set through the API. `refresh: ""` in a file still clears the
+ * script, and `owner: null` or `owner: ""` the owner.
  */
-const optionalClaude = {
+const keptWhenOmitted = {
   refresh: refresh.unwrap().optional(),
   claudeCredential: claudeCredential.unwrap().optional(),
   claudePool: claudePool.unwrap().optional(),
   claudeFallback: claudeFallback.unwrap().optional(),
+  owner: owner.unwrap().optional(),
 };
 
 /** What `env.yaml` holds; the API's create body, so the API URL and key can't be smuggled in. */
@@ -45,7 +48,7 @@ export const EnvSpec = z.strictObject({
   concurrency,
   approvalPolicy,
   autoApprove,
-  ...optionalClaude,
+  ...keptWhenOmitted,
   /** Absent means none: applying a file without it deletes the environment's webhook. The signing secret is no field. */
   webhook: EnvironmentWebhookSpec.optional(),
 });

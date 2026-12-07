@@ -779,6 +779,18 @@ test("env show prints the stored runtime, or that it follows the secret", async 
   );
 });
 
+test("env show prints the owner under the runtime once one is set", async () => {
+  server.use(
+    list,
+    http.get(`${apiUrl}/v1/environments/env_1`, () =>
+      HttpResponse.json(envJson({ owner: "Ada Lovelace" })),
+    ),
+  );
+  expect((await runCli(["env", "show", "env_1"])).stdout).toBe(
+    `env_1 ready acme/web web\n${DEFAULT_RUNTIME}\nowner: Ada Lovelace\n`,
+  );
+});
+
 test("env set-runtime puts the runtime and prints it", async () => {
   const bodies: unknown[] = [];
   server.use(

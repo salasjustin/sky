@@ -42,6 +42,9 @@ export const AutoApproveConfig = z.strictObject({
 /** The longest `refresh` script, in characters; it rides in the runner's env file. */
 export const REFRESH_MAX = 20_000;
 
+/** The longest environment `owner`, in characters, after trimming. */
+export const OWNER_MAX = 60;
+
 /** What an environment's webhook delivers when `events` is left out. */
 export const DEFAULT_ENVIRONMENT_WEBHOOK_EVENTS: [EventType, ...EventType[]] = [
   "run.waiting",
@@ -118,6 +121,14 @@ export const Environment = z.object({
   claudeFallback: ClaudeFallback.default("api-key"),
   /** The runtime set by `PUT /v1/environments/:id/runtime`; null follows the env's `SKY_RUNTIME` secret, else Claude Code. */
   runtime: Runtime.nullable().default(null),
+  /** The PM's name, free text shown on the dashboard as "PM"; null is not set, and a blank one is stored as null. */
+  owner: z
+    .string()
+    .trim()
+    .max(OWNER_MAX)
+    .transform((owner) => owner || null)
+    .nullable()
+    .default(null),
   /** The environment's one webhook, kept by `sky apply`; null has none. Never carries the signing secret. */
   webhook: EnvironmentWebhookSpec.extend({ id: WebhookId })
     .nullable()

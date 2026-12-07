@@ -163,3 +163,19 @@ test("the Claude fields stay absent when the file omits them, and are read when 
     },
   });
 });
+
+test("an owner is trimmed, a blank one reads as null, and one past 60 characters is refused at its line", () => {
+  const head = "name: web\nrepo: acme/web\nsetup: x\n";
+  expect(
+    parseSpec(`${head}owner: "  Ada Lovelace "\n`, "env.yaml"),
+  ).toMatchObject({ ok: true, spec: { owner: "Ada Lovelace" } });
+  expect(parseSpec(`${head}owner: "  "\n`, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { owner: null },
+  });
+  expect(parseSpec(`${head}owner: ${"a".repeat(60)}\n`, "env.yaml").ok).toBe(
+    true,
+  );
+  const long = parseSpec(`${head}owner: ${"a".repeat(61)}\n`, "env.yaml");
+  expect(long.ok ? [] : long.errors[0]).toMatch(/^env\.yaml:4: owner: /);
+});

@@ -1,237 +1,382 @@
 import { expect, test } from "vitest";
 import {
   type AgentRow,
-  ago,
   applyEvent,
-  badgeOf,
-  countByBadge,
-  type Filters,
-  matches,
+  type EnvironmentRow,
   mergeList,
-  newestFirst,
+  overview,
+  PROVISION_MS,
+  STALL_MS,
   type StreamEvent,
-  span,
+  trackStatus,
+  WINDOW_MS,
 } from "./model.js";
+import { clock } from "./time.js";
 
-const T0 = "2026-12-06T10:00:00.000Z";
-const row = (
-  id: string,
-  run: Partial<NonNullable<AgentRow["run"]>> | null,
-  extra: Partial<AgentRow> = {},
-): AgentRow => ({
-  id,
-  envId: "env_1",
-  envName: "web",
-  branch: `claude/${id}`,
-  remoteBranch: null,
-  createdAt: T0,
-  archivedAt: null,
-  run: run && {
-    id: `run_${id}`,
-    status: "running",
-    state: "running",
-    createdAt: T0,
-    lastEventAt: T0,
-    endedAt: null,
-    openRequests: 0,
-    ...run,
-  },
-  ...extra,
-});
-const event = (
-  agentId: string,
-  type: string,
-  payload: Record<string, unknown> = {},
-  ts = "2026-12-06T10:05:00.000Z",
-  runId = `run_${agentId}`,
-): StreamEvent => ({
-  id: "evt_1",
-  agentId,
-  environmentId: "env_1",
-  runId,
-  ts,
-  type,
-  payload,
+const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
+const MIN = 60_000;
+const ago = (ms: number) => new Date(NOW - ms).toISOString();
+
+const env = (
+  name: string,
+  over: Partial<EnvironmentRow> = {},
+): EnvironmentRow => ({
+  id: `env_${name}`,
+  name,
+  status: "ready",
+  owner: null,
+  createdAt: ago(48 * 60 * MIN),
+  ...over,
 });
 
-test("an approval request turns a running row to waiting on approval and keeps the request", () => {
-  const request = {
-    kind: "approval",
-    requestId: "req_1",
-    toolName: "Bash",
-    toolSummary: "rm -rf x",
+type RunOver = {
+  state?: NonNullable<AgentRow["run"]>["state"];
+  startedMin: number;
+  lastMin?: number;
+  endedMin?: number;
+  waitingMin?: number;
+};
+const agent = (envName: string, o: RunOver): AgentRow => {
+  const state = o.state ?? "running";
+  return {
+    id: `agt_${envName}`,
+    envId: `env_${envName}`,
+    archivedAt: null,
+    run: {
+      id: `run_${envName}`,
+      status: state.startsWith("waiting")
+        ? "waiting"
+        : (state as "running" | "failed" | "finished"),
+      state,
+      createdAt: ago(o.startedMin * MIN),
+      lastEventAt: ago((o.lastMin ?? 1) * MIN),
+      endedAt: o.endedMin === undefined ? null : ago(o.endedMin * MIN),
+      ...(o.waitingMin === undefined
+        ? {}
+        : { waitingSince: ago(o.waitingMin * MIN) }),
+    },
   };
-  const { rows, refetch } = applyEvent(
-    [row("agt_a", {})],
-    event("agt_a", "run.waiting", { request }),
+};
+
+const look = (
+  envs: EnvironmentRow[],
+  agents: AgentRow[],
+  extra: { offlineAt?: number; seen?: ReturnType<typeof trackStatus> } = {},
+) =>
+  overview(envs, agents, {
+    now: extra.offlineAt ?? NOW,
+    offlineAt: extra.offlineAt,
+    seen: extra.seen ?? trackStatus(new Map(), envs, NOW),
+  });
+
+test("an agent waiting on an approval is in the PM's group with how long it has waited, and its message", () => {
+  const web = env("design-system", { owner: "Pia" });
+  const o = look(
+    [web],
+    [
+      agent("design-system", {
+        state: "waiting_approval",
+        startedMin: 90,
+        lastMin: 42,
+        waitingMin: 42,
+      }),
+    ],
   );
-  expect(refetch).toBe(false);
-  expect(badgeOf(rows[0] as AgentRow)).toBe("waiting_approval");
-  expect(rows[0]?.run).toMatchObject({
-    openRequests: 1,
-    pending: request,
-    waitingSince: "2026-12-06T10:05:00.000Z",
-  });
-});
-
-test("a question request is waiting on an answer; deciding it returns the row to running and drops the request", () => {
-  const request = { kind: "question", requestId: "req_2", prompt: "which?" };
-  const waiting = applyEvent(
-    [row("agt_a", {})],
-    event("agt_a", "run.waiting", { request }),
-  ).rows;
-  expect(badgeOf(waiting[0] as AgentRow)).toBe("waiting_answer");
-  const resumed = applyEvent(
-    waiting,
-    event("agt_a", "run.resumed", { requestId: "req_2", decision: "answered" }),
-  ).rows[0];
-  expect(badgeOf(resumed as AgentRow)).toBe("running");
-  expect(resumed?.run?.pending).toBeUndefined();
-  expect(resumed?.run?.openRequests).toBe(0);
-});
-
-test.each([
-  ["run.finished", "finished"],
-  ["run.failed", "failed"],
-  ["run.stopped", "stopped"],
-] as const)("%s ends the run with the event's time", (type, badge) => {
-  const rows = applyEvent([row("agt_a", {})], event("agt_a", type)).rows;
-  expect(badgeOf(rows[0] as AgentRow)).toBe(badge);
-  expect(rows[0]?.run?.endedAt).toBe("2026-12-06T10:05:00.000Z");
-});
-
-test("any other event only moves the row's last activity, and leaves the input rows alone", () => {
-  const before = [row("agt_a", {}), row("agt_b", {})];
-  const { rows } = applyEvent(
-    before,
-    event("agt_a", "claude.Message", { text: "hi" }),
+  const [item] = o.groups.waiting;
+  expect(o.groups.stuck).toEqual([]);
+  expect(item?.state).toBe("Waiting on an approval, 42 minutes");
+  expect(item?.tone).toBe("wait");
+  expect(item?.message).toBe(
+    "Pia, design-system has waited 42 minutes on an approval. Please pick it up.",
   );
-  expect(rows[0]?.run?.lastEventAt).toBe("2026-12-06T10:05:00.000Z");
-  expect(rows[1]).toBe(before[1]);
-  expect(before[0]?.run?.lastEventAt).toBe(T0);
+  expect(o.attention).toBe(1);
 });
 
-test("an agent the list doesn't hold asks for a refetch; a newer run replaces the row's run and does too", () => {
-  expect(applyEvent([], event("agt_new", "run.started")).refetch).toBe(true);
-  const next = applyEvent(
-    [row("agt_a", { state: "finished", status: "finished", endedAt: T0 })],
-    event("agt_a", "run.started", {}, "2026-12-06T11:00:00.000Z", "run_2"),
+test("a question reads as an answer, and without waitingSince the last event is when the wait began", () => {
+  const kru = env("kru", { owner: "Kai" });
+  const o = look(
+    [kru],
+    [agent("kru", { state: "waiting_answer", startedMin: 30, lastMin: 13 })],
   );
-  expect(next.refetch).toBe(true);
-  expect(next.rows[0]?.run).toMatchObject({
-    id: "run_2",
-    state: "running",
-    endedAt: null,
-  });
-});
-
-test("an event of an older run than the listed one is ignored", () => {
-  const before = [row("agt_a", { createdAt: "2026-12-06T10:00:00.000Z" })];
-  const { rows, refetch } = applyEvent(
-    before,
-    event("agt_a", "run.failed", {}, "2026-12-06T09:00:00.000Z", "run_old"),
+  expect(o.groups.waiting[0]?.state).toBe("Waiting on an answer, 13 minutes");
+  expect(o.groups.waiting[0]?.message).toBe(
+    "Kai, kru has waited 13 minutes on an answer. Please pick it up.",
   );
-  expect(rows).toBe(before);
-  expect(refetch).toBe(false);
 });
 
-test("a list read keeps the open request the page already knows for a run still waiting on it", () => {
-  const request = {
-    kind: "approval" as const,
-    requestId: "req_1",
-    toolName: "Bash",
-    toolSummary: "ls",
-  };
-  const known = row("agt_a", {
-    state: "waiting_approval",
-    status: "waiting",
-    pending: request,
-    waitingSince: T0,
-  });
-  const fresh = row("agt_a", {
-    state: "waiting_approval",
-    status: "waiting",
-    openRequests: 1,
-  });
-  expect(mergeList([known], [fresh])[0]?.run).toMatchObject({
-    pending: request,
-    waitingSince: T0,
-  });
-  const moved = row("agt_a", { state: "running" });
-  expect(mergeList([known], [moved])[0]?.run?.pending).toBeUndefined();
-});
-
-const NOW = Date.parse("2026-12-06T12:00:00.000Z");
-const base: Filters = { env: "", state: "recent", text: "" };
-
-test("the default filter hides what finished over 24 h ago and nothing else", () => {
-  const old = row("agt_old", {
-    state: "finished",
-    status: "finished",
-    endedAt: "2026-12-05T11:00:00.000Z",
-  });
-  const fresh = row("agt_fresh", {
-    state: "finished",
-    status: "finished",
-    endedAt: "2026-12-06T11:00:00.000Z",
-  });
-  const failedOld = row("agt_failed", {
-    state: "failed",
-    status: "failed",
-    endedAt: "2026-12-01T11:00:00.000Z",
-  });
-  const idle = row("agt_idle", null);
-  expect(
-    [old, fresh, failedOld, idle]
-      .filter((r) => matches(r, base, NOW))
-      .map((r) => r.id),
-  ).toEqual(["agt_fresh", "agt_failed", "agt_idle"]);
-  expect(matches(old, { ...base, state: "all" }, NOW)).toBe(true);
-});
-
-test("state, environment and text filters narrow the rows; text matches environment, id and branch", () => {
-  const a = row(
-    "agt_aaa",
-    {},
-    { envId: "env_1", envName: "Web", remoteBranch: "feature/login" },
+test("without a PM the message drops the name", () => {
+  const o = look(
+    [env("bg-app")],
+    [agent("bg-app", { startedMin: 80, lastMin: 51 })],
   );
-  const b = row(
-    "agt_bbb",
-    { state: "waiting_answer", status: "waiting" },
-    { envId: "env_2", envName: "api" },
+  expect(o.groups.stuck[0]?.state).toBe("No progress for 51 minutes");
+  expect(o.groups.stuck[0]?.message).toBe(
+    "The bg-app environment has made no progress for 51 minutes. Please take a look.",
   );
-  expect(matches(b, { ...base, state: "waiting" }, NOW)).toBe(true);
-  expect(matches(a, { ...base, state: "waiting" }, NOW)).toBe(false);
-  expect(matches(a, { ...base, env: "env_2" }, NOW)).toBe(false);
-  expect(matches(a, { ...base, text: "LOGIN" }, NOW)).toBe(true);
-  expect(matches(a, { ...base, text: "web" }, NOW)).toBe(true);
-  expect(matches(a, { ...base, text: "agt_aa" }, NOW)).toBe(true);
-  expect(matches(a, { ...base, text: "nope" }, NOW)).toBe(false);
+  // a blank owner is the same as none
+  const blank = look(
+    [env("bg-app", { owner: "  " })],
+    [agent("bg-app", { startedMin: 80, lastMin: 51 })],
+  );
+  expect(blank.groups.stuck[0]?.owner).toBeNull();
 });
 
-test("agents sort newest run first and are counted by badge", () => {
-  const rows = [
-    row("agt_1", { createdAt: "2026-12-06T08:00:00.000Z" }),
-    row("agt_2", {
-      createdAt: "2026-12-06T09:00:00.000Z",
-      state: "failed",
-      status: "failed",
-    }),
-    row("agt_3", null, { createdAt: "2026-12-01T00:00:00.000Z" }),
-  ];
-  expect(newestFirst(rows).map((r) => r.id)).toEqual([
-    "agt_2",
-    "agt_1",
-    "agt_3",
+test("a running run with no event for 20 minutes is stuck; one minute short of that is working", () => {
+  const edge = look(
+    [env("a")],
+    [agent("a", { startedMin: 60, lastMin: STALL_MS / MIN })],
+  );
+  expect(edge.groups.stuck.map((i) => i.env.name)).toEqual(["a"]);
+  expect(edge.groups.stuck[0]?.state).toBe("No progress for 20 minutes");
+  const under = look(
+    [env("a")],
+    [agent("a", { startedMin: 60, lastMin: STALL_MS / MIN - 1 })],
+  );
+  expect(under.groups.stuck).toEqual([]);
+  expect(under.groups.working[0]?.state).toBe("Running for 1 hour");
+});
+
+test("a run that failed in the last four hours is stuck, with the time it failed; an older one is idle", () => {
+  const rina = env("pru-unit", { owner: "Rina" });
+  const failedAt = 47;
+  const o = look(
+    [rina],
+    [
+      agent("pru-unit", {
+        state: "failed",
+        startedMin: 70,
+        endedMin: failedAt,
+      }),
+    ],
+  );
+  const at = clock(NOW - failedAt * MIN);
+  expect(o.groups.stuck[0]?.state).toBe(`Failed at ${at}`);
+  expect(o.groups.stuck[0]?.message).toBe(
+    `Rina, pru-unit failed at ${at}. Please take a look.`,
+  );
+  const old = look(
+    [rina],
+    [
+      agent("pru-unit", {
+        state: "failed",
+        startedMin: 400,
+        endedMin: WINDOW_MS / MIN + 1,
+      }),
+    ],
+  );
+  expect(old.groups.stuck).toEqual([]);
+  expect(old.idle.map((e) => e.name)).toEqual(["pru-unit"]);
+});
+
+test("an environment provisioning for 15 minutes is a problem; one minute short of that is working", () => {
+  const seenAt = (minutes: number) =>
+    trackStatus(
+      new Map(),
+      [
+        env("offeria", {
+          status: "provisioning",
+          createdAt: ago(minutes * MIN),
+        }),
+      ],
+      NOW,
+    );
+  const e = (minutes: number) =>
+    env("offeria", { status: "provisioning", createdAt: ago(minutes * MIN) });
+  const over = look([e(PROVISION_MS / MIN)], [], {
+    seen: seenAt(PROVISION_MS / MIN),
+  });
+  expect(over.groups.problems[0]?.state).toBe("Provisioning for 15 minutes");
+  expect(over.groups.problems[0]?.message).toBe(
+    "The offeria environment has been provisioning for 15 minutes. Please take a look.",
+  );
+  const under = look([e(14)], [], { seen: seenAt(14) });
+  expect(under.groups.problems).toEqual([]);
+  expect(under.groups.working[0]?.state).toBe("Provisioning for 14 minutes");
+});
+
+test("a failed provisioning is a problem; the time is the page's own sighting, and absent when the page never saw it change", () => {
+  const failed = env("raincheck-ph", { status: "failed" });
+  // first sighting: the API carries no time for it
+  const first = look([failed], []);
+  expect(first.groups.problems[0]?.state).toBe("Provisioning failed");
+  expect(first.groups.problems[0]?.message).toBe(
+    "The raincheck-ph environment could not start its sprite. Please take a look.",
+  );
+  const before = new Map([
+    [
+      "env_raincheck-ph",
+      { status: "provisioning" as const, at: NOW - 5 * MIN },
+    ],
   ]);
-  expect(countByBadge(rows)).toEqual({ running: 1, failed: 1, idle: 1 });
+  const changed = trackStatus(before, [failed], NOW - MIN);
+  expect(changed.get("env_raincheck-ph")?.at).toBe(NOW - MIN);
+  const kept = trackStatus(changed, [failed], NOW);
+  expect(kept.get("env_raincheck-ph")?.at).toBe(NOW - MIN);
 });
 
-test("ages and spans read in plain words", () => {
-  expect(ago("2026-12-06T11:48:00.000Z", NOW)).toBe("12 min ago");
-  expect(ago("2026-12-06T11:59:50.000Z", NOW)).toBe("just now");
-  expect(ago("2026-12-06T07:00:00.000Z", NOW)).toBe("5 h ago");
-  expect(ago("2026-12-01T12:00:00.000Z", NOW)).toBe("5 d ago");
-  expect(span(65 * 60_000)).toBe("1 h 5 min");
-  expect(span(20_000)).toBe("20 s");
+test("a running run is working with how long it has run; idle environments are one list of names", () => {
+  const o = look(
+    [env("sky-dogfood4", { owner: "Skye" }), env("trail"), env("doop")],
+    [agent("sky-dogfood4", { startedMin: 33, lastMin: 2 })],
+  );
+  expect(o.groups.working[0]?.state).toBe("Running for 33 minutes");
+  expect(o.groups.working[0]?.message).toBeNull();
+  expect(o.idle.map((e) => e.name)).toEqual(["trail", "doop"]);
+  expect(o.attention).toBe(0);
+  expect(o.finding).toBe("Nothing needs attention.");
+});
+
+test("an environment in two states takes the one that needs the PM most; groups keep their order and the figures add up", () => {
+  const o = look(
+    [env("a", { owner: "Ana" }), env("b"), env("c"), env("d"), env("e")],
+    [
+      agent("a", {
+        state: "waiting_approval",
+        startedMin: 90,
+        lastMin: 42,
+        waitingMin: 42,
+      }),
+      { ...agent("a", { startedMin: 60, lastMin: 50 }), id: "agt_a2" },
+      agent("b", { state: "failed", startedMin: 60, endedMin: 30 }),
+      agent("c", { startedMin: 60, lastMin: 3 }),
+    ],
+  );
+  expect(o.groups.waiting.map((i) => i.env.name)).toEqual(["a"]);
+  expect(o.groups.stuck.map((i) => i.env.name)).toEqual(["b"]);
+  expect(o.groups.working.map((i) => i.env.name)).toEqual(["c"]);
+  expect(o.idle.map((e) => e.name)).toEqual(["d", "e"]);
+  expect([o.attention, o.working, o.idle.length, o.total]).toEqual([
+    2, 1, 2, 5,
+  ]);
+});
+
+test("the finding names how many need attention and who has waited longest", () => {
+  const envs = ["a", "b", "c", "d", "e", "f"].map((n) => env(n));
+  const agents = [
+    agent("a", { state: "waiting_approval", startedMin: 90, lastMin: 42 }),
+    agent("b", { state: "waiting_answer", startedMin: 30, lastMin: 13 }),
+    agent("c", { state: "failed", startedMin: 70, endedMin: 47 }),
+    agent("d", { startedMin: 80, lastMin: 51 }),
+  ];
+  const o = look(envs, agents);
+  expect(o.finding).toBe(
+    "Four environments need attention. Two are waiting on a PM, the longer for 42 minutes.",
+  );
+  expect(look([env("a")], [agents[0] as AgentRow]).finding).toBe(
+    "One environment needs attention. One is waiting on a PM, for 42 minutes.",
+  );
+});
+
+test("offline, every duration reads since a time, in the message too, and the finding goes to the past", () => {
+  const web = env("design-system", { owner: "Pia" });
+  const o = look(
+    [web, env("bg-app")],
+    [
+      agent("design-system", {
+        state: "waiting_approval",
+        startedMin: 90,
+        lastMin: 42,
+        waitingMin: 42,
+      }),
+      agent("bg-app", { startedMin: 80, lastMin: 51 }),
+    ],
+    { offlineAt: NOW },
+  );
+  const since = clock(NOW - 42 * MIN);
+  expect(o.groups.waiting[0]?.state).toBe(
+    `Waiting on an approval since ${since}`,
+  );
+  expect(o.groups.waiting[0]?.message).toBe(
+    `Pia, design-system has been waiting on an approval since ${since}. Please pick it up.`,
+  );
+  expect(o.groups.stuck[0]?.state).toBe(
+    `No progress since ${clock(NOW - 51 * MIN)}`,
+  );
+  expect(o.finding).toBe(
+    "Two environments needed attention at the last update. One was waiting on a PM.",
+  );
+});
+
+test("a lane draws running, then waiting; a stall as a dashed line after the last event; and clips to four hours", () => {
+  const o = look(
+    [env("a"), env("b"), env("c")],
+    [
+      agent("a", {
+        state: "waiting_approval",
+        startedMin: 90,
+        lastMin: 42,
+        waitingMin: 42,
+      }),
+      agent("b", { startedMin: 60, lastMin: 51 }),
+      agent("c", { state: "finished", startedMin: 500, endedMin: 200 }),
+    ],
+  );
+  const marks = (name: string) =>
+    [...o.groups.waiting, ...o.groups.stuck, ...o.groups.working, ...[]]
+      .find((i) => i.env.name === name)
+      ?.segments.map((s) => s.mark);
+  expect(marks("a")).toEqual(["running", "waiting"]);
+  expect(marks("b")).toEqual(["running", "stalled"]);
+  // a run that ended before the window never shows
+  const c = look(
+    [env("c")],
+    [agent("c", { state: "finished", startedMin: 500, endedMin: 300 })],
+  );
+  expect(c.idle.map((e) => e.name)).toEqual(["c"]);
+  const first = o.groups.waiting[0]?.segments[0];
+  expect(first && NOW - first.from).toBeLessThanOrEqual(WINDOW_MS);
+});
+
+const event = (type: string, over: Partial<StreamEvent> = {}): StreamEvent => ({
+  id: "1",
+  agentId: "agt_a",
+  environmentId: "env_a",
+  runId: "run_a",
+  ts: ago(0),
+  type,
+  payload: {},
+  ...over,
+});
+
+test("a stream event moves the run: a request makes it wait, an end finishes it, and any event is progress", () => {
+  const rows = [agent("a", { startedMin: 60, lastMin: 30 })];
+  const waiting = applyEvent(
+    rows,
+    event("run.waiting", { payload: { request: { kind: "approval" } } }),
+  );
+  expect(waiting.rows[0]?.run?.state).toBe("waiting_approval");
+  expect(waiting.rows[0]?.run?.waitingSince).toBe(ago(0));
+  const back = applyEvent(waiting.rows, event("run.resumed"));
+  expect(back.rows[0]?.run?.state).toBe("running");
+  expect(back.rows[0]?.run?.waitingSince).toBeUndefined();
+  const message = applyEvent(rows, event("message"));
+  expect(message.rows[0]?.run?.lastEventAt).toBe(ago(0));
+  const failed = applyEvent(rows, event("run.failed"));
+  expect(failed.rows[0]?.run?.state).toBe("failed");
+  expect(failed.rows[0]?.run?.endedAt).toBe(ago(0));
+});
+
+test("an event for an agent the page hasn't listed asks for a re-read, and an older run's event changes nothing", () => {
+  const rows = [agent("a", { startedMin: 60 })];
+  expect(applyEvent(rows, event("message", { agentId: "agt_zz" }))).toEqual({
+    rows,
+    refetch: true,
+  });
+  const stale = applyEvent(
+    rows,
+    event("message", { runId: "run_old", ts: ago(120 * MIN) }),
+  );
+  expect(stale).toEqual({ rows, refetch: false });
+});
+
+test("a list read keeps when a run began waiting, while it is still the same wait", () => {
+  const prev = [
+    agent("a", { state: "waiting_approval", startedMin: 60, waitingMin: 40 }),
+  ];
+  const next = [
+    agent("a", { state: "waiting_approval", startedMin: 60, lastMin: 1 }),
+  ];
+  expect(mergeList(prev, next)[0]?.run?.waitingSince).toBe(ago(40 * MIN));
+  const resumed = [agent("a", { startedMin: 60 })];
+  expect(mergeList(prev, resumed)[0]?.run?.waitingSince).toBeUndefined();
 });

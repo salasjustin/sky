@@ -23,6 +23,7 @@ test("accepts an environment and defaults its cap and approval policy", () => {
     claudePool: null,
     claudeFallback: "api-key",
     runtime: null,
+    owner: null,
     webhook: null,
   });
 });
@@ -65,6 +66,19 @@ test("an environment keeps its Codex or fx runtime and rejects an unknown one", 
   expect(Environment.parse({ ...env, runtime: "codex" }).runtime).toBe("codex");
   expect(Environment.parse({ ...env, runtime: "fx" }).runtime).toBe("fx");
   expect(Environment.safeParse({ ...env, runtime: "gpt" }).success).toBe(false);
+});
+
+test("an owner is trimmed, a blank one is null, and past 60 characters it is rejected", () => {
+  const owner = (value: unknown) =>
+    Environment.parse({ ...env, owner: value }).owner;
+  expect(owner("  Ada Lovelace ")).toBe("Ada Lovelace");
+  expect(owner("")).toBeNull();
+  expect(owner("   ")).toBeNull();
+  expect(owner(null)).toBeNull();
+  expect(owner(` ${"x".repeat(60)} `)).toBe("x".repeat(60));
+  expect(Environment.safeParse({ ...env, owner: "x".repeat(61) }).success).toBe(
+    false,
+  );
 });
 
 test("a provisioning environment has no checkpoint yet", () => {

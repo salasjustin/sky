@@ -1,6 +1,7 @@
 import type { AgentRow, EnvironmentRow } from "./model.js";
+import type { Credential } from "./subscriptions.js";
 
-/** The page's read of `/v1`: every call carries the key as a bearer, and nothing here writes. */
+/** The page's calls to `/v1`: every one carries the key as a bearer. The only write is a subscription's weight. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -13,38 +14,6 @@ export class ApiError extends Error {
   }
 }
 
-export type RunSummary = {
-  id: string;
-  status: string;
-  summary: string | null;
-  usage: {
-    costUsd: number;
-    turns: number;
-    durationMs: number;
-    inputTokens: number;
-    outputTokens: number;
-  } | null;
-  error: string | null;
-  claudeCredential: string | null;
-  createdAt: string;
-  compareUrl: string | null;
-  rollup: { published?: { branch: string } } | null;
-  pendingRequest: import("./model.js").PendingRequest | null;
-};
-
-export type Credential = {
-  name: string;
-  kind: "subscription" | "api-key";
-  limitedUntil: string | null;
-  outOfCredit: boolean;
-  runsToday: number;
-  weight: number | null;
-  usage: {
-    fiveHour: { utilization: number; resetsAt: string | null } | null;
-    sevenDay: { utilization: number; resetsAt: string | null } | null;
-  } | null;
-};
-
 const MAX_PAGES = 10;
 
 export function createApi(
@@ -52,9 +21,14 @@ export function createApi(
   onUnauthorized: () => void,
   doFetch: typeof fetch = (...args) => fetch(...args),
 ) {
-  async function get<T>(path: string): Promise<T> {
+  async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
     const res = await doFetch(path, {
-      headers: { authorization: `Bearer ${key}`, accept: "application/json" },
+      ...init,
+      headers: {
+        ...(init.body ? { "content-type": "application/json" } : {}),
+        authorization: `Bearer ${key}`,
+        accept: "application/json",
+      },
     });
     if (res.status === 401) {
       onUnauthorized();
@@ -65,16 +39,15 @@ export function createApi(
     return (await res.json()) as T;
   }
   return {
-    get,
     environments: async () =>
-      (await get<{ data: EnvironmentRow[] }>("/v1/environments")).data,
+      (await call<{ data: EnvironmentRow[] }>("/v1/environments")).data,
     agents: async () => {
       const rows: AgentRow[] = [];
       let cursor: string | undefined;
       for (let page = 0; page < MAX_PAGES; page++) {
         const q = new URLSearchParams({ limit: "200", archived: "false" });
         if (cursor) q.set("cursor", cursor);
-        const res = await get<{ data: AgentRow[]; nextCursor?: string }>(
+        const res = await call<{ data: AgentRow[]; nextCursor?: string }>(
           `/v1/agents?${q}`,
         );
         rows.push(...res.data);
@@ -83,14 +56,13 @@ export function createApi(
       }
       return rows;
     },
-    runs: async (agentId: string) =>
-      (
-        await get<{ data: RunSummary[] }>(
-          `/v1/agents/${encodeURIComponent(agentId)}/runs`,
-        )
-      ).data,
     credentials: async () =>
-      (await get<{ data: Credential[] }>("/v1/claude-credentials")).data,
+      (await call<{ data: Credential[] }>("/v1/claude-credentials")).data,
+    setWeight: (name: string, weight: number) =>
+      call<{ name: string; weight: number }>(
+        `/v1/claude-credentials/${encodeURIComponent(name)}/weight`,
+        { method: "PUT", body: JSON.stringify({ weight }) },
+      ),
   };
 }
 export type Api = ReturnType<typeof createApi>;

@@ -211,6 +211,13 @@
       "when": 1796479222314,
       "tag": "0029_lean_nomad",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1796601349920,
+      "tag": "0030_real_sir_ram",
+      "breakpoints": true
     }
   ]
 }

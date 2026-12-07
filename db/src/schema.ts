@@ -100,6 +100,8 @@ export const environments = sqliteTable(
       .default("api-key"),
     // "claude-code", "codex" or "fx", set by `sky env set-runtime`; null follows the env's SKY_RUNTIME secret. No CHECK, for the same reason as claude_fallback
     runtime: text({ enum: ["claude-code", "codex", "fx"] }),
+    // the PM's name, free text capped by OWNER_MAX in @sky/shared; null is not set. No CHECK, for the same reason as claude_fallback
+    owner: text(),
     // set when the sprite stopped answering ("unreachable") after three failed calls in a row, with the last error and when; cleared by the next call that gets through and by every reprovision. status stays the provisioning status. No CHECK, for the same reason as claude_fallback
     health: text({ enum: ["unreachable"] }),
     healthError: text("health_error"),
