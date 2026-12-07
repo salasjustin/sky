@@ -37,7 +37,7 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
       spriteMinFreeMb: 1024,
       spriteMemoryLimitMb: 8192,
       spriteMemoryReserveMb: 768,
-      waitTimeoutMs: 120 * 60_000,
+      waitTimeoutMs: 30 * 60_000,
       baseProfiles: {},
       spritesLongTimeoutMs: 30 * 60_000,
       webhookSigningKey: "w".repeat(32),

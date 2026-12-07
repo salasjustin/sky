@@ -254,6 +254,44 @@ export async function isRunnerAlive(
   throw new Error(`pgrep exit ${out.exitCode}: ${out.stderr.trim()}`);
 }
 
+/** The error of a run whose runner a sleeping sprite lost while it waited on a person's decision. */
+export const waitRunnerGoneError = (spriteName: string) =>
+  `runner_lost: the runner was gone from sprite ${spriteName} when the decision came: the sprite slept while the run waited and its processes did not survive. The decision is saved; send a follow-up (sky agent follow-up) to resume the session`;
+
+/**
+ * Wakes the sprite of a run that waited on a person and has just been decided, and takes the run's
+ * keep-awake task there, so the sprite stays up until the runner's own hold refreshes it. The runner
+ * released that task when its wait began. The look for the runner is the exec that wakes the sprite:
+ * `"gone"` means a sprite that slept cold lost the runner (a warm pause keeps it), `"unknown"` that
+ * the sprite didn't answer, which says nothing of the runner. Never throws.
+ */
+export async function wakeDecidedRun(
+  sprites: SpriteOps,
+  spriteName: string,
+  runId: RunId,
+  log: (line: string) => void,
+): Promise<"alive" | "gone" | "unknown"> {
+  try {
+    if (!(await isRunnerAlive(sprites, spriteName, runId))) return "gone";
+  } catch (err) {
+    log(`waking ${spriteName} for ${runId} failed: ${err}`);
+    return "unknown";
+  }
+  try {
+    const out = await execInSprite(sprites, spriteName, holdArgv(runId), {
+      op: "hold",
+      timeoutMs: HOLD_TIMEOUT_MS,
+    });
+    if (out.exitCode !== 0) {
+      throw new Error(`curl exit ${out.exitCode}: ${out.stderr.trim()}`);
+    }
+  } catch (err) {
+    // the runner holds the sprite itself once it reads the decision
+    log(`holding ${spriteName} for ${runId} after its decision failed: ${err}`);
+  }
+  return "alive";
+}
+
 // exit 0 once nothing matches, 1 while a runner still does after 30 s; pgrep's own errors exit 2.
 // The wait stays well under `sprites.timeoutMs`, which bounds the exec
 const AWAIT_EXIT_OR_REPORT = `for _ in $(seq 30); do pgrep -f "$1" >/dev/null; case $? in 1) exit 0;; 0) sleep 1;; *) exit 2;; esac; done; exit 1`;

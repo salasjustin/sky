@@ -15,6 +15,7 @@ import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
 import { createDispatcher, type Dispatcher } from "./deliveries.js";
 import { mintId } from "./ids.js";
+import { runnerPattern } from "./launch.js";
 import { failAbandonedWaits, failStaleRuns } from "./runs.js";
 import {
   type SpritesWire,
@@ -219,26 +220,87 @@ test.each([
   },
 );
 
+const lookForRunner = () =>
+  `exec sky-env_test - pgrep -f ${runnerPattern(runId)}`;
+const holdCalls = () =>
+  wire.calls.filter(
+    (c) =>
+      c.includes(" curl ") && c.includes("-X PUT") && c.includes("/v1/tasks/"),
+  );
+
 test.each([
   ["an answer", question, { answer: "main" }, "answers"],
   ["an approval", approval, { decision: "approve" }, "approvals"],
+  [
+    "a denial",
+    approval,
+    { decision: "deny", reason: "too broad" },
+    "approvals",
+  ],
 ] as const)(
-  "%s wakes the run's sprite, so a runner paused mid-wait gets it",
+  "%s wakes the run's sprite and takes its keep-awake task again, which the runner released for the wait",
   async (_, request, extra, verb) => {
     const { requestId } = await waitingOn(request());
     wire.sprites.add("sky-env_test");
     const res = await decide(verb, { requestId, ...extra });
     expect(res.status).toBe(200);
-    expect(wire.calls).toContain("exec sky-env_test - true");
+    // the look for the runner is the exec that wakes the sprite; the hold follows it
+    const at = wire.calls.indexOf(lookForRunner());
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(holdCalls()).toHaveLength(1);
+    expect(wire.calls.indexOf(holdCalls()[0] ?? "")).toBeGreaterThan(at);
+    expect(statuses().run).toBe("running");
   },
 );
 
-test("a decision whose sprite can't be woken is still recorded", async () => {
+test("stopping a waiting run wakes its sprite with the signal to its runner", async () => {
+  await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  const stop = await app.request(`/v1/agents/${agentId}/stop`, {
+    method: "POST",
+    headers: auth,
+  });
+  expect(stop.status).toBe(200);
+  expect(wire.calls).toContain(
+    `exec sky-env_test - pkill -TERM -f ${runnerPattern(runId)}`,
+  );
+});
+
+test("a decision that finds the runner gone fails the run, naming the sprite and the follow-up that resumes it", async () => {
+  await subscribe(["run.failed"]);
+  const received = subscriber();
+  const { requestId } = await waitingOn(question());
+  wire.sprites.add("sky-env_test");
+  // a sprite that went cold lost its processes: pgrep matches nothing
+  const exec = wire.exec;
+  wire.exec = (argv, sprite) =>
+    argv[0] === "pgrep" ? { exitCode: 1 } : exec(argv, sprite);
+  const res = await decide("answers", { requestId, answer: "main" });
+  expect(res.status).toBe(200);
+  const { run } = (await res.json()) as {
+    run: { status: string; error: string };
+  };
+  expect(run.status).toBe("failed");
+  expect(run.error).toMatch(
+    /^runner_lost: the runner was gone from sprite sky-env_test /,
+  );
+  expect(run.error).toContain("sky agent follow-up");
+  expect(statuses()).toEqual({ run: "failed", agent: "idle" });
+  // no hold for a runner that isn't there
+  expect(holdCalls()).toEqual([]);
+  await dispatcher.drain();
+  expect(received).toEqual([
+    expect.objectContaining({ payload: { error: run.error } }),
+  ]);
+});
+
+test("a decision whose sprite can't be woken is still recorded, and the run is left to its runner", async () => {
   const { requestId } = await waitingOn(question());
   // the stub holds no such sprite, so the wake's exec gets a 404
   const res = await decide("answers", { requestId, answer: "main" });
   expect(res.status).toBe(200);
-  expect(wire.calls).toContain("exec sky-env_test - true");
+  expect(wire.calls).toContain(lookForRunner());
+  expect(statuses().run).toBe("running");
   expect(resumed()).toEqual([{ requestId, decision: "answered" }]);
   expect(logged).toContainEqual(
     expect.stringMatching(/^waking sky-env_test for run_test failed: /),

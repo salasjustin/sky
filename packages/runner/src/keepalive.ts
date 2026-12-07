@@ -1,6 +1,7 @@
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { spriteTaskNameFor } from "@sky/shared";
+import type { AwaitDecision } from "./requests.js";
 
 /** The sprite's management socket; the Tasks API answers on it under virtual host `sprite`. */
 const SPRITE_API_SOCKET = "/.sprite/api.sock";
@@ -25,6 +26,13 @@ export type SpriteHold = {
   /** Settles once the first hold lands, its quick retries run out or the run stops: true when the sprite is held. */
   ready: Promise<boolean>;
   release: () => Promise<void>;
+  /**
+   * Lets the sprite pause while the run waits on a person: stops refreshing and deletes the task.
+   * A no-op when nothing is held, or already paused.
+   */
+  pause: () => Promise<void>;
+  /** Takes the task again once the wait is over, and refreshes it as before. A no-op unless paused. */
+  resume: () => Promise<void>;
 };
 
 /**
@@ -159,6 +167,9 @@ export function holdSprite(options: {
   const ready = first();
   let inFlight: Promise<void> = ready.then(() => {});
 
+  // true from `pause` to `resume`: the task is deleted and nothing refreshes it
+  let paused = false;
+
   return {
     ready,
     release: async () => {
@@ -166,8 +177,48 @@ export function holdSprite(options: {
       clearTimeout(timer);
       // a PUT landing after the DELETE would bring the task back
       await inFlight;
-      if (socketFound) await call("DELETE");
+      // a paused hold has already deleted its task
+      if (socketFound && !paused) await call("DELETE");
     },
+    pause: async () => {
+      await ready;
+      if (paused || stopped || !socketFound) return;
+      paused = true;
+      clearTimeout(timer);
+      await inFlight;
+      await call("DELETE");
+    },
+    resume: async () => {
+      if (!paused) return;
+      paused = false;
+      if (stopped) return;
+      inFlight = refresh();
+      await inFlight;
+    },
+  };
+}
+
+/**
+ * `awaitDecision` that lets the sprite sleep while it waits: the hold is paused for the poll, which
+ * the API has been told of (`run.waiting` is posted before the poll starts), and taken again when the
+ * poll ends, with the decision or without one. The API wakes the sprite and holds it again on a
+ * decision; a poll cut by the pause is asked again by `createDecisionWaiter`, and the decision stays
+ * stored until it is read. Waits that overlap pause the hold once, for the first in and the last out.
+ */
+export function sleepingWhileWaiting(
+  hold: Pick<SpriteHold, "pause" | "resume">,
+  awaitDecision: AwaitDecision,
+): AwaitDecision {
+  let waiting = 0;
+  return async (requestId, signal, deadline) => {
+    waiting++;
+    try {
+      if (!signal.aborted) await hold.pause();
+      return await awaitDecision(requestId, signal, deadline);
+    } finally {
+      waiting--;
+      if (waiting === 0) await hold.resume();
+    }
   };
 }
 

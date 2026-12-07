@@ -82,7 +82,7 @@ const Env = z.object({
     defaults: true,
     commands: [],
   }),
-  WAIT_TIMEOUT_MINUTES: z.coerce.number().positive().default(120),
+  WAIT_TIMEOUT_MINUTES: z.coerce.number().positive().default(30),
   // what is left of the launch's deadline when the API starts the runner; the API fails a run that hasn't
   // reported by then, so worktree setup's wait for the repo lock ends inside it
   LAUNCH_DEADLINE_MINUTES: z.coerce.number().positive().default(15),
