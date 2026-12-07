@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
 import {
+  claudeLimits,
   claudeUsage,
   type Db,
   environments,
@@ -23,6 +24,7 @@ import {
   PROBE_MODEL,
   parseUsageHeaders,
   storedUsage,
+  USAGE_STALE_MS,
   usageScore,
 } from "./claude-usage.js";
 import { type Config, loadConfig } from "./config.js";
@@ -349,15 +351,75 @@ test("the probe is a one-token message from Claude Code on the OAuth beta, and i
   expect(db.select().from(claudeUsage).all()).toHaveLength(3);
 });
 
-test("a subscription the pool is limited on is skipped, however much headroom it shows", async () => {
+test("a subscription the pool is limited on is skipped while its probe still shows it full", async () => {
+  const reset = inHours(2);
   readings[DEFAULT_TOKEN] = { h5: 0.9, d7: 0.9 };
   readings[PERSONAL_TOKEN] = { h5: 0.7, d7: 0.7 };
-  readings[WORK_TOKEN] = { h5: 0.0, d7: 0.0 };
+  readings[WORK_TOKEN] = { h5: 1, h5Reset: reset, d7: 0.0 };
   markLimited(db, "work", new Date(Date.now() + 3_600_000));
   const r = await launchedRun(poolEnv());
   expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(PERSONAL_TOKEN);
-  // a limited subscription isn't asked
-  expect(probes.map((p) => p.token)).not.toContain(WORK_TOKEN);
+  // the limit stays, and moves to the full window's reset
+  expect(limitedUntil(db, "work")?.getTime()).toBe(reset * 1000);
+});
+
+test("a limited subscription whose probe shows headroom has its limit cleared and is picked in the same launch", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.9, d7: 0.9 };
+  readings[PERSONAL_TOKEN] = { h5: 0.7, d7: 0.7 };
+  readings[WORK_TOKEN] = { h5: 0.0, d7: 0.0 };
+  markLimited(db, "work", new Date(Date.now() + 4 * 24 * 3_600_000));
+  const r = await launchedRun(poolEnv());
+  expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(WORK_TOKEN);
+  expect(limitedUntil(db, "work")).toBeUndefined();
+  expect(db.select().from(claudeLimits).all()).toHaveLength(0);
+  expect(logs).toContain(
+    "the usage limit stored for Claude credential work was cleared: a probe shows headroom",
+  );
+});
+
+test("a limited subscription's 429 probe keeps its limit", async () => {
+  const reset = inHours(2);
+  readings[DEFAULT_TOKEN] = { h5: 0.9, d7: 0.9 };
+  readings[PERSONAL_TOKEN] = { h5: 0.7, d7: 0.7 };
+  readings[WORK_TOKEN] = { h5: 0.5, h5Reset: reset, d7: 0.1, status: 429 };
+  markLimited(db, "work", new Date(Date.now() + 4 * 24 * 3_600_000));
+  const r = await launchedRun(poolEnv());
+  expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(PERSONAL_TOKEN);
+  expect(limitedUntil(db, "work")).toBeDefined();
+  expect(logs.join("\n")).not.toContain("was cleared");
+});
+
+test("a limited subscription whose token is refused, or whose probe fails, keeps its limit", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.9, d7: 0.9 };
+  readings[PERSONAL_TOKEN] = "revoked";
+  readings[WORK_TOKEN] = "broken";
+  const until = new Date(Date.now() + 4 * 24 * 3_600_000);
+  markLimited(db, "personal", until);
+  markLimited(db, "work", until);
+  const r = await launchedRun(poolEnv());
+  expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(DEFAULT_TOKEN);
+  expect(limitedUntil(db, "personal")?.getTime()).toBe(until.getTime());
+  expect(limitedUntil(db, "work")?.getTime()).toBe(until.getTime());
+});
+
+test("a limited subscription is probed at most once in the stale window", async () => {
+  readings[DEFAULT_TOKEN] = { h5: 0.9, d7: 0.9 };
+  readings[PERSONAL_TOKEN] = { h5: 0.7, d7: 0.7 };
+  readings[WORK_TOKEN] = { h5: 1, h5Reset: inHours(2), d7: 0 };
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
+  const env = poolEnv();
+  const probesOfWork = () =>
+    probes.filter((p) => p.token === WORK_TOKEN).length;
+  await launchedRun(env);
+  await launchedRun(env);
+  expect(probesOfWork()).toBe(1);
+  db.update(claudeUsage)
+    .set({
+      probedAt: new Date(Date.now() - USAGE_STALE_MS - 1_000).toISOString(),
+    })
+    .run();
+  await launchedRun(env);
+  expect(probesOfWork()).toBe(2);
 });
 
 test("a subscription the probe finds full is marked limited until its window resets, and skipped", async () => {
@@ -387,8 +449,8 @@ test("a subscription found full with no reset is not picked while the other memb
   markLimited(db, "personal", new Date(Date.now() + 3_600_000));
   markLimited(db, "work", new Date(Date.now() + 3_600_000));
   const r = await launchedRun(poolEnv(["personal", "work", "default"]));
-  // the one probe made found default full, which is what held it
-  expect(probes.map((p) => p.token)).toEqual([DEFAULT_TOKEN]);
+  // the limited members are probed too, but only default answered: its full window is what held it
+  expect(probes.map((p) => p.token)).toContain(DEFAULT_TOKEN);
   expect(limitedUntil(db, "default")).toBeDefined();
   expect(r.file).toMatchObject({
     SKY_CLAUDE_AUTH: "api-key",
@@ -633,7 +695,10 @@ test("with every subscription limited, a pool launch goes to the API key", async
     SKY_CLAUDE_API_KEY: API_KEY,
   });
   expect(runRow(r.run.id)?.claudeCredential).toBe("api-key");
-  expect(probes).toHaveLength(0);
+  // each limited member was probed once; the stand-in answers neither, so both limits stand
+  expect(probes.map((p) => p.token).sort()).toEqual(
+    [PERSONAL_TOKEN, WORK_TOKEN].sort(),
+  );
 });
 
 test("with every subscription's token refused, a pool launch goes to the API key", async () => {
@@ -1419,6 +1484,9 @@ test("a higher weight is picked even when a lower one has more headroom, and wit
 
 test("the lower weight is picked once both higher ones are limited", async () => {
   await weighted();
+  // a limited member is probed too: it stays out only while its probe shows it full
+  readings[PERSONAL_TOKEN] = { h5: 1, d7: 0.1 };
+  readings[WORK_TOKEN] = { h5: 1, d7: 0.1 };
   markLimited(db, "personal", new Date(Date.now() + 3_600_000));
   markLimited(db, "work", new Date(Date.now() + 3_600_000));
   const r = await launchedRun(poolEnv(["default", "personal", "work"]));
@@ -1607,6 +1675,7 @@ test("a retry falls past a limited higher-weight member to a lower one", async (
   readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
   readings[PERSONAL_TOKEN] = { h5: 0.1, d7: 0.1 };
   readings[WORK_TOKEN] = { h5: 0.1, d7: 0.1 };
+  readings[PERSONAL_TOKEN] = { h5: 1, d7: 0.1 };
   await setWeights({ work: 5, personal: 4, default: 2 });
   markLimited(db, "personal", new Date(Date.now() + 3_600_000));
   const r = await launchedRun(poolEnv(["default", "personal", "work"]));

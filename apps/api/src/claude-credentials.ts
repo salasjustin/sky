@@ -224,6 +224,14 @@ export function markLimited(db: Db, credential: string, until: Date): void {
     .run();
 }
 
+/** Deletes the subscription's stored limit; whether it had one. */
+export function clearLimit(db: Db, credential: string): boolean {
+  return (
+    db.delete(claudeLimits).where(eq(claudeLimits.credential, credential)).run()
+      .changes > 0
+  );
+}
+
 /**
  * The credential a launch in an environment with this assignment runs on. The assigned
  * subscription, unless it is at its usage limit: then an API key with credit, when set and the env

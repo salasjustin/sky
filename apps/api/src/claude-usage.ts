@@ -3,6 +3,7 @@ import type { ClaudeUsage, ClaudeUsageWindow } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import {
   boundedReset,
+  clearLimit,
   epochDate,
   markLimited,
   tokenOf,
@@ -177,7 +178,8 @@ export type UsageProbe = ReturnType<typeof createUsageProbe>;
 /**
  * Keeps each subscription's last-seen usage fresh: `refresh` probes it when the stored reading is
  * older than `USAGE_STALE_MS`, at most one probe at a time per subscription, and stores the answer.
- * A subscription the probe finds full is marked limited until its full window resets, or for
+ * An accepted probe with no window full clears the subscription's stored limit. A subscription the
+ * probe finds full is marked limited until its full window resets, or for
  * `UNKNOWN_RESET_MS` when the answer gives no reset. One refused with a 429 and no window full is
  * held until the earliest reset the answer gives, else for `UNKNOWN_RESET_MS`. A probe that fails,
  * or whose token is refused (401, 403), is logged by name, leaves the stored reading as it was, and
@@ -252,7 +254,14 @@ export function createUsageProbe({
       const until = latestReset(full, now);
       if (until) {
         markLimited(db, name, until);
-      } else if (answer.kind === "limited") {
+      } else if (answer.kind === "usage") {
+        // an accepted probe with no window full: a limit stored from an earlier guess or message is stale
+        if (clearLimit(db, name)) {
+          log(
+            `the usage limit stored for Claude credential ${name} was cleared: a probe shows headroom`,
+          );
+        }
+      } else {
         // not the latest: that could hold a 5-hour limit for a week, and an early guess costs one
         // failed launch, whose limit message then gives the exact reset
         markLimited(
