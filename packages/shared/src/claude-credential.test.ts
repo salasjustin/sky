@@ -16,6 +16,7 @@ const env = {
   status: "ready",
   spriteName: "sky-kru",
   checkpointId: "cp_abc",
+  statusChangedAt: "2026-12-06T10:00:00.000Z",
 };
 
 test("pool is reserved and can't be a subscription name or a pool member", () => {

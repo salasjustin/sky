@@ -28,6 +28,14 @@ type World = {
   expire: boolean;
   gate: Promise<void> | undefined;
   agents: unknown[];
+  envs: unknown[];
+  /** Credentials answer 500 while set. */
+  failCreds: boolean;
+  /** When each weight was last set, by name. */
+  changed: Record<string, string>;
+  /** The account stream stays open and these write to it; none while it answers 503. */
+  streamOn: boolean;
+  pipes: { push: (text: string) => void; close: () => void }[];
 };
 
 function makeWorld(): World {
@@ -39,6 +47,11 @@ function makeWorld(): World {
     deny: new Set(),
     expire: false,
     gate: undefined,
+    envs,
+    failCreds: false,
+    changed: {},
+    streamOn: false,
+    pipes: [],
     agents: [
       {
         id: "agt_a",
@@ -101,6 +114,7 @@ function credentials(w: World) {
     limitedUntil: limited ? new Date(NOW + 60 * MIN).toISOString() : null,
     outOfCredit: false,
     weight: w.weights[name],
+    weightChangedAt: w.changed[name] ?? null,
     usage: null,
   });
   return [
@@ -144,10 +158,27 @@ function fakeFetch(w: World) {
         return json({ error: { code: "unauthorized", message: "no" } }, 401);
       if (w.deny.has(path.split("?")[0] ?? path))
         return json({ error: { code: "forbidden", message: "no" } }, 403);
-      if (path === "/v1/environments") return json({ data: envs });
+      if (path === "/v1/environments") return json({ data: w.envs });
       if (path.startsWith("/v1/agents?")) return json({ data: w.agents });
       if (path === "/v1/claude-credentials")
-        return json({ data: credentials(w) });
+        return w.failCreds
+          ? json({ error: { code: "boom", message: "no" } }, 500)
+          : json({ data: credentials(w) });
+      if (path === "/v1/stream" && w.streamOn) {
+        const enc = new TextEncoder();
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            w.pipes.push({
+              push: (text) => c.enqueue(enc.encode(text)),
+              close: () => c.close(),
+            });
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
       const put = /^\/v1\/claude-credentials\/([^/]+)\/weight$/.exec(path);
       if (put && method === "PUT") {
         const name = decodeURIComponent(put[1] ?? "");
@@ -319,19 +350,23 @@ test("Copy message puts the message on the clipboard, reads Copied with a check 
   signedIn(makeWorld(), { clipboard });
   await vi.waitFor(() => expect(key("copy-env_a")).not.toBeNull());
   expect(key("copy-env_a")?.textContent).toBe("Copy message");
-  const started = Date.now();
-  click("copy-env_a");
-  expect(clipboard.writeText).toHaveBeenCalledWith(MESSAGE);
-  await vi.waitFor(() => expect(key("copy-env_a")?.textContent).toBe("Copied"));
-  expect(key("copy-env_a")?.querySelector("svg")).not.toBeNull();
-  // another item's button is untouched
-  expect(key("copy-env_b")?.textContent).toBe("Copy message");
-  await vi.waitFor(
-    () => expect(key("copy-env_a")?.textContent).toBe("Copy message"),
-    { timeout: 3_500 },
-  );
-  expect(Date.now() - started).toBeGreaterThanOrEqual(1_800);
-  expect(Date.now() - started).toBeLessThan(3_000);
+  // the 2 seconds are the page's own timer, so it runs on a fake clock from here
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    click("copy-env_a");
+    expect(clipboard.writeText).toHaveBeenCalledWith(MESSAGE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(key("copy-env_a")?.textContent).toBe("Copied");
+    expect(key("copy-env_a")?.querySelector("svg")).not.toBeNull();
+    // another item's button is untouched
+    expect(key("copy-env_b")?.textContent).toBe("Copy message");
+    await vi.advanceTimersByTimeAsync(1_900);
+    expect(key("copy-env_a")?.textContent).toBe("Copied");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(key("copy-env_a")?.textContent).toBe("Copy message");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("the message shown is the message copied, and without a PM it has no name", async () => {
@@ -564,4 +599,184 @@ test("an unreachable API at the start shows the offline banner rather than a bla
   signedIn(w);
   await vi.waitFor(() => expect(text()).toContain("Offline"));
   expect(text()).toContain("Could not reach Sky.");
+});
+
+const sse = (event: object, id = "1") =>
+  `id: ${id}\ndata: ${JSON.stringify(event)}\n\n`;
+
+test("a key that can't read subscriptions, opened on #/subscriptions, lands on Environments with the hash cleared", async () => {
+  const w = makeWorld();
+  w.deny = new Set(["/v1/claude-credentials"]);
+  location.hash = "#/subscriptions";
+  signedIn(w);
+  await vi.waitFor(() => expect(q("h1")?.textContent).toBe("Environments"));
+  expect(key("tab-subscriptions")).toBeNull();
+  expect(location.hash).toBe("");
+  expect(text()).not.toContain("Not allowed for this key");
+});
+
+test("signing out clears the hash, so the next key starts on Environments", async () => {
+  location.hash = "#/subscriptions";
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("up-proton")).not.toBeNull());
+  click("signout");
+  expect(location.hash).toBe("");
+  expect(q("input[type=password]")).not.toBeNull();
+});
+
+test("a failed credentials read on a #/subscriptions deep link shows an error with Retry, not Loading for good", async () => {
+  const w = makeWorld();
+  w.failCreds = true;
+  location.hash = "#/subscriptions";
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(text()).toContain("Could not read subscriptions."),
+  );
+  expect(text()).not.toContain("Loading subscriptions");
+  w.failCreds = false;
+  click("retry-read");
+  await vi.waitFor(() => expect(key("up-proton")).not.toBeNull());
+});
+
+test("a failed run shows why, in plain words and never the code", async () => {
+  const w = makeWorld();
+  w.agents = [
+    {
+      id: "agt_c",
+      envId: "env_c",
+      archivedAt: null,
+      run: {
+        id: "run_c",
+        status: "failed",
+        state: "failed",
+        createdAt: ago(70 * MIN),
+        lastEventAt: ago(47 * MIN),
+        endedAt: ago(47 * MIN),
+        errorCode: "runner_killed",
+      },
+    },
+  ];
+  signedIn(w);
+  const at = clock(NOW - 47 * MIN);
+  await vi.waitFor(() =>
+    expect(text()).toContain(`Failed at ${at}, out of memory`),
+  );
+  expect(text()).toContain(
+    `The trail environment failed at ${at} because it ran out of memory. Please take a look.`,
+  );
+  expect(text()).not.toContain("runner_killed");
+});
+
+test("a provisioning failure shows the time the API gives, in the state, the message and the lane", async () => {
+  const w = makeWorld();
+  w.envs = [
+    {
+      id: "env_p",
+      name: "raincheck-ph",
+      status: "failed",
+      owner: null,
+      createdAt: ago(9e9),
+      statusChangedAt: ago(24 * MIN),
+    },
+  ];
+  w.agents = [];
+  signedIn(w);
+  const at = clock(NOW - 24 * MIN);
+  await vi.waitFor(() =>
+    expect(text()).toContain(`Provisioning failed at ${at}`),
+  );
+  expect(text()).toContain(
+    `The raincheck-ph environment could not start its sprite at ${at}. Please take a look.`,
+  );
+  expect(q('[data-env="env_p"] .bar.fa')).not.toBeNull();
+});
+
+test("a failed save ends with Last saved at, from the newest time the server holds for a weight", async () => {
+  const w = makeWorld();
+  w.changed = {
+    "default (hi@)": ago(120 * MIN),
+    proton: ago(5 * MIN),
+  };
+  await onSubscriptions(w);
+  click("first-proton");
+  w.put = "fail";
+  click("save");
+  await vi.waitFor(() =>
+    expect(text()).toContain(
+      `Nothing changed, and default (hi@) still goes first. Last saved at ${clock(NOW - 5 * MIN)}.`,
+    ),
+  );
+});
+
+test("when the server can't be read back after a save, the page says so and keeps the edits", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  click("first-proton");
+  w.failCreds = true;
+  click("save");
+  await vi.waitFor(() =>
+    expect(text()).toContain(
+      "Couldn't save the weights, and couldn't read them back, so what this page shows may be out of date.",
+    ),
+  );
+  expect(weightOf("proton")).toBe("6");
+  expect(text()).not.toContain("Saved at");
+});
+
+test("the stream: a frame moves an agent, and Updated follows the clock while the stream is open", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  let t = NOW;
+  signedIn(w, { now: () => t });
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(text()).toContain("Waiting on the PM"));
+  expect(text()).not.toContain("Offline");
+  // bg-app was stuck; its run asks for an approval, so it moves to the PM's group
+  w.pipes[0]?.push(
+    sse({
+      id: "e1",
+      agentId: "agt_b",
+      environmentId: "env_b",
+      runId: "run_b",
+      ts: new Date(NOW).toISOString(),
+      type: "run.waiting",
+      payload: { request: { kind: "approval" } },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(text()).toContain("Waiting on an approval, less than a minute"),
+  );
+  expect(text()).not.toContain("No progress for 51 minutes");
+  // five quiet seconds later the stream is still open, so the page knew it was current just now
+  t += 5_000;
+  await vi.waitFor(
+    () => expect(q(".stamp")?.textContent).toBe(`Updated ${clockSeconds(t)}`),
+    { timeout: 3_000 },
+  );
+});
+
+test("the stream dropping with the API gone shows Offline with a countdown; the time freezes; Retry now recovers", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  let t = NOW;
+  signedIn(w, { now: () => t, baseDelayMs: 20_000 });
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(text()).toContain("Updated"));
+  t += 7_000;
+  w.down = true;
+  w.pipes[0]?.close();
+  await vi.waitFor(() => expect(text()).toContain("Offline"));
+  // frozen at the moment the stream stopped being current
+  expect(text()).toContain(
+    `This page shows what it had at ${clockSeconds(NOW + 7_000)}.`,
+  );
+  expect(text()).toContain("Retrying in 20 seconds");
+  t += 5_000;
+  await vi.waitFor(() => expect(text()).toContain("Retrying in 15 seconds"), {
+    timeout: 3_000,
+  });
+  w.down = false;
+  click("retry");
+  await vi.waitFor(() => expect(text()).not.toContain("Offline"));
+  await vi.waitFor(() => expect(w.pipes.length).toBe(2));
 });

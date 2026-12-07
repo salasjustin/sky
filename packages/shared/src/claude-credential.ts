@@ -103,6 +103,8 @@ export const ClaudeCredentialSummary = z.object({
   usage: ClaudeUsage.nullable().default(null),
   /** A subscription's weight, 1 when none is set; null for an API key. */
   weight: ClaudeWeight.nullable().default(null),
+  /** When a subscription's stored weight was last set; null with none stored, and for an API key. */
+  weightChangedAt: z.iso.datetime().nullable().default(null),
   /** The pool environments that may use this subscription. */
   poolEnvironments: z
     .array(z.object({ id: EnvironmentId, name: z.string() }))

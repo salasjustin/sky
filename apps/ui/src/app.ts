@@ -7,14 +7,13 @@ import {
   type Item,
   mergeList,
   overview,
-  type SeenStatus,
   type StreamEvent,
-  trackStatus,
 } from "./model.js";
-import { type FeedStatus, followStream } from "./sse.js";
+import { followStream } from "./sse.js";
 import {
   type Credential,
   clampWeight,
+  lastWeightChange,
   saveSummary,
   finding as subscriptionFinding,
   subscriptionRows,
@@ -25,6 +24,7 @@ import {
   type CopyState,
   deniedView,
   environmentsView,
+  errorView,
   h,
   loginView,
   offlineBanner,
@@ -66,6 +66,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
   function signOut(message?: string) {
     stopAll();
     store.clear();
+    // the next key starts on Environments, not where this one left off
+    history.replaceState(null, "", location.pathname + location.search);
     showLogin(message);
   }
 
@@ -114,16 +116,16 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
   function dashboard(key: string, api: Api) {
     let envs: EnvironmentRow[] = [];
     let agents: AgentRow[] = [];
-    let seen: SeenStatus = new Map();
     let creds: Credential[] = [];
     let envsDenied = false;
     let agentsDenied = false;
-    let credsState: "loading" | "ok" | "denied" = "loading";
+    let credsState: "loading" | "ok" | "denied" | "error" = "loading";
     let loaded = false;
     let updatedAt: number | null = null;
     let offlineAt: number | null = null;
     let nextAttemptAt: number | null = null;
-    let feedStatus: FeedStatus | "" = "";
+    // whether the stream is open and healthy, which counts as knowing the page is current
+    let streamLive = false;
 
     const copies = new Map<string, CopyState>();
     const copyTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -133,7 +135,6 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let saving = false;
     let failure: string | null = null;
     let savedAt: number | null = null;
-    let lastSavedAt: number | null = null;
 
     const tabFromHash = (): Tab =>
       location.hash === "#/subscriptions" ? "subscriptions" : "environments";
@@ -144,11 +145,15 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       if (stopped) return;
       const t = now();
       const clockNow = offlineAt ?? t;
-      const tab = tabFromHash();
+      let tab = tabFromHash();
+      if (tab === "subscriptions" && credsState === "denied") {
+        // a key that can't read subscriptions has no such tab; send it to Environments
+        tab = "environments";
+        history.replaceState(null, "", location.pathname + location.search);
+      }
       const view = overview(envs, agents, {
         now: clockNow,
         offlineAt: offlineAt ?? undefined,
-        seen,
       });
       const denied = envsDenied || agentsDenied;
       document.title =
@@ -164,10 +169,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
             onRetry: retryNow,
           })
         : null;
-      const stamp =
-        updatedAt === null
-          ? null
-          : `${offline ? "Last update" : "Updated"} ${clockSeconds(updatedAt)}`;
+      const stamp = loaded ? stampText() : null;
       const base = {
         keyTail: key.slice(-4),
         tab,
@@ -200,17 +202,22 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
               ? deniedView()
               : credsState === "loading"
                 ? h("p", { class: "denied" }, "Loading subscriptions")
-                : subscriptionsView({
-                    rows,
-                    credentials: creds,
-                    now: clockNow,
-                    offline,
-                    footer: footerState(rows),
-                    onStep: step,
-                    onFirst: useFirst,
-                    onCancel: cancel,
-                    onSave: () => void save(),
-                  }),
+                : credsState === "error"
+                  ? errorView(
+                      "Could not read subscriptions.",
+                      () => void refresh(),
+                    )
+                  : subscriptionsView({
+                      rows,
+                      credentials: creds,
+                      now: clockNow,
+                      offline,
+                      footer: footerState(rows),
+                      onStep: step,
+                      onFirst: useFirst,
+                      onCancel: cancel,
+                      onSave: () => void save(),
+                    }),
         });
       } else {
         page = shell({
@@ -256,6 +263,16 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
             break;
           }
       if (selected) selectMessage(selected);
+    }
+
+    /** The last moment the page knew it was current: now, while the stream is open and healthy. */
+    const currentAt = () => (streamLive ? now() : updatedAt);
+
+    function stampText() {
+      const at = currentAt();
+      return at === null
+        ? null
+        : `${offlineAt !== null ? "Last update" : "Updated"} ${clockSeconds(at)}`;
     }
 
     function selectMessage(envId: string) {
@@ -362,7 +379,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       const failed = results.some((r) => r.status === "rejected");
       if (reread && !failed && left === 0) {
         failure = null;
-        savedAt = lastSavedAt = now();
+        savedAt = now();
       } else {
         const firstNow = subscriptionRows(creds, new Map(), now()).find(
           (r) =>
@@ -370,11 +387,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
             Date.parse(r.credential.limitedUntil) <= now(),
         );
         const landed = changed.length - left;
+        const lastChange = lastWeightChange(creds);
         const first = firstNow?.credential.name;
         failure = !reread
           ? "Couldn't save the weights, and couldn't read them back, so what this page shows may be out of date."
           : landed === 0
-            ? `Couldn't save the weights. Nothing changed${first ? `, and ${first} still goes first` : ""}.${lastSavedAt === null ? "" : ` Last saved at ${clock(lastSavedAt)}.`}`
+            ? `Couldn't save the weights. Nothing changed${first ? `, and ${first} still goes first` : ""}.${lastChange === null ? "" : ` Last saved at ${clock(lastChange)}.`}`
             : `Couldn't save every weight. ${landed} of ${changed.length} saved${first ? `, and ${first} goes first now` : ""}.`;
       }
       render();
@@ -394,7 +412,6 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       if (e.status === "fulfilled") {
         envs = e.value;
         envsDenied = false;
-        seen = trackStatus(seen, envs, t);
       } else envsDenied = e.reason instanceof ApiError && e.reason.notAllowed;
       if (a.status === "fulfilled") {
         agents = mergeList(agents, a.value);
@@ -406,7 +423,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         credsState = "ok";
       } else if (c.reason instanceof ApiError && c.reason.notAllowed)
         credsState = "denied";
+      else if (credsState === "loading") credsState = "error";
       if (failed(e) || failed(a)) {
+        updatedAt = currentAt() ?? updatedAt;
         offlineAt ??= updatedAt ?? t;
       } else {
         loaded = true;
@@ -433,6 +452,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     const tick = setInterval(() => {
       ticks++;
       if (offlineAt !== null || ticks % 30 === 0) render();
+      else {
+        // the time moves each second; the rest of the page only when it changes
+        const text = stampText();
+        const el = screen.querySelector(".stamp");
+        if (el && text) el.textContent = text;
+      }
     }, 1_000);
     const onHash = () => render();
     window.addEventListener("hashchange", onHash);
@@ -451,13 +476,16 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         if (offlineAt !== null) render();
       },
       onStatus: (s) => {
-        feedStatus = s;
         if (s === "live") {
+          streamLive = true;
           // what happened while the stream was down is one read away
           if (wasDown) scheduleRefresh();
           nextAttemptAt = null;
           wasDown = false;
         } else {
+          // the page was current while the stream was open; from here it only knows what it had
+          if (streamLive) updatedAt = now();
+          streamLive = false;
           wasDown = true;
           // the stream may only have dropped: a read tells that from a lost connection
           void refresh();
@@ -483,7 +511,6 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         return undefined;
       },
     });
-    void feedStatus;
     void refresh();
     render();
     return () => {

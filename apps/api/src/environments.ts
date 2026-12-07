@@ -34,7 +34,12 @@ import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
 import { mintId } from "./ids.js";
 import type { Previews } from "./previews.js";
-import { ensureCodex, ensureFx, type Provisioner } from "./provision.js";
+import {
+  ensureCodex,
+  ensureFx,
+  type Provisioner,
+  statusTo,
+} from "./provision.js";
 import { redact } from "./redact.js";
 import { activeRunStatuses, type Tx } from "./runs.js";
 import { runtimeName } from "./runtime.js";
@@ -135,6 +140,7 @@ const present = (db: Db | Tx, row: EnvRow) => ({
     refresh: row.refresh,
     base: row.base,
     status: row.status,
+    statusChangedAt: row.statusChangedAt,
     spriteName: row.spriteName,
     checkpointId: row.checkpointId,
     concurrency: row.concurrency,
@@ -253,8 +259,8 @@ const nameTakenMessage = "an environment with this name already exists";
 const stillProvisioning =
   "environment is still provisioning; wait for it to finish";
 
-const reprovisioning = {
-  status: "provisioning",
+const reprovisioning = () => ({
+  ...statusTo("provisioning"),
   checkpointId: null,
   failureStep: null,
   failureStderr: null,
@@ -262,7 +268,7 @@ const reprovisioning = {
   health: null,
   healthError: null,
   healthAt: null,
-} as const;
+});
 
 const envParam = zValidator(
   "param",
@@ -347,6 +353,7 @@ export function environmentRoutes(
                   ...input,
                   id,
                   status: "provisioning",
+                  statusChangedAt: new Date().toISOString(),
                   spriteName: spriteNameFor(id),
                   checkpointId: null,
                 })
@@ -473,7 +480,7 @@ export function environmentRoutes(
                       autoApprove: { ...env.autoApprove, ...sentAutoApprove },
                     };
               const changes = reprovision
-                ? { ...fields, ...reprovisioning }
+                ? { ...fields, ...reprovisioning() }
                 : fields;
               // drizzle refuses an update with nothing to set
               if (Object.keys(changes).length > 0) {
@@ -596,7 +603,7 @@ export function environmentRoutes(
             if (env.status !== "failed") return { kind: "not_failed" } as const;
             const row = tx
               .update(environments)
-              .set(reprovisioning)
+              .set(reprovisioning())
               .where(eq(environments.id, id))
               .returning()
               .get();
@@ -688,7 +695,7 @@ export function environmentRoutes(
               if (again.kind !== "open") return again;
               const row = tx
                 .update(environments)
-                .set(reprovisioning)
+                .set(reprovisioning())
                 .where(eq(environments.id, id))
                 .returning()
                 .get();
@@ -777,7 +784,7 @@ export function environmentRoutes(
         }
         // committed on its own: if the row delete below fails, the env must not stay ready on a destroyed sprite
         db.update(environments)
-          .set({ status: "failed" })
+          .set(statusTo("failed"))
           .where(eq(environments.id, id))
           .run();
         db.transaction(

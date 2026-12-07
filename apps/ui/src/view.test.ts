@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "vitest";
-import {
-  type AgentRow,
-  type EnvironmentRow,
-  overview,
-  trackStatus,
-} from "./model.js";
-import { environmentsView, h } from "./view.js";
+import { type AgentRow, type EnvironmentRow, overview } from "./model.js";
+import { subscriptionRows } from "./subscriptions.js";
+import { environmentsView, h, subscriptionsView } from "./view.js";
 
 const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
 const MIN = 60_000;
@@ -24,7 +23,6 @@ function render(envs: EnvironmentRow[], agents: AgentRow[], offline = false) {
   const view = overview(envs, agents, {
     now: NOW,
     offlineAt: offline ? NOW : undefined,
-    seen: trackStatus(new Map(), envs, NOW),
   });
   return environmentsView({
     overview: view,
@@ -125,4 +123,44 @@ test("h sets text, attributes and listeners, and skips empty children", () => {
   expect(el.textContent).toBe("Go");
   expect(el.getAttribute("title")).toBe("go");
   expect(clicked).toBe(1);
+});
+
+test("a meter with no reading has no value, and says so in words", () => {
+  const credentials = [
+    {
+      name: "work",
+      kind: "subscription" as const,
+      limitedUntil: null,
+      outOfCredit: false,
+      weight: 3,
+      usage: null,
+    },
+  ];
+  const page = subscriptionsView({
+    rows: subscriptionRows(credentials, new Map(), NOW),
+    credentials,
+    now: NOW,
+    offline: false,
+    footer: { kind: "none" },
+    onStep: () => {},
+    onFirst: () => {},
+    onCancel: () => {},
+    onSave: () => {},
+  });
+  const meters = [...page.querySelectorAll('[role="meter"]')];
+  expect(meters).toHaveLength(2);
+  for (const meter of meters) {
+    expect(meter.hasAttribute("aria-valuenow")).toBe(false);
+    expect(meter.getAttribute("aria-valuetext")).toBe("No reading yet");
+  }
+});
+
+test("the stylesheet's blocks balance and every rule has a selector, so the page fills its width", () => {
+  const css = readFileSync(
+    join(process.cwd(), "apps/ui/public/style.css"),
+    "utf8",
+  );
+  expect(css.split("{").length).toBe(css.split("}").length);
+  // a rule left as a bare `&` once made the page shrink to its content on a phone
+  expect(css).not.toMatch(/^\s*&\s*\{/m);
 });

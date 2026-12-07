@@ -18,6 +18,7 @@ const data = [
     },
     poolEnvironments: [{ id: "env_4", name: "pooled" }],
     weight: 4,
+    weightChangedAt: "2026-11-10T09:00:00.000Z",
   },
   {
     name: "personal",
@@ -32,6 +33,7 @@ const data = [
     usage: null,
     poolEnvironments: [],
     weight: 1,
+    weightChangedAt: null,
   },
   {
     name: "api-key",
@@ -43,6 +45,7 @@ const data = [
     usage: null,
     poolEnvironments: [],
     weight: null,
+    weightChangedAt: null,
   },
   {
     name: "api-key:backup",
@@ -54,6 +57,7 @@ const data = [
     usage: null,
     poolEnvironments: [],
     weight: null,
+    weightChangedAt: null,
   },
 ];
 

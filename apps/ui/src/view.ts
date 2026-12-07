@@ -202,6 +202,24 @@ export function loginView(o: {
   return h("div", { class: "signin" }, form);
 }
 
+export function errorView(message: string, onRetry: () => void) {
+  return h(
+    "div",
+    { class: "denied" },
+    h("p", {}, message),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        "data-key": "retry-read",
+        click: onRetry,
+      },
+      "Retry",
+    ),
+  );
+}
+
 export function deniedView() {
   return h("p", { class: "denied" }, "Not allowed for this key");
 }
@@ -478,7 +496,8 @@ function meter(
         "aria-label": label,
         "aria-valuemin": "0",
         "aria-valuemax": "100",
-        "aria-valuenow": String(pct ?? 0),
+        "aria-valuenow": pct === null ? undefined : String(pct),
+        "aria-valuetext": pct === null ? "No reading yet" : undefined,
       },
       fill,
     ),

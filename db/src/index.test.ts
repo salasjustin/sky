@@ -24,6 +24,7 @@ import { getTableConfig } from "drizzle-orm/sqlite-core";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   agents,
+  claudeWeights,
   type Db,
   deliveryStatuses,
   events,
@@ -1402,6 +1403,88 @@ test("migrating a populated 0029 file adds a null owner to every environment, an
   ).toBe("Ada Lovelace");
 });
 
+test("migrating a populated 0030 file stamps each environment's status_changed_at and each weight's updated_at with its created_at, and keeps every column and child row through the rebuilds", () => {
+  migrateThrough("0030_real_sir_ram");
+  seedRun();
+  run(
+    "insert into webhooks (id, url, event_types) values ('wh_1', 'https://x', '[\"run.started\"]')",
+  );
+  run(
+    `update environments set base = 'b', checkpoint_id = 'cp', claude_credential = 'pool', claude_pool = '["a"]',
+      runtime = 'codex', owner = 'Ada', health = 'unreachable', health_error = 'e', health_at = '2026-10-29T11:30:00.000Z',
+      webhook_id = 'wh_1', failure_step = 'setup', failure_stderr = 'x', created_at = '2026-10-29T11:00:00.000Z'`,
+  );
+  run(
+    "insert into secrets (env_id, name, kind, connector) values ('env_1', 'GH', 'connector', 'github')",
+  );
+  run(
+    "insert into claude_weights (credential, weight, created_at) values ('work', 5, '2026-10-30T09:00:00.000Z')",
+  );
+  const envBefore = db.$client.prepare("select * from environments").all();
+  // every column is set, so the comparison below can't pass on a column the rebuild dropped
+  expect(Object.values(envBefore[0] as object)).not.toContain(null);
+
+  migrate(db);
+
+  expect(db.$client.prepare("select * from environments").all()).toEqual(
+    envBefore.map((row) => ({
+      ...(row as object),
+      status_changed_at: "2026-10-29T11:00:00.000Z",
+    })),
+  );
+  expect(db.$client.prepare("select * from claude_weights").all()).toEqual([
+    {
+      credential: "work",
+      weight: 5,
+      created_at: "2026-10-30T09:00:00.000Z",
+      updated_at: "2026-10-30T09:00:00.000Z",
+    },
+  ]);
+  expect([count("agents"), count("runs"), count("secrets")]).toEqual([1, 1, 1]);
+  expect(db.$client.pragma("foreign_key_check")).toEqual([]);
+  expect(
+    db.$client
+      .prepare(
+        "select name from sqlite_schema where type = 'index' and tbl_name = 'environments' and sql is not null",
+      )
+      .pluck()
+      .all(),
+  ).toEqual(["environments_name"]);
+});
+
+test("status_changed_at and updated_at are stamped as UTC ISO-8601 on insert, take a new time, and reject any other form", () => {
+  migrate(db);
+  seedRun();
+  run("insert into claude_weights (credential, weight) values ('work', 5)");
+  db.insert(claudeWeights).values({ credential: "home", weight: 2 }).run();
+  const stamps = [
+    ...db.$client
+      .prepare("select status_changed_at from environments")
+      .pluck()
+      .all(),
+    ...db.$client
+      .prepare("select updated_at from claude_weights")
+      .pluck()
+      .all(),
+  ];
+  expect(stamps).toHaveLength(3);
+  for (const at of stamps)
+    expect(new Date(at as string).toISOString()).toBe(at);
+
+  for (const [table, column] of [
+    ["environments", "status_changed_at"],
+    ["claude_weights", "updated_at"],
+  ]) {
+    run(`update ${table} set ${column} = '2026-12-07T10:00:00.000Z'`);
+    expect(() =>
+      run(`update ${table} set ${column} = '2026-12-07 10:00:00'`),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() => run(`update ${table} set ${column} = null`)).toThrow(
+      /NOT NULL constraint failed/,
+    );
+  }
+});
+
 test("migrating a populated 0023 file keeps every run column and every child row through the runs rebuild, keeps the agent index, and takes queued", () => {
   migrateThrough("0023_tiny_madame_hydra");
   seedRun();
@@ -1489,6 +1572,10 @@ const bytesOf = (table: string) =>
     .pluck()
     .get(table) as number;
 
+// 0031 rebuilds both, so migrating any file older than it is charged for them
+const environmentsAndWeights = () =>
+  bytesOf("environments") + bytesOf("claude_weights");
+
 const freePageBytes = () =>
   (db.$client.pragma("freelist_count", { simple: true }) as number) *
   (db.$client.pragma("page_size", { simple: true }) as number);
@@ -1526,8 +1613,10 @@ const journalTags = () =>
 test("migrate refuses when the volume can't hold the rebuild, and leaves the file untouched", () => {
   staleFile();
   const before = tables();
-  // 0018 rebuilds events and 0024 runs
-  const needed = neededFor(bytesOf("events") + bytesOf("runs"));
+  // 0018 rebuilds events, 0024 runs, 0031 environments and claude_weights
+  const needed = neededFor(
+    bytesOf("events") + bytesOf("runs") + environmentsAndWeights(),
+  );
 
   expect(() => migrate(db, { freeBytes: () => needed - 1 })).toThrow(
     /not enough free disk space/,
@@ -1541,8 +1630,8 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
   seedRun();
   insertEvents(200);
   const events = bytesOf("events");
-  // events is rebuilt by 0017 and 0018, runs by 0024
-  const copied = 2 * events + bytesOf("runs");
+  // events is rebuilt by 0017 and 0018, runs by 0024, environments and claude_weights by 0031
+  const copied = 2 * events + bytesOf("runs") + environmentsAndWeights();
   const growth = Math.max(0, copied - freePageBytes());
   const needed = neededFor(copied);
   const free = needed - 1;
@@ -1554,7 +1643,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 
@@ -1562,7 +1651,9 @@ test("two pending rebuilds of one table are charged twice, since drizzle runs th
   migrateThrough("0016_silly_jetstream");
   seedRun();
   insertEvents(200);
-  const needed = neededFor(2 * bytesOf("events") + bytesOf("runs"));
+  const needed = neededFor(
+    2 * bytesOf("events") + bytesOf("runs") + environmentsAndWeights(),
+  );
 
   expect(() => migrate(db, { freeBytes: () => needed - 1 })).toThrow(
     /not enough free disk space/,
@@ -1580,7 +1671,7 @@ test("migrate counts free pages as room already in the file, so they shrink what
   // part of the copy, not all of it, fits in the free pages
   expect(freePageBytes()).toBeGreaterThan(0);
   expect(freePageBytes()).toBeLessThan(events);
-  const copied = events + bytesOf("runs");
+  const copied = events + bytesOf("runs") + environmentsAndWeights();
   const needed = neededFor(copied);
   expect(needed).toBeLessThan(2 * copied + MIGRATION_MARGIN_BYTES);
 
@@ -1595,7 +1686,7 @@ test("live data in tables no pending migration rebuilds isn't charged", () => {
   filler(2000);
   const events = bytesOf("events");
   expect(bytesOf("filler")).toBeGreaterThan(10 * events);
-  const needed = neededFor(events + bytesOf("runs"));
+  const needed = neededFor(events + bytesOf("runs") + environmentsAndWeights());
 
   expect(() => migrate(db, { freeBytes: () => needed })).not.toThrow();
   expect(count("filler")).toBe(2000);

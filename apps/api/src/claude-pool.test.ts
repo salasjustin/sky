@@ -1646,6 +1646,27 @@ test("a set weight is echoed, a second one replaces it, and clearing returns the
   expect(await listedWeight("api-key")).toBeNull();
 });
 
+test("weightChangedAt is when a subscription's weight was last set: null with none, moved by each PUT, null again once cleared, and null for an API key", async () => {
+  const changedAt = async (name: string) => {
+    const res = await call(admin, "GET", "/v1/claude-credentials");
+    const data = ((await res.json()) as { data: Record<string, unknown>[] })
+      .data;
+    return data.find((c) => c.name === name)?.weightChangedAt;
+  };
+  vi.useFakeTimers({ toFake: ["Date"] });
+  expect(await changedAt("work")).toBeNull();
+  vi.setSystemTime(new Date("2026-12-01T10:00:00.000Z"));
+  await putWeight("work", { weight: 4 });
+  expect(await changedAt("work")).toBe("2026-12-01T10:00:00.000Z");
+  expect(await changedAt("personal")).toBeNull();
+  vi.setSystemTime(new Date("2026-12-01T11:30:00.000Z"));
+  await putWeight("work", { weight: 5 });
+  expect(await changedAt("work")).toBe("2026-12-01T11:30:00.000Z");
+  await call(admin, "DELETE", "/v1/claude-credentials/work/weight");
+  expect(await changedAt("work")).toBeNull();
+  expect(await changedAt("api-key")).toBeNull();
+});
+
 test("weights 1 and 100 are accepted", async () => {
   for (const weight of [1, 100]) {
     const res = await putWeight("personal", { weight });

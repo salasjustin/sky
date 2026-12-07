@@ -3,12 +3,13 @@ import {
   type AgentRow,
   applyEvent,
   type EnvironmentRow,
+  errorCodeOf,
+  failureReason,
   mergeList,
   overview,
   PROVISION_MS,
   STALL_MS,
   type StreamEvent,
-  trackStatus,
   WINDOW_MS,
 } from "./model.js";
 import { clock } from "./time.js";
@@ -35,6 +36,7 @@ type RunOver = {
   lastMin?: number;
   endedMin?: number;
   waitingMin?: number;
+  errorCode?: string;
 };
 const agent = (envName: string, o: RunOver): AgentRow => {
   const state = o.state ?? "running";
@@ -51,6 +53,7 @@ const agent = (envName: string, o: RunOver): AgentRow => {
       createdAt: ago(o.startedMin * MIN),
       lastEventAt: ago((o.lastMin ?? 1) * MIN),
       endedAt: o.endedMin === undefined ? null : ago(o.endedMin * MIN),
+      ...(o.errorCode === undefined ? {} : { errorCode: o.errorCode }),
       ...(o.waitingMin === undefined
         ? {}
         : { waitingSince: ago(o.waitingMin * MIN) }),
@@ -61,12 +64,11 @@ const agent = (envName: string, o: RunOver): AgentRow => {
 const look = (
   envs: EnvironmentRow[],
   agents: AgentRow[],
-  extra: { offlineAt?: number; seen?: ReturnType<typeof trackStatus> } = {},
+  extra: { offlineAt?: number } = {},
 ) =>
   overview(envs, agents, {
     now: extra.offlineAt ?? NOW,
     offlineAt: extra.offlineAt,
-    seen: extra.seen ?? trackStatus(new Map(), envs, NOW),
   });
 
 test("an agent waiting on an approval is in the PM's group with how long it has waited, and its message", () => {
@@ -169,49 +171,44 @@ test("a run that failed in the last four hours is stuck, with the time it failed
 });
 
 test("an environment provisioning for 15 minutes is a problem; one minute short of that is working", () => {
-  const seenAt = (minutes: number) =>
-    trackStatus(
-      new Map(),
-      [
-        env("offeria", {
-          status: "provisioning",
-          createdAt: ago(minutes * MIN),
-        }),
-      ],
-      NOW,
-    );
   const e = (minutes: number) =>
-    env("offeria", { status: "provisioning", createdAt: ago(minutes * MIN) });
-  const over = look([e(PROVISION_MS / MIN)], [], {
-    seen: seenAt(PROVISION_MS / MIN),
-  });
+    env("offeria", {
+      status: "provisioning",
+      statusChangedAt: ago(minutes * MIN),
+    });
+  const over = look([e(PROVISION_MS / MIN)], []);
   expect(over.groups.problems[0]?.state).toBe("Provisioning for 15 minutes");
   expect(over.groups.problems[0]?.message).toBe(
     "The offeria environment has been provisioning for 15 minutes. Please take a look.",
   );
-  const under = look([e(14)], [], { seen: seenAt(14) });
+  const under = look([e(14)], []);
   expect(under.groups.problems).toEqual([]);
   expect(under.groups.working[0]?.state).toBe("Provisioning for 14 minutes");
 });
 
-test("a failed provisioning is a problem; the time is the page's own sighting, and absent when the page never saw it change", () => {
-  const failed = env("raincheck-ph", { status: "failed" });
-  // first sighting: the API carries no time for it
-  const first = look([failed], []);
-  expect(first.groups.problems[0]?.state).toBe("Provisioning failed");
-  expect(first.groups.problems[0]?.message).toBe(
-    "The raincheck-ph environment could not start its sprite. Please take a look.",
+test("provisioning time is when the status changed, not when the environment was made", () => {
+  const old = env("offeria", {
+    status: "provisioning",
+    createdAt: ago(40 * 24 * 60 * MIN),
+    statusChangedAt: ago(20 * MIN),
+  });
+  expect(look([old], []).groups.problems[0]?.state).toBe(
+    "Provisioning for 20 minutes",
   );
-  const before = new Map([
-    [
-      "env_raincheck-ph",
-      { status: "provisioning" as const, at: NOW - 5 * MIN },
-    ],
-  ]);
-  const changed = trackStatus(before, [failed], NOW - MIN);
-  expect(changed.get("env_raincheck-ph")?.at).toBe(NOW - MIN);
-  const kept = trackStatus(changed, [failed], NOW);
-  expect(kept.get("env_raincheck-ph")?.at).toBe(NOW - MIN);
+});
+
+test("a failed provisioning is a problem with the time it failed, in the message and as a mark on the lane", () => {
+  const failed = env("raincheck-ph", {
+    status: "failed",
+    statusChangedAt: ago(24 * MIN),
+  });
+  const o = look([failed], []);
+  const at = clock(NOW - 24 * MIN);
+  expect(o.groups.problems[0]?.state).toBe(`Provisioning failed at ${at}`);
+  expect(o.groups.problems[0]?.message).toBe(
+    `The raincheck-ph environment could not start its sprite at ${at}. Please take a look.`,
+  );
+  expect(o.groups.problems[0]?.segments.map((s) => s.mark)).toEqual(["failed"]);
 });
 
 test("a running run is working with how long it has run; idle environments are one list of names", () => {
@@ -379,4 +376,78 @@ test("a list read keeps when a run began waiting, while it is still the same wai
   expect(mergeList(prev, next)[0]?.run?.waitingSince).toBe(ago(40 * MIN));
   const resumed = [agent("a", { startedMin: 60 })];
   expect(mergeList(prev, resumed)[0]?.run?.waitingSince).toBeUndefined();
+});
+
+test.each([
+  ["runner_killed", "out of memory", "it ran out of memory"],
+  ["runner_lost", "runner lost", "its runner was lost"],
+  ["launch_timeout", "did not start in time", "it did not start in time"],
+  [
+    "waiting_timeout",
+    "waited too long for an answer",
+    "it waited too long for an answer",
+  ],
+])(
+  "a failed run with code %s says why, in the state and in the message",
+  (errorCode, short, because) => {
+    const o = look(
+      [env("pru-unit", { owner: "Rina" })],
+      [
+        agent("pru-unit", {
+          state: "failed",
+          startedMin: 70,
+          endedMin: 47,
+          errorCode,
+        }),
+      ],
+    );
+    const at = clock(NOW - 47 * MIN);
+    expect(o.groups.stuck[0]?.state).toBe(`Failed at ${at}, ${short}`);
+    expect(o.groups.stuck[0]?.message).toBe(
+      `Rina, pru-unit failed at ${at} because ${because}. Please take a look.`,
+    );
+  },
+);
+
+test("a code the page doesn't know, or none, gives no reason, and the raw code is never shown", () => {
+  for (const errorCode of ["brand_new_failure", undefined]) {
+    const o = look(
+      [env("a")],
+      [
+        agent("a", {
+          state: "failed",
+          startedMin: 70,
+          endedMin: 47,
+          ...(errorCode ? { errorCode } : {}),
+        }),
+      ],
+    );
+    const at = clock(NOW - 47 * MIN);
+    expect(o.groups.stuck[0]?.state).toBe(`Failed at ${at}`);
+    expect(o.groups.stuck[0]?.message).toBe(
+      `The a environment failed at ${at}. Please take a look.`,
+    );
+  }
+  expect(failureReason("brand_new_failure")).toBeUndefined();
+  expect(failureReason("constructor")).toBeUndefined();
+});
+
+test("a run's error text reads as its code", () => {
+  expect(errorCodeOf("runner_lost: its runner is gone from sprite x")).toBe(
+    "runner_lost",
+  );
+  expect(errorCodeOf("launch_timeout")).toBe("launch_timeout");
+  expect(errorCodeOf("HTTP 500 at https://example.com")).toBeNull();
+  expect(errorCodeOf(undefined)).toBeNull();
+});
+
+test("a failed event carries the code onto the run", () => {
+  const rows = [agent("a", { startedMin: 60, lastMin: 30 })];
+  const failed = applyEvent(
+    rows,
+    event("run.failed", {
+      payload: { error: "runner_killed: the sprite killed it" },
+    }),
+  );
+  expect(failed.rows[0]?.run?.errorCode).toBe("runner_killed");
 });

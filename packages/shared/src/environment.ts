@@ -93,6 +93,8 @@ export const Environment = z.object({
   /** Name of a server-side base profile applied before `setup`; null applies none. */
   base: BaseProfileName.nullable().default(null),
   status: EnvironmentStatus,
+  /** When `status` last changed: its creation, then each move between provisioning, ready and failed. */
+  statusChangedAt: z.iso.datetime(),
   spriteName: z.string().min(1),
   /** Null until the post-setup checkpoint exists. */
   checkpointId: z.string().min(1).nullable(),

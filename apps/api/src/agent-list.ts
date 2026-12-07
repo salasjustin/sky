@@ -12,6 +12,7 @@ import {
 import {
   and,
   desc,
+  eq,
   inArray,
   isNotNull,
   isNull,
@@ -120,6 +121,8 @@ export type ListedAgent = {
     lastEventAt: string;
     endedAt: string | null;
     openRequests: number;
+    /** The code leading a failed run's error (`runner_lost` of "runner_lost: …"); null when the run hasn't failed or its error leads with none. */
+    errorCode: string | null;
   } | null;
 };
 
@@ -144,8 +147,8 @@ function envIdsOf(db: Db, principal: Principal, tokens: string[]) {
 /**
  * One page of the agents `principal` may see, newest activity first, each with its latest run. A
  * single query joins the latest run and counts its open requests and last event in subqueries, so
- * a page costs the same number of statements at any size; the runs' end times come in one more
- * batched read of the page's own runs.
+ * a page costs the same number of statements at any size; the runs' end times and error codes
+ * come in batched reads of the page's own runs.
  */
 export function listAgents(
   db: Db,
@@ -202,6 +205,12 @@ export function listAgents(
         : [],
     ),
   );
+  const codes = errorCodes(
+    db,
+    page.flatMap((r) =>
+      r.runId !== null && r.runStatus === "failed" ? [r.runId] : [],
+    ),
+  );
   const last = page.at(-1);
   return {
     data: page.map((r) => ({
@@ -228,6 +237,7 @@ export function listAgents(
                 ? (ended.get(r.runId) ?? (r.lastEventAt as string))
                 : null,
               openRequests: Number(r.openRequests),
+              errorCode: codes.get(r.runId) ?? null,
             },
     })),
     ...(rows.length > query.limit && last
@@ -250,4 +260,25 @@ function endTimes(db: Db, runIds: RunId[]) {
     .all();
   for (const { runId, at } of rows) ended.set(runId, at);
   return ended;
+}
+
+// a lowercase identifier leading the error text, ended by ":" or the text's end
+const LEADING_CODE = /^([a-z][a-z0-9_]*)(?::|$)/;
+
+/** The code leading each of `runIds`' `run.failed` error, in one read; a run whose error has none is absent. */
+function errorCodes(db: Db, runIds: RunId[]) {
+  const codes = new Map<RunId, string>();
+  if (runIds.length === 0) return codes;
+  const rows = db
+    .select({ runId: events.runId, payload: events.payload })
+    .from(events)
+    .where(and(inArray(events.runId, runIds), eq(events.type, "run.failed")))
+    .all();
+  for (const { runId, payload } of rows) {
+    const error = (payload as { error?: unknown }).error;
+    const code =
+      typeof error === "string" ? LEADING_CODE.exec(error)?.[1] : undefined;
+    if (code) codes.set(runId, code);
+  }
+  return codes;
 }

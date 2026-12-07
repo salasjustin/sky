@@ -20,6 +20,8 @@ import type { Config } from "./config.js";
 
 /** An env as the API returns it; loose so `--json` passes through fields this CLI doesn't read. */
 export const ApiEnvironment = Environment.extend({
+  /** Absent from an older API. */
+  statusChangedAt: Environment.shape.statusChangedAt.optional(),
   failure: z.object({ step: z.string(), stderr: z.string() }).nullable(),
   /** Set while the env's sprite isn't answering; absent from an older API. A shape this CLI can't read is dropped, not an error. */
   health: EnvironmentHealth.nullish().catch(undefined),

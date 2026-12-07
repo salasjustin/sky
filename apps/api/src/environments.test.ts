@@ -50,6 +50,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   if (db.$client.open) db.$client.close();
 });
 
@@ -198,6 +199,9 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     runtime: null,
     owner: null,
     webhook: null,
+    statusChangedAt: expect.stringMatching(
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/,
+    ),
     failure: null,
     health: null,
     createdAt: expect.stringMatching(
@@ -1891,6 +1895,72 @@ test("PATCH of owner alone sets, changes and clears it in place with 200 while a
   // owner is no pass for another field while a run is active
   const mixed = await patch(id, { owner: "Ada", concurrency: 2 });
   expect(mixed.status).toBe(409);
+});
+
+/** Pins the clock `Date` reads, leaving timers real so provisioning still runs; `vi.waitFor` advances it by its polls. */
+function clockAt(iso: string) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(iso));
+}
+
+test("statusChangedAt is the create time, then moves when provisioning ends ready", async () => {
+  clockAt("2026-12-01T10:00:00.000Z");
+  const res = await post(kru);
+  const { id, statusChangedAt } = (await res.json()) as {
+    id: string;
+    statusChangedAt: string;
+  };
+  expect(statusChangedAt).toBe("2026-12-01T10:00:00.000Z");
+  clockAt("2026-12-01T10:05:00.000Z");
+  expect(await settled(id)).toMatchObject({
+    status: "ready",
+    statusChangedAt: expect.stringMatching(/^2026-12-01T10:05:0\d\.\d{3}Z$/),
+  });
+});
+
+test("statusChangedAt moves when provisioning fails and again when the env is retried", async () => {
+  wire.exec = (argv) =>
+    isSetup(argv) ? { exitCode: 1, stderr: "boom\n" } : { exitCode: 0 };
+  clockAt("2026-12-01T10:00:00.000Z");
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  clockAt("2026-12-01T10:05:00.000Z");
+  expect(await settled(id)).toMatchObject({
+    status: "failed",
+    statusChangedAt: expect.stringMatching(/^2026-12-01T10:05:0\d\.\d{3}Z$/),
+  });
+  clockAt("2026-12-01T11:00:00.000Z");
+  const res = await retry(id);
+  expect(await res.json()).toMatchObject({
+    status: "provisioning",
+    statusChangedAt: "2026-12-01T11:00:00.000Z",
+  });
+});
+
+test("a PATCH that leaves the status as it is keeps statusChangedAt", async () => {
+  clockAt("2026-12-01T10:00:00.000Z");
+  const id = await ready();
+  const { statusChangedAt } = (await get(id)).body;
+  expect(statusChangedAt).toMatch(/^2026-12-01T10:00:0\d\.\d{3}Z$/);
+  clockAt("2026-12-02T09:00:00.000Z");
+  for (const body of [{ owner: "Ada Lovelace" }, { concurrency: 2 }]) {
+    const res = await patch(id, body);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      status: "ready",
+      statusChangedAt,
+    });
+  }
+});
+
+test("a PATCH that reprovisions moves statusChangedAt", async () => {
+  clockAt("2026-12-01T10:00:00.000Z");
+  const id = await ready();
+  clockAt("2026-12-02T09:00:00.000Z");
+  const res = await patch(id, { setup: "true" });
+  expect(await res.json()).toMatchObject({
+    status: "provisioning",
+    statusChangedAt: "2026-12-02T09:00:00.000Z",
+  });
 });
 
 test("an owner over 60 characters is 400 on POST and PATCH and changes nothing", async () => {

@@ -8,6 +8,8 @@ export type Credential = {
   limitedUntil: string | null;
   outOfCredit: boolean;
   weight: number | null;
+  /** When the weight was last set; null when it never was. */
+  weightChangedAt?: string | null;
   usage: { fiveHour: Window | null; sevenDay: Window | null } | null;
 };
 
@@ -94,6 +96,14 @@ export function useFirstWeight(rows: Row[], name: string) {
   const others = rows.filter((r) => r.credential.name !== name);
   const highest = Math.max(MIN_WEIGHT, ...others.map((r) => r.weight));
   return clampWeight(highest + 1);
+}
+
+/** The newest time any subscription's weight was set, or null when none ever was. */
+export function lastWeightChange(credentials: Credential[]) {
+  const times = credentials.flatMap((c) =>
+    c.weightChangedAt ? [Date.parse(c.weightChangedAt)] : [],
+  );
+  return times.length === 0 ? null : Math.max(...times);
 }
 
 export const isLimited = (c: Credential, now: number) =>

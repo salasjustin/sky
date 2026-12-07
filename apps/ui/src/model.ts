@@ -9,6 +9,8 @@ export type EnvironmentRow = {
   /** The PM's name, when one is set. */
   owner?: string | null;
   createdAt: string;
+  /** When the status last changed. */
+  statusChangedAt?: string;
 };
 
 export type AgentRun = {
@@ -18,6 +20,8 @@ export type AgentRun = {
   createdAt: string;
   lastEventAt: string;
   endedAt: string | null;
+  /** Why a failed run failed: a code, never the raw error. */
+  errorCode?: string | null;
   /** When the page saw the run begin waiting; the list doesn't carry it. */
   waitingSince?: string;
 };
@@ -91,6 +95,8 @@ export function applyEvent(
       next.status = status;
       next.state = status as AgentState;
       next.endedAt = event.ts;
+      if (status === "failed")
+        next.errorCode = errorCodeOf(event.payload.error);
       delete next.waitingSince;
       break;
     }
@@ -115,6 +121,42 @@ export function mergeList(prev: AgentRow[], next: AgentRow[]): AgentRow[] {
     return { ...row, run: { ...run, waitingSince: old.waitingSince } };
   });
 }
+
+/** The code at the start of a run's error text ("runner_lost: its runner is gone"), or null. */
+export function errorCodeOf(error: unknown) {
+  return typeof error === "string"
+    ? (/^([a-z][a-z0-9_]*)(?::|$)/.exec(error)?.[1] ?? null)
+    : null;
+}
+
+/** The words for a failure code, as a short reason and as the clause after "because"; none for a code the page doesn't know. */
+const REASONS: Record<string, { short: string; because: string }> = {
+  runner_killed: { short: "out of memory", because: "it ran out of memory" },
+  runner_lost: { short: "runner lost", because: "its runner was lost" },
+  runner_timeout: {
+    short: "runner timed out",
+    because: "its runner timed out",
+  },
+  sandbox_restarted: {
+    short: "sandbox restarted",
+    because: "its sandbox restarted",
+  },
+  launch_timeout: {
+    short: "did not start in time",
+    because: "it did not start in time",
+  },
+  waiting_timeout: {
+    short: "waited too long for an answer",
+    because: "it waited too long for an answer",
+  },
+  settings_redirect: {
+    short: "settings redirect Claude",
+    because: "its settings redirect Claude to another credential",
+  },
+};
+
+export const failureReason = (code: string | null | undefined) =>
+  code && Object.hasOwn(REASONS, code) ? REASONS[code] : undefined;
 
 export const WINDOW_MS = 4 * 60 * 60 * 1000;
 /** A running run with no event for this long has made no progress. */
@@ -156,36 +198,9 @@ export type Item = {
   segments: Segment[];
 };
 
-/** When the page first saw an environment in a status; the API carries no time for a status change. */
-export type SeenStatus = Map<
-  string,
-  { status: EnvironmentStatus; at: number | null }
->;
-
-/** Records the status each environment has now, keeping the time of a status that hasn't changed. */
-export function trackStatus(
-  prev: SeenStatus,
-  envs: EnvironmentRow[],
-  now: number,
-): SeenStatus {
-  const next: SeenStatus = new Map();
-  for (const env of envs) {
-    const old = prev.get(env.id);
-    if (old && old.status === env.status) {
-      next.set(env.id, old);
-      continue;
-    }
-    // a new environment began provisioning when it was created; for one that changes status while
-    // the page is open, the page's own clock is the best the API offers
-    const created = Date.parse(env.createdAt);
-    const fresh =
-      !old && env.status === "provisioning" && now - created < WINDOW_MS;
-    // a failed environment first seen failed has no time to show
-    const at = fresh ? created : !old && env.status === "failed" ? null : now;
-    next.set(env.id, { status: env.status, at });
-  }
-  return next;
-}
+/** When the environment's status last changed, from the API; its creation for a server that doesn't say. */
+const statusAt = (env: EnvironmentRow) =>
+  Date.parse(env.statusChangedAt ?? env.createdAt);
 
 const dedicated = (owner: string | null | undefined) => {
   const name = owner?.trim();
@@ -236,14 +251,13 @@ export type Options = {
   now: number;
   /** Set while the connection is down: the time the page last had data, and every duration reads "since". */
   offlineAt?: number | undefined;
-  seen: SeenStatus;
 };
 
 /** The agent's runs and the environment's own provisioning, as the marks of its lane. */
 function lane(
   env: EnvironmentRow,
   rows: AgentRow[],
-  { now, seen }: Options,
+  { now }: Options,
 ): Segment[] {
   const start = now - WINDOW_MS;
   const out: Segment[] = [];
@@ -271,11 +285,8 @@ function lane(
       add("stalled", r.last, now);
     } else add("running", r.created, now);
   }
-  const status = seen.get(env.id);
-  if (env.status === "provisioning" && status?.at != null)
-    add("provisioning", status.at, now);
-  if (env.status === "failed" && status?.at != null)
-    add("failed", status.at, status.at);
+  if (env.status === "provisioning") add("provisioning", statusAt(env), now);
+  if (env.status === "failed") add("failed", statusAt(env), statusAt(env));
   return out;
 }
 
@@ -283,7 +294,7 @@ function lane(
 function stateOf(
   env: EnvironmentRow,
   rows: AgentRow[],
-  { now, offlineAt, seen }: Options,
+  { now, offlineAt }: Options,
   owner: string | null,
 ): Candidate | null {
   const name = env.name;
@@ -322,16 +333,17 @@ function stateOf(
     } else if (state === "failed") {
       const at = r.ended ?? r.last;
       if (now - at > WINDOW_MS) continue;
+      const reason = failureReason(r.run.errorCode);
       stuck.push({
         group: "stuck",
         tone: "fail",
         since: at,
         order: 0,
-        state: `Failed at ${clock(at)}`,
+        state: `Failed at ${clock(at)}${reason ? `, ${reason.short}` : ""}`,
         message: say(
           owner,
           name,
-          `failed at ${clock(at)}. Please take a look.`,
+          `failed at ${clock(at)}${reason ? ` because ${reason.because}` : ""}. Please take a look.`,
         ),
       });
     } else if (state === "finished" || state === "stopped") {
@@ -372,14 +384,13 @@ function stateOf(
     }
   }
   const problems: Candidate[] = [];
-  const status = seen.get(env.id);
   if (env.status === "failed") {
-    const at = status?.at ?? undefined;
-    const time = at === undefined ? "" : ` at ${clock(at)}`;
+    const at = statusAt(env);
+    const time = ` at ${clock(at)}`;
     problems.push({
       group: "problems",
       tone: "fail",
-      since: at ?? now,
+      since: at,
       order: 0,
       state: `Provisioning failed${time}`,
       message: say(
@@ -389,7 +400,7 @@ function stateOf(
       ),
     });
   } else if (env.status === "provisioning") {
-    const at = status?.at ?? now;
+    const at = statusAt(env);
     const how = minutes(now - at);
     if (now - at >= PROVISION_MS) {
       problems.push({

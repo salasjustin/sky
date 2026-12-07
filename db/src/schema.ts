@@ -63,10 +63,10 @@ const envVarName = (column: AnyColumn) =>
   sql`${c(column)} glob '[A-Za-z_]*' and ${c(column)} not glob '*[^A-Za-z0-9_]*'`;
 
 // stamped by the database, so no insert path can omit or misformat it
-const createdAt = () =>
-  text("created_at")
-    .notNull()
-    .default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`);
+const stampedAt = (name: string) =>
+  text(name).notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`);
+
+const createdAt = () => stampedAt("created_at");
 
 export const environments = sqliteTable(
   "environments",
@@ -80,6 +80,8 @@ export const environments = sqliteTable(
     // the name of a base profile in the API's config; null applies none
     base: text(),
     status: text().$type<EnvironmentStatus>().notNull(),
+    // when `status` last changed; the API sets it with every change
+    statusChangedAt: stampedAt("status_changed_at"),
     spriteName: text("sprite_name").notNull(),
     checkpointId: text("checkpoint_id"),
     concurrency: integer().notNull().default(3),
@@ -139,6 +141,7 @@ export const environments = sqliteTable(
       sql`length(${c(t.failureStderr)}) <= 4000`,
     ),
     check("environments_created_at", isoUtc(t.createdAt)),
+    check("environments_status_changed_at", isoUtc(t.statusChangedAt)),
   ],
 );
 
@@ -548,10 +551,13 @@ export const claudeWeights = sqliteTable(
     credential: text().primaryKey(),
     weight: integer().notNull(),
     createdAt: createdAt(),
+    // when the weight was last set; the API sets it on every update, which keeps created_at
+    updatedAt: stampedAt("updated_at"),
   },
   (t) => [
     check("claude_weights_weight", sql`${c(t.weight)} between 1 and 100`),
     check("claude_weights_created_at", isoUtc(t.createdAt)),
+    check("claude_weights_updated_at", isoUtc(t.updatedAt)),
   ],
 );
 

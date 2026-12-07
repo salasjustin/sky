@@ -7,6 +7,7 @@ const env = {
   repo: "ap-justin/kru",
   setup: "pnpm install",
   status: "ready",
+  statusChangedAt: "2026-12-01T10:00:00.000Z",
   spriteName: "sky-kru",
   checkpointId: "cp_abc",
 };

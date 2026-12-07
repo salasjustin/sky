@@ -165,25 +165,39 @@ export function limitedUntil(
 /** A subscription's weight when none is set. */
 export const DEFAULT_WEIGHT = 1;
 
-/** The weight of every subscription with one set, by name; the rest count as `DEFAULT_WEIGHT`. */
-export function subscriptionWeights(db: Db): Map<string, number> {
+/** Every stored weight by subscription name, with when it was last set. */
+export function storedWeights(
+  db: Db,
+): Map<string, { weight: number; updatedAt: string }> {
   return new Map(
     db
       .select({
         credential: claudeWeights.credential,
         weight: claudeWeights.weight,
+        updatedAt: claudeWeights.updatedAt,
       })
       .from(claudeWeights)
       .all()
-      .map((r) => [r.credential, r.weight]),
+      .map(({ credential, ...stored }) => [credential, stored]),
   );
 }
 
-/** Sets a subscription's weight, persisted so a restart keeps it. */
+/** The weight of every subscription with one set, by name; the rest count as `DEFAULT_WEIGHT`. */
+export function subscriptionWeights(db: Db): Map<string, number> {
+  return new Map(
+    [...storedWeights(db)].map(([name, { weight }]) => [name, weight]),
+  );
+}
+
+/** Sets a subscription's weight, persisted so a restart keeps it; each set moves its `updatedAt`. */
 export function setWeight(db: Db, credential: string, weight: number): void {
+  const updatedAt = new Date().toISOString();
   db.insert(claudeWeights)
-    .values({ credential, weight })
-    .onConflictDoUpdate({ target: claudeWeights.credential, set: { weight } })
+    .values({ credential, weight, updatedAt })
+    .onConflictDoUpdate({
+      target: claudeWeights.credential,
+      set: { weight, updatedAt },
+    })
     .run();
 }
 

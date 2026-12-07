@@ -75,6 +75,7 @@ import {
   FxInstallError,
   REPO_DIR,
   RUNNER,
+  statusTo,
   WITH_PACKAGE_MANAGERS,
   WORKTREES_DIR,
 } from "./provision.js";
@@ -1201,7 +1202,7 @@ export function createLauncher({
     const marked = db
       .update(environments)
       .set({
-        status: "failed",
+        ...statusTo("failed"),
         failureStep: "create",
         failureStderr: `sprite ${launch.spriteName} no longer exists; a retry recreates it`,
       })

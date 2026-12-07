@@ -16,8 +16,8 @@ import {
   DEFAULT_WEIGHT,
   limitedUntil,
   setWeight,
+  storedWeights,
   subscriptionNames,
-  subscriptionWeights,
 } from "./claude-credentials.js";
 import { poolMembers } from "./claude-pool.js";
 import { storedUsage } from "./claude-usage.js";
@@ -116,7 +116,7 @@ export function claudeCredentialRoutes(launcher: Launcher) {
           .all()
           .map((r) => [r.credential, Number(r.n)]),
       );
-      const weights = subscriptionWeights(db);
+      const weights = storedWeights(db);
       const summary = (
         name: string,
         kind: ClaudeCredentialSummary["kind"],
@@ -135,7 +135,11 @@ export function claudeCredentialRoutes(launcher: Launcher) {
         usage: kind === "subscription" ? (storedUsage(db, name) ?? null) : null,
         weight:
           kind === "subscription"
-            ? (weights.get(name) ?? DEFAULT_WEIGHT)
+            ? (weights.get(name)?.weight ?? DEFAULT_WEIGHT)
+            : null,
+        weightChangedAt:
+          kind === "subscription"
+            ? (weights.get(name)?.updatedAt ?? null)
             : null,
         poolEnvironments:
           kind === "subscription"
