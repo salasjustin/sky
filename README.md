@@ -114,7 +114,7 @@ webhook: # optional: the environment's one event subscription (see Environment w
 
 The Claude fields and `refresh` are optional. A field the file omits keeps the environment's current value, so `sky apply` never undoes a `sky env set-claude` or a `sky env set-refresh`; `refresh: ""` in the file clears the script, and deleting `claudeCredential` from the file doesn't move an environment back to the default token: write `claudeCredential: default` for that. A new environment gets the defaults (the default token, every subscription if it is a pool, `api-key`).
 
-`owner` is the name of the PM the environment belongs to, free text the dashboard shows as "PM"; it is trimmed, and is at most 60 characters after that. It is optional and kept the same way: a file without it leaves the owner as it is, and `owner: null` or `owner: ""` clears it. Changing only `owner` updates the environment in place, with no reprovision, and is allowed while a run is active. `sky env show` prints an `owner:` line once one is set, and `--yaml` exports it.
+`owner` is the PM the environment belongs to, free text the dashboard shows as "PM". It is trimmed, and kept like the Claude fields: a file without it leaves the owner as it is, and `owner: null` or `owner: ""` clears it. Changing only `owner` updates the environment in place, with no reprovision, and is allowed while a run is active. `sky env show <env> --yaml` exports it.
 
 ### Environment webhook
 
@@ -586,14 +586,14 @@ Over REST it is `POST`, `GET` and `DELETE /v1/agents/:id/preview` (`{ "port", "b
 
 ## Dashboard
 
-`https://<your-app>.fly.dev/ui` is a page for two questions: is any environment blocked or not running, and which subscription is used first. It can't approve, deny, answer or start anything, and it shows no run logs, branches, ids or costs. The one thing it changes is a subscription's weight.
+`https://<your-app>.fly.dev/ui` is a page for two questions: is any environment blocked or not running, and which subscription is used first. Its one write is a subscription's weight.
 
 - **Sign in.** Paste a Sky API key, admin or issued. The page keeps it in the tab's `sessionStorage`, so it is gone when the tab closes or you press Sign out; it is never put in a URL, a cookie or `localStorage`. The page's files, fonts included (Sofia Sans and JetBrains Mono, under the SIL Open Font License, with the licence texts beside them), are public like `/cli/sky.mjs` and hold no data; everything shown is read from `/v1` with your key. A key that can't read a part sees "Not allowed for this key" there.
-- **Environments.** The home screen opens with one sentence on what needs attention, then groups in this order: waiting on the PM (an agent waiting on an approval or a question), stuck (a run that failed in the last four hours, or a running run with no event for 20 minutes), environment problems (provisioning failed, or still provisioning after 15 minutes), and working. Idle environments are one line of names. Each row shows the environment, its PM, the state in words, and a lane over the last four hours. The Environments tab and the page title carry the count of what needs attention.
-- **Copy message.** Each item that needs attention shows a message for its PM, built from their name, the environment, the state and the time. Copy message puts it on the clipboard; where the browser refuses, the text is selected for you to copy by hand.
+- **Environments.** Environments are grouped in this order: waiting on the PM (an agent waiting on an approval or a question), stuck (a run that failed in the last four hours, or a running run with no event for 20 minutes), environment problems (provisioning failed, or still provisioning after 15 minutes), and working. Idle environments are listed by name, and each row has a lane over the last four hours.
+- **Copy message.** Each item that needs attention carries a message for its PM. Copy message puts it on the clipboard; where the browser refuses, the text is selected to copy by hand.
 - **PM.** An environment's PM is its `owner`, set in `env.yaml`. Without one, the row reads "Not set" and the message drops the name.
-- **Subscriptions.** With the admin key, one row per subscription in the order Sky uses them (highest weight first), with its weight, 5-hour and 7-day use, reset times and status; API keys come last, with no weight. Change weights with the stepper, or press Use first to put a subscription one above the highest. Save weights sends one `PUT /v1/claude-credentials/:name/weight` per changed row. If a save fails the edits stay, and the page reads the server again so it never claims a change that didn't land. Other keys don't see this tab.
-- **Live.** The page follows `/v1/stream`. If the connection drops it keeps what it last had, shows an Offline banner with the time of that data, retries with a countdown (Retry now retries at once), and falls back to polling every 15 seconds.
+- **Subscriptions.** With the admin key, one row per subscription in the order Sky uses them (highest weight first), with its weight, 5-hour and 7-day use, reset times and status; API keys come last, with no weight. Use first sets a subscription's weight one above the highest. Save weights sends one `PUT /v1/claude-credentials/:name/weight` per changed row. If a save fails the edits stay, and the page reads the server again so it never claims a change that didn't land. Other keys don't see this tab.
+- **Live.** The page follows `/v1/stream`. If the connection drops it keeps what it last had under an Offline banner, retries with a countdown, and falls back to polling every 15 seconds.
 
 Times show in your browser's local time, 24-hour. `UI_DIR` overrides where the server reads the page's files from.
 

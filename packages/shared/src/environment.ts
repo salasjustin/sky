@@ -121,7 +121,7 @@ export const Environment = z.object({
   claudeFallback: ClaudeFallback.default("api-key"),
   /** The runtime set by `PUT /v1/environments/:id/runtime`; null follows the env's `SKY_RUNTIME` secret, else Claude Code. */
   runtime: Runtime.nullable().default(null),
-  /** The PM's name, free text shown on the dashboard as "PM"; null is not set, and a blank one is stored as null. */
+  /** The PM's name, free text shown on the dashboard as "PM"; null is not set, and a blank one parses to null. */
   owner: z
     .string()
     .trim()

@@ -404,7 +404,7 @@ export function environmentRoutes(
               if (!env) return { kind: "not_found" } as const;
               // a run takes `refresh` into its env file at launch, so one already going keeps the script it
               // started with: a body carrying only `refresh` may land mid-run, and later launches take the new one.
-              // The webhook is read as each event is delivered, so it is as safe to change.
+              // The webhook is read as each event is delivered, and no run reads `owner`, so both are as safe to change.
               const sent = [
                 ...Object.keys(patch),
                 ...(sentWebhook === undefined ? [] : ["webhook"]),

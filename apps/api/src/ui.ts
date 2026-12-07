@@ -32,7 +32,7 @@ const FILES = new Map([
 ]);
 
 /**
- * The read-only dashboard at `/ui`, public like the CLI bundle: the files hold no data or
+ * The dashboard at `/ui`, public like the CLI bundle: the files hold no data or
  * credentials, and the page reads everything from `/v1` with the key the person types in.
  */
 export function uiRoutes(dir: string) {
