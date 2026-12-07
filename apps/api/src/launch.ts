@@ -259,9 +259,17 @@ export const waitRunnerGoneError = (spriteName: string) =>
   `runner_lost: the runner was gone from sprite ${spriteName} when the decision came: the sprite slept while the run waited and its processes did not survive. The decision is saved; send a follow-up (sky agent follow-up) to resume the session`;
 
 /**
+ * The file the API touches to tell a sleeping runner its decision is stored: the runner holds no
+ * connection open while its sprite may sleep (an open one might count as activity), so it watches
+ * this instead, beside the prompt file it was started with.
+ */
+export const wakeFileOf = (runId: RunId) => `/workspace/runs/${runId}.wake`;
+
+/**
  * Wakes the sprite of a run that waited on a person and has just been decided, and takes the run's
  * keep-awake task there, so the sprite stays up until the runner's own hold refreshes it. The runner
- * released that task when its wait began. The look for the runner is the exec that wakes the sprite:
+ * released that task when its wait began, and tells it the decision is stored by touching its wake
+ * file. The look for the runner is the exec that wakes the sprite:
  * `"gone"` means a sprite that slept cold lost the runner (a warm pause keeps it), `"unknown"` that
  * the sprite didn't answer, which says nothing of the runner. Never throws.
  */
@@ -288,6 +296,20 @@ export async function wakeDecidedRun(
   } catch (err) {
     // the runner holds the sprite itself once it reads the decision
     log(`holding ${spriteName} for ${runId} after its decision failed: ${err}`);
+  }
+  try {
+    const out = await execInSprite(
+      sprites,
+      spriteName,
+      ["touch", wakeFileOf(runId)],
+      { op: "touch", timeoutMs: HOLD_TIMEOUT_MS },
+    );
+    if (out.exitCode !== 0) {
+      throw new Error(`touch exit ${out.exitCode}: ${out.stderr.trim()}`);
+    }
+  } catch (err) {
+    // the runner's own recheck finds the decision, a few minutes later
+    log(`telling the runner of ${runId} its decision failed: ${err}`);
   }
   return "alive";
 }

@@ -15,7 +15,7 @@ import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
 import { createDispatcher, type Dispatcher } from "./deliveries.js";
 import { mintId } from "./ids.js";
-import { runnerPattern } from "./launch.js";
+import { runnerPattern, wakeFileOf } from "./launch.js";
 import { failAbandonedWaits, failStaleRuns } from "./runs.js";
 import {
   type SpritesWire,
@@ -249,6 +249,13 @@ test.each([
     expect(at).toBeGreaterThanOrEqual(0);
     expect(holdCalls()).toHaveLength(1);
     expect(wire.calls.indexOf(holdCalls()[0] ?? "")).toBeGreaterThan(at);
+    // then the runner, which watches the file for its decision instead of holding a poll open
+    expect(wire.calls).toContain(
+      `exec sky-env_test - touch ${wakeFileOf(runId)}`,
+    );
+    expect(
+      wire.calls.indexOf(`exec sky-env_test - touch ${wakeFileOf(runId)}`),
+    ).toBeGreaterThan(at);
     expect(statuses().run).toBe("running");
   },
 );
@@ -522,6 +529,31 @@ test("the long-poll answers pending once its wait runs out, and not before", asy
   const res = await pending;
   expect(res.status).toBe(200);
   expect(await res.json()).toEqual({ status: "pending" });
+});
+
+test("a poll with wait=0 answers pending at once, holding no connection open", async () => {
+  const { requestId } = await waitingOn(question());
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const res = await app.request(
+    `/internal/runs/${runId}/requests/${requestId}?wait=0`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  // with no timer advanced: nothing waited
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ status: "pending" });
+});
+
+test("a poll with wait=0 returns a stored decision", async () => {
+  const { requestId } = await waitingOn(question());
+  await decide("answers", { requestId, answer: "main" });
+  const res = await app.request(
+    `/internal/runs/${runId}/requests/${requestId}?wait=0`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  expect(await res.json()).toMatchObject({
+    status: "decided",
+    decision: { requestId, decision: "answer", answer: "main" },
+  });
 });
 
 test("the long-poll returns the decision as soon as it lands, without its wait running out", async () => {

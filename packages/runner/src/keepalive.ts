@@ -1,7 +1,6 @@
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { spriteTaskNameFor } from "@sky/shared";
-import type { AwaitDecision } from "./requests.js";
 
 /** The sprite's management socket; the Tasks API answers on it under virtual host `sprite`. */
 const SPRITE_API_SOCKET = "/.sprite/api.sock";
@@ -195,30 +194,6 @@ export function holdSprite(options: {
       inFlight = refresh();
       await inFlight;
     },
-  };
-}
-
-/**
- * `awaitDecision` that lets the sprite sleep while it waits: the hold is paused for the poll, which
- * the API has been told of (`run.waiting` is posted before the poll starts), and taken again when the
- * poll ends, with the decision or without one. The API wakes the sprite and holds it again on a
- * decision; a poll cut by the pause is asked again by `createDecisionWaiter`, and the decision stays
- * stored until it is read. Waits that overlap pause the hold once, for the first in and the last out.
- */
-export function sleepingWhileWaiting(
-  hold: Pick<SpriteHold, "pause" | "resume">,
-  awaitDecision: AwaitDecision,
-): AwaitDecision {
-  let waiting = 0;
-  return async (requestId, signal, deadline) => {
-    waiting++;
-    try {
-      if (!signal.aborted) await hold.pause();
-      return await awaitDecision(requestId, signal, deadline);
-    } finally {
-      waiting--;
-      if (waiting === 0) await hold.resume();
-    }
   };
 }
 

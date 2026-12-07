@@ -245,7 +245,7 @@ test("launch uploads the bundle, then starts the runner as a detached session an
     WORKTREES_DIR: "/workspace/worktrees",
     APPROVAL_POLICY: "[]",
     AUTO_APPROVE: JSON.stringify({ defaults: true, commands: [] }),
-    WAIT_TIMEOUT_MINUTES: "30",
+    WAIT_TIMEOUT_MINUTES: "15",
     LAUNCH_DEADLINE_MINUTES: "15",
   });
   // the secrets ride in a file only the sprite user can read, which the command sources and deletes

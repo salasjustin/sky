@@ -1,7 +1,9 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { HttpResponse, http } from "msw";
-import { expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
-import { sleepingWhileWaiting } from "./keepalive.js";
 import { createDecisionWaiter } from "./requests.js";
 
 const url = "https://api.test/internal/runs/run_1/requests/req_1";
@@ -224,88 +226,150 @@ test("a status the API won't change its mind on fails the wait at once", async (
   expect(calls).toBe(1);
 });
 
-/** A hold that records when the sprite may sleep and when it is held again. */
-const recordingHold = () => {
+describe("a wait that lets the sprite sleep", () => {
+  let dir: string;
+  let wakeFile: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "runner-wake-"));
+    wakeFile = join(dir, "run_1.wake");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** A hold that logs when the sprite may sleep and when it is held again, in step with the polls. */
   const steps: string[] = [];
-  return {
-    steps,
-    pause: async () => {
-      steps.push("pause");
-    },
-    resume: async () => {
-      steps.push("resume");
-    },
+  const hold = {
+    pause: async () => void steps.push("pause"),
+    resume: async () => void steps.push("resume"),
   };
-};
-
-test("a poll cut by the sprite's pause reconnects after the resume and acts on the decision once", async () => {
-  // the first poll's connection died with the pause; the decision, stored meanwhile, is read by the second
-  let polls = 0;
-  server.use(
-    http.get(url, async () => {
-      polls++;
-      if (polls === 1) return HttpResponse.error();
-      return approved();
-    }),
-  );
-  const hold = recordingHold();
-  const awaitDecision = sleepingWhileWaiting(
-    hold,
-    createDecisionWaiter(options),
-  );
-  const decisions: unknown[] = [];
-  decisions.push(
-    await awaitDecision("req_1", new AbortController().signal, inAMinute()),
-  );
-  expect(decisions).toEqual([
-    { kind: "decided", decision: { requestId: "req_1", decision: "approve" } },
-  ]);
-  expect(polls).toBe(2);
-  expect(hold.steps).toEqual(["pause", "resume"]);
-});
-
-test.each([
-  ["a withdrawn wait", () => Promise.reject(new Error("withdrawn"))],
-  ["a timeout", async () => ({ kind: "expired" as const })],
-])("%s takes the hold again too", async (_, inner) => {
-  const hold = recordingHold();
-  const awaitDecision = sleepingWhileWaiting(hold, inner);
-  await awaitDecision("req_1", new AbortController().signal, inAMinute()).catch(
-    () => {},
-  );
-  expect(hold.steps).toEqual(["pause", "resume"]);
-});
-
-test("overlapping waits pause once and resume when the last ends", async () => {
-  const hold = recordingHold();
-  let finish: (() => void)[] = [];
-  const awaitDecision = sleepingWhileWaiting(
-    hold,
-    () =>
-      new Promise((resolve) => {
-        finish.push(() => resolve({ kind: "expired" }));
+  beforeEach(() => {
+    steps.length = 0;
+  });
+  const sleepingWaiter = (recheckMs = 60_000) =>
+    createDecisionWaiter({
+      ...options,
+      sleeping: { hold, wakeFile, recheckMs },
+    });
+  /** Answers pending until `decideAt` polls have come, logging each poll with whether it asked to be held. */
+  const answering = (decideAt: number) => {
+    let polls = 0;
+    server.use(
+      http.get(url, ({ request }) => {
+        polls++;
+        steps.push(
+          new URL(request.url).searchParams.get("wait") === "0"
+            ? "poll"
+            : "long-poll",
+        );
+        return polls >= decideAt
+          ? approved()
+          : HttpResponse.json({ status: "pending" });
       }),
-  );
-  const signal = new AbortController().signal;
-  const first = awaitDecision("req_1", signal, inAMinute());
-  const second = awaitDecision("req_2", signal, inAMinute());
-  await Promise.resolve();
-  finish[0]?.();
-  await first;
-  expect(hold.steps).not.toContain("resume");
-  finish[1]?.();
-  await second;
-  expect(hold.steps.filter((s) => s === "resume")).toHaveLength(1);
-  finish = [];
-});
+    );
+    return () => polls;
+  };
+  const decision = {
+    kind: "decided",
+    decision: { requestId: "req_1", decision: "approve" },
+  };
 
-test("a wait already stopped never lets the sprite sleep", async () => {
-  const hold = recordingHold();
-  const controller = new AbortController();
-  controller.abort(new Error("stopped"));
-  const awaitDecision = sleepingWhileWaiting(hold, async () => ({
-    kind: "run_ended",
-  }));
-  await awaitDecision("req_1", controller.signal, inAMinute());
-  expect(hold.steps).not.toContain("pause");
+  test("holds no connection open while the hold is paused, and reads the decision once when the API touches the wake file", async () => {
+    const polls = answering(2);
+    const waiting = sleepingWaiter()(
+      "req_1",
+      new AbortController().signal,
+      inAMinute(),
+    );
+    await vi.waitFor(() => expect(steps).toEqual(["poll", "pause"]));
+    // nothing is polled while the sprite may sleep, however long it does
+    await new Promise((r) => setTimeout(r, 100));
+    expect(polls()).toBe(1);
+    writeFileSync(wakeFile, "");
+    expect(await waiting).toEqual(decision);
+    expect(polls()).toBe(2);
+    expect(steps).toEqual(["poll", "pause", "poll", "resume"]);
+  });
+
+  test("a touch that landed before the runner began to watch is not missed", async () => {
+    answering(2);
+    const waiter = sleepingWaiter();
+    // the file is removed when the wait begins, so touch it in the pause, which is after the first look
+    hold.pause = async () => {
+      steps.push("pause");
+      writeFileSync(wakeFile, "");
+    };
+    expect(
+      await waiter("req_1", new AbortController().signal, inAMinute()),
+    ).toEqual(decision);
+    hold.pause = async () => void steps.push("pause");
+  });
+
+  test("looks again by itself every recheck, a short request each time and never a held one", async () => {
+    const polls = answering(4);
+    expect(
+      await sleepingWaiter(20)(
+        "req_1",
+        new AbortController().signal,
+        inAMinute(),
+      ),
+    ).toEqual(decision);
+    expect(polls()).toBe(4);
+    expect(steps.filter((s) => s === "long-poll")).toEqual([]);
+    expect(steps.filter((s) => s === "pause")).toHaveLength(1);
+    expect(steps.at(-1)).toBe("resume");
+  });
+
+  test("a decision already stored never lets the sprite sleep", async () => {
+    answering(1);
+    expect(
+      await sleepingWaiter()(
+        "req_1",
+        new AbortController().signal,
+        inAMinute(),
+      ),
+    ).toEqual(decision);
+    expect(steps).toEqual(["poll"]);
+  });
+
+  test("a request cut after the wake is asked again, and the decision still comes once", async () => {
+    let polls = 0;
+    server.use(
+      http.get(url, () => {
+        polls++;
+        if (polls === 1) return HttpResponse.json({ status: "pending" });
+        if (polls === 2) return HttpResponse.error();
+        return approved();
+      }),
+    );
+    const waiting = sleepingWaiter()(
+      "req_1",
+      new AbortController().signal,
+      inAMinute(),
+    );
+    await vi.waitFor(() => expect(steps).toEqual(["pause"]));
+    writeFileSync(wakeFile, "");
+    expect(await waiting).toEqual(decision);
+    expect(polls).toBe(3);
+    expect(steps).toEqual(["pause", "resume"]);
+  });
+
+  test.each([
+    ["a stop", "stop"],
+    ["the deadline", "deadline"],
+  ] as const)("%s ends the wait and takes the hold again", async (_, how) => {
+    answering(Number.POSITIVE_INFINITY);
+    const controller = new AbortController();
+    const waiting = sleepingWaiter()(
+      "req_1",
+      controller.signal,
+      how === "deadline" ? Date.now() + 50 : inAMinute(),
+    );
+    await vi.waitFor(() => expect(steps).toContain("pause"));
+    if (how === "stop") {
+      controller.abort(new Error("stopped"));
+      await expect(waiting).rejects.toThrow("stopped");
+    } else {
+      expect(await waiting).toEqual({ kind: "expired" });
+    }
+    expect(steps.at(-1)).toBe("resume");
+  });
 });

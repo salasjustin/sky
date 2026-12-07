@@ -37,7 +37,7 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
       spriteMinFreeMb: 1024,
       spriteMemoryLimitMb: 8192,
       spriteMemoryReserveMb: 768,
-      waitTimeoutMs: 30 * 60_000,
+      waitTimeoutMs: 15 * 60_000,
       baseProfiles: {},
       spritesLongTimeoutMs: 30 * 60_000,
       webhookSigningKey: "w".repeat(32),
@@ -52,7 +52,7 @@ test("RUNNER_BUNDLE_PATH, RUN_TIMEOUT_MINUTES, LAUNCH_DEADLINE_MINUTES, WAIT_TIM
     RUNNER_BUNDLE_PATH: "/opt/api/runner.mjs",
     RUN_TIMEOUT_MINUTES: "5",
     LAUNCH_DEADLINE_MINUTES: "3",
-    WAIT_TIMEOUT_MINUTES: "15",
+    WAIT_TIMEOUT_MINUTES: "20",
     SPRITES_LONG_TIMEOUT_MINUTES: "45",
   });
   expect(result).toMatchObject({
@@ -61,7 +61,7 @@ test("RUNNER_BUNDLE_PATH, RUN_TIMEOUT_MINUTES, LAUNCH_DEADLINE_MINUTES, WAIT_TIM
       runnerBundlePath: "/opt/api/runner.mjs",
       runTimeoutMs: 300_000,
       launchDeadlineMs: 180_000,
-      waitTimeoutMs: 900_000,
+      waitTimeoutMs: 1_200_000,
       spritesLongTimeoutMs: 2_700_000,
     },
   });

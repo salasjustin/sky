@@ -28,7 +28,7 @@ export const testConfig = (overrides: Partial<Config> = {}): Config => ({
   spriteMemoryLimitMb: 0,
   spriteMemoryReserveMb: 768,
   spritesLongTimeoutMs: 30 * 60_000,
-  waitTimeoutMs: 30 * 60_000,
+  waitTimeoutMs: 15 * 60_000,
   baseProfiles: {},
   webhookSigningKey: "webhook-signing-key-for-tests-0123456789",
   secretEncryptionKey: Buffer.alloc(32, 1),

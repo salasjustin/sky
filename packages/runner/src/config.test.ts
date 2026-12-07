@@ -27,7 +27,7 @@ test("reads a run from env, defaulting the sprite paths", () => {
     sessionEnv: {},
     checks: [],
     mcpServers: {},
-    waitTimeoutMs: 30 * 60_000,
+    waitTimeoutMs: 15 * 60_000,
     launchDeadlineMs: 15 * 60_000,
     storeHome: undefined,
     startBranch: undefined,
