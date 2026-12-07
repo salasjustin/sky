@@ -81,6 +81,11 @@ test("an owner is trimmed, a blank one is null, and past 60 characters it is rej
   );
 });
 
+test("a non-string owner is rejected", () => {
+  expect(Environment.safeParse({ ...env, owner: 5 }).success).toBe(false);
+  expect(Environment.safeParse({ ...env, owner: {} }).success).toBe(false);
+});
+
 test("a provisioning environment has no checkpoint yet", () => {
   expect(
     Environment.parse({ ...env, status: "provisioning", checkpointId: null })

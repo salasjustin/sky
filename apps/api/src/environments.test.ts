@@ -1903,14 +1903,29 @@ test("an owner over 60 characters is 400 on POST and PATCH and changes nothing",
       message: expect.stringContaining("owner"),
     },
   });
+  const listed = async () =>
+    (
+      (await (
+        await app.request("/v1/environments", { headers: auth })
+      ).json()) as { data: unknown[] }
+    ).data;
+  expect(await listed()).toEqual([]);
   const id = await ready({ ...kru, owner: "Ada" } as typeof kru);
+  expect(await listed()).toHaveLength(1);
   const res = await patch(id, { owner: tooLong });
   expect(res.status).toBe(400);
   expect(await res.json()).toEqual({
     error: { code: "invalid_body", message: expect.stringContaining("owner") },
   });
+  expect((await get(id)).body).toMatchObject({ owner: "Ada" });
   expect((await patch(id, { owner: "x".repeat(60) })).status).toBe(200);
   expect((await get(id)).body).toMatchObject({ owner: "x".repeat(60) });
+});
+
+test("an owner of exactly 60 characters with surrounding spaces is accepted and stored trimmed", async () => {
+  const owner = "x".repeat(60);
+  const id = await ready({ ...kru, owner: `  ${owner}  ` } as typeof kru);
+  expect((await get(id)).body).toMatchObject({ owner });
 });
 
 test("PATCH of repo or setup is 409 while provisioning; a rename is not", async () => {

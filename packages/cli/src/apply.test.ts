@@ -105,6 +105,23 @@ test("creates an absent env, waits for ready and writes the lock", async () => {
   noKeyLeak(r);
 });
 
+test("a new env created from a spec with a padded owner posts it trimmed", async () => {
+  writeFileSync(file, `${yaml}owner: "  Ada "\n`);
+  server.use(
+    list(),
+    http.post(
+      `${apiUrl}/v1/environments`,
+      recordWrite(202, env({ owner: "Ada" })),
+    ),
+    getSequence(env({ owner: "Ada" })),
+  );
+  const r = await runCli(["apply", file]);
+  expect(r.code).toBe(0);
+  expect(writes).toEqual([
+    { method: "POST", body: expect.objectContaining({ owner: "Ada" }) },
+  ]);
+});
+
 test("an unchanged spec makes no write and says up to date", async () => {
   writeFileSync(
     lockFile,
