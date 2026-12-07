@@ -561,8 +561,8 @@ export function recordProbe(
 
 /**
  * Fails, with `error` (`runner_lost`, `runner_killed` or `sandbox_restarted`), a run that is still
- * `running` and has no event past `lastEventId`, the latest it had when the probe began: the probe
- * found its runner gone.
+ * `running` and has no event past `lastEventId`, the latest it had when its runner was looked for (a
+ * probe's start, or a decision's `run.resumed`) and found gone.
  * A later event means the runner spoke meanwhile, and the sweep's next window judges it. Event ids,
  * not clock times: a fast host can stamp the last event and the probe's start in the same millisecond.
  * The sprite's `diagnostics`, when collected, are recorded as a `runner.warning` just before the
@@ -610,12 +610,13 @@ export function failLostRun(
   );
 }
 
-// past the runner's own wait timeout, so a live runner gives up first
+// past the runner's own wait timeout, so a runner that is awake gives up first
 const WAIT_GRACE_MS = 5 * 60_000;
 
 /**
  * Fails, with `waiting_timeout`, every waiting run whose open request is older than the runner's
- * `waitTimeoutMs` plus a grace: its runner died while waiting. Returns the ids it failed.
+ * `waitTimeoutMs` plus a grace: its runner died while waiting, or slept with its sprite and so
+ * never timed out. Returns the ids it failed.
  */
 export function failAbandonedWaits(
   db: Db,

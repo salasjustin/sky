@@ -2,6 +2,7 @@ import { existsSync, type FSWatcher, rmSync, watch } from "node:fs";
 import { basename, dirname } from "node:path";
 import { Decision } from "@sky/shared";
 import { z } from "zod";
+import type { LiveWork } from "./heartbeat.js";
 import { isTransient, RetryError, type RetryTiming, retry } from "./retry.js";
 
 export type DecisionOutcome =
@@ -22,6 +23,8 @@ export type AwaitDecision = (
   requestId: string,
   signal: AbortSignal,
   deadline: number,
+  /** What else the session has running while it waits; read by a sleeping wait, which keeps the hold while it is busy. */
+  work?: LiveWork,
 ) => Promise<DecisionOutcome>;
 
 const Reply = z.discriminatedUnion("status", [
@@ -35,8 +38,9 @@ const ErrorBody = z.object({ error: z.object({ code: z.string() }) });
 export const RECHECK_MS = 120_000;
 
 /**
- * What lets the sprite sleep through a wait: the hold is let go for it, and no connection stays open
- * (whether an open outbound one counts as activity is not documented). `wakeFile` is touched by the
+ * What lets the sprite sleep through a wait: no connection stays open (whether an open outbound one
+ * counts as activity is not documented), and the hold is let go for it while the session has nothing
+ * else running. `wakeFile` is touched by the
  * API's exec when it stores the decision. A stop, an archive or a timeout is a signal to the runner,
  * whose exec wakes the sprite.
  */
@@ -90,10 +94,16 @@ function fileOrTimer(
  * unanswered at `pollTimeoutMs` is asked again after a backoff. The timeout sits past the API's
  * hold: a sprite pause can leave a poll's connection dead with nothing on this side to say so.
  *
- * With `sleeping`, the first look answers at once, and a request still open then lets the sprite
- * sleep: the hold is paused and nothing is held open. The runner looks again, in one short request,
- * when the API touches `wakeFile` and every `recheckMs` its timer gets to run, until the decision
- * is read once; the hold is taken again however the wait ends.
+ * With `sleeping`, the first look answers at once and nothing is held open after it. A request still
+ * open then lets the sprite sleep, by pausing the hold, only if the wait's `work` is idle: a sleeping
+ * sprite freezes every process and drops its connections, so another tool call or a live background
+ * task keeps the hold. Work starting mid-wait takes it again, and it stays held until the wait ends
+ * even if that work ends first, so the wake and the recheck never pause it a second time. The runner
+ * looks again, in one short request, when the API touches `wakeFile` and every `recheckMs` its timer
+ * gets to run, until the decision is read once; a paused hold is taken again however the wait ends.
+ * A wait given no `work` is taken to have nothing else running. Waits that overlap pause the hold once
+ * and take it again when the last ends; the sessions queue their waits, so only another caller
+ * overlaps them.
  */
 export function createDecisionWaiter(
   options: RetryTiming & {
@@ -165,7 +175,23 @@ export function createDecisionWaiter(
   };
 
   const { sleeping } = options;
-  return async (requestId, signal, deadline) => {
+  let waiting = 0;
+  let paused = false;
+  // work was live during an open wait: no wait pauses the hold again until they have all ended
+  let keepHeld = false;
+  // pause and resume run one at a time, in call order: a resume asked for while the pause is still
+  // deleting the task lands after it, not before
+  let order: Promise<void> = Promise.resolve();
+  const inOrder = (step: () => Promise<void>) => {
+    const done = order.then(step);
+    order = done.catch(() => {});
+    return done;
+  };
+  const resume = () => {
+    paused = false;
+    return inOrder(() => (sleeping as SleepingWait).hold.resume());
+  };
+  return async (requestId, signal, deadline, work) => {
     if (!sleeping)
       return (await poll(requestId, signal, deadline, true)) as DecisionOutcome;
     // before the look, so a touch after it starts the next one
@@ -173,8 +199,19 @@ export function createDecisionWaiter(
     forget();
     const first = await poll(requestId, signal, deadline, false);
     if (first.kind !== "pending") return first;
-    await sleeping.hold.pause();
+    waiting++;
+    const workStarted = () => {
+      if (!work?.busy()) return;
+      keepHeld = true;
+      if (paused) void resume().catch(() => {});
+    };
+    const unsubscribe = work?.onChange(workStarted);
     try {
+      if (work?.busy()) keepHeld = true;
+      if (!paused && !keepHeld && !signal.aborted) {
+        paused = true;
+        await inOrder(() => sleeping.hold.pause());
+      }
       for (;;) {
         const left = deadline - now();
         if (left <= 0) return { kind: "expired" };
@@ -188,7 +225,12 @@ export function createDecisionWaiter(
         if (next.kind !== "pending") return next;
       }
     } finally {
-      await sleeping.hold.resume();
+      unsubscribe?.();
+      waiting--;
+      if (waiting === 0) {
+        keepHeld = false;
+        if (paused) await resume();
+      }
     }
   };
 }

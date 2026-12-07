@@ -254,9 +254,12 @@ export async function isRunnerAlive(
   throw new Error(`pgrep exit ${out.exitCode}: ${out.stderr.trim()}`);
 }
 
-/** The error of a run whose runner a sleeping sprite lost while it waited on a person's decision. */
+/**
+ * The error of a run whose runner was gone when a person's decision came, with no sign of a kill or a
+ * restart. A follow-up starts a new turn and never reads the saved decision, so it has to carry it.
+ */
 export const waitRunnerGoneError = (spriteName: string) =>
-  `runner_lost: the runner was gone from sprite ${spriteName} when the decision came: the sprite slept while the run waited and its processes did not survive. The decision is saved; send a follow-up (sky agent follow-up) to resume the session`;
+  `runner_lost: the runner was gone from sprite ${spriteName} when the decision came, likely because the sprite slept while the run waited. Nothing acted on the decision: send a follow-up (sky agent follow-up) to resume the session, and give the decision again in its prompt`;
 
 /**
  * The file the API touches to tell a sleeping runner its decision is stored: the runner holds no
@@ -269,9 +272,9 @@ export const wakeFileOf = (runId: RunId) => `/workspace/runs/${runId}.wake`;
  * Wakes the sprite of a run that waited on a person and has just been decided, and takes the run's
  * keep-awake task there, so the sprite stays up until the runner's own hold refreshes it. The runner
  * released that task when its wait began, and tells it the decision is stored by touching its wake
- * file. The look for the runner is the exec that wakes the sprite:
- * `"gone"` means a sprite that slept cold lost the runner (a warm pause keeps it), `"unknown"` that
- * the sprite didn't answer, which says nothing of the runner. Never throws.
+ * file. The look for the runner is the exec that wakes the sprite: `"gone"` means the runner isn't
+ * there, most often because the sprite slept cold (a warm pause keeps it), `"unknown"` that the sprite
+ * didn't answer, which says nothing of the runner. Never throws.
  */
 export async function wakeDecidedRun(
   sprites: SpriteOps,

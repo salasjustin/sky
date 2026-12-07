@@ -26,11 +26,12 @@ export type SpriteHold = {
   ready: Promise<boolean>;
   release: () => Promise<void>;
   /**
-   * Lets the sprite pause while the run waits on a person: stops refreshing and deletes the task.
-   * A no-op when nothing is held, or already paused.
+   * Lets the sprite pause while the run waits on a person: waits for the first hold to settle, stops
+   * refreshing and deletes the task. A no-op once released or already paused, or when no sprite API
+   * was found.
    */
   pause: () => Promise<void>;
-  /** Takes the task again once the wait is over, and refreshes it as before. A no-op unless paused. */
+  /** Takes the task again and refreshes it as before. A no-op unless paused, and once released. */
   resume: () => Promise<void>;
 };
 
@@ -44,13 +45,13 @@ export const spriteApiFrom = (env: NodeJS.ProcessEnv) => {
 };
 
 /**
- * Keeps the sprite from pausing while the runner lives: a sprite pauses once idle and drops
- * open connections even on a warm pause, so the run is held by a Tasks API task the API takes
- * before the runner starts; the runner refreshes it, or creates it if that hold failed, on an
- * interval (a task lives an hour at most) and deletes it on `release`. Never throws: a failed call
- * is one line on `warn`. `report`, which also never throws, sends the API what the runner's local
- * log can't show once the sprite is asleep: the first hold giving up on its quick retries and, once
- * a hold has landed, the first failure of each streak of failed refreshes.
+ * Keeps the sprite from pausing while the runner lives, except from `pause` to `resume`: a sprite
+ * pauses once idle and drops open connections even on a warm pause, so the run is held by a Tasks
+ * API task the API takes before the runner starts; the runner refreshes it, or creates it if that
+ * hold failed, on an interval (a task lives an hour at most) and deletes it on `release`. Never
+ * throws: a failed call is one line on `warn`. `report`, which also never throws, sends the API what
+ * the runner's local log can't show once the sprite is asleep: the first hold giving up on its quick
+ * retries and, once a hold has landed, the first failure of each streak of failed refreshes.
  */
 export function holdSprite(options: {
   runId: string;
@@ -79,6 +80,8 @@ export function holdSprite(options: {
 
   let socketFound: boolean | undefined;
   let held = false;
+  // true from `pause` to `resume`: the task is deleted and nothing refreshes it
+  let paused = false;
   // true while the last PUT failed, so a sprite API that stays down is reported once, not every minute
   let failing = false;
   const report = (message: string) => {
@@ -127,7 +130,8 @@ export function holdSprite(options: {
 
   const refresh = async () => {
     socketFound = await call("PUT", JSON.stringify({ expire: EXPIRE }));
-    if (socketFound && !stopped)
+    // a pause that landed while this PUT was in flight has already cleared the timer this would re-arm
+    if (socketFound && !stopped && !paused)
       // unref: the hold never keeps a finished runner alive
       timer = setTimeout(() => {
         inFlight = refresh();
@@ -165,9 +169,6 @@ export function holdSprite(options: {
   };
   const ready = first();
   let inFlight: Promise<void> = ready.then(() => {});
-
-  // true from `pause` to `resume`: the task is deleted and nothing refreshes it
-  let paused = false;
 
   return {
     ready,

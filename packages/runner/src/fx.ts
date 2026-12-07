@@ -600,14 +600,16 @@ export async function runFxSession(
     error instanceof Error ? error : new Error(String(error)),
   );
 
-  // the API keeps one open request per run, so parallel asks take turns
+  // the API keeps one open request per run, so parallel asks take turns. `ownCall` is the tool call
+  // the request is for, which the wait doesn't count as other work should it have started
   let turn = Promise.resolve();
   let startLanded: Promise<void> = Promise.resolve();
   const decide = (
     request: DistributiveOmit<PendingRequest, "requestId">,
     signal: AbortSignal,
+    ownCall?: string,
   ) => {
-    const decided = turn.then(() => waitForDecision(request, signal));
+    const decided = turn.then(() => waitForDecision(request, signal, ownCall));
     turn = decided.then(
       () => {},
       () => {},
@@ -618,6 +620,7 @@ export async function runFxSession(
   const waitForDecision = async (
     request: DistributiveOmit<PendingRequest, "requestId">,
     signal: AbortSignal,
+    ownCall?: string,
   ): Promise<Decision | undefined> => {
     if (abortController.signal.aborted || signal.aborted) return undefined;
     const requestId: RequestId = `req_${randomUUID().replaceAll("-", "")}`;
@@ -641,7 +644,12 @@ export async function runFxSession(
       );
       posting = false;
       openRequest = requestId;
-      const outcome = await deps.awaitDecision(requestId, stop, deadline);
+      const outcome = await deps.awaitDecision(
+        requestId,
+        stop,
+        deadline,
+        heartbeat?.liveWork(ownCall),
+      );
       openRequest = undefined;
       switch (outcome.kind) {
         case "decided":
@@ -680,6 +688,7 @@ export async function runFxSession(
   const approveBrokered = async (
     ask: ApprovalAsk,
     signal: AbortSignal,
+    toolUseId: string,
   ): Promise<ApprovalAnswer> => {
     const decision = await decide(
       {
@@ -689,6 +698,7 @@ export async function runFxSession(
         toolInput: ask.toolInput.slice(0, TOOL_INPUT_POST_MAX),
       },
       signal,
+      toolUseId,
     );
     if (decision?.decision === "approve") return { approved: true };
     if (decision === undefined)
@@ -1126,6 +1136,7 @@ export async function runFxSession(
           toolInput: JSON.stringify(input).slice(0, TOOL_INPUT_POST_MAX),
         },
         abortController.signal,
+        callId,
       );
       if (decision?.decision === "approve") {
         emitPre(callId);

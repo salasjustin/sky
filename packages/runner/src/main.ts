@@ -194,7 +194,8 @@ async function main(): Promise<void> {
   };
   for (const stop of STOPS) process.on(stop, onSignal);
   // first, so the sprite can't pause and freeze the run before it is held; let go while a request waits on
-  // a person (`createDecisionWaiter`'s `sleeping`), and taken again on the decision
+  // a person with nothing else running (`createDecisionWaiter`'s `sleeping`), and taken again when work
+  // starts or the wait ends
   const post = createPoster({ ...config, warn });
   const hold = holdSprite({
     runId: config.runId,

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
+import { createHeartbeat } from "./heartbeat.js";
 import { createDecisionWaiter } from "./requests.js";
 
 const url = "https://api.test/internal/runs/run_1/requests/req_1";
@@ -371,5 +372,212 @@ describe("a wait that lets the sprite sleep", () => {
       expect(await waiting).toEqual({ kind: "expired" });
     }
     expect(steps.at(-1)).toBe("resume");
+  });
+});
+
+describe("a sleeping wait with other work on the session", () => {
+  let dir: string;
+  let wakeFile: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "runner-wake-"));
+    wakeFile = join(dir, "run_1.wake");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** A hold that logs each pause and resume; its pause lasts until `pauseLands` while `slowPause` is set. */
+  const recordingHold = () => {
+    const steps: string[] = [];
+    let land = () => {};
+    const hold = {
+      steps,
+      slowPause: false,
+      pauseLands: () => land(),
+      pause: async () => {
+        steps.push("pause");
+        if (hold.slowPause)
+          await new Promise<void>((resolve) => {
+            land = () => resolve();
+          });
+        steps.push("paused");
+      },
+      resume: async () => {
+        steps.push("resume");
+      },
+    };
+    return hold;
+  };
+  const quietHeartbeat = () => createHeartbeat({ beat: () => {} });
+  /** Pending until the `decideAt`th look; each look is a short request. */
+  const pendingUntil = (decideAt: number) => {
+    let polls = 0;
+    server.use(
+      http.get(url, () => {
+        polls++;
+        return polls >= decideAt
+          ? approved()
+          : HttpResponse.json({ status: "pending" });
+      }),
+    );
+    return () => polls;
+  };
+  const waiterOf = (
+    hold: ReturnType<typeof recordingHold>,
+    recheckMs = 60_000,
+  ) =>
+    createDecisionWaiter({
+      ...options,
+      sleeping: { hold, wakeFile, recheckMs },
+    });
+  const touch = () => writeFileSync(wakeFile, "");
+  const signal = () => new AbortController().signal;
+
+  test.each([
+    [
+      "a call in flight",
+      (h: ReturnType<typeof quietHeartbeat>) => h.started("t1", "Bash"),
+    ],
+    [
+      "a background task",
+      (h: ReturnType<typeof quietHeartbeat>) =>
+        h.setBackground([{ taskId: "b1", taskType: "local_bash" }]),
+    ],
+  ])("a wait while %s runs never lets the sprite sleep", async (_, busy) => {
+    const heartbeat = quietHeartbeat();
+    busy(heartbeat);
+    pendingUntil(2);
+    const hold = recordingHold();
+    const waiting = waiterOf(hold)(
+      "req_1",
+      signal(),
+      inAMinute(),
+      heartbeat.liveWork(),
+    );
+    // the hold stays; the wake file still ends the wait
+    await new Promise((r) => setTimeout(r, 50));
+    touch();
+    expect((await waiting).kind).toBe("decided");
+    expect(hold.steps).toEqual([]);
+    heartbeat.stop();
+  });
+
+  test("a wait with nothing else running lets the sprite sleep, and takes the hold back when it ends", async () => {
+    const heartbeat = quietHeartbeat();
+    pendingUntil(2);
+    const hold = recordingHold();
+    const waiting = waiterOf(hold)(
+      "req_1",
+      signal(),
+      inAMinute(),
+      heartbeat.liveWork(),
+    );
+    await vi.waitFor(() => expect(hold.steps).toEqual(["pause", "paused"]));
+    touch();
+    expect((await waiting).kind).toBe("decided");
+    expect(hold.steps).toEqual(["pause", "paused", "resume"]);
+    heartbeat.stop();
+  });
+
+  test("the call a wait is for is not other work: its wait still lets the sprite sleep", async () => {
+    const heartbeat = quietHeartbeat();
+    // the agent's own publish call, running while the person is asked
+    heartbeat.started("publish", "Bash");
+    pendingUntil(2);
+    const hold = recordingHold();
+    const waiting = waiterOf(hold)(
+      "req_1",
+      signal(),
+      inAMinute(),
+      heartbeat.liveWork("publish"),
+    );
+    await vi.waitFor(() => expect(hold.steps).toEqual(["pause", "paused"]));
+    touch();
+    await waiting;
+    heartbeat.stop();
+  });
+
+  test("work starting mid-wait takes the hold back, and neither the wake nor the recheck pauses it again once that work ends", async () => {
+    const heartbeat = quietHeartbeat();
+    const polls = pendingUntil(6);
+    const hold = recordingHold();
+    // rechecks every 20 ms, so several land after the work has ended
+    const waiting = waiterOf(hold, 20)(
+      "req_1",
+      signal(),
+      inAMinute(),
+      heartbeat.liveWork(),
+    );
+    await vi.waitFor(() => expect(hold.steps).toEqual(["pause", "paused"]));
+    heartbeat.setBackground([{ taskId: "b1", taskType: "local_agent" }]);
+    await vi.waitFor(() =>
+      expect(hold.steps).toEqual(["pause", "paused", "resume"]),
+    );
+    heartbeat.setBackground([]);
+    touch();
+    expect((await waiting).kind).toBe("decided");
+    expect(polls()).toBe(6);
+    expect(hold.steps).toEqual(["pause", "paused", "resume"]);
+    heartbeat.stop();
+  });
+
+  test("work starting while the pause is still deleting the task takes the hold back after the pause lands", async () => {
+    const heartbeat = quietHeartbeat();
+    pendingUntil(2);
+    const hold = recordingHold();
+    hold.slowPause = true;
+    const waiting = waiterOf(hold)(
+      "req_1",
+      signal(),
+      inAMinute(),
+      heartbeat.liveWork(),
+    );
+    await vi.waitFor(() => expect(hold.steps).toEqual(["pause"]));
+    heartbeat.started("t1", "Bash");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hold.steps).toEqual(["pause"]);
+    hold.pauseLands();
+    await vi.waitFor(() =>
+      expect(hold.steps).toEqual(["pause", "paused", "resume"]),
+    );
+    touch();
+    await waiting;
+    expect(hold.steps).toEqual(["pause", "paused", "resume"]);
+    heartbeat.stop();
+  });
+
+  test("work changing after the wait ended touches the hold no more", async () => {
+    const heartbeat = quietHeartbeat();
+    pendingUntil(2);
+    const hold = recordingHold();
+    const waiting = waiterOf(hold)(
+      "req_1",
+      signal(),
+      inAMinute(),
+      heartbeat.liveWork(),
+    );
+    await vi.waitFor(() => expect(hold.steps).toEqual(["pause", "paused"]));
+    touch();
+    await waiting;
+    heartbeat.started("t1", "Bash");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hold.steps).toEqual(["pause", "paused", "resume"]);
+    heartbeat.stop();
+  });
+
+  test("overlapping waits pause once and resume when the last ends, whichever order they settle in", async () => {
+    server.use(
+      http.get("https://api.test/internal/runs/run_1/requests/:id", () =>
+        HttpResponse.json({ status: "pending" }),
+      ),
+    );
+    const hold = recordingHold();
+    const waiter = waiterOf(hold);
+    const first = waiter("req_1", signal(), Date.now() + 300);
+    const second = waiter("req_2", signal(), Date.now() + 600);
+    await vi.waitFor(() => expect(hold.steps).toEqual(["pause", "paused"]));
+    expect((await first).kind).toBe("expired");
+    // the second is still waiting, so the hold stays let go
+    expect(hold.steps).toEqual(["pause", "paused"]);
+    expect((await second).kind).toBe("expired");
+    expect(hold.steps).toEqual(["pause", "paused", "resume"]);
   });
 });

@@ -166,7 +166,7 @@ function github() {
 }
 
 async function broker(
-  approve: (ask: ApprovalAsk, signal: AbortSignal) => Promise<ApprovalAnswer>,
+  approve: BrokerDeps["approve"],
   extra: Partial<BrokerDeps> = {},
 ) {
   const socketPath = join(root, "broker.sock");
@@ -423,6 +423,26 @@ test("sync asks the same way: one approval naming the branch and the work it may
   expect(syncRun.mock.calls[0]?.[0]).toEqual(["--branch", "feature/x"]);
   // the runner's own env, with the connector, and not anything the request said
   expect(syncRun.mock.calls[0]?.[1]).toMatchObject(ENV);
+});
+
+test("the approval names the agent's call the request came from", async () => {
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  const asked = vi.fn<BrokerDeps["approve"]>(async () => approved);
+  const { socketPath, started } = await broker(asked, {
+    syncRun: async () => 0,
+  });
+
+  const { status } = await client(
+    brokerSyncMain,
+    [],
+    socketPath,
+    started.issue("toolu_mine", "sync"),
+  );
+
+  expect(status).toBe(0);
+  expect(asked).toHaveBeenCalledOnce();
+  expect(asked.mock.calls[0]?.[2]).toBe("toolu_mine");
 });
 
 test("a denied sync, and a sync whose head moved while it waited, run nothing", async () => {

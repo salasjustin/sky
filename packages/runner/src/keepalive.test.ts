@@ -39,12 +39,13 @@ type Call = {
 async function spriteApi(initial = 200) {
   const calls: Call[] = [];
   let status = initial;
+  let stalled: Promise<void> | undefined;
   api = createServer((req, res) => {
     // a 400 for a task name outside lowercase letters, digits and hyphens, as the Sprites API does for a sprite name
     const named = /^\/v1\/tasks\/[a-z0-9-]+$/.test(req.url ?? "");
     let body = "";
     req.on("data", (d) => (body += d));
-    req.on("end", () => {
+    req.on("end", async () => {
       const answered = named ? status : 400;
       calls.push({
         method: req.method,
@@ -53,6 +54,7 @@ async function spriteApi(initial = 200) {
         body,
         status: answered,
       });
+      await stalled;
       res.writeHead(answered).end();
     });
   });
@@ -65,6 +67,17 @@ async function spriteApi(initial = 200) {
     /** The status the API answers from now on. */
     answer: (next: number) => {
       status = next;
+    },
+    /** Holds every reply, recorded but unanswered, until the returned function is called. */
+    stall: () => {
+      let open = () => {};
+      stalled = new Promise((resolve) => {
+        open = () => resolve();
+      });
+      return () => {
+        stalled = undefined;
+        open();
+      };
     },
   };
 }
@@ -595,4 +608,66 @@ test("pause and resume do nothing without a sprite API", async () => {
   await hold.resume();
   await hold.release();
   expect(warnings).toHaveLength(1);
+});
+
+test("a pause while a refresh's PUT is in flight leaves the task deleted, and nothing refreshes it", async () => {
+  const { calls, socketPath, stall } = await spriteApi();
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath,
+    refreshMs: 20,
+    warn: () => {},
+  });
+  await hold.ready;
+  const answer = stall();
+  const before = calls.length;
+  // the timer's refresh PUT is in, unanswered
+  await vi.waitFor(() => expect(calls).toHaveLength(before + 1));
+  const pausing = hold.pause();
+  answer();
+  await pausing;
+  await sleep(100);
+  expect(calls.slice(before).map((c) => c.method)).toEqual(["PUT", "DELETE"]);
+  await hold.release();
+  expect(calls.slice(before).map((c) => c.method)).toEqual(["PUT", "DELETE"]);
+});
+
+test.each([
+  ["a paused hold", true],
+  ["a held one", false],
+])("a resume after the release of %s takes nothing again", async (_, pause) => {
+  const { calls, socketPath } = await spriteApi();
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath,
+    refreshMs: 20,
+    warn: () => {},
+  });
+  await hold.ready;
+  if (pause) await hold.pause();
+  await hold.release();
+  const released = calls.length;
+  await hold.resume();
+  await sleep(60);
+  expect(calls).toHaveLength(released);
+  expect(calls.at(-1)?.method).toBe("DELETE");
+});
+
+test("a pause before the first hold lands waits for it, then deletes the task", async () => {
+  const { calls, socketPath, stall } = await spriteApi();
+  const answer = stall();
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath,
+    refreshMs: 20,
+    warn: () => {},
+  });
+  const pausing = hold.pause();
+  await vi.waitFor(() => expect(calls).toHaveLength(1));
+  answer();
+  await pausing;
+  expect(await hold.ready).toBe(true);
+  await sleep(60);
+  expect(calls.map((c) => c.method)).toEqual(["PUT", "DELETE"]);
+  await hold.release();
 });
