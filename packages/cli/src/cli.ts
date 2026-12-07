@@ -38,10 +38,12 @@ const help = (io: Io) => `Usage:
   sky apply <env.yaml> [options]
       Create or update the environment env.yaml describes, wait until it's
       provisioned, and write sky-lock.json beside env.yaml.
-  sky secret set <env> <NAME> [--connector=<connection id>] [options]
+  sky secret set <env> <NAME> [--connector=<connection id>|-] [options]
       Store a secret on an environment (<env> is its id or name). The value
       is read from stdin, or prompted for without echo on a terminal. With
-      --connector, agents get the Sprites connection id as $NAME instead.
+      --connector, agents get the Sprites connection id as $NAME instead;
+      --connector=- reads that id the same way as a value, so it never
+      shows in the process list.
   sky secret list <env> [options]
       Print "<NAME> <kind>" per secret, kind being value or connector.
       Values are never printed.
