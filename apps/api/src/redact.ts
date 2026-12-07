@@ -77,15 +77,44 @@ export class KnownSecrets {
   }
 }
 
+// the characters Go's `encoding/json` escapes beyond `JSON.stringify`: `&`, `<`, `>`, U+2028 and U+2029
+const goEscapable = new RegExp(
+  `[&<>${String.fromCharCode(0x2028, 0x2029)}]`,
+  "g",
+);
+const nonAscii = new RegExp(
+  `[${String.fromCharCode(0x80)}-${String.fromCharCode(0xffff)}]`,
+  "g",
+);
+const unicodeEscape = (c: string) =>
+  `${"\\"}u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+
+/**
+ * The ways `secret` reads inside JSON text, without the quotes: `JSON.stringify`'s (`"`, `\` and control
+ * characters escaped), then those plus what other common encoders add: Go's HTML-safe escapes, ASCII-only
+ * `\uXXXX` for every non-ASCII code unit (Python's default), and `\/` (PHP's default). Deduplicated.
+ */
+export function escapedForms(secret: string): string[] {
+  const base = JSON.stringify(secret).slice(1, -1);
+  const forms = new Set([
+    base,
+    base.replace(goEscapable, unicodeEscape),
+    base.replace(nonAscii, unicodeEscape),
+    base.replaceAll("/", String.raw`\/`),
+  ]);
+  forms.delete(secret);
+  return [...forms];
+}
+
 /** Scrubs credential-shaped strings and every `known` value from text bound for storage, an API response or a log. */
 export function redact(text: string, known: readonly string[]): string {
   let out = text;
   for (const secret of known) {
     if (!secret) continue;
     out = out.split(secret).join(REDACTED);
-    // as it appears inside JSON text, such as a tool's `input`: `"`, `\` and control characters escaped
-    const escaped = JSON.stringify(secret).slice(1, -1);
-    if (escaped !== secret) out = out.split(escaped).join(REDACTED);
+    for (const form of escapedForms(secret)) {
+      out = out.split(form).join(REDACTED);
+    }
   }
   for (const pattern of tokenPatterns) out = out.replace(pattern, REDACTED);
   return out;
