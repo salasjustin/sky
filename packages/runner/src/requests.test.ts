@@ -1,5 +1,5 @@
 import { HttpResponse, http } from "msw";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { sleepingWhileWaiting } from "./keepalive.js";
 import { createDecisionWaiter } from "./requests.js";
@@ -278,25 +278,25 @@ test.each([
 
 test("overlapping waits pause once and resume when the last ends", async () => {
   const hold = recordingHold();
-  let finish: (() => void)[] = [];
+  const finish = new Map<string, () => void>();
   const awaitDecision = sleepingWhileWaiting(
     hold,
-    () =>
+    (requestId) =>
       new Promise((resolve) => {
-        finish.push(() => resolve({ kind: "expired" }));
+        finish.set(requestId, () => resolve({ kind: "expired" }));
       }),
   );
   const signal = new AbortController().signal;
   const first = awaitDecision("req_1", signal, inAMinute());
   const second = awaitDecision("req_2", signal, inAMinute());
-  await Promise.resolve();
-  finish[0]?.();
+  // the first poll opens only once its pause has landed
+  await vi.waitFor(() => expect(finish.size).toBe(2));
+  finish.get("req_1")?.();
   await first;
-  expect(hold.steps).not.toContain("resume");
-  finish[1]?.();
+  expect(hold.steps).toEqual(["pause"]);
+  finish.get("req_2")?.();
   await second;
-  expect(hold.steps.filter((s) => s === "resume")).toHaveLength(1);
-  finish = [];
+  expect(hold.steps).toEqual(["pause", "resume"]);
 });
 
 test("a wait already stopped never lets the sprite sleep", async () => {

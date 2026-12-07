@@ -1,5 +1,6 @@
 import { Decision } from "@sky/shared";
 import { z } from "zod";
+import type { LiveWork } from "./heartbeat.js";
 import { isTransient, RetryError, type RetryTiming, retry } from "./retry.js";
 
 export type DecisionOutcome =
@@ -20,6 +21,8 @@ export type AwaitDecision = (
   requestId: string,
   signal: AbortSignal,
   deadline: number,
+  /** What else the session has running while it waits; read by `sleepingWhileWaiting`, not the poll. */
+  work?: LiveWork,
 ) => Promise<DecisionOutcome>;
 
 const Reply = z.discriminatedUnion("status", [

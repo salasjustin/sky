@@ -2,6 +2,14 @@ import { HEARTBEAT_INTERVAL_MS } from "@sky/shared";
 
 type InFlight = { toolName: string; startedAt: number };
 
+/** What a session has running besides one call, for a wait deciding whether the sprite may sleep. */
+export type LiveWork = {
+  /** True while a tool call other than the excluded one is in flight, or a background task is live. */
+  busy: () => boolean;
+  /** Calls `listener` after each change to the calls in flight or the background tasks; returns its unsubscribe. */
+  onChange: (listener: () => void) => () => void;
+};
+
 /** A background task the session started and is waiting on, as the SDK's `background_tasks_changed` reports it. */
 export type BackgroundTask = { taskId: string; taskType: string };
 
@@ -41,6 +49,15 @@ export function createHeartbeat(options: {
     { agent: string | undefined; turn: string }
   >();
   let timer: NodeJS.Timeout | undefined;
+  const listeners = new Set<() => void>();
+
+  const changed = () => {
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch {}
+    }
+  };
 
   const longest = (calls: Map<string, InFlight>) => {
     let oldest: [string, InFlight] | undefined;
@@ -79,16 +96,19 @@ export function createHeartbeat(options: {
     turnOf.clear();
     turnOfCall.clear();
     idle();
+    changed();
   };
 
   return {
     started(toolUseId: string, toolName: string): void {
       inFlight.set(toolUseId, { toolName, startedAt: now() });
       arm();
+      changed();
     },
     ended(toolUseId: string): void {
       inFlight.delete(toolUseId);
       idle();
+      changed();
     },
     /**
      * The session read an assistant message: model response `id` of `agent` (a subagent's id, or
@@ -111,6 +131,7 @@ export function createHeartbeat(options: {
         turnOfCall.delete(toolUseId);
       }
       idle();
+      changed();
     },
     /** The background tasks live now; the SDK reports the whole set each time, so this replaces it. */
     setBackground(tasks: BackgroundTask[]): void {
@@ -126,6 +147,26 @@ export function createHeartbeat(options: {
       }
       if (background.size > 0) arm();
       else idle();
+      changed();
+    },
+    /**
+     * The session's work as a wait sees it: `except` is the call the wait is for, which is held on
+     * the person, not running, even once it has `started` (the agent's own publish or sync call).
+     */
+    liveWork(except?: string): LiveWork {
+      return {
+        busy: () =>
+          background.size > 0 ||
+          [...inFlight.keys()].some((toolUseId) => toolUseId !== except),
+        onChange: (listener) => {
+          // wrapped, so two subscriptions of one listener unsubscribe apart
+          const subscribed = () => listener();
+          listeners.add(subscribed);
+          return () => {
+            listeners.delete(subscribed);
+          };
+        },
+      };
     },
     /** Ends the heartbeat with the session. */
     stop,

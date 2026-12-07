@@ -914,13 +914,17 @@ export async function runSession(
     stopSession(reason);
   };
 
-  // the API keeps one open request per run, so parallel tool calls take turns
+  // the API keeps one open request per run, so parallel tool calls take turns. `ownCall` is the
+  // running tool call the request is for, which the wait doesn't count as other work
   let turn = Promise.resolve();
   const decide = (
     request: DistributiveOmit<PendingRequest, "requestId">,
     signal: AbortSignal,
+    ownCall?: string,
   ) => {
-    const decided = turn.then(() => waitForDecision(request, signal));
+    const decided = turn.then(() =>
+      waitForDecision(request, signal, ownCall),
+    );
     turn = decided.then(
       () => {},
       () => {},
@@ -937,6 +941,7 @@ export async function runSession(
   const waitForDecision = async (
     request: DistributiveOmit<PendingRequest, "requestId">,
     signal: AbortSignal,
+    ownCall?: string,
   ): Promise<Decision | Unanswered | undefined> => {
     if (abortController.signal.aborted) return undefined;
     if (signal.aborted) return { decision: "unanswered" };
@@ -971,7 +976,12 @@ export async function runSession(
       );
       posting = false;
       openRequest = requestId;
-      const outcome = await deps.awaitDecision(requestId, stop, deadline);
+      const outcome = await deps.awaitDecision(
+        requestId,
+        stop,
+        deadline,
+        heartbeat.liveWork(ownCall),
+      );
       // each of these leaves nothing for the runner to withdraw: decided, ended with the API's own
       // record, never stored, or ended by the run's failure (which the API accepts while waiting)
       openRequest = undefined;
@@ -1210,6 +1220,7 @@ export async function runSession(
   const approveBrokered = async (
     ask: ApprovalAsk,
     signal: AbortSignal,
+    toolUseId: string,
   ): Promise<ApprovalAnswer> => {
     const decision = await decide(
       {
@@ -1219,6 +1230,7 @@ export async function runSession(
         toolInput: ask.toolInput.slice(0, TOOL_INPUT_POST_MAX),
       },
       signal,
+      toolUseId,
     );
     if (decision?.decision === "approve") return { approved: true };
     if (decision === undefined || decision.decision === "unanswered") {
