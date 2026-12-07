@@ -12,6 +12,7 @@ import {
   HEARTBEAT_INTERVAL_MS,
   REPO_LOCK_FILE,
   REPO_LOCK_TIMED_OUT,
+  type RequestId,
   type RunId,
   spriteTaskNameFor,
   truncationMarker,
@@ -35,9 +36,10 @@ import { boot } from "./boot.js";
 import { CGROUP_RESET, WAKE_ATTEMPTS, WAKE_RETRY_MS } from "./cgroup.js";
 import type { Config } from "./config.js";
 import { envSecretAad, seal } from "./crypto.js";
-import { holdArgv, releaseArgv } from "./launch.js";
+import { holdArgv, releaseArgv, waitRunnerGoneError } from "./launch.js";
 import { createRunProber } from "./probe.js";
 import { KnownSecrets } from "./redact.js";
+import { decideRequest } from "./requests.js";
 import {
   failLostRun,
   failStaleRuns,
@@ -4361,6 +4363,46 @@ test("a runner gone from a sprite whose pid 1 started after the probe began, tho
   );
   expect(runFailure(run.id)).toBe(
     `runner_lost: its runner is gone from sprite ${sprite}`,
+  );
+});
+
+test("a runner gone after a decision resumed its run, from a sprite that booted while the run waited, fails as runner_lost asking for the decision again, not sandbox_restarted", async () => {
+  const envId = readyEnv();
+  const { agent, run, token } = await runningRun(envId);
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.started",
+    payload: { sessionId: "s" },
+  });
+  const requestId = `req_${"d".repeat(22)}`;
+  await postEvent(token, {
+    runId: run.id,
+    type: "run.waiting",
+    payload: { request: { kind: "question", requestId, prompt: "which?" } },
+  });
+  beganAgo(run.id, 600_000);
+  // the wait began 400 s ago; the sprite booted 300 s ago, waking cold for the decision
+  db.$client
+    .prepare("update run_requests set created_at = ? where id = ?")
+    .run(new Date(Date.now() - 400_000).toISOString(), requestId);
+  const decided = db.transaction((tx) =>
+    decideRequest(tx, agent.id as AgentId, {
+      requestId: requestId as RequestId,
+      decision: "answer",
+      answer: "postgres",
+    }),
+  );
+  expect(decided.kind).toBe("decided");
+  pgrepAnswers(1);
+  diagnosticsAnswer(
+    diagnosticsReport({ availableMb: 5_000, bootSec: RESTART_SEC }),
+  );
+  const { prober } = proberOver();
+  await prober.sweep(silentFor(config.runProbeMs + 1000));
+  const sprite = spriteNameFor(envId);
+  expect(runFailure(run.id)).toBe(waitRunnerGoneError(sprite));
+  expect(logs).toContain(
+    `run ${run.id} failed: runner_lost on sprite ${sprite}`,
   );
 });
 

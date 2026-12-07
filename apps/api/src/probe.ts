@@ -1,7 +1,7 @@
 import { type Db, runs } from "@sky/db";
 import type { RunId } from "@sky/shared";
 import { eq } from "drizzle-orm";
-import { isRunnerAlive } from "./launch.js";
+import { isRunnerAlive, waitRunnerGoneError } from "./launch.js";
 import {
   bounded,
   collectDiagnostics,
@@ -11,6 +11,7 @@ import {
 } from "./memory.js";
 import { redact } from "./redact.js";
 import {
+  decidedWaitSince,
   failLostRun,
   lastBashCommand,
   liveAgentTokens,
@@ -217,8 +218,10 @@ export async function wakeLaunch(
  * `runner_killed`, else `runner_lost`. A sprite that booted, or whose pid 1 started, after the run's
  * `run.started` and before the probe's first exec on it (each with `restartSince`'s margin) restarted
  * under the runner, which fails the run as `sandbox_restarted` ahead of either; a boot caused by the
- * launch's or the probe's own wake of a cold sprite is not one. An exec on a sprite exiting 137 probes
- * its running runs at once (`probeSprite`).
+ * launch's or the probe's own wake of a cold sprite is not one. A run a decision resumed is judged as
+ * `decide` judges it: only a restart before its wait began counts, and a plain `runner_lost` asks for
+ * the decision again in a follow-up. An exec on a sprite exiting 137 probes its running runs at once
+ * (`probeSprite`).
  */
 export function createRunProber({
   db,
@@ -280,6 +283,9 @@ export function createRunProber({
           nudgeDeliveries();
         }
       } else {
+        // a decision's wake of a sprite that slept cold through the wait boots it before the probe:
+        // judged as `decide` judges it, the sprite was last held when the wait began
+        const waitSince = decidedWaitSince(db, runId);
         await failGoneRun(
           { db, sprites, apiKey, lowMemoryMb, log, nudgeDeliveries },
           {
@@ -287,7 +293,11 @@ export function createRunProber({
             spriteName,
             lastEventId,
             spriteIsThere: !gone,
-            heldUntil: probeStartedAt,
+            heldUntil: waitSince ?? probeStartedAt,
+            lostError:
+              waitSince === undefined
+                ? undefined
+                : waitRunnerGoneError(spriteName),
           },
         );
       }

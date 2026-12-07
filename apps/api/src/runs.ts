@@ -15,6 +15,7 @@ import {
   HEARTBEAT_INTERVAL_MS,
   isPublishRequest,
   type PluginRefresh,
+  type RequestId,
   type RunId,
   RunStatus,
   runTransitions,
@@ -449,6 +450,32 @@ export function runnerStartedAt(db: Db, runId: RunId): number | undefined {
     .limit(1)
     .get();
   return row ? Date.parse(row.ts) : undefined;
+}
+
+/**
+ * When the wait a person's decision ended began (its request's creation), in epoch ms, for a run whose
+ * latest `run.resumed` follows its latest `run.started`; undefined for a run no decision has resumed.
+ */
+export function decidedWaitSince(db: Db, runId: RunId): number | undefined {
+  const latestOf = (type: EventType) =>
+    db
+      .select({ id: events.id, payload: events.payload })
+      .from(events)
+      .where(and(eq(events.runId, runId), eq(events.type, type)))
+      .orderBy(desc(events.id))
+      .limit(1)
+      .get();
+  const resumed = latestOf("run.resumed");
+  if (!resumed || resumed.id < (latestOf("run.started")?.id ?? 0)) {
+    return undefined;
+  }
+  const { requestId } = resumed.payload as { requestId: RequestId };
+  const request = db
+    .select({ createdAt: runRequests.createdAt })
+    .from(runRequests)
+    .where(eq(runRequests.id, requestId))
+    .get();
+  return request ? Date.parse(request.createdAt) : undefined;
 }
 
 // the end of a JSON string cut inside a `\uXXXX` escape; `lastBashCommand`'s pattern never captures a trailing lone `\`
