@@ -1,9 +1,15 @@
 import { environments, runs } from "@sky/db";
 import {
+  type ClaudeCredentialList,
   type ClaudeCredentialSummary,
   type ClaudeCreditCleared,
+  ClaudeOrderInput,
+  type ClaudeOrderSet,
+  ClaudePoolInput,
+  type ClaudePoolSet,
   ClaudeWeightInput,
   type ClaudeWeightSet,
+  isApiKeyCredential,
   POOL_CREDENTIAL,
 } from "@sky/shared";
 import { asc, gte, sql } from "drizzle-orm";
@@ -14,12 +20,15 @@ import {
   clearWeight,
   credentialNameOf,
   DEFAULT_WEIGHT,
+  effectiveWeight,
   limitedUntil,
+  orderProblem,
+  setOrder,
   setWeight,
   storedWeights,
   subscriptionNames,
 } from "./claude-credentials.js";
-import { poolMembers } from "./claude-pool.js";
+import { exhaustsFirst, poolMembers, setExhaustFirst } from "./claude-pool.js";
 import { storedUsage } from "./claude-usage.js";
 import { apiError } from "./errors.js";
 import { type AppEnv, factory } from "./factory.js";
@@ -36,8 +45,25 @@ const noSubscription = (c: Context<AppEnv>, name: string) =>
   );
 
 /**
+ * Refuses a `PUT /order` whose list doesn't rank exactly the credentials this server holds, a repeat
+ * and an empty list included, as `invalid_order` naming which; a body that isn't a list of names is
+ * left to the validator after it.
+ */
+const ranksEveryCredential = factory.createMiddleware(async (c, next) => {
+  const { order } = (await c.req.json()) as { order?: unknown };
+  const problem =
+    Array.isArray(order) && order.every((name) => typeof name === "string")
+      ? orderProblem(c.var.config, order)
+      : undefined;
+  if (problem) return apiError(c, 400, "invalid_order", problem);
+  await next();
+});
+
+/**
  * `GET /v1/claude-credentials`: every credential this server holds, who uses it, whether it is
- * limited or out of credit, and a subscription's weight; `POST /v1/claude-credentials/:name/clear-credit`
+ * limited or out of credit, its weight and its position in the order, and the pool's `exhaustFirst`;
+ * `PUT /v1/claude-credentials/order` ranks every credential at once, API keys included, and
+ * `PUT /v1/claude-credentials/pool` sets `exhaustFirst`; `POST /v1/claude-credentials/:name/clear-credit`
  * clears an API key's out-of-credit mark once it is topped up; `PUT` and `DELETE`
  * `/v1/claude-credentials/:name/weight` set a subscription's weight (1 to 100) and take it back to 1.
  * Admin only.
@@ -64,6 +90,23 @@ export function claudeCredentialRoutes(launcher: Launcher) {
         200,
       );
     })
+    .put(
+      "/order",
+      adminOnly,
+      jsonBody,
+      ranksEveryCredential,
+      body(ClaudeOrderInput),
+      (c) => {
+        const { order } = c.req.valid("json");
+        setOrder(c.var.db, order);
+        return c.json({ order } satisfies ClaudeOrderSet, 200);
+      },
+    )
+    .put("/pool", adminOnly, jsonBody, body(ClaudePoolInput), (c) => {
+      const { exhaustFirst } = c.req.valid("json");
+      setExhaustFirst(c.var.db, exhaustFirst);
+      return c.json({ exhaustFirst } satisfies ClaudePoolSet, 200);
+    })
     .put("/:name/weight", adminOnly, jsonBody, body(ClaudeWeightInput), (c) => {
       const name = c.req.param("name");
       if (!subscriptionNames(c.var.config).includes(name)) {
@@ -78,6 +121,8 @@ export function claudeCredentialRoutes(launcher: Launcher) {
     })
     .delete("/:name/weight", adminOnly, (c) => {
       const name = c.req.param("name");
+      // an API key's weight comes from the order alone
+      if (isApiKeyCredential(name)) return noSubscription(c, name);
       // a weight stored for a subscription the server no longer holds can still be cleared
       const wasSet = clearWeight(c.var.db, name);
       if (!wasSet && !subscriptionNames(c.var.config).includes(name)) {
@@ -117,6 +162,22 @@ export function claudeCredentialRoutes(launcher: Launcher) {
           .map((r) => [r.credential, Number(r.n)]),
       );
       const weights = storedWeights(db);
+      const listed = [
+        ...subscriptionNames(config).map((name) => ({
+          name,
+          kind: "subscription" as const,
+        })),
+        ...apiKeyCredentials(config).map((name) => ({
+          name,
+          kind: "api-key" as const,
+        })),
+      ];
+      const weightOf = (name: string) =>
+        effectiveWeight(name, weights.get(name)?.weight);
+      // a stable sort, so equal weights keep the listed order
+      const ranked = listed
+        .map(({ name }) => name)
+        .sort((a, b) => weightOf(b) - weightOf(a));
       const summary = (
         name: string,
         kind: ClaudeCredentialSummary["kind"],
@@ -134,13 +195,10 @@ export function claudeCredentialRoutes(launcher: Launcher) {
         runsToday: todays.get(name) ?? 0,
         usage: kind === "subscription" ? (storedUsage(db, name) ?? null) : null,
         weight:
-          kind === "subscription"
-            ? (weights.get(name)?.weight ?? DEFAULT_WEIGHT)
-            : null,
-        weightChangedAt:
-          kind === "subscription"
-            ? (weights.get(name)?.updatedAt ?? null)
-            : null,
+          weights.get(name)?.weight ??
+          (kind === "subscription" ? DEFAULT_WEIGHT : null),
+        position: ranked.indexOf(name) + 1,
+        weightChangedAt: weights.get(name)?.updatedAt ?? null,
         poolEnvironments:
           kind === "subscription"
             ? assigned
@@ -152,12 +210,13 @@ export function claudeCredentialRoutes(launcher: Launcher) {
                 .map(({ id, name }) => ({ id, name }))
             : [],
       });
-      const data = [
-        ...subscriptionNames(config).map((name) =>
-          summary(name, "subscription"),
-        ),
-        ...apiKeyCredentials(config).map((name) => summary(name, "api-key")),
-      ];
-      return c.json({ data }, 200);
+      const data = listed.map(({ name, kind }) => summary(name, kind));
+      return c.json(
+        {
+          data,
+          exhaustFirst: exhaustsFirst(db),
+        } satisfies ClaudeCredentialList,
+        200,
+      );
     });
 }

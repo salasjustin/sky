@@ -1,30 +1,29 @@
 import { type Api, ApiError, createApi } from "./api.js";
 import { keyStore } from "./auth.js";
+import { attachDrag } from "./drag.js";
 import {
   type AgentRow,
   applyEvent,
   type EnvironmentRow,
-  type Item,
+  type LaneEnv,
   mergeList,
-  overview,
   type StreamEvent,
 } from "./model.js";
+import { type Item, overview } from "./overview.js";
 import { followStream } from "./sse.js";
 import {
   type Credential,
-  clampWeight,
-  lastWeightChange,
-  saveSummary,
-  finding as subscriptionFinding,
-  subscriptionRows,
-  useFirstWeight,
+  heading,
+  inOrder,
+  sameOrder,
 } from "./subscriptions.js";
-import { clock, clockSeconds } from "./time.js";
+import { clock } from "./time.js";
 import {
   type CopyState,
   deniedView,
   environmentsView,
   errorView,
+  type Feedback,
   h,
   loginView,
   offlineBanner,
@@ -58,8 +57,15 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     for (const stop of stops.splice(0)) stop();
   };
 
-  // what a screen reader hears when a button changes; it lives outside what render replaces
-  const live = h("div", { class: "sr", role: "status" });
+  // what a screen reader hears; it lives outside what render replaces
+  const live = h("div", { class: "sr", role: "status", "aria-live": "polite" });
+  const announce = (text: string) => {
+    live.textContent = "";
+    // a changed node is what makes a reader speak the same words twice
+    queueMicrotask(() => {
+      live.textContent = text;
+    });
+  };
   const screen = h("div", { class: "screen" });
   root.replaceChildren(screen, live);
 
@@ -116,7 +122,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
   function dashboard(key: string, api: Api) {
     let envs: EnvironmentRow[] = [];
     let agents: AgentRow[] = [];
+    let lanes: LaneEnv[] = [];
     let creds: Credential[] = [];
+    let serverExhaust = false;
     let envsDenied = false;
     let agentsDenied = false;
     let credsState: "loading" | "ok" | "denied" | "error" = "loading";
@@ -131,18 +139,40 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     const copyTimers = new Map<string, ReturnType<typeof setTimeout>>();
     let selected: string | null = null;
 
-    const edits = new Map<string, number>();
-    let saving = false;
-    let failure: string | null = null;
-    let savedAt: number | null = null;
+    // the credential order the page shows: the server's until a move is made
+    let localOrder: string[] | null = null;
+    let localExhaust: boolean | null = null;
+    let seq = 0;
+    let switchSeq = 0;
+    let rowFeedback: { name: string; feedback: Feedback } | null = null;
+    let switchFeedback: Feedback = { kind: "none" };
+    // what Undo and Try again write
+    let undo: { order: string[]; was: string[]; name: string } | null = null;
+    let retry: { order: string[]; was: string[]; name: string } | null = null;
+    let dragging = false;
+    let renderDeferred = false;
 
     const tabFromHash = (): Tab =>
       location.hash === "#/subscriptions" ? "subscriptions" : "environments";
 
     let stopped = false;
 
+    const orderedNames = () => {
+      const server = inOrder(creds).map((c) => c.name);
+      if (!localOrder) return server;
+      // a credential the server has since added or dropped joins or leaves the local order
+      const known = localOrder.filter((n) => server.includes(n));
+      return [...known, ...server.filter((n) => !known.includes(n))];
+    };
+    const exhaustNow = () => localExhaust ?? serverExhaust;
+
     function render() {
       if (stopped) return;
+      if (dragging) {
+        renderDeferred = true;
+        return;
+      }
+      renderDeferred = false;
       const t = now();
       const clockNow = offlineAt ?? t;
       let tab = tabFromHash();
@@ -151,17 +181,17 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         tab = "environments";
         history.replaceState(null, "", location.pathname + location.search);
       }
-      const view = overview(envs, agents, {
+      const view = overview(envs, agents, lanes, {
         now: clockNow,
         offlineAt: offlineAt ?? undefined,
       });
       const denied = envsDenied || agentsDenied;
-      document.title =
-        !denied && view.attention > 0 ? `(${view.attention}) Sky` : "Sky";
+      const blocked = denied || !loaded ? null : view.blocked.length;
+      document.title = blocked ? `(${blocked}) Sky` : "Sky";
       const offline = offlineAt !== null;
       const banner = offline
         ? offlineBanner({
-            lastAt: updatedAt === null ? null : clockSeconds(updatedAt),
+            lastAt: updatedAt === null ? null : clock(updatedAt),
             secondsLeft:
               nextAttemptAt === null
                 ? null
@@ -169,34 +199,28 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
             onRetry: retryNow,
           })
         : null;
-      const stamp = loaded ? stampText() : null;
       const base = {
-        keyTail: key.slice(-4),
         tab,
         showSubscriptions: credsState === "ok",
-        attention: denied || !loaded ? null : view.attention,
+        blocked,
         banner,
         onTab: (next: Tab) => {
           location.hash = next === "subscriptions" ? "#/subscriptions" : "#/";
+          rowFeedback = null;
+          switchFeedback = { kind: "none" };
           render();
         },
         onSignOut: () => signOut(),
       };
       let page: Node;
       if (tab === "subscriptions") {
-        const rows = subscriptionRows(creds, edits, clockNow);
+        const byName = new Map(creds.map((c) => [c.name, c]));
+        const rows = orderedNames().flatMap((n) => byName.get(n) ?? []);
         page = shell({
           ...base,
-          title: "Subscriptions",
+          title:
+            credsState === "ok" ? heading(rows, exhaustNow()) : "Subscriptions",
           stamp: null,
-          finding:
-            credsState === "ok"
-              ? subscriptionFinding(
-                  subscriptionRows(creds, new Map(), clockNow),
-                  clockNow,
-                )
-              : null,
-          figures: null,
           body:
             credsState === "denied"
               ? deniedView()
@@ -209,35 +233,30 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                     )
                   : subscriptionsView({
                       rows,
-                      credentials: creds,
+                      exhaustFirst: exhaustNow(),
                       now: clockNow,
-                      offline,
-                      footer: footerState(rows),
-                      onStep: step,
-                      onFirst: useFirst,
-                      onCancel: cancel,
-                      onSave: () => void save(),
+                      rowFeedback,
+                      switchFeedback,
+                      onToggle: () => void toggle(),
+                      onUndo: () =>
+                        undo &&
+                        void writeOrder(undo.order, undo.was, undo.name, false),
+                      onRetry: () =>
+                        retry &&
+                        void writeOrder(
+                          retry.order,
+                          retry.was,
+                          retry.name,
+                          true,
+                        ),
+                      onRetrySwitch: () => void toggle(true),
                     }),
         });
       } else {
         page = shell({
           ...base,
-          title: "Environments",
-          stamp,
-          finding: denied || !loaded ? null : view.finding,
-          figures:
-            denied || !loaded
-              ? null
-              : [
-                  {
-                    label: "Needs attention",
-                    value: view.attention,
-                    lead: true,
-                  },
-                  { label: "Working", value: view.working },
-                  { label: "Idle", value: view.idle.length },
-                  { label: "Environments", value: view.total },
-                ],
+          title: denied || !loaded ? "Environments" : view.finding,
+          stamp: loaded && !denied ? stampText() : null,
           body: denied
             ? deniedView()
             : !loaded
@@ -255,7 +274,24 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       // a re-render keeps the keyboard where it was
       const active = document.activeElement as HTMLElement | null;
       const focusKey = active?.dataset?.key;
+      detachDrag?.();
       screen.replaceChildren(page);
+      const list = screen.querySelector<HTMLElement>(".slist");
+      detachDrag = list
+        ? attachDrag({
+            list,
+            announce,
+            onActive: (on) => {
+              dragging = on;
+              if (on) {
+                rowFeedback = null;
+                switchFeedback = { kind: "none" };
+              } else if (renderDeferred) render();
+            },
+            onDrop: (order, moved) =>
+              void writeOrder(order, orderedNames(), moved, true),
+          })
+        : undefined;
       if (focusKey)
         for (const el of screen.querySelectorAll<HTMLElement>("[data-key]"))
           if (el.dataset.key === focusKey && !el.hasAttribute("disabled")) {
@@ -264,6 +300,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
           }
       if (selected) selectMessage(selected);
     }
+    let detachDrag: (() => void) | undefined;
 
     /** The last moment the page knew it was current: now, while the stream is open and healthy. */
     const currentAt = () => (streamLive ? now() : updatedAt);
@@ -272,7 +309,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       const at = currentAt();
       return at === null
         ? null
-        : `${offlineAt !== null ? "Last update" : "Updated"} ${clockSeconds(at)}`;
+        : `${offlineAt !== null ? "Last update" : "Updated"} ${clock(at)}`;
     }
 
     function selectMessage(envId: string) {
@@ -309,7 +346,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       try {
         if (!clipboard) throw new Error("no clipboard");
         await clipboard.writeText(text);
-        live.textContent = "Message copied";
+        announce("Message copied");
         setCopy(item.env.id, "copied", COPIED_MS);
       } catch {
         // without permission, the text is selected for the person to copy
@@ -317,93 +354,99 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       }
     }
 
-    function footerState(rows: ReturnType<typeof subscriptionRows>) {
-      const changed = rows.some((r) => r.changed);
-      if (failure !== null)
-        return { kind: "failed", message: failure, saving } as const;
-      if (changed)
-        return { kind: "edit", summary: saveSummary(rows), saving } as const;
-      if (savedAt !== null)
-        return { kind: "saved", at: clock(savedAt) } as const;
-      return { kind: "none" } as const;
-    }
-
-    const rowsNow = () => subscriptionRows(creds, edits, offlineAt ?? now());
-
-    function setEdit(name: string, weight: number) {
-      const saved = creds.find((c) => c.name === name)?.weight ?? 1;
-      if (weight === saved) edits.delete(name);
-      else edits.set(name, weight);
-      failure = null;
-      savedAt = null;
+    /**
+     * One move: show it at once, write the whole order, and say how it went. A write that fails puts
+     * the list back, unless a newer move has been made since.
+     */
+    async function writeOrder(
+      order: string[],
+      was: string[],
+      name: string,
+      canUndo: boolean,
+    ) {
+      const mine = ++seq;
+      localOrder = order;
+      rowFeedback = { name, feedback: { kind: "none" } };
+      retry = null;
       render();
-    }
-
-    function step(name: string, delta: number) {
-      const row = rowsNow().find((r) => r.credential.name === name);
-      if (row) setEdit(name, clampWeight(row.weight + delta));
-    }
-
-    function useFirst(name: string) {
-      setEdit(name, useFirstWeight(rowsNow(), name));
-    }
-
-    function cancel() {
-      edits.clear();
-      failure = null;
-      render();
-    }
-
-    async function save() {
-      const changed = rowsNow().filter((r) => r.changed);
-      if (changed.length === 0 || saving) return;
-      saving = true;
-      render();
-      const results = await Promise.allSettled(
-        changed.map((r) => api.setWeight(r.credential.name, r.weight)),
-      );
-      // read the server again, so the page never claims a change that didn't land
-      let reread = true;
       try {
-        creds = await api.credentials();
+        await api.setOrder(order);
       } catch {
-        reread = false;
+        if (mine !== seq) return;
+        localOrder = was;
+        retry = { order, was, name };
+        undo = null;
+        rowFeedback = { name, feedback: { kind: "failed" } };
+        announce(`Couldn't save the order, ${name} is back where it was`);
+        render();
+        return;
       }
-      saving = false;
-      for (const name of [...edits.keys()]) {
-        const c = creds.find((x) => x.name === name);
-        if (!c || c.weight === edits.get(name)) edits.delete(name);
-      }
-      const rows = rowsNow();
-      const left = rows.filter((r) => r.changed).length;
-      const failed = results.some((r) => r.status === "rejected");
-      if (reread && !failed && left === 0) {
-        failure = null;
-        savedAt = now();
-      } else {
-        const firstNow = subscriptionRows(creds, new Map(), now()).find(
-          (r) =>
-            !r.credential.limitedUntil ||
-            Date.parse(r.credential.limitedUntil) <= now(),
-        );
-        const landed = changed.length - left;
-        const lastChange = lastWeightChange(creds);
-        const first = firstNow?.credential.name;
-        failure = !reread
-          ? "Couldn't save the weights, and couldn't read them back, so what this page shows may be out of date."
-          : landed === 0
-            ? `Couldn't save the weights. Nothing changed${first ? `, and ${first} still goes first` : ""}.${lastChange === null ? "" : ` Last saved at ${clock(lastChange)}.`}`
-            : `Couldn't save every weight. ${landed} of ${changed.length} saved${first ? `, and ${first} goes first now` : ""}.`;
-      }
+      if (mine !== seq) return;
+      undo = canUndo ? { order: was, was: order, name } : null;
+      rowFeedback = { name, feedback: { kind: "saved", undo: canUndo } };
+      announce(
+        `Saved the new order, ${name} is at position ${order.indexOf(name) + 1} of ${order.length}`,
+      );
       render();
+      void readCredentials();
+    }
+
+    async function toggle(again = false) {
+      const next =
+        again && localExhaust !== null ? localExhaust : !exhaustNow();
+      const was = exhaustNow();
+      const mine = ++switchSeq;
+      localExhaust = again ? !was : next;
+      const want = localExhaust;
+      switchFeedback = { kind: "none" };
+      render();
+      try {
+        await api.setExhaustFirst(want);
+      } catch {
+        if (mine !== switchSeq) return;
+        localExhaust = was;
+        switchFeedback = { kind: "failed" };
+        render();
+        return;
+      }
+      if (mine !== switchSeq) return;
+      serverExhaust = want;
+      localExhaust = null;
+      switchFeedback = { kind: "saved", undo: false };
+      render();
+    }
+
+    async function readCredentials() {
+      try {
+        const list = await api.credentials();
+        applyCredentials(list.data, list.exhaustFirst ?? false);
+        render();
+      } catch {
+        // the next read tries again
+      }
+    }
+
+    function applyCredentials(data: Credential[], exhaustFirst: boolean) {
+      creds = data;
+      serverExhaust = exhaustFirst;
+      // the server holds the truth once no write is waiting on an answer
+      if (
+        localOrder &&
+        sameOrder(
+          localOrder,
+          inOrder(data).map((c) => c.name),
+        )
+      )
+        localOrder = null;
     }
 
     /** One read of what the page shows. A key without access to a part is told so; a failed read keeps what the page had. */
     async function refresh() {
-      const [e, a, c] = await Promise.allSettled([
+      const [e, a, c, l] = await Promise.allSettled([
         api.environments(),
         api.agents(),
         api.credentials(),
+        api.lanes(),
       ]);
       const t = now();
       const failed = (r: PromiseSettledResult<unknown>) =>
@@ -417,9 +460,11 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         agents = mergeList(agents, a.value);
         agentsDenied = false;
       } else agentsDenied = a.reason instanceof ApiError && a.reason.notAllowed;
+      // an older server has no history: the lanes then draw each agent's latest run alone
+      if (l.status === "fulfilled") lanes = l.value;
       // the tab is for admin keys: any other key doesn't see it
       if (c.status === "fulfilled") {
-        if (!saving) creds = c.value;
+        applyCredentials(c.value.data, c.value.exhaustFirst ?? false);
         credsState = "ok";
       } else if (c.reason instanceof ApiError && c.reason.notAllowed)
         credsState = "denied";
@@ -453,7 +498,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       ticks++;
       if (offlineAt !== null || ticks % 30 === 0) render();
       else {
-        // the time moves each second; the rest of the page only when it changes
+        // the time moves; the rest of the page only when it changes
         const text = stampText();
         const el = screen.querySelector(".stamp");
         if (el && text) el.textContent = text;
@@ -507,7 +552,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
           nextAttemptAt = null;
         }
         render();
-        if (next.refetch) scheduleRefresh();
+        // a run beginning or ending changes the lanes' history, which the stream doesn't carry
+        if (
+          next.refetch ||
+          /^run\.(started|finished|failed|stopped)$/.test(event.type)
+        )
+          scheduleRefresh();
         return undefined;
       },
     });
@@ -515,6 +565,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     render();
     return () => {
       stopped = true;
+      detachDrag?.();
       feed();
       clearInterval(tick);
       clearTimeout(refreshTimer);

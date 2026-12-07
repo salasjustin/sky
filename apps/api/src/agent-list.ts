@@ -266,7 +266,7 @@ function endTimes(db: Db, runIds: RunId[]) {
 const LEADING_CODE = /^([a-z][a-z0-9_]*)(?::|$)/;
 
 /** The code leading each of `runIds`' `run.failed` error, in one read; a run whose error has none is absent. */
-function errorCodes(db: Db, runIds: RunId[]) {
+export function errorCodes(db: Db, runIds: RunId[]) {
   const codes = new Map<RunId, string>();
   if (runIds.length === 0) return codes;
   const rows = db

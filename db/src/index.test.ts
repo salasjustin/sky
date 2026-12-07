@@ -24,6 +24,7 @@ import { getTableConfig } from "drizzle-orm/sqlite-core";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   agents,
+  claudePool,
   claudeWeights,
   type Db,
   deliveryStatuses,
@@ -109,6 +110,7 @@ const TABLES = [
   "agents",
   "api_keys",
   "claude_limits",
+  "claude_pool",
   "claude_usage",
   "claude_weights",
   "environments",
@@ -267,6 +269,7 @@ test("migrating a populated 0000 file keeps every row, cascade children included
       t !== "run_env_vars" &&
       t !== "api_keys" &&
       t !== "claude_limits" &&
+      t !== "claude_pool" &&
       t !== "claude_usage" &&
       t !== "claude_weights" &&
       t !== "previews",
@@ -1485,6 +1488,75 @@ test("status_changed_at and updated_at are stamped as UTC ISO-8601 on insert, ta
   }
 });
 
+test("migrating a populated 0031 file adds an empty claude_pool table and keeps every row", () => {
+  migrateThrough("0031_luxuriant_gamora");
+  seedRun();
+  run("insert into claude_weights (credential, weight) values ('work', 5)");
+  const before = ["environments", "agents", "runs", "claude_weights"].map(
+    (table) => db.$client.prepare(`select * from ${table}`).all(),
+  );
+
+  migrate(db);
+
+  expect(count("claude_pool")).toBe(0);
+  expect(
+    ["environments", "agents", "runs", "claude_weights"].map((table) =>
+      db.$client.prepare(`select * from ${table}`).all(),
+    ),
+  ).toEqual(before);
+});
+
+test("claude_pool holds one row at most, and its id is 1", () => {
+  migrate(db);
+  db.insert(claudePool).values({ id: 1, exhaustFirst: true }).run();
+
+  expect(() => run("insert into claude_pool (id) values (1)")).toThrow(
+    /UNIQUE constraint failed/,
+  );
+  expect(() => run("insert into claude_pool (id) values (2)")).toThrow(
+    /CHECK constraint failed/,
+  );
+  expect(() =>
+    db.insert(claudePool).values({ id: 2, exhaustFirst: true }).run(),
+  ).toThrow(/CHECK constraint failed/);
+  expect(count("claude_pool")).toBe(1);
+});
+
+test("exhaustFirst round-trips through drizzle as a boolean, defaults off, and the column takes only 0 or 1", () => {
+  migrate(db);
+  db.insert(claudePool).values({ id: 1 }).run();
+  expect(db.select().from(claudePool).get()?.exhaustFirst).toBe(false);
+
+  db.update(claudePool).set({ exhaustFirst: true }).run();
+  expect(db.select().from(claudePool).get()?.exhaustFirst).toBe(true);
+  expect(
+    db.$client.prepare("select exhaust_first from claude_pool").pluck().get(),
+  ).toBe(1);
+
+  for (const bad of [2, -1])
+    expect(() => run("update claude_pool set exhaust_first = ?", bad)).toThrow(
+      /CHECK constraint failed/,
+    );
+  expect(() => run("update claude_pool set exhaust_first = null")).toThrow(
+    /NOT NULL constraint failed/,
+  );
+});
+
+test("claude_pool's updated_at is stamped as UTC ISO-8601 on insert, takes a new time, and rejects any other form", () => {
+  migrate(db);
+  db.insert(claudePool).values({ id: 1 }).run();
+  const at = db.select().from(claudePool).get()?.updatedAt;
+  expect(new Date(at as string).toISOString()).toBe(at);
+
+  db.update(claudePool).set({ updatedAt: "2026-12-07T10:00:00.000Z" }).run();
+  expect(db.select().from(claudePool).get()?.updatedAt).toBe(
+    "2026-12-07T10:00:00.000Z",
+  );
+  expect(() =>
+    run("update claude_pool set updated_at = '2026-12-07 10:00:00'"),
+  ).toThrow(/CHECK constraint failed/);
+});
+
 test("migrating a populated 0023 file keeps every run column and every child row through the runs rebuild, keeps the agent index, and takes queued", () => {
   migrateThrough("0023_tiny_madame_hydra");
   seedRun();
@@ -1643,7 +1715,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 

@@ -1,7 +1,7 @@
-import type { AgentRow, EnvironmentRow } from "./model.js";
-import type { Credential } from "./subscriptions.js";
+import type { AgentRow, EnvironmentRow, LaneEnv } from "./model.js";
+import type { CredentialList } from "./subscriptions.js";
 
-/** The page's calls to `/v1`: every one carries the key as a bearer. The only write is a subscription's weight. */
+/** The page's calls to `/v1`: every one carries the key as a bearer. The only writes are the credential order and the pool switch. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -56,13 +56,20 @@ export function createApi(
       }
       return rows;
     },
-    credentials: async () =>
-      (await call<{ data: Credential[] }>("/v1/claude-credentials")).data,
-    setWeight: (name: string, weight: number) =>
-      call<{ name: string; weight: number }>(
-        `/v1/claude-credentials/${encodeURIComponent(name)}/weight`,
-        { method: "PUT", body: JSON.stringify({ weight }) },
-      ),
+    /** Every environment's runs in the last four hours, for the lanes. */
+    lanes: async () => (await call<{ data: LaneEnv[] }>("/v1/lanes")).data,
+    credentials: () => call<CredentialList>("/v1/claude-credentials"),
+    /** Ranks every credential, top first; the server derives the weights. */
+    setOrder: (order: string[]) =>
+      call<{ order: string[] }>("/v1/claude-credentials/order", {
+        method: "PUT",
+        body: JSON.stringify({ order }),
+      }),
+    setExhaustFirst: (exhaustFirst: boolean) =>
+      call<{ exhaustFirst: boolean }>("/v1/claude-credentials/pool", {
+        method: "PUT",
+        body: JSON.stringify({ exhaustFirst }),
+      }),
   };
 }
 export type Api = ReturnType<typeof createApi>;

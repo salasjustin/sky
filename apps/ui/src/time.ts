@@ -33,10 +33,12 @@ const sameDay = (a: Date, b: Date) =>
   a.getMonth() === b.getMonth() &&
   a.getDate() === b.getDate();
 
-/** "13:20" for today, else "Fri 11 Dec 09:00". */
+/** "13:20" for today, "Mon 02:30" for tomorrow, else "Wed 9 Dec 14:00". */
 export function when(ms: number, now: number) {
   const d = new Date(ms);
   if (sameDay(d, new Date(now))) return clock(ms);
+  if (sameDay(d, new Date(now + 24 * 60 * 60 * 1000)))
+    return `${DAYS[d.getDay()]} ${clock(ms)}`;
   return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${clock(ms)}`;
 }
 
@@ -57,4 +59,14 @@ export function minutes(ms: number) {
   return rest === 0
     ? unit(hours, "hour")
     : `${unit(hours, "hour")} ${unit(rest, "minute")}`;
+}
+
+/** A duration as the "For" column writes it: "under 1 min", "42 min", "3 h 10 min", "3 h". */
+export function shortSpan(ms: number) {
+  const total = Math.max(0, Math.floor(ms / 60_000));
+  if (total < 1) return "under 1 min";
+  if (total < 60) return `${total} min`;
+  const hours = Math.floor(total / 60);
+  const rest = total % 60;
+  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
 }

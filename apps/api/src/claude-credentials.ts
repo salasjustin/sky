@@ -7,6 +7,7 @@ import {
   DEFAULT_CLAUDE_CREDENTIAL,
   isApiKeyCredential,
   POOL_CREDENTIAL,
+  weightForPosition,
 } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import type { Config } from "./config.js";
@@ -165,7 +166,7 @@ export function limitedUntil(
 /** A subscription's weight when none is set. */
 export const DEFAULT_WEIGHT = 1;
 
-/** Every stored weight by subscription name, with when it was last set. */
+/** Every stored weight by credential name, with when it was last set. */
 export function storedWeights(
   db: Db,
 ): Map<string, { weight: number; updatedAt: string }> {
@@ -182,12 +183,21 @@ export function storedWeights(
   );
 }
 
-/** The weight of every subscription with one set, by name; the rest count as `DEFAULT_WEIGHT`. */
-export function subscriptionWeights(db: Db): Map<string, number> {
+/** The weight of every credential with one stored, by name; see `effectiveWeight` for the rest. */
+export function credentialWeights(db: Db): Map<string, number> {
   return new Map(
     [...storedWeights(db)].map(([name, { weight }]) => [name, weight]),
   );
 }
+
+/**
+ * What a credential weighs: its stored weight, else `DEFAULT_WEIGHT` for a subscription and 0 for an
+ * API key, so an unranked key sits below every subscription.
+ */
+export const effectiveWeight = (
+  credential: string,
+  stored: number | undefined,
+): number => stored ?? (isApiKeyCredential(credential) ? 0 : DEFAULT_WEIGHT);
 
 /** Sets a subscription's weight, persisted so a restart keeps it; each set moves its `updatedAt`. */
 export function setWeight(db: Db, credential: string, weight: number): void {
@@ -199,6 +209,54 @@ export function setWeight(db: Db, credential: string, weight: number): void {
       set: { weight, updatedAt },
     })
     .run();
+}
+
+/**
+ * Why `order` can't rank this server's credentials: it must name every subscription and API key
+ * it holds exactly once. Undefined when it can.
+ */
+export function orderProblem(
+  config: Config,
+  order: readonly string[],
+): string | undefined {
+  const held = [...subscriptionNames(config), ...apiKeyCredentials(config)];
+  const quoted = (names: string[]) =>
+    names.map((n) => JSON.stringify(n)).join(", ");
+  const repeated = [
+    ...new Set(order.filter((name, i) => order.indexOf(name) !== i)),
+  ];
+  if (repeated.length > 0) {
+    return `the order names ${quoted(repeated)} more than once; list each credential once`;
+  }
+  const unknown = order.filter((name) => !held.includes(name));
+  if (unknown.length > 0) {
+    return `the order names ${quoted(unknown)}, which this server holds no credential for; it has: ${held.join(", ")}`;
+  }
+  const missing = held.filter((name) => !order.includes(name));
+  if (missing.length > 0) {
+    return `the order leaves out ${quoted(missing)}; list every credential this server holds: ${held.join(", ")}`;
+  }
+  return undefined;
+}
+
+/**
+ * Ranks credentials top first: the one at index i of n gets `weightForPosition(i, n)`. Written in
+ * one transaction, so a reader sees the old order or the new one whole.
+ */
+export function setOrder(db: Db, order: readonly string[]): void {
+  const updatedAt = new Date().toISOString();
+  db.transaction((tx) => {
+    order.forEach((credential, index) => {
+      const weight = weightForPosition(index, order.length);
+      tx.insert(claudeWeights)
+        .values({ credential, weight, updatedAt })
+        .onConflictDoUpdate({
+          target: claudeWeights.credential,
+          set: { weight, updatedAt },
+        })
+        .run();
+    });
+  });
 }
 
 /** Takes a subscription back to `DEFAULT_WEIGHT`; whether it had one set. */

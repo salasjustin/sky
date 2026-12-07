@@ -124,13 +124,23 @@ const help = (io: Io) => `Usage:
       the script it started with, and runs launched later get the new one.
       Needs the admin key.
   sky claude-credentials [options]
-      Print "<name> <subscription|api-key>
-      <limited-until=<time>|out-of-credit|-> <runs today> <env ids|->
-      <5h=N%|-> <7d=N%|-> <pool env ids|-> <weight=N|->" per credential: its
-      limit or, for an API key (api-key, or api-key:<name> for a named one),
-      whether it is marked out of credit, its environments, its last-seen
-      usage, the pool environments that may use it and a subscription's
-      weight. Values are never printed. Needs the admin key.
+      Print "exhaust-first=<on|off>", then "<position|unranked> <name>
+      <subscription|api-key> <limited-until=<time>|out-of-credit|->
+      <runs today> <env ids|-> <5h=N%|-> <7d=N%|-> <pool env ids|->
+      <weight=N|->" per credential, in the order Sky uses them: its place
+      (unranked for an API key no order has ranked), its limit or, for an
+      API key (api-key, or api-key:<name> for a named one), whether it is
+      marked out of credit, its environments, its last-seen usage, the pool
+      environments that may use it and its weight. Values are never
+      printed. Needs the admin key.
+  sky claude-credentials order <name>... [options]
+      Rank every credential, top first: each subscription and API key the
+      server holds, once, by the name the list prints. Sets their weights
+      from the order. Needs the admin key.
+  sky claude-credentials exhaust-first <on|off> [options]
+      On: a pool uses its top-ranked credential until it is limited before
+      moving down. Off: it picks by headroom within a weight. Needs the
+      admin key.
   sky claude-credentials set-weight <name> <weight> [options]
       Set a subscription's weight, a whole number from 1 to 100: a pool uses
       the highest-weight subscription that isn't limited or refused; among

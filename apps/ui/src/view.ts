@@ -1,22 +1,13 @@
+import type { Item, Mark, Overview, Segment } from "./overview.js";
+import { WINDOW_MS } from "./overview.js";
 import {
-  type EnvironmentRow,
-  GROUPS,
-  type Item,
-  type Mark,
-  type Overview,
-  type Segment,
-  WINDOW_MS,
-} from "./model.js";
-import {
-  apiKeys,
   type Credential,
-  isLimited,
-  MAX_WEIGHT,
-  MIN_WEIGHT,
-  ordinal,
-  type Row,
+  displayName,
+  heading,
+  statusOf,
+  switchNote,
 } from "./subscriptions.js";
-import { clock, dayAndTime, when } from "./time.js";
+import { clock, when } from "./time.js";
 
 type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | boolean | EventListener | undefined>;
@@ -39,49 +30,53 @@ export function h(tag: string, attrs: Attrs = {}, ...children: Child[]) {
 
 const SVG = "http://www.w3.org/2000/svg";
 
-function svg(size: number, viewBox: string, ...paths: [string, string?][]) {
+/** Tabler icons (MIT), as the path data the canvas uses. */
+const ICONS = {
+  clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 0 0-18 0", "M12 7v5l3 3"],
+  "circle-x": ["M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0m7-2l4 4m0-4l-4 4"],
+  hourglass: [
+    "M6 20v-2a6 6 0 1 1 12 0v2a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1",
+    "M6 4v2a6 6 0 1 0 12 0V4a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1",
+  ],
+  play: ["M7 4v16l13-8z"],
+  copy: [
+    "M7 9.667A2.667 2.667 0 0 1 9.667 7h8.666A2.667 2.667 0 0 1 21 9.667v8.666A2.667 2.667 0 0 1 18.333 21H9.667A2.667 2.667 0 0 1 7 18.333z",
+    "M4.012 16.737A2 2 0 0 1 3 15V5c0-1.1.9-2 2-2h10c.75 0 1.158.385 1.5 1",
+  ],
+  check: ["m5 12l5 5L20 7"],
+  grip: [
+    "M8 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m6-14a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0",
+  ],
+} as const;
+export type IconName = keyof typeof ICONS;
+
+export function icon(name: IconName, size?: number) {
   const el = document.createElementNS(SVG, "svg");
-  el.setAttribute("width", String(size));
-  el.setAttribute("height", String(size));
-  el.setAttribute("viewBox", viewBox);
+  el.setAttribute("viewBox", "0 0 24 24");
+  el.setAttribute("class", "ic");
   el.setAttribute("aria-hidden", "true");
-  for (const [d, extra] of paths) {
+  if (size) {
+    el.setAttribute("width", String(size));
+    el.setAttribute("height", String(size));
+  }
+  for (const d of ICONS[name]) {
     const path = document.createElementNS(SVG, "path");
     path.setAttribute("d", d);
-    if (extra === "stroke") {
-      path.setAttribute("fill", "none");
-      path.setAttribute("stroke", "currentColor");
-      path.setAttribute("stroke-width", "2");
-    } else path.setAttribute("fill", "currentColor");
     el.append(path);
   }
   return el;
 }
 
-const logo = (size: number) =>
-  svg(size, "0 0 32 32", [
-    "M2.584 20A14 14 0 1 1 29.416 20Z M3.876 23H28.124A14 14 0 0 1 3.876 23Z",
-  ]);
-const check = () => svg(12, "0 0 12 12", ["M2 6.5 5 9.5 10 3", "stroke"]);
-
-/** Sets the position of a lane mark from the left edge, as a share of the lane. CSSOM, since the CSP allows no style attribute. */
-function place(el: HTMLElement, from: number, to: number, start: number) {
-  el.style.left = `${(((from - start) / WINDOW_MS) * 100).toFixed(2)}%`;
-  el.style.width = `${(((to - from) / WINDOW_MS) * 100).toFixed(2)}%`;
-}
-
 export type Tab = "environments" | "subscriptions";
 
 export type Shell = {
-  keyTail: string;
   tab: Tab;
   /** Hidden for a key that can't read credentials. */
   showSubscriptions: boolean;
-  attention: number | null;
+  /** The blocked count on the Environments tab. */
+  blocked: number | null;
   title: string;
   stamp: string | null;
-  finding: string | null;
-  figures: { label: string; value: number; lead?: boolean }[] | null;
   banner: Node | null;
   body: Node;
   onTab: (tab: Tab) => void;
@@ -94,70 +89,44 @@ export function shell(s: Shell) {
       "button",
       {
         type: "button",
-        class: "tab",
         "aria-current": s.tab === id ? "page" : undefined,
         "data-key": `tab-${id}`,
         click: () => s.onTab(id),
       },
       label,
-      count ? h("span", { class: "am" }, ` ${count}`) : null,
+      count ? h("b", { class: "fig" }, String(count)) : null,
     );
   return h(
     "div",
-    { class: "page" },
+    { class: s.tab === "subscriptions" ? "page subs" : "page" },
     h(
       "header",
-      { class: "band" },
+      { class: "top" },
+      h("img", { class: "lock", src: "/ui/sky-light.svg", alt: "sky" }),
       h(
-        "div",
-        { class: "hd" },
-        h("div", { class: "brand" }, logo(24), "sky"),
-        h(
-          "nav",
-          { class: "tabs", "aria-label": "Sections" },
-          tab("environments", "Environments", s.attention),
-          s.showSubscriptions ? tab("subscriptions", "Subscriptions") : null,
-        ),
-        h("span", { class: "sp" }),
-        h("span", { class: "keytail" }, `Key ending ${s.keyTail}`),
-        h(
-          "button",
-          {
-            type: "button",
-            class: "signout",
-            "data-key": "signout",
-            click: s.onSignOut,
-          },
-          "Sign out",
-        ),
+        "nav",
+        { class: "nav", "aria-label": "Sections" },
+        tab("environments", "Environments", s.blocked),
+        s.showSubscriptions ? tab("subscriptions", "Subscriptions") : null,
       ),
       h(
-        "div",
-        { class: "title" },
-        h(
-          "div",
-          { class: "r" },
-          h("h1", {}, s.title),
-          s.stamp ? h("span", { class: "stamp" }, s.stamp) : null,
-        ),
-        s.finding ? h("p", { class: "finding" }, s.finding) : null,
-        s.figures
-          ? h(
-              "dl",
-              { class: "figs" },
-              ...s.figures.map((f) =>
-                h(
-                  "div",
-                  { class: f.lead ? "fig lead" : "fig" },
-                  h("dt", {}, f.label),
-                  h("dd", {}, String(f.value)),
-                ),
-              ),
-            )
-          : null,
+        "button",
+        {
+          type: "button",
+          class: "out",
+          "data-key": "signout",
+          click: s.onSignOut,
+        },
+        "Sign out",
       ),
     ),
     s.banner,
+    h(
+      "div",
+      { class: "head" },
+      h("h1", {}, s.title),
+      s.stamp ? h("span", { class: "stamp fig" }, s.stamp) : null,
+    ),
     s.body,
   );
 }
@@ -175,23 +144,18 @@ export function loginView(o: {
     required: true,
     disabled: o.checking,
     "aria-describedby": "key-help",
-    placeholder: "sk_live_…",
   }) as HTMLInputElement;
   const form = h(
     "form",
     { class: "login" },
-    h("div", { class: "brand big" }, logo(38), "sky"),
-    h("h1", {}, "Sign in"),
-    h("label", { for: "key" }, "Sky API key"),
+    h("h1", { class: "sr" }, "Sign in"),
+    h("label", { for: "key" }, "Key"),
     input,
     h("button", { type: "submit", disabled: o.checking }, "Sign in"),
     h(
       "p",
       { class: "help", id: "key-help", role: "status" },
-      o.checking
-        ? "Checking the key"
-        : o.message ||
-            "Paste a Sky API key. It stays in this tab until you close it or sign out.",
+      o.checking ? "Checking the key" : o.message,
     ),
   ) as HTMLFormElement;
   form.addEventListener("submit", (event) => {
@@ -199,7 +163,20 @@ export function loginView(o: {
     const key = input.value.trim();
     if (key) o.onSubmit(key);
   });
-  return h("div", { class: "signin" }, form);
+  return h(
+    "div",
+    { class: "signin" },
+    h(
+      "div",
+      { class: "top" },
+      h("img", { class: "lock", src: "/ui/sky-dark.svg", alt: "sky" }),
+    ),
+    form,
+  );
+}
+
+export function deniedView() {
+  return h("p", { class: "denied" }, "Not allowed for this key");
 }
 
 export function errorView(message: string, onRetry: () => void) {
@@ -218,10 +195,6 @@ export function errorView(message: string, onRetry: () => void) {
       "Retry",
     ),
   );
-}
-
-export function deniedView() {
-  return h("p", { class: "denied" }, "Not allowed for this key");
 }
 
 export function offlineBanner(o: {
@@ -245,7 +218,7 @@ export function offlineBanner(o: {
       ? null
       : h(
           "span",
-          { class: "count" },
+          { class: "count fig" },
           `Retrying in ${o.secondsLeft} ${o.secondsLeft === 1 ? "second" : "seconds"}`,
         ),
     h(
@@ -256,25 +229,18 @@ export function offlineBanner(o: {
   );
 }
 
-const LEGEND: { mark: Mark; label: string }[] = [
-  { mark: "running", label: "Running" },
-  { mark: "waiting", label: "Waiting on the PM" },
-  { mark: "failed", label: "Failed" },
-  { mark: "stalled", label: "No progress" },
-  { mark: "provisioning", label: "Provisioning" },
-  { mark: "finished", label: "Finished" },
-];
+// environments ----------------------------------------------------------------
 
-const MARK_CLASS: Record<Mark, string> = {
-  running: "bar run",
-  waiting: "bar wt",
-  failed: "bar fa",
-  stalled: "nop",
-  provisioning: "bar pv",
-  finished: "bar dn",
+const BAR: Record<Mark, string> = {
+  running: "b run",
+  past: "b past",
+  waiting: "b wait",
+  failed: "b fail",
+  stalled: "b stall",
+  provisioning: "b prov",
 };
 
-/** The whole hours inside the window, as a share of its width. */
+/** The whole hours inside the window, as a share of its width; none near either edge, where its label would crowd the edge or "Now". */
 function hours(now: number) {
   const start = now - WINDOW_MS;
   const d = new Date(start);
@@ -282,56 +248,48 @@ function hours(now: number) {
   const out: { left: number; label: string }[] = [];
   for (let i = 0; i < 6; i++) {
     const at = d.getTime();
-    if (at > start && at < now - 20 * 60_000)
+    if (at > start + 0.06 * WINDOW_MS && at < now - 20 * 60_000)
       out.push({ left: ((at - start) / WINDOW_MS) * 100, label: clock(at) });
     d.setHours(d.getHours() + 1);
   }
   return out;
 }
 
+const pct = (value: number) => `${value.toFixed(2)}%`;
+
 function lane(segments: Segment[], now: number, offline: boolean) {
   const start = now - WINDOW_MS;
-  const track = h("div", { class: "tr", "aria-hidden": "true" });
+  const track = h("div", { class: "lane", "aria-hidden": "true" });
   for (const tick of hours(now)) {
     const line = h("i", { class: "tick" });
-    line.style.left = `${tick.left.toFixed(2)}%`;
+    line.style.left = pct(tick.left);
     track.append(line);
   }
   for (const seg of segments) {
-    const bar = h("div", { class: MARK_CLASS[seg.mark] });
-    if (seg.mark === "stalled") {
-      bar.style.left = `${(((seg.from - start) / WINDOW_MS) * 100).toFixed(2)}%`;
-    } else place(bar, seg.from, seg.to, start);
+    const bar = h("i", { class: BAR[seg.mark] });
+    bar.style.left = pct(((seg.from - start) / WINDOW_MS) * 100);
+    if (seg.mark === "failed") {
+      // a failure is a short cap at the end of the bar before it
+      bar.style.width = "2.5%";
+    } else if (seg.mark === "stalled") {
+      bar.style.width = pct(((seg.to - seg.from) / WINDOW_MS) * 100);
+    } else {
+      bar.style.width = pct(((seg.to - seg.from) / WINDOW_MS) * 100);
+    }
     track.append(bar);
   }
-  track.append(h("div", { class: offline ? "now off" : "now" }));
+  track.append(h("i", { class: offline ? "now off" : "now" }));
   return track;
 }
 
-function legend() {
-  return h(
-    "div",
-    { class: "lg" },
-    ...LEGEND.map(({ mark, label }) =>
-      h("span", {}, h("i", { class: `key-${mark}` }), label),
-    ),
-  );
-}
-
-function axis(now: number, offline: boolean) {
-  const ax = h("div", { class: "ax", "aria-hidden": "true" });
+function axis(now: number, offline: boolean, cls: string) {
+  const ax = h("div", { class: cls, "aria-hidden": "true" });
   for (const tick of hours(now)) {
-    const label = h("span", {}, tick.label);
-    label.style.left = `${tick.left.toFixed(2)}%`;
+    const label = h("i", {}, tick.label);
+    label.style.left = pct(tick.left);
     ax.append(label);
   }
-  ax.append(
-    h(
-      "span",
-      { class: offline ? "end off" : "end" },
-      offline ? clock(now) : "Now",
-    ),
-  );
+  ax.append(h("i", { class: "n" }, offline ? clock(now) : "Now"));
   return ax;
 }
 
@@ -346,377 +304,317 @@ export type EnvView = {
   onCopy: (item: Item) => void;
 };
 
-function copyButton(item: Item, v: EnvView) {
-  const state = v.copy(item.env.id);
-  const copied = state === "copied";
-  return h(
-    "button",
-    {
-      type: "button",
-      class: copied ? "btn" : "btn p",
-      "data-key": `copy-${item.env.id}`,
-      click: () => v.onCopy(item),
-    },
-    copied ? check() : null,
-    copied ? "Copied" : "Copy message",
-  );
-}
-
 function itemRow(item: Item, v: EnvView) {
-  const needs = item.message !== null;
   const owner = item.owner;
   const state = v.copy(item.env.id);
+  const copied = state === "copied";
+  const button = item.blocked
+    ? h(
+        "button",
+        {
+          type: "button",
+          class: copied ? "btn ok" : "btn",
+          "data-key": `copy-${item.env.id}`,
+          click: () => v.onCopy(item),
+        },
+        icon(copied ? "check" : "copy"),
+        copied ? "Copied" : "Copy message",
+      )
+    : null;
   return h(
     "li",
-    { class: needs ? "er needs" : "er", "data-env": item.env.id },
-    h("div", { class: "c nm" }, h("b", {}, item.env.name)),
+    {
+      class: item.blocked ? "row grid" : "row sm grid",
+      "data-env": item.env.id,
+    },
+    h("div", { class: "env" }, item.env.name),
+    h("div", { class: owner ? "pm" : "pm none" }, owner ?? "Not set"),
     h(
       "div",
-      { class: owner ? "c pm" : "c pm none" },
-      h("span", { class: "pm-d" }, owner ?? "Not set"),
-      h("span", { class: "pm-m" }, owner ? `PM ${owner}` : "PM not set"),
-    ),
-    h(
-      "div",
-      { class: "c st" },
+      { class: `st ${item.tone}` },
+      icon(item.icon),
       h(
-        "b",
-        { class: item.tone === "wait" ? "w" : item.tone === "fail" ? "f" : "" },
-        item.state,
+        "div",
+        {},
+        h("b", {}, item.state),
+        item.detail ? h("small", {}, item.detail) : null,
+        item.blocked && state === "select"
+          ? h(
+              "p",
+              { class: "msg", "data-msg": item.env.id },
+              item.message ?? "",
+            )
+          : null,
       ),
-      needs
-        ? h("p", { class: "msg", "data-msg": item.env.id }, item.message ?? "")
-        : null,
     ),
+    h("div", { class: "for fig" }, item.forText),
     lane(item.segments, v.now, v.offline),
     h(
       "div",
-      { class: "c ac" },
-      needs ? copyButton(item, v) : null,
-      needs && state === "select" ? h("span", { class: "hint" }, v.hint) : null,
+      { class: "act" },
+      button,
+      item.blocked && state === "select"
+        ? h("span", { class: "hint" }, v.hint)
+        : null,
     ),
   );
 }
 
 export function environmentsView(v: EnvView) {
   const { overview } = v;
-  const sections: Node[] = [];
-  for (const { group, title } of GROUPS) {
-    const items = overview.groups[group];
-    if (items.length === 0) continue;
-    sections.push(
-      h(
-        "section",
-        { class: "grp" },
-        h("h2", { class: "gh" }, title),
-        h("ul", { class: "rows" }, ...items.map((item) => itemRow(item, v))),
-      ),
-    );
-  }
-  return h(
-    "main",
-    { class: "pg" },
-    h("div", { class: "top" }, h("h2", {}, "Last four hours"), legend()),
+  const group = (title: string, count: number) =>
     h(
       "div",
-      { class: "er eh", "aria-hidden": "true" },
-      h("span", {}, "Environment"),
-      h("span", {}, "PM"),
-      h("span", {}, "State"),
-      axis(v.now, v.offline),
-      h("span", {}),
+      { class: "gl" },
+      title,
+      h("span", { class: "fig" }, String(count)),
+    );
+  return h(
+    "main",
+    { class: "envs" },
+    h(
+      "div",
+      { class: "grid cols", "aria-hidden": "true" },
+      h("div", {}, "Environment"),
+      h("div", {}, "PM"),
+      h("div", {}, "State"),
+      h("div", { class: "r" }, "For"),
+      axis(v.now, v.offline, "axis"),
+      h("div", {}),
     ),
-    ...sections,
-    overview.idle.length > 0 ? idleLine(overview.idle) : null,
+    axis(v.now, v.offline, "axis axis-m"),
+    overview.blocked.length > 0
+      ? h(
+          "ul",
+          { class: "rows" },
+          ...overview.blocked.map((i) => itemRow(i, v)),
+        )
+      : null,
+    overview.running.length > 0
+      ? h(
+          "section",
+          {},
+          group("Running", overview.running.length),
+          h(
+            "ul",
+            { class: "rows" },
+            ...overview.running.map((i) => itemRow(i, v)),
+          ),
+        )
+      : null,
+    overview.idle.length > 0
+      ? h(
+          "div",
+          { class: "idle" },
+          group("Idle", overview.idle.length),
+          h(
+            "div",
+            { class: "names" },
+            ...overview.idle.map((e) => h("span", {}, e.name)),
+          ),
+        )
+      : null,
   );
 }
 
-function idleLine(idle: EnvironmentRow[]) {
-  return h(
-    "div",
-    { class: "idle" },
-    h("b", {}, "Idle"),
-    h("span", {}, idle.map((e) => e.name).join(", ")),
-  );
-}
+// subscriptions ---------------------------------------------------------------
+
+/** What the row (or the switch) shows after a write. */
+export type Feedback =
+  | { kind: "none" }
+  | { kind: "saved"; undo: boolean }
+  | { kind: "failed" };
 
 export type SubsView = {
-  rows: Row[];
-  credentials: Credential[];
+  /** Every credential in the order shown. */
+  rows: Credential[];
+  exhaustFirst: boolean;
   now: number;
-  offline: boolean;
-  /** What the footer says and does. */
-  footer:
-    | { kind: "none" }
-    | { kind: "edit"; summary: string; saving: boolean }
-    | { kind: "saved"; at: string }
-    | { kind: "failed"; message: string; saving: boolean };
-  onStep: (name: string, delta: number) => void;
-  onFirst: (name: string) => void;
-  onCancel: () => void;
-  onSave: () => void;
+  /** The row the order feedback belongs to, and what it says. */
+  rowFeedback: { name: string; feedback: Feedback } | null;
+  switchFeedback: Feedback;
+  onToggle: () => void;
+  onUndo: () => void;
+  onRetry: () => void;
+  onRetrySwitch: () => void;
 };
 
 const percent = (n: number) => Math.round(n * 100);
 
 function meter(
   label: string,
+  cls: string,
   window: { utilization: number; resetsAt: string | null } | null,
   now: number,
+  show: boolean,
 ) {
+  if (!show) return h("div", { class: `use ${cls}` });
   const reset = window?.resetsAt ? Date.parse(window.resetsAt) : null;
   const over = reset !== null && reset <= now;
-  const pct = !window ? null : over ? 0 : percent(window.utilization);
+  const value = !window ? null : over ? 0 : percent(window.utilization);
   const fill = h("i", {});
-  fill.style.width = `${Math.min(100, pct ?? 0)}%`;
-  const full = pct !== null && pct >= 100;
-  if (full) fill.classList.add("full");
+  fill.style.width = `${Math.min(100, value ?? 0)}%`;
   return h(
     "div",
-    { class: "mt" },
+    { class: `use ${cls}` },
+    h("span", { class: "lab" }, label),
     h(
-      "div",
-      { class: "l" },
-      h("span", { class: "ml" }, label),
-      h(
-        "span",
-        {},
-        window === null
-          ? "No reading yet"
-          : reset === null || over
-            ? ""
-            : `Resets ${when(reset, now)}`,
-      ),
+      "span",
+      { class: "pc fig" },
+      value === null ? "No reading yet" : `${value}%`,
     ),
     h(
       "div",
       {
-        class: "bg",
+        class: "meter",
         role: "meter",
         "aria-label": label,
         "aria-valuemin": "0",
         "aria-valuemax": "100",
-        "aria-valuenow": pct === null ? undefined : String(pct),
-        "aria-valuetext": pct === null ? "No reading yet" : undefined,
+        "aria-valuenow": value === null ? undefined : String(value),
+        "aria-valuetext": value === null ? "No reading yet" : undefined,
       },
       fill,
     ),
-    h("span", { class: full ? "pct f" : "pct" }, pct === null ? "" : `${pct}%`),
+    window && reset !== null && !over
+      ? h("span", { class: "rs fig" }, `Resets ${when(reset, now)}`)
+      : null,
   );
 }
 
-function subRow(row: Row, v: SubsView) {
-  const c = row.credential;
-  const locked =
-    v.footer.kind === "edit" || v.footer.kind === "failed"
-      ? v.footer.saving
-      : false;
-  const stepper = h(
-    "div",
-    { class: "step" },
-    h(
-      "button",
-      {
-        type: "button",
-        class: "sb",
-        "aria-label": `Lower the weight of ${c.name}`,
-        "data-key": `down-${c.name}`,
-        disabled: locked || row.weight <= MIN_WEIGHT,
-        click: () => v.onStep(c.name, -1),
-      },
-      "−",
-    ),
-    h(
-      "output",
-      {
-        class: row.changed ? "sv ch" : "sv",
-        "aria-label": `Weight of ${c.name}`,
-      },
-      String(row.weight),
-    ),
-    h(
-      "button",
-      {
-        type: "button",
-        class: "sb",
-        "aria-label": `Raise the weight of ${c.name}`,
-        "data-key": `up-${c.name}`,
-        disabled: locked || row.weight >= MAX_WEIGHT,
-        click: () => v.onStep(c.name, 1),
-      },
-      "+",
-    ),
-  );
-  const limited = isLimited(c, v.now);
-  const status =
-    limited && c.limitedUntil
-      ? h(
-          "span",
-          { class: "f" },
-          `Limited until ${dayAndTime(Date.parse(c.limitedUntil))}`,
-        )
-      : h("span", {}, "Available");
-  const first = row.position === 1;
-  return h(
-    "li",
-    { class: "sr-row", "data-name": c.name },
-    h(
+function statusEl(c: Credential, now: number, cls = "") {
+  const s = statusOf(c, now);
+  if (s.kind === "limited")
+    return h(
       "div",
-      { class: "c ord" },
-      h("b", {}, ordinal(row.position)),
-      row.position !== row.savedPosition
-        ? h("span", { class: "was" }, `Was ${ordinal(row.savedPosition)}`)
-        : null,
-    ),
-    h("b", { class: "c name" }, c.name),
-    h(
+      { class: `stt wait ${cls}` },
+      icon("clock"),
+      h("b", {}, `Limited until ${s.until}`),
+    );
+  if (s.kind === "no-credit")
+    return h(
       "div",
-      { class: "c wc" },
-      h(
-        "div",
-        { class: "wlab" },
-        h("span", { class: "wl" }, "Weight"),
-        row.changed ? h("span", { class: "was" }, `Was ${row.saved}`) : null,
-      ),
-      stepper,
-    ),
-    h(
+      { class: `stt fail ${cls}` },
+      icon("circle-x"),
+      h("b", {}, "Out of credit"),
+    );
+  return h("div", { class: `stt ok ${cls}` }, h("b", {}, "Available"));
+}
+
+function feedbackEl(
+  fb: Feedback,
+  actions: { undo?: () => void; retry: () => void },
+  cls = "cf",
+) {
+  if (fb.kind === "none") return null;
+  if (fb.kind === "saved")
+    return h(
       "div",
-      { class: "c m5" },
-      meter("5-hour use", c.usage?.fiveHour ?? null, v.now),
-    ),
-    h(
-      "div",
-      { class: "c m7" },
-      meter("7-day use", c.usage?.sevenDay ?? null, v.now),
-    ),
-    h("div", { class: "c status" }, status),
-    h(
-      "div",
-      { class: "c act" },
-      first
-        ? h("span", { class: "g" }, "Used first")
-        : h(
+      { class: cls, role: "status" },
+      h("span", { class: "sd" }, icon("check"), "Saved"),
+      fb.undo
+        ? h(
             "button",
             {
               type: "button",
               class: "btn",
-              "data-key": `first-${c.name}`,
-              "aria-label": `Use ${c.name} first`,
-              disabled: locked,
-              click: () => v.onFirst(c.name),
+              "data-key": "undo",
+              click: actions.undo,
             },
-            "Use first",
-          ),
-    ),
-  );
-}
-
-function keyRow(c: Credential) {
-  return h(
-    "li",
-    { class: "sr-row key", "data-name": c.name },
-    h("b", { class: "c ord g2" }, "Last"),
-    h("b", { class: "c name" }, c.name),
-    h("span", { class: "c wc g" }, "No weight"),
-    h(
-      "span",
-      { class: "c note g" },
-      h(
-        "span",
-        { class: "dm" },
-        "API key, used only when every subscription is limited.",
-      ),
-      h(
-        "span",
-        { class: "pm-m" },
-        "API key with no weight. It is used only when every subscription is limited.",
-      ),
-    ),
-    h(
-      "div",
-      { class: "c status" },
-      c.outOfCredit
-        ? h("span", { class: "f" }, "Out of credit")
-        : h("span", {}, "Has credit"),
-    ),
-  );
-}
-
-function footer(v: SubsView) {
-  const f = v.footer;
-  if (f.kind === "none") return null;
-  if (f.kind === "saved")
-    return h(
-      "p",
-      { class: "foot done", role: "status" },
-      check(),
-      `Saved at ${f.at}`,
+            "Undo",
+          )
+        : null,
     );
-  const failed = f.kind === "failed";
   return h(
     "div",
-    { class: "foot" },
+    { class: cls, role: "alert" },
+    h("span", { class: "sd f" }, "Couldn't save"),
     h(
-      "p",
+      "button",
       {
-        class: failed ? "f msgline" : "msgline",
-        role: failed ? "alert" : undefined,
+        type: "button",
+        class: "btn",
+        "data-key": "retry-save",
+        click: actions.retry,
       },
-      failed ? f.message : f.summary,
+      "Try again",
     ),
-    h("span", { class: "sp" }),
+  );
+}
+
+function subRow(c: Credential, index: number, v: SubsView) {
+  const top = index === 0;
+  const total = v.rows.length;
+  const name = displayName(c);
+  const hasUse = c.kind === "subscription";
+  const fb = v.rowFeedback?.name === c.name ? v.rowFeedback.feedback : null;
+  return h(
+    "li",
+    { class: "srow sgrid", "data-name": c.name },
+    h(
+      "button",
+      {
+        type: "button",
+        class: "grip",
+        "data-key": `grip-${c.name}`,
+        "aria-label": `Move ${name}, position ${index + 1} of ${total}`,
+      },
+      icon("grip"),
+    ),
     h(
       "div",
-      { class: "acts" },
-      h(
-        "button",
-        {
-          type: "button",
-          class: "btn",
-          "data-key": "cancel",
-          disabled: f.saving,
-          click: v.onCancel,
-        },
-        "Cancel",
-      ),
-      h(
-        "button",
-        {
-          type: "button",
-          class: "btn p",
-          "data-key": "save",
-          disabled: f.saving,
-          click: v.onSave,
-        },
-        f.saving ? "Saving…" : failed ? "Retry" : "Save weights",
-      ),
+      { class: "nmc" },
+      h("div", { class: "nm" }, name),
+      statusEl(c, v.now, "in-name"),
+      fb ? feedbackEl(fb, { undo: v.onUndo, retry: v.onRetry }) : null,
+    ),
+    meter("5-hour use", "m5", c.usage?.fiveHour ?? null, v.now, hasUse),
+    meter("7-day use", "m7", c.usage?.sevenDay ?? null, v.now, hasUse),
+    statusEl(c, v.now),
+    h(
+      "div",
+      { class: "swc" },
+      top
+        ? h(
+            "div",
+            { class: "ex" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "swr",
+                role: "switch",
+                "aria-checked": String(v.exhaustFirst),
+                "data-key": "switch",
+                click: v.onToggle,
+              },
+              h("span", { class: "tg" }, h("i", {})),
+              h("span", { class: "swl" }, "Use up before the others"),
+            ),
+            feedbackEl(v.switchFeedback, { retry: v.onRetrySwitch }, "cf bare"),
+            h("p", { class: "sx" }, switchNote(c, v.exhaustFirst)),
+          )
+        : null,
     ),
   );
 }
 
 export function subscriptionsView(v: SubsView) {
-  const keys = apiKeys(v.credentials);
   return h(
     "main",
-    { class: "pg subs" },
+    { class: "subsmain" },
     h(
       "div",
-      { class: "sr-row sr-head", "aria-hidden": "true" },
-      h("span", {}, "Order"),
-      h("span", {}, "Name"),
-      h("span", {}, "Weight"),
-      h("span", { class: "m5" }, "5-hour use"),
-      h("span", { class: "m7" }, "7-day use"),
-      h("span", {}, "Status"),
-      h("span", {}),
+      { class: "sgrid scols", "aria-hidden": "true" },
+      h("div", {}),
+      h("div", {}, "Subscription"),
+      h("div", {}, "5-hour use"),
+      h("div", {}, "7-day use"),
+      h("div", {}, "Status"),
+      h("div", {}),
     ),
-    h(
-      "ul",
-      { class: "rows" },
-      ...v.rows.map((row) => subRow(row, v)),
-      ...keys.map(keyRow),
-    ),
-    footer(v),
+    h("ul", { class: "slist" }, ...v.rows.map((c, i) => subRow(c, i, v))),
   );
 }
+
+export { heading };

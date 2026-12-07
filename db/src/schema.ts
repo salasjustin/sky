@@ -561,6 +561,23 @@ export const claudeWeights = sqliteTable(
   ],
 );
 
+// the pool's own settings, one row at most; no row means every setting is off
+export const claudePool = sqliteTable(
+  "claude_pool",
+  {
+    id: integer().primaryKey(),
+    exhaustFirst: integer("exhaust_first", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    updatedAt: stampedAt("updated_at"),
+  },
+  (t) => [
+    check("claude_pool_singleton", sql`${c(t.id)} = 1`),
+    check("claude_pool_exhaust_first", sql`${c(t.exhaustFirst)} in (0, 1)`),
+    check("claude_pool_updated_at", isoUtc(t.updatedAt)),
+  ],
+);
+
 // a run's own env values, encrypted by the API like secrets and purged once expired
 export const runEnvVars = sqliteTable(
   "run_env_vars",

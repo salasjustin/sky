@@ -16,19 +16,13 @@ const FILES = new Map([
   ["app.js", { file: "app.js", type: "text/javascript; charset=utf-8" }],
   ["style.css", { file: "style.css", type: "text/css; charset=utf-8" }],
   ["index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
-  ["sofia-sans.woff2", { file: "sofia-sans.woff2", type: "font/woff2" }],
+  ["inter.woff2", { file: "inter.woff2", type: "font/woff2" }],
   [
-    "jetbrains-mono.woff2",
-    { file: "jetbrains-mono.woff2", type: "font/woff2" },
+    "OFL-Inter.txt",
+    { file: "OFL-Inter.txt", type: "text/plain; charset=utf-8" },
   ],
-  [
-    "OFL-SofiaSans.txt",
-    { file: "OFL-SofiaSans.txt", type: "text/plain; charset=utf-8" },
-  ],
-  [
-    "OFL-JetBrainsMono.txt",
-    { file: "OFL-JetBrainsMono.txt", type: "text/plain; charset=utf-8" },
-  ],
+  ["sky-light.svg", { file: "sky-light.svg", type: "image/svg+xml" }],
+  ["sky-dark.svg", { file: "sky-dark.svg", type: "image/svg+xml" }],
 ]);
 
 /**

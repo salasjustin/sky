@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type AppDeps, mountApp } from "./app.js";
-import { clock, clockSeconds } from "./time.js";
+import { clock } from "./time.js";
 
 const KEY = "sky-secret-key-0123456789abcdef0123456789";
 const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
 const MIN = 60_000;
-const ago = (ms: number) => new Date(NOW - ms).toISOString();
+const ago = (min: number) => new Date(NOW - min * MIN).toISOString();
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -17,39 +17,64 @@ const json = (data: unknown, status = 200) =>
 const MESSAGE =
   "Pia, design-system has waited 42 minutes on an approval. Please pick it up.";
 
+type Pipe = { push: (text: string) => void; close: () => void };
+
 type World = {
-  weights: Record<string, number>;
-  /** PUT answers: "ok" writes the weight, "fail" refuses it. */
-  put: "ok" | "fail";
-  /** Subscriptions whose PUT is refused, whatever `put` says. */
-  failFor: Set<string>;
+  order: string[];
+  exhaustFirst: boolean;
+  /** Order and pool writes answer 500 while set. */
+  failWrites: boolean;
+  /** When set, the next order write waits for this promise before it lands. */
+  holdNext: Promise<void> | undefined;
   down: boolean;
   deny: Set<string>;
   expire: boolean;
   gate: Promise<void> | undefined;
   agents: unknown[];
   envs: unknown[];
-  /** Credentials answer 500 while set. */
+  lanes: unknown[];
   failCreds: boolean;
-  /** When each weight was last set, by name. */
-  changed: Record<string, string>;
-  /** The account stream stays open and these write to it; none while it answers 503. */
   streamOn: boolean;
-  pipes: { push: (text: string) => void; close: () => void }[];
+  pipes: Pipe[];
 };
+
+const envs = [
+  {
+    id: "env_a",
+    name: "design-system",
+    status: "ready",
+    owner: "Pia",
+    createdAt: ago(9e5),
+  },
+  {
+    id: "env_b",
+    name: "bg-app",
+    status: "ready",
+    owner: null,
+    createdAt: ago(9e5),
+  },
+  {
+    id: "env_c",
+    name: "trail",
+    status: "ready",
+    owner: null,
+    createdAt: ago(9e5),
+  },
+];
 
 function makeWorld(): World {
   return {
-    weights: { "default (hi@)": 5, proton: 4, work: 3 },
-    put: "ok",
-    failFor: new Set(),
+    order: ["default (hi@)", "proton", "work", "api-key"],
+    exhaustFirst: true,
+    failWrites: false,
+    holdNext: undefined,
     down: false,
     deny: new Set(),
     expire: false,
     gate: undefined,
     envs,
+    lanes: [],
     failCreds: false,
-    changed: {},
     streamOn: false,
     pipes: [],
     agents: [
@@ -61,8 +86,8 @@ function makeWorld(): World {
           id: "run_a",
           status: "waiting",
           state: "waiting_approval",
-          createdAt: ago(90 * MIN),
-          lastEventAt: ago(42 * MIN),
+          createdAt: ago(90),
+          lastEventAt: ago(42),
           endedAt: null,
         },
       },
@@ -74,8 +99,8 @@ function makeWorld(): World {
           id: "run_b",
           status: "running",
           state: "running",
-          createdAt: ago(80 * MIN),
-          lastEventAt: ago(51 * MIN),
+          createdAt: ago(80),
+          lastEventAt: ago(51),
           endedAt: null,
         },
       },
@@ -83,62 +108,52 @@ function makeWorld(): World {
   };
 }
 
-const envs = [
-  {
-    id: "env_a",
-    name: "design-system",
-    status: "ready",
-    owner: "Pia",
-    createdAt: ago(9e9),
-  },
-  {
-    id: "env_b",
-    name: "bg-app",
-    status: "ready",
-    owner: null,
-    createdAt: ago(9e9),
-  },
-  {
-    id: "env_c",
-    name: "trail",
-    status: "ready",
-    owner: null,
-    createdAt: ago(9e9),
-  },
-];
-
-function credentials(w: World) {
-  const sub = (name: string, limited: boolean) => ({
-    name,
+const INFO: Record<string, object> = {
+  "default (hi@)": {
     kind: "subscription",
-    limitedUntil: limited ? new Date(NOW + 60 * MIN).toISOString() : null,
-    outOfCredit: false,
-    weight: w.weights[name],
-    weightChangedAt: w.changed[name] ?? null,
-    usage: null,
-  });
-  return [
-    sub("default (hi@)", false),
-    sub("proton", false),
-    sub("work", true),
-    {
-      name: "api",
-      kind: "api-key",
-      limitedUntil: null,
-      outOfCredit: true,
-      weight: null,
-      usage: null,
+    limitedUntil: null,
+    usage: {
+      fiveHour: {
+        utilization: 0.63,
+        resetsAt: new Date(NOW + 160 * MIN).toISOString(),
+      },
+      sevenDay: {
+        utilization: 0.41,
+        resetsAt: new Date(NOW + 3 * 24 * 60 * MIN).toISOString(),
+      },
     },
-  ];
-}
+  },
+  proton: { kind: "subscription", limitedUntil: null, usage: null },
+  work: {
+    kind: "subscription",
+    limitedUntil: new Date(NOW + 700 * MIN).toISOString(),
+    usage: null,
+  },
+  "api-key": {
+    kind: "api-key",
+    limitedUntil: null,
+    outOfCredit: true,
+    usage: null,
+  },
+};
+
+const credentials = (w: World) =>
+  w.order.map((name, i) => ({
+    name,
+    outOfCredit: false,
+    ...INFO[name],
+    position: i + 1,
+  }));
+
+type Call = {
+  path: string;
+  method: string;
+  body: string | undefined;
+  headers: Headers;
+};
 
 function fakeFetch(w: World) {
-  const calls: {
-    path: string;
-    method: string;
-    body: string | undefined;
-    headers: Headers;
-  }[] = [];
+  const calls: Call[] = [];
   const fn = vi.fn(
     async (input: string | URL | Request, init?: RequestInit) => {
       const path = String(input);
@@ -160,10 +175,30 @@ function fakeFetch(w: World) {
         return json({ error: { code: "forbidden", message: "no" } }, 403);
       if (path === "/v1/environments") return json({ data: w.envs });
       if (path.startsWith("/v1/agents?")) return json({ data: w.agents });
+      if (path === "/v1/lanes") return json({ data: w.lanes });
       if (path === "/v1/claude-credentials")
         return w.failCreds
           ? json({ error: { code: "boom", message: "no" } }, 500)
-          : json({ data: credentials(w) });
+          : json({ data: credentials(w), exhaustFirst: w.exhaustFirst });
+      if (path === "/v1/claude-credentials/order" && method === "PUT") {
+        const held = w.holdNext;
+        w.holdNext = undefined;
+        await held;
+        if (w.failWrites)
+          return json({ error: { code: "boom", message: "no" } }, 500);
+        const { order } = JSON.parse(String(init?.body)) as { order: string[] };
+        w.order = order;
+        return json({ order });
+      }
+      if (path === "/v1/claude-credentials/pool" && method === "PUT") {
+        if (w.failWrites)
+          return json({ error: { code: "boom", message: "no" } }, 500);
+        const { exhaustFirst } = JSON.parse(String(init?.body)) as {
+          exhaustFirst: boolean;
+        };
+        w.exhaustFirst = exhaustFirst;
+        return json({ exhaustFirst });
+      }
       if (path === "/v1/stream" && w.streamOn) {
         const enc = new TextEncoder();
         const body = new ReadableStream<Uint8Array>({
@@ -178,15 +213,6 @@ function fakeFetch(w: World) {
           status: 200,
           headers: { "content-type": "text/event-stream" },
         });
-      }
-      const put = /^\/v1\/claude-credentials\/([^/]+)\/weight$/.exec(path);
-      if (put && method === "PUT") {
-        const name = decodeURIComponent(put[1] ?? "");
-        if (w.put === "fail" || w.failFor.has(name))
-          return json({ error: { code: "boom", message: "no" } }, 500);
-        const { weight } = JSON.parse(String(init?.body)) as { weight: number };
-        w.weights[name] = weight;
-        return json({ name, weight, wasSet: true });
       }
       // the stream is down, so the page runs on its list reads
       return new Response("no", { status: 503 });
@@ -208,6 +234,7 @@ afterEach(() => {
   unmount?.();
   unmount = undefined;
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 const q = (selector: string) => root.querySelector<HTMLElement>(selector);
@@ -239,12 +266,14 @@ function signedIn(w: World, deps: AppDeps = {}) {
   return start(w, deps);
 }
 
+// sign-in and the key ---------------------------------------------------------
+
 test("signing in keeps the key in sessionStorage only, never in localStorage, a cookie, the URL or the log, and sends it as a bearer on every /v1 call", async () => {
   const logs = vi.spyOn(console, "log");
   const warns = vi.spyOn(console, "warn");
   const errors = vi.spyOn(console, "error");
   const calls = signIn(makeWorld());
-  await vi.waitFor(() => expect(text()).toContain("Waiting on the PM"));
+  await vi.waitFor(() => expect(text()).toContain("Idle"));
   expect(sessionStorage.getItem("sky.api-key")).toBe(KEY);
   expect(localStorage.length).toBe(0);
   expect(document.cookie).not.toContain(KEY);
@@ -257,8 +286,6 @@ test("signing in keeps the key in sessionStorage only, never in localStorage, a 
   }
   // the stream is asked for the same way, with a header an EventSource couldn't send
   expect(calls.some((c) => c.path === "/v1/stream")).toBe(true);
-  // the page shows the end of the key and never the key
-  expect(text()).toContain(`Key ending ${KEY.slice(-4)}`);
   expect(text()).not.toContain(KEY);
   for (const spy of [logs, warns, errors])
     expect(JSON.stringify(spy.mock.calls)).not.toContain(KEY);
@@ -286,7 +313,7 @@ test("while the key is checked, the input and the button are disabled and the he
   expect(q("input")?.hasAttribute("disabled")).toBe(true);
   expect(q("button[type=submit]")?.hasAttribute("disabled")).toBe(true);
   open();
-  await vi.waitFor(() => expect(text()).toContain("Waiting on the PM"));
+  await vi.waitFor(() => expect(text()).toContain("Idle"));
 });
 
 test("sign out clears the key and returns to the sign-in form", async () => {
@@ -300,7 +327,7 @@ test("sign out clears the key and returns to the sign-in form", async () => {
 test("a 401 mid-session returns to sign-in saying the key was refused", async () => {
   const w = makeWorld();
   signedIn(w);
-  await vi.waitFor(() => expect(text()).toContain("Waiting on the PM"));
+  await vi.waitFor(() => expect(text()).toContain("Idle"));
   w.expire = true;
   await vi.waitFor(() =>
     expect(text()).toContain("The key was refused. Sign in again."),
@@ -315,35 +342,121 @@ test("a key without access says so in place of the content, and a key that can't
   signedIn(w);
   await vi.waitFor(() => expect(text()).toContain("Not allowed for this key"));
   expect(key("tab-subscriptions")).toBeNull();
-  expect(q(".figs")).toBeNull();
 });
 
-test("the Environments tab carries the count of what needs attention, and so does the page title", async () => {
+// environments ----------------------------------------------------------------
+
+test("the home screen finds what is blocked, and the Environments tab and the page title carry the count", async () => {
   signedIn(makeWorld());
   await vi.waitFor(() =>
     expect(key("tab-environments")?.textContent).toContain("2"),
   );
   expect(document.title).toBe("(2) Sky");
-  expect(text()).toContain("Two environments need attention.");
-  expect(text()).toContain(`Updated ${clockSeconds(NOW)}`);
-  // waiting first, then stuck, then idle as a line of names
-  const headings = [...root.querySelectorAll("h2")].map((e) => e.textContent);
-  expect(headings.indexOf("Waiting on the PM")).toBeLessThan(
-    headings.indexOf("Stuck"),
+  expect(q("h1")?.textContent).toBe(
+    "Two of 3 environments are blocked or not running",
   );
-  expect(q(".idle")?.textContent).toBe("Idletrail");
+  expect(q(".stamp")?.textContent).toBe(`Updated ${clock(NOW)}`);
+  const labels = [...root.querySelectorAll(".gl")].map((e) => e.textContent);
+  expect(labels).toEqual(["Idle1"]);
+  // blocked first: the PM's wait, then the stall
+  expect(
+    [...root.querySelectorAll("[data-env]")].map((r) =>
+      r.getAttribute("data-env"),
+    ),
+  ).toEqual(["env_a", "env_b"]);
 });
 
-test("with nothing to attend to, the finding says so and the groups above Working are hidden", async () => {
+test("with nothing to attend to, the finding says so and no blocked rows show", async () => {
   const w = makeWorld();
   w.agents = [];
   signedIn(w);
-  await vi.waitFor(() => expect(text()).toContain("Nothing needs attention."));
-  expect([...root.querySelectorAll(".gh")].map((e) => e.textContent)).toEqual(
-    [],
+  await vi.waitFor(() =>
+    expect(q("h1")?.textContent).toBe("Nothing needs attention"),
   );
+  expect(root.querySelectorAll("[data-env]")).toHaveLength(0);
   expect(document.title).toBe("Sky");
 });
+
+test("a failed run shows why in plain words and never the code", async () => {
+  const w = makeWorld();
+  w.agents = [
+    {
+      id: "agt_c",
+      envId: "env_c",
+      archivedAt: null,
+      run: {
+        id: "run_c",
+        status: "failed",
+        state: "failed",
+        createdAt: ago(70),
+        lastEventAt: ago(27),
+        endedAt: ago(27),
+        errorCode: "runner_killed",
+      },
+    },
+  ];
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Ran out of memory"));
+  expect(q('[data-env="env_c"] .st b')?.textContent).toBe("Failed");
+  expect(text()).not.toContain("runner_killed");
+});
+
+test("a provisioning failure shows the time the API gives, as a failed mark in the lane", async () => {
+  const w = makeWorld();
+  w.envs = [
+    {
+      id: "env_p",
+      name: "raincheck-ph",
+      status: "failed",
+      owner: null,
+      createdAt: ago(9e5),
+      statusChangedAt: ago(18),
+    },
+  ];
+  w.agents = [];
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Provisioning failed"));
+  expect(q('[data-env="env_p"] .for')?.textContent).toBe("18 min");
+  expect(q('[data-env="env_p"] .b.fail')).not.toBeNull();
+});
+
+test("the lane draws the runs the history lists as hollow bars before the current one", async () => {
+  const w = makeWorld();
+  w.lanes = [
+    {
+      environmentId: "env_a",
+      runs: [
+        {
+          runId: "run_old",
+          agentId: "agt_a",
+          startedAt: ago(220),
+          endedAt: ago(180),
+          outcome: "finished",
+          errorCode: null,
+          waitingSince: null,
+        },
+      ],
+    },
+  ];
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_a"] .b.past')).not.toBeNull(),
+  );
+  const bars = [...root.querySelectorAll('[data-env="env_a"] .b')].map(
+    (b) => b.className,
+  );
+  expect(bars).toEqual(["b past", "b run", "b wait"]);
+});
+
+test("a server without the lanes route still draws each latest run", async () => {
+  const w = makeWorld();
+  w.deny = new Set(["/v1/lanes"]);
+  signedIn(w);
+  await vi.waitFor(() => expect(q('[data-env="env_a"] .b.run')).not.toBeNull());
+  expect(q('[data-env="env_a"] .b.past')).toBeNull();
+});
+
+// copy message ----------------------------------------------------------------
 
 test("Copy message puts the message on the clipboard, reads Copied with a check for about 2 seconds, then returns", async () => {
   const clipboard = { writeText: vi.fn(async (_: string) => {}) };
@@ -352,42 +465,36 @@ test("Copy message puts the message on the clipboard, reads Copied with a check 
   expect(key("copy-env_a")?.textContent).toBe("Copy message");
   // the 2 seconds are the page's own timer, so it runs on a fake clock from here
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  try {
-    click("copy-env_a");
-    expect(clipboard.writeText).toHaveBeenCalledWith(MESSAGE);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(key("copy-env_a")?.textContent).toBe("Copied");
-    expect(key("copy-env_a")?.querySelector("svg")).not.toBeNull();
-    // another item's button is untouched
-    expect(key("copy-env_b")?.textContent).toBe("Copy message");
-    await vi.advanceTimersByTimeAsync(1_900);
-    expect(key("copy-env_a")?.textContent).toBe("Copied");
-    await vi.advanceTimersByTimeAsync(200);
-    expect(key("copy-env_a")?.textContent).toBe("Copy message");
-  } finally {
-    vi.useRealTimers();
-  }
+  click("copy-env_a");
+  expect(clipboard.writeText).toHaveBeenCalledWith(MESSAGE);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(key("copy-env_a")?.textContent).toBe("Copied");
+  expect(key("copy-env_a")?.querySelector("svg")).not.toBeNull();
+  expect(key("copy-env_a")?.className).toBe("btn ok");
+  // another item's button is untouched
+  expect(key("copy-env_b")?.textContent).toBe("Copy message");
+  await vi.advanceTimersByTimeAsync(1_900);
+  expect(key("copy-env_a")?.textContent).toBe("Copied");
+  await vi.advanceTimersByTimeAsync(200);
+  expect(key("copy-env_a")?.textContent).toBe("Copy message");
 });
 
-test("the message shown is the message copied, and without a PM it has no name", async () => {
+test("without a PM the message has no name", async () => {
   const clipboard = { writeText: vi.fn(async (_: string) => {}) };
   signedIn(makeWorld(), { clipboard });
   await vi.waitFor(() => expect(key("copy-env_b")).not.toBeNull());
-  const shown = q('[data-msg="env_b"]')?.textContent;
-  expect(shown).toBe(
+  click("copy-env_b");
+  expect(clipboard.writeText).toHaveBeenCalledWith(
     "The bg-app environment has made no progress for 51 minutes. Please take a look.",
   );
-  click("copy-env_b");
-  expect(clipboard.writeText).toHaveBeenCalledWith(shown);
-  expect(q('[data-msg="env_a"]')?.textContent).toBe(MESSAGE);
-  expect(q('[data-env="env_b"] .pm')?.textContent).toContain("Not set");
+  expect(q('[data-env="env_b"] .pm')?.textContent).toBe("Not set");
 });
 
 test.each([
   [false, "Press Ctrl+C to copy"],
   [true, "Press Cmd+C to copy"],
 ])(
-  "without clipboard permission the message is selected and the page says how to copy it (mac: %s)",
+  "without clipboard permission the message is shown and selected, and the page says how to copy it (mac: %s)",
   async (mac, hint) => {
     const clipboard = {
       writeText: vi.fn(async (_: string) => {
@@ -398,8 +505,9 @@ test.each([
     await vi.waitFor(() => expect(key("copy-env_a")).not.toBeNull());
     click("copy-env_a");
     await vi.waitFor(() => expect(text()).toContain(hint));
-    expect(key("copy-env_a")?.textContent).toBe("Copy message");
+    expect(q('[data-msg="env_a"]')?.textContent).toBe(MESSAGE);
     expect(window.getSelection()?.toString()).toBe(MESSAGE);
+    expect(key("copy-env_a")?.textContent).toBe("Copy message");
   },
 );
 
@@ -410,215 +518,244 @@ test("with no clipboard at all, it falls back the same way", async () => {
   await vi.waitFor(() => expect(text()).toContain("Press Ctrl+C to copy"));
 });
 
-test("the Subscriptions tab lists them in order, then the API key last with no weight", async () => {
-  signedIn(makeWorld());
-  await vi.waitFor(() => expect(key("tab-subscriptions")).not.toBeNull());
-  click("tab-subscriptions");
-  await vi.waitFor(() => expect(q(".sr-row.key")).not.toBeNull());
-  const names = [...root.querySelectorAll(".sr-row[data-name]")].map((r) =>
-    r.getAttribute("data-name"),
-  );
-  expect(names).toEqual(["default (hi@)", "proton", "work", "api"]);
-  expect(q('[data-name="default (hi@)"]')?.textContent).toContain("Used first");
-  expect(q('[data-name="work"]')?.textContent).toContain("Limited until");
-  expect(q('[data-name="api"]')?.textContent).toContain("No weight");
-  expect(q('[data-name="api"]')?.textContent).toContain("Out of credit");
-  expect(text()).toContain("The default (hi@) subscription is used first.");
-});
+// subscriptions ---------------------------------------------------------------
 
-async function onSubscriptions(w: World) {
+async function onSubscriptions(w: World, deps: AppDeps = {}) {
   location.hash = "#/subscriptions";
-  const calls = signedIn(w);
-  await vi.waitFor(() => expect(key("up-proton")).not.toBeNull());
+  const calls = signedIn(w, deps);
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
   return calls;
 }
 
-const weightOf = (name: string) =>
-  q(`[data-name="${name}"] output`)?.textContent;
-
-test("the stepper edits a weight between 1 and 100, shows the old one, and the footer says what saving does", async () => {
-  await onSubscriptions(makeWorld());
-  click("up-proton");
-  click("up-proton");
-  expect(weightOf("proton")).toBe("6");
-  expect(q('[data-name="proton"]')?.textContent).toContain("Was 4");
-  expect(q('[data-name="proton"]')?.textContent).toContain("1st");
-  expect(q('[data-name="proton"]')?.textContent).toContain("Was 2nd");
-  expect(text()).toContain(
-    "Saving makes the proton subscription first, then default (hi@).",
+const rowNames = () =>
+  [...root.querySelectorAll(".srow")].map((r) => r.getAttribute("data-name"));
+const grip = (name: string) => key(`grip-${name}`) as HTMLElement;
+const press = (name: string, k: string) =>
+  grip(name).dispatchEvent(
+    new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }),
   );
-  expect(key("save")?.textContent).toBe("Save weights");
-  // back to the saved weight is no change at all
-  click("down-proton");
-  click("down-proton");
-  expect(key("save")).toBeNull();
-  for (let i = 0; i < 5; i++) click("down-work");
-  expect(weightOf("work")).toBe("1");
-  expect(key("down-work")?.hasAttribute("disabled")).toBe(true);
+const orderPuts = (calls: Call[]) =>
+  calls
+    .filter((c) => c.path === "/v1/claude-credentials/order")
+    .map((c) => JSON.parse(String(c.body)).order);
+
+/** Lifts a row with the keyboard, moves it up by `steps`, and drops it. */
+function moveUp(name: string, steps: number) {
+  grip(name).focus();
+  press(name, " ");
+  for (let i = 0; i < steps; i++) press(name, "ArrowUp");
+  press(name, " ");
+}
+
+test("the Subscriptions tab lists every credential in the order Sky uses them, the API key too, with no weight anywhere", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("tab-subscriptions")).not.toBeNull());
+  click("tab-subscriptions");
+  await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
+  expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
+  expect(q("h1")?.textContent).toBe("Default is used first");
+  expect(q('[data-name="work"]')?.textContent).toContain("Limited until");
+  expect(q('[data-name="api-key"]')?.textContent).toContain("Out of credit");
+  expect(text()).not.toMatch(/Weight|1st|2nd|Save weights|Use first/);
+  expect(grip("proton").getAttribute("aria-label")).toBe(
+    "Move proton, position 2 of 4",
+  );
 });
 
-test("Use first sets the weight to the highest plus one and opens the edit, and the first row says Used first instead", async () => {
-  await onSubscriptions(makeWorld());
-  expect(key("first-default (hi@)")).toBeNull();
-  click("first-proton");
-  expect(weightOf("proton")).toBe("6");
-  expect(q('[data-name="proton"]')?.textContent).toContain("Was 4");
-  expect(q('[data-name="proton"]')?.textContent).toContain("Used first");
-  expect(key("save")).not.toBeNull();
-  click("cancel");
-  expect(weightOf("proton")).toBe("4");
-  expect(key("save")).toBeNull();
-});
-
-test("Use first stops at 100", async () => {
-  const w = makeWorld();
-  w.weights = { "default (hi@)": 100, proton: 4, work: 3 };
-  await onSubscriptions(w);
-  click("first-proton");
-  expect(weightOf("proton")).toBe("100");
-  click("cancel");
-});
-
-test("Use first from 99 is 100", async () => {
-  const w = makeWorld();
-  w.weights = { "default (hi@)": 99, proton: 4, work: 3 };
-  await onSubscriptions(w);
-  click("first-proton");
-  expect(weightOf("proton")).toBe("100");
-});
-
-test("Save weights calls PUT once for each changed row and no other, then reads Saved at with the time", async () => {
+test("a keyboard drop writes the whole order in one request, shows Saved with Undo, and Undo writes the previous order back", async () => {
   const w = makeWorld();
   const calls = await onSubscriptions(w);
-  click("first-proton");
-  click("save");
-  await vi.waitFor(() => expect(text()).toContain(`Saved at ${clock(NOW)}`));
-  const puts = calls.filter((c) => c.method === "PUT");
-  expect(puts.map((c) => [c.path, c.body])).toEqual([
-    ["/v1/claude-credentials/proton/weight", JSON.stringify({ weight: 6 })],
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(orderPuts(calls)).toEqual([
+    ["proton", "default (hi@)", "work", "api-key"],
   ]);
-  expect(puts[0]?.headers.get("authorization")).toBe(`Bearer ${KEY}`);
-  expect(w.weights.proton).toBe(6);
-  expect(key("save")).toBeNull();
-  expect(text()).toContain("The proton subscription is used first.");
-  expect(q('[data-name="proton"]')?.textContent).toContain("Used first");
+  expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]);
+  expect(q("h1")?.textContent).toBe("Proton is used first");
+  expect(q('[data-name="proton"] [data-key="undo"]')?.textContent).toBe("Undo");
+  expect(q('[data-name="proton"] [role="status"]')?.textContent).toContain(
+    "Saved",
+  );
+  expect(w.order[0]).toBe("proton");
+  click("undo");
+  await vi.waitFor(() => expect(rowNames()[0]).toBe("default (hi@)"));
+  await vi.waitFor(() => expect(key("undo")).toBeNull());
+  expect(orderPuts(calls)).toEqual([
+    ["proton", "default (hi@)", "work", "api-key"],
+    ["default (hi@)", "proton", "work", "api-key"],
+  ]);
+  expect(text()).toContain("Saved");
+  expect(q("h1")?.textContent).toBe("Default is used first");
 });
 
-test("several changed rows are one PUT each", async () => {
-  const calls = await onSubscriptions(makeWorld());
-  click("up-default (hi@)");
-  click("down-work");
-  click("save");
-  await vi.waitFor(() => expect(text()).toContain("Saved at"));
+test("a failed write says Couldn't save, puts the list back, and Try again writes the move once more", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  w.failWrites = true;
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
+  expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
+  expect(q('[data-name="proton"] [data-key="retry-save"]')?.textContent).toBe(
+    "Try again",
+  );
+  expect(q("h1")?.textContent).toBe("Default is used first");
+  w.failWrites = false;
+  click("retry-save");
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(rowNames()[0]).toBe("proton");
+  expect(orderPuts(calls)).toEqual([
+    ["proton", "default (hi@)", "work", "api-key"],
+    ["proton", "default (hi@)", "work", "api-key"],
+  ]);
+});
+
+test("a pointer drop writes the order the same way", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  const ROW = 100;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      const el = this as HTMLElement;
+      const list = q(".slist") as HTMLElement;
+      const rect = (top: number, height = ROW) => ({
+        top,
+        bottom: top + height,
+        height,
+        left: 0,
+        right: 1000,
+        width: 1000,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      });
+      if (el === list) return rect(100, list.children.length * ROW);
+      if (el.classList.contains("lift"))
+        return rect(Number.parseFloat(el.style.top || "0"));
+      const flow = [...list.children].filter(
+        (c) => !c.classList.contains("lift"),
+      );
+      const at = flow.indexOf(el);
+      return at === -1 ? rect(0, 0) : rect(100 + at * ROW);
+    },
+  );
+  const event = (type: string, y: number) => {
+    const e = new MouseEvent(type, {
+      clientX: 500,
+      clientY: y,
+      button: 0,
+      bubbles: true,
+    }) as MouseEvent & { pointerId: number };
+    Object.defineProperty(e, "pointerId", { value: 1 });
+    return e;
+  };
+  grip("work").dispatchEvent(event("pointerdown", 350));
+  document.dispatchEvent(event("pointermove", 300));
+  document.dispatchEvent(event("pointermove", 120));
+  document.dispatchEvent(event("pointerup", 120));
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(orderPuts(calls)).toEqual([
+    ["work", "default (hi@)", "proton", "api-key"],
+  ]);
+  expect(rowNames()[0]).toBe("work");
+});
+
+test("Escape while a row is held writes nothing, and the page doesn't rebuild the list under the held row", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  grip("proton").focus();
+  press("proton", " ");
+  press("proton", "ArrowUp");
+  press("proton", "Escape");
+  expect(orderPuts(calls)).toEqual([]);
+  expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
+});
+
+test("two writes that cross: the page keeps the newer move's answer, and shows what the server holds once both have landed", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  let release: () => void = () => {};
+  w.holdNext = new Promise((resolve) => {
+    release = resolve;
+  });
+  moveUp("proton", 1);
+  // the first write is still waiting; the second is made and lands
+  await vi.waitFor(() => expect(orderPuts(calls)).toHaveLength(1));
+  moveUp("work", 2);
+  await vi.waitFor(() => expect(orderPuts(calls)).toHaveLength(2));
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(rowNames()).toEqual(["work", "proton", "default (hi@)", "api-key"]);
+  // the older write lands last, so the server ends on it; the page follows the next read
+  release();
+  await vi.waitFor(() =>
+    expect(w.order).toEqual(["proton", "default (hi@)", "work", "api-key"]),
+  );
+  await vi.waitFor(() => expect(rowNames()).toEqual(w.order));
+});
+
+test("the switch applies at once: the heading follows it, Saved shows beside it, and the write is one pool request", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+  click("switch");
+  expect(q("h1")?.textContent).toBe("Default is preferred");
+  await vi.waitFor(() =>
+    expect(
+      q('[data-name="default (hi@)"] [role="status"]')?.textContent,
+    ).toContain("Saved"),
+  );
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
   expect(
     calls
-      .filter((c) => c.method === "PUT")
-      .map((c) => c.path)
-      .sort(),
-  ).toEqual(
-    [
-      "/v1/claude-credentials/default%20(hi%40)/weight",
-      "/v1/claude-credentials/work/weight",
-    ].sort(),
+      .filter((c) => c.path === "/v1/claude-credentials/pool")
+      .map((c) => c.body),
+  ).toEqual([JSON.stringify({ exhaustFirst: false })]);
+  expect(w.exhaustFirst).toBe(false);
+  expect(text()).toContain(
+    "Default is preferred. Use is spread by what each has left",
   );
 });
 
-test("a failed save keeps the edits, says nothing changed, reads the server again, and Retry saves them", async () => {
-  const w = makeWorld();
-  const calls = await onSubscriptions(w);
-  click("first-proton");
-  w.put = "fail";
-  const before = calls.filter(
-    (c) => c.path === "/v1/claude-credentials",
-  ).length;
-  click("save");
-  await vi.waitFor(() =>
-    expect(text()).toContain(
-      "Couldn't save the weights. Nothing changed, and default (hi@) still goes first.",
-    ),
-  );
-  // the edit is still there, and the server was read again
-  expect(weightOf("proton")).toBe("6");
-  expect(key("save")?.textContent).toBe("Retry");
-  expect(
-    calls.filter((c) => c.path === "/v1/claude-credentials").length,
-  ).toBeGreaterThan(before);
-  expect(text()).not.toContain("Saved at");
-  w.put = "ok";
-  click("save");
-  await vi.waitFor(() => expect(text()).toContain("Saved at"));
-  expect(w.weights.proton).toBe(6);
-});
-
-test("when only some weights land, the page says how many, from what the server now holds", async () => {
+test("a failed switch goes back, says Couldn't save beside it, and Try again writes it once more", async () => {
   const w = makeWorld();
   await onSubscriptions(w);
-  click("first-proton");
-  click("down-work");
-  w.failFor = new Set(["work"]);
-  click("save");
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+  expect(q("h1")?.textContent).toBe("Default is used first");
+  w.failWrites = false;
+  click("retry-save");
   await vi.waitFor(() =>
-    expect(text()).toContain(
-      "Couldn't save every weight. 1 of 2 saved, and proton goes first now.",
-    ),
+    expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false"),
   );
-  // the one that landed is no longer an edit; the one that didn't still is
-  expect(w.weights.proton).toBe(6);
-  expect(weightOf("work")).toBe("2");
-  expect(q('[data-name="proton"]')?.textContent).not.toContain("Was 4");
-  expect(q('[data-name="work"]')?.textContent).toContain("Was 3");
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(w.exhaustFirst).toBe(false);
 });
 
-test("a lost connection keeps what the page had, says when that was, and Retry now reads again at once", async () => {
-  const w = makeWorld();
-  signedIn(w);
-  await vi.waitFor(() => expect(text()).toContain("Waiting on the PM"));
-  w.down = true;
-  await vi.waitFor(() => expect(text()).toContain("Offline"));
-  expect(text()).toContain(
-    `Lost the connection to Sky. This page shows what it had at ${clockSeconds(NOW)}.`,
-  );
-  expect(text()).toContain(`Last update ${clockSeconds(NOW)}`);
-  // what it had is still there, with times as "since"
-  expect(text()).toContain("design-system");
-  expect(text()).toContain(
-    `Waiting on an approval since ${clock(NOW - 42 * MIN)}`,
-  );
-  expect(text()).toContain(
-    "Two environments needed attention at the last update.",
-  );
-  w.down = false;
-  click("retry");
-  await vi.waitFor(() => expect(text()).not.toContain("Offline"));
-  expect(text()).toContain("Waiting on an approval, 42 minutes");
+test("the switch stays with the top position when the order changes", async () => {
+  await onSubscriptions(makeWorld());
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(q('[data-name="proton"] [role="switch"]')).not.toBeNull();
+  expect(q('[data-name="default (hi@)"] [role="switch"]')).toBeNull();
 });
-
-test("an unreachable API at the start shows the offline banner rather than a blank page", async () => {
-  const w = makeWorld();
-  w.down = true;
-  signedIn(w);
-  await vi.waitFor(() => expect(text()).toContain("Offline"));
-  expect(text()).toContain("Could not reach Sky.");
-});
-
-const sse = (event: object, id = "1") =>
-  `id: ${id}\ndata: ${JSON.stringify(event)}\n\n`;
 
 test("a key that can't read subscriptions, opened on #/subscriptions, lands on Environments with the hash cleared", async () => {
   const w = makeWorld();
   w.deny = new Set(["/v1/claude-credentials"]);
   location.hash = "#/subscriptions";
   signedIn(w);
-  await vi.waitFor(() => expect(q("h1")?.textContent).toBe("Environments"));
+  await vi.waitFor(() =>
+    expect(q("h1")?.textContent).toContain("environments are blocked"),
+  );
   expect(key("tab-subscriptions")).toBeNull();
   expect(location.hash).toBe("");
-  expect(text()).not.toContain("Not allowed for this key");
 });
 
 test("signing out clears the hash, so the next key starts on Environments", async () => {
   location.hash = "#/subscriptions";
   signedIn(makeWorld());
-  await vi.waitFor(() => expect(key("up-proton")).not.toBeNull());
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
   click("signout");
   expect(location.hash).toBe("");
   expect(q("input[type=password]")).not.toBeNull();
@@ -635,103 +772,23 @@ test("a failed credentials read on a #/subscriptions deep link shows an error wi
   expect(text()).not.toContain("Loading subscriptions");
   w.failCreds = false;
   click("retry-read");
-  await vi.waitFor(() => expect(key("up-proton")).not.toBeNull());
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
 });
 
-test("a failed run shows why, in plain words and never the code", async () => {
-  const w = makeWorld();
-  w.agents = [
-    {
-      id: "agt_c",
-      envId: "env_c",
-      archivedAt: null,
-      run: {
-        id: "run_c",
-        status: "failed",
-        state: "failed",
-        createdAt: ago(70 * MIN),
-        lastEventAt: ago(47 * MIN),
-        endedAt: ago(47 * MIN),
-        errorCode: "runner_killed",
-      },
-    },
-  ];
-  signedIn(w);
-  const at = clock(NOW - 47 * MIN);
-  await vi.waitFor(() =>
-    expect(text()).toContain(`Failed at ${at}, out of memory`),
-  );
-  expect(text()).toContain(
-    `The trail environment failed at ${at} because it ran out of memory. Please take a look.`,
-  );
-  expect(text()).not.toContain("runner_killed");
-});
+// the stream and the connection -----------------------------------------------
 
-test("a provisioning failure shows the time the API gives, in the state, the message and the lane", async () => {
-  const w = makeWorld();
-  w.envs = [
-    {
-      id: "env_p",
-      name: "raincheck-ph",
-      status: "failed",
-      owner: null,
-      createdAt: ago(9e9),
-      statusChangedAt: ago(24 * MIN),
-    },
-  ];
-  w.agents = [];
-  signedIn(w);
-  const at = clock(NOW - 24 * MIN);
-  await vi.waitFor(() =>
-    expect(text()).toContain(`Provisioning failed at ${at}`),
-  );
-  expect(text()).toContain(
-    `The raincheck-ph environment could not start its sprite at ${at}. Please take a look.`,
-  );
-  expect(q('[data-env="env_p"] .bar.fa')).not.toBeNull();
-});
+const sse = (event: object, id = "1") =>
+  `id: ${id}\ndata: ${JSON.stringify(event)}\n\n`;
 
-test("a failed save ends with Last saved at, from the newest time the server holds for a weight", async () => {
-  const w = makeWorld();
-  w.changed = {
-    "default (hi@)": ago(120 * MIN),
-    proton: ago(5 * MIN),
-  };
-  await onSubscriptions(w);
-  click("first-proton");
-  w.put = "fail";
-  click("save");
-  await vi.waitFor(() =>
-    expect(text()).toContain(
-      `Nothing changed, and default (hi@) still goes first. Last saved at ${clock(NOW - 5 * MIN)}.`,
-    ),
-  );
-});
-
-test("when the server can't be read back after a save, the page says so and keeps the edits", async () => {
-  const w = makeWorld();
-  await onSubscriptions(w);
-  click("first-proton");
-  w.failCreds = true;
-  click("save");
-  await vi.waitFor(() =>
-    expect(text()).toContain(
-      "Couldn't save the weights, and couldn't read them back, so what this page shows may be out of date.",
-    ),
-  );
-  expect(weightOf("proton")).toBe("6");
-  expect(text()).not.toContain("Saved at");
-});
-
-test("the stream: a frame moves an agent, and Updated follows the clock while the stream is open", async () => {
+test("the stream: a frame moves an agent into the blocked rows, and Updated follows the clock while the stream is open", async () => {
   const w = makeWorld();
   w.streamOn = true;
   let t = NOW;
   signedIn(w, { now: () => t });
   await vi.waitFor(() => expect(w.pipes.length).toBe(1));
-  await vi.waitFor(() => expect(text()).toContain("Waiting on the PM"));
+  await vi.waitFor(() => expect(q("h1")?.textContent).toContain("Two of 3"));
   expect(text()).not.toContain("Offline");
-  // bg-app was stuck; its run asks for an approval, so it moves to the PM's group
+  // bg-app was stalled; its run asks for an approval, so it moves to waiting
   w.pipes[0]?.push(
     sse({
       id: "e1",
@@ -744,13 +801,14 @@ test("the stream: a frame moves an agent, and Updated follows the clock while th
     }),
   );
   await vi.waitFor(() =>
-    expect(text()).toContain("Waiting on an approval, less than a minute"),
+    expect(q('[data-env="env_b"] .st b')?.textContent).toBe(
+      "Waiting on approval",
+    ),
   );
-  expect(text()).not.toContain("No progress for 51 minutes");
-  // five quiet seconds later the stream is still open, so the page knew it was current just now
-  t += 5_000;
+  // a minute on, the stream is still open, so the page knew it was current just now
+  t += 60_000;
   await vi.waitFor(
-    () => expect(q(".stamp")?.textContent).toBe(`Updated ${clockSeconds(t)}`),
+    () => expect(q(".stamp")?.textContent).toBe(`Updated ${clock(t)}`),
     { timeout: 3_000 },
   );
 });
@@ -762,15 +820,20 @@ test("the stream dropping with the API gone shows Offline with a countdown; the 
   signedIn(w, { now: () => t, baseDelayMs: 20_000 });
   await vi.waitFor(() => expect(w.pipes.length).toBe(1));
   await vi.waitFor(() => expect(text()).toContain("Updated"));
-  t += 7_000;
+  t += 7 * MIN;
   w.down = true;
   w.pipes[0]?.close();
   await vi.waitFor(() => expect(text()).toContain("Offline"));
   // frozen at the moment the stream stopped being current
   expect(text()).toContain(
-    `This page shows what it had at ${clockSeconds(NOW + 7_000)}.`,
+    `This page shows what it had at ${clock(NOW + 7 * MIN)}.`,
   );
   expect(text()).toContain("Retrying in 20 seconds");
+  expect(q(".stamp")?.textContent).toBe(`Last update ${clock(NOW + 7 * MIN)}`);
+  // what it had is still there, with durations as "since"
+  expect(q('[data-env="env_a"] .for')?.textContent).toBe(
+    `since ${clock(NOW - 42 * MIN)}`,
+  );
   t += 5_000;
   await vi.waitFor(() => expect(text()).toContain("Retrying in 15 seconds"), {
     timeout: 3_000,
@@ -779,4 +842,12 @@ test("the stream dropping with the API gone shows Offline with a countdown; the 
   click("retry");
   await vi.waitFor(() => expect(text()).not.toContain("Offline"));
   await vi.waitFor(() => expect(w.pipes.length).toBe(2));
+});
+
+test("an unreachable API at the start shows the offline banner rather than a blank page", async () => {
+  const w = makeWorld();
+  w.down = true;
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Offline"));
+  expect(text()).toContain("Could not reach Sky.");
 });
