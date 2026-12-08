@@ -73,7 +73,7 @@ export function createLeases({
       nudgeDeliveries();
     } catch (err) {
       log(
-        `warning ${runIds.join(", ")} of a failing keep-awake lease failed: ${err}`,
+        `recording the warning of a failing keep-awake lease on ${runIds.join(", ")} failed: ${err}`,
       );
     }
   }

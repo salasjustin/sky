@@ -53,7 +53,7 @@ export type AppDeps = {
   /** How often a v2 sprite's memory is read again while under the floor, and for how long; 5 s and 60 s unless a test shortens them. */
   memoryRereadMs?: number;
   memoryRereadWindowMs?: number;
-  /** Holds v2 sprites with working runs; `boot` renews its leases on a timer. One that is never renewed by default. */
+  /** Holds v2 sprites with working runs; `boot` renews its leases on a timer, and the default made here is never renewed. */
   leases?: Leases;
   /** The bound on a Sprites call that should answer promptly; 60 s unless a test shortens it. */
   spritesTimeoutMs?: number;
