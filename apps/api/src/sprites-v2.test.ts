@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { wakeDecidedRun } from "./launch.js";
+import { ENSURE_WORKSPACE, MOVE_ASIDE } from "./provision.js";
 import { KnownSecrets, redact } from "./redact.js";
 import {
   checkpointSprite,
@@ -176,6 +177,25 @@ test("a v2 create on a server with no beta key is refused with a clear message, 
   expect(wire.calls).toEqual([]);
   const list = await app.request("/v1/environments", { headers: auth });
   expect(((await list.json()) as { data: unknown[] }).data).toEqual([]);
+});
+
+test("a v2 sprite gets a /workspace its user owns before the repo is moved aside or cloned, and a v1 sprite doesn't", async () => {
+  const app = appWith(true);
+  const v2Res = await post(app, { ...base, sprites: "v2" });
+  const v2 = (await v2Res.json()) as { id: string };
+  const v1Res = await post(app, { ...base, name: "kru-v1" });
+  const v1 = (await v1Res.json()) as { id: string };
+  expect(await settled(app, v2.id)).toMatchObject({ status: "ready" });
+  expect(await settled(app, v1.id)).toMatchObject({ status: "ready" });
+  const callsOn = (sprite: string) =>
+    wire.calls.filter((c) => c.startsWith(`exec ${sprite} `));
+  const onV2 = callsOn(spriteNameIn("v2", v2.id));
+  const made = onV2.findIndex((c) => c.includes(ENSURE_WORKSPACE));
+  expect(made).toBeGreaterThanOrEqual(0);
+  expect(made).toBeLessThan(onV2.findIndex((c) => c.includes(MOVE_ASIDE)));
+  expect(
+    callsOn(spriteNameFor(v1.id)).some((c) => c.includes(ENSURE_WORKSPACE)),
+  ).toBe(false);
 });
 
 test("a v1 environment is unchanged: the main key, a bare create, no size, no lease", async () => {
