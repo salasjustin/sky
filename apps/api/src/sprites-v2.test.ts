@@ -19,6 +19,8 @@ import {
   spriteNameFor,
   spriteNameIn,
   spriteVersionOf,
+  V2_MAKE_PARENTS,
+  V2_TAKE_FILE,
   writeSpriteFile,
 } from "./sprites.js";
 import {
@@ -296,6 +298,24 @@ test("a write on a v2 sprite keeps PUT fs/write, with the beta key", async () =>
   await writeSpriteFile(opsFor(), v2, "/tmp/w", "data", { op: "write" });
   expect(wire.calls).toContain(`write ${v2} /tmp/w`);
   expect(new TextDecoder().decode(wire.files.get("/tmp/w"))).toBe("data");
+});
+
+test("a v2 write makes the parents as the sprite's user first and gives it the file after, since fs/write writes as root", async () => {
+  wire.sprites.add(v2);
+  await writeSpriteFile(opsFor(), v2, "/tmp/w", "data", { op: "write" });
+  const onV2 = wire.calls.filter(
+    (c) => c.startsWith(`exec ${v2} `) || c.startsWith(`write ${v2} `),
+  );
+  expect(onV2).toEqual([
+    `exec ${v2} - sh -c ${V2_MAKE_PARENTS} sh /tmp/w`,
+    `write ${v2} /tmp/w`,
+    `exec ${v2} - sh -c ${V2_TAKE_FILE} sh /tmp/w`,
+  ]);
+  // a v1 write is the PUT alone
+  const v1 = spriteNameFor("env_a");
+  wire.sprites.add(v1);
+  await writeSpriteFile(opsFor(), v1, "/tmp/w1", "data", { op: "write" });
+  expect(wire.calls.filter((c) => c.startsWith(`exec ${v1} `))).toEqual([]);
 });
 
 test("a keep-awake lease reaches a v2 sprite on its own path", async () => {
