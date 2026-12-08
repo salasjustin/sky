@@ -18,6 +18,8 @@ export function envYaml(
     refresh: env.refresh,
     base: env.base,
     concurrency: env.concurrency,
+    // only when set: absent is the server's limit
+    ...(env.memoryMb !== null && { memoryMb: env.memoryMb }),
     approvalPolicy: env.approvalPolicy,
     autoApprove: env.autoApprove,
     // `default` is how a file says the default token, and the API stores it as null

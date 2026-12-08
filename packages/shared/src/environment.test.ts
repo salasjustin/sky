@@ -18,6 +18,7 @@ test("accepts an environment and defaults its cap and approval policy", () => {
     refresh: "",
     base: null,
     concurrency: 3,
+    memoryMb: null,
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
     claudeCredential: null,
@@ -167,4 +168,13 @@ test("caps the number and length of command entries", () => {
   expect(parse(Array.from({ length: 65 }, (_, i) => `make t${i}`))).toBe(false);
   expect(parse([`make ${"x".repeat(195)}`])).toBe(true);
   expect(parse([`make ${"x".repeat(196)}`])).toBe(false);
+});
+
+test("memoryMb is absent as null, a positive integer of at least 1024 when set", () => {
+  expect(Environment.parse(env).memoryMb).toBeNull();
+  expect(Environment.parse({ ...env, memoryMb: 16384 }).memoryMb).toBe(16384);
+  expect(Environment.parse({ ...env, memoryMb: 1024 }).memoryMb).toBe(1024);
+  for (const memoryMb of [1023, 0, -8192, 8192.5, "8192"]) {
+    expect(Environment.safeParse({ ...env, memoryMb }).success).toBe(false);
+  }
 });

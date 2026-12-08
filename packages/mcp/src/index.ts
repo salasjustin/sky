@@ -127,7 +127,7 @@ function apiClient(
   };
 }
 
-const { name, repo, setup, refresh } = Environment.shape;
+const { name, repo, setup, refresh, memoryMb } = Environment.shape;
 const nonEmpty = z.string().min(1);
 
 const DIFF_LIMIT = 20_000;
@@ -331,8 +331,14 @@ function buildServer(call: Call) {
     "create_env",
     {
       description:
-        "Create an environment: a sprite with repo cloned and setup run once; refresh, when given, is a script every run runs first (for what setup installed). Provisioning is asynchronous; poll status with envId until its status is ready, then launch. Needs the admin key.",
-      inputSchema: { name, repo, setup, refresh: refresh.unwrap().optional() },
+        "Create an environment: a sprite with repo cloned and setup run once; refresh, when given, is a script every run runs first (for what setup installed); memoryMb, when given, is the sprite's real host memory limit in MB (at least 1024), which Sky caps its work below instead of the server default: it must match the real limit, since a higher value lets the host kill the sprite, and Sky never sets it on Sprites. The environment carries memoryMb (null when unset) and memory ({ limitMb, source }), the limit in use. Provisioning is asynchronous; poll status with envId until its status is ready, then launch. Needs the admin key.",
+      inputSchema: {
+        name,
+        repo,
+        setup,
+        refresh: refresh.unwrap().optional(),
+        memoryMb: memoryMb.unwrap().optional(),
+      },
     },
     (input) => api("POST", "/v1/environments", input),
   );

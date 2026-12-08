@@ -10,6 +10,7 @@ import {
   DrainStatus,
   Environment,
   EnvironmentHealth,
+  EnvironmentMemory,
   EnvRefresh,
   type KeyInput,
   PluginRefresh,
@@ -27,6 +28,8 @@ export const ApiEnvironment = Environment.extend({
   failure: z.object({ step: z.string(), stderr: z.string() }).nullable(),
   /** Set while the env's sprite isn't answering; absent from an older API. A shape this CLI can't read is dropped, not an error. */
   health: EnvironmentHealth.nullish().catch(undefined),
+  /** The limit the environment's work is capped below and whose it is; absent from an older API. */
+  memory: EnvironmentMemory.nullish().catch(undefined),
   /** Only on a PATCH that carried a webhook: what it did. */
   webhookChange: z
     .enum(["created", "updated", "unchanged", "removed", "none"])

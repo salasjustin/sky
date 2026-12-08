@@ -19,6 +19,7 @@ import {
   Environment,
   type EnvironmentHealth,
   EnvironmentId,
+  type EnvironmentMemory,
   EnvironmentWebhookSpec,
   POOL_CREDENTIAL,
   RebuildInput,
@@ -55,6 +56,7 @@ const {
   refresh,
   base,
   concurrency,
+  memoryMb,
   approvalPolicy,
   autoApprove,
   claudeCredential,
@@ -71,6 +73,7 @@ const EnvironmentInput = z.strictObject({
   refresh,
   base,
   concurrency,
+  memoryMb,
   approvalPolicy,
   autoApprove,
   claudeCredential,
@@ -89,6 +92,8 @@ const EnvironmentPatch = z.strictObject({
   refresh: refresh.unwrap().optional(),
   base: base.unwrap().optional(),
   concurrency: concurrency.unwrap().optional(),
+  // null returns the environment to the server's limit
+  memoryMb: memoryMb.unwrap().optional(),
   approvalPolicy: approvalPolicy.unwrap().optional(),
   autoApprove: z
     .strictObject({
@@ -131,7 +136,7 @@ const webhookOf = (db: Db | Tx, row: EnvRow): Environment["webhook"] => {
     : null;
 };
 
-const present = (db: Db | Tx, row: EnvRow) => ({
+const present = (db: Db | Tx, row: EnvRow, serverMemoryLimitMb: number) => ({
   ...({
     id: row.id,
     name: row.name,
@@ -144,6 +149,7 @@ const present = (db: Db | Tx, row: EnvRow) => ({
     spriteName: row.spriteName,
     checkpointId: row.checkpointId,
     concurrency: row.concurrency,
+    memoryMb: row.memoryMb ?? null,
     approvalPolicy: row.approvalPolicy,
     autoApprove: row.autoApprove,
     claudeCredential: row.claudeCredential,
@@ -153,6 +159,13 @@ const present = (db: Db | Tx, row: EnvRow) => ({
     owner: row.owner ?? null,
     webhook: webhookOf(db, row),
   } satisfies Environment),
+  // the limit Sky caps this environment's work below, and whose it is; 0 is the cap off for the whole server
+  memory: (serverMemoryLimitMb <= 0 || row.memoryMb == null
+    ? { limitMb: serverMemoryLimitMb, source: "server" }
+    : {
+        limitMb: row.memoryMb,
+        source: "environment",
+      }) satisfies EnvironmentMemory,
   // set while the env's sprite isn't answering; `status` stays what provisioning left it
   health:
     row.health === null
@@ -306,7 +319,14 @@ export function environmentRoutes(
           // ties within a millisecond go by insert order (rowid); ids are random
           .orderBy(asc(environments.createdAt), asc(sql`rowid`))
           .all();
-        return c.json({ data: rows.map((row) => present(c.var.db, row)) }, 200);
+        return c.json(
+          {
+            data: rows.map((row) =>
+              present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+            ),
+          },
+          200,
+        );
       })
       .post("/", jsonBody, body(EnvironmentInput), (c) => {
         const { webhook: sentWebhook, ...input } = c.req.valid("json");
@@ -368,7 +388,10 @@ export function environmentRoutes(
         }
         provisioner.start(row);
         c.header("Location", `/v1/environments/${id}`);
-        return c.json(present(c.var.db, row), 202);
+        return c.json(
+          present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          202,
+        );
       })
       .get("/:id", envParam, (c) => {
         const { id } = c.req.valid("param");
@@ -376,7 +399,10 @@ export function environmentRoutes(
           ? findEnv(c.var.db, id)
           : undefined;
         if (!row) return apiError(c, 404, "not_found", notFound);
-        return c.json(present(c.var.db, row), 200);
+        return c.json(
+          present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          200,
+        );
       })
       .patch("/:id", envParam, jsonBody, body(EnvironmentPatch), (c) => {
         const { id } = c.req.valid("param");
@@ -529,7 +555,7 @@ export function environmentRoutes(
         }
         // what a webhook in the body did, so `sky apply` can tell a change from a no-op
         const presented = {
-          ...present(c.var.db, outcome.row),
+          ...present(c.var.db, outcome.row, c.var.config.spriteMemoryLimitMb),
           ...(outcome.webhookChange && {
             webhookChange: outcome.webhookChange,
           }),
@@ -591,7 +617,10 @@ export function environmentRoutes(
             .returning()
             .get();
           if (!row) return apiError(c, 404, "not_found", notFound);
-          return c.json(present(c.var.db, row), 200);
+          return c.json(
+            present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+            200,
+          );
         },
       )
       .post("/:id/retry", envParam, (c) => {
@@ -626,7 +655,10 @@ export function environmentRoutes(
             );
         }
         provisioner.start(outcome.row);
-        return c.json(present(c.var.db, outcome.row), 202);
+        return c.json(
+          present(c.var.db, outcome.row, c.var.config.spriteMemoryLimitMb),
+          202,
+        );
       })
       // reprovisions a ready or failed env and keeps its agents: each starts a new worktree on its
       // next run (`agents.ts`), so work that exists only on the sprite is refused unless `force`
@@ -720,7 +752,11 @@ export function environmentRoutes(
           provisioner.start(outcome.row);
           return c.json(
             {
-              ...present(c.var.db, outcome.row),
+              ...present(
+                c.var.db,
+                outcome.row,
+                c.var.config.spriteMemoryLimitMb,
+              ),
               ...(rebuildCheck && { rebuildCheck }),
             },
             202,

@@ -85,6 +85,8 @@ export const environments = sqliteTable(
     spriteName: text("sprite_name").notNull(),
     checkpointId: text("checkpoint_id"),
     concurrency: integer().notNull().default(3),
+    // the sprite's real host memory limit in MB as the operator knows it; null uses the server's SPRITE_MEMORY_LIMIT_MB. No CHECK, for the same reason as claude_fallback
+    memoryMb: integer("memory_mb"),
     approvalPolicy: text("approval_policy", { mode: "json" })
       .$type<string[]>()
       .notNull()

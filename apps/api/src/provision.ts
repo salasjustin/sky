@@ -404,6 +404,7 @@ type Target = {
   repo: string;
   setup: string;
   base: string | null;
+  memoryMb: number | null;
 };
 
 /**
@@ -643,7 +644,12 @@ export function createProvisioner({
       // reclaimed when `capped` fills. Never a gate: a sprite that can't take the cap is provisioned uncapped
       // (with the cap off there is nothing to set up, and a launch lifts an old one)
       if (memory.spriteMemoryLimitMb > 0) {
-        const { warning } = await ensureMemoryCap(sprites, name, memory);
+        const { warning } = await ensureMemoryCap(
+          sprites,
+          name,
+          memory,
+          env.memoryMb,
+        );
         if (warning) log(`provisioning ${env.id}: ${warning}`);
       }
       // before the clone: the runner imports the SDK at load, and the connector's repo-pull runs it
