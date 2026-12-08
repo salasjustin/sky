@@ -46,6 +46,7 @@ import {
   type ApprovalAsk,
   BROKER_SOCKET_ENV,
   type Broker,
+  type BrokerOp,
   brokerCallOp,
   brokerSocketIn,
   onRunnerNode,
@@ -221,7 +222,7 @@ export const withSessionGitConfig = (env: NodeJS.ProcessEnv) =>
 function sessionEnvOf(config: Config): NodeJS.ProcessEnv {
   const { AGENT_TOKEN: _, ...env } = process.env;
   // never the GitHub connector, whoever set it: a command that held it could publish or push with no
-  // one asked. The agent's `publish` and `sync` ask the runner, which holds it.
+  // one asked. The agent's `publish`, `sync` and `fetch` ask the runner, which holds it.
   return withoutConnector(
     withGitConfig(
       { ...env, ...sessionGitIdentity(env), ...config.sessionEnv },
@@ -393,9 +394,10 @@ export const publishInstructions = (
           `\`origin/${refreshed.branch}\` is at GitHub's tip as of the start-of-run refresh: ${refreshed.sha.slice(0, 7)}, ${refreshed.at.toISOString().slice(0, 16).replace("T", " ")} UTC. The refresh touches only \`origin/${refreshed.branch}\`; local \`${refreshed.branch}\` stays where it was. A failed \`git fetch\` doesn't mean the base is stale.`,
         ]
       : []),
-    `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\` and \`sync\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`,
+    `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\`, \`sync\` and \`fetch\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`,
     `Run \`${process.execPath} ${process.argv[1]} sync\` when GitHub's default branch may have moved while you worked: it refreshes \`origin/<default>\` through the connector and prints the new tip and how many commits GitHub's branch gained or dropped. If GitHub is more than ${DEFAULT_MAX_COMMITS} commits ahead it stops and leaves \`origin/<default>\` where it was. That refresh changes no local branch.`,
     "Run the same `sync` when the user says they pushed to your branch, or when `publish` refuses because GitHub's branch moved. It also brings the GitHub branch `publish` sends to into your worktree: commits pushed there are fast-forwarded in, with GitHub's shas, and any commits of yours not yet published are rebased onto them. Once it has brought in commits someone else pushed, `publish` only fast-forwards that branch, as for a branch you continue. It refuses when the worktree has uncommitted changes (commit or stash them first), your unpublished commits include a merge, the rebase conflicts, a git operation is stopped mid-way, GitHub's branch is too far ahead to fetch, or none of its recent commits matches your worktree; your worktree and local branch are then left as they were, though GitHub's copy of the branch may already have been fetched. If you publish with `--branch <name>`, pass the same `--branch <name>` to `sync`. Then publish again.",
+    `Run \`${process.execPath} ${process.argv[1]} fetch <branch>\` before you merge or diff another GitHub branch: \`git fetch\` of a private repo always fails in this sandbox, and without this command \`git merge origin/<branch>\` refuses with "unrelated histories". It brings the branch in with its history, and the default branch's, down to their merge base, and asks no approval; it refuses past ${DEFAULT_MAX_COMMITS} commits on either side, with the clone as it was. It can read hundreds of commits through the connector, so give that call \`timeout: ${holdMs}\`, or the tool's own limit can cut it, which stops the fetch with no ref moved.`,
     "To publish your branch and open a pull request, commit your work, then run",
     `\`${process.execPath} ${process.argv[1]} ${PUBLISH_USAGE}\``,
     "instead of `git push` or `gh pr create`. It sends the branch's commits to GitHub, opens a pull request into the base branch (or finds the open one), and prints its URL. Run it again after more commits to update the same pull request.",
@@ -404,7 +406,7 @@ export const publishInstructions = (
     "`publish` and `sync` don't touch GitHub themselves: they ask this run's runner, the only process that holds the GitHub credential, which does the work. For each, the runner opens one approval for the person watching the run and waits for it: for `publish`, the branch it goes to and the commits, files and diff stat that go out; for `sync`, the branch and the commits it may rebase. `publish` first refreshes the base from GitHub, which can rebase your branch, and then builds your commits on GitHub without changing a branch or pull request until it is approved; `sync` fetches and changes nothing until it is approved. Nothing in the environment skips the approval, so expect the call to last as long as the person takes: give that call `timeout: " +
       holdMs +
       "`, the ceiling this session raises the Bash tool to for exactly this, so it waits out the answer instead of being cut at the tool's own limit. A denied approval sends nothing, and a head that moved after the approval, or a `sync` whose worktree switched branch, is refused: commit what you need first, then run it again, and never commit or switch branches while it waits.",
-    "Run each as one plain command, nothing chained, piped, redirected or wrapped around it, so the call itself asks nothing and the runner's approval is the only one; written any other way, it is also held as a Bash call. Write a multi-line body to a file with the Write tool and pass `--body @<path>`, rather than a heredoc or `$(…)` in the command: the runner reads that file itself, only from your worktree or the run's scratch directory, and shows the person the body's size and first 500 characters. The runner serves a request only while that plain call runs, in the foreground, and only on that call's one-time token. Your commands are not given the GitHub connector: don't look for a GitHub credential or call GitHub's API any other way.",
+    "Run `publish`, `sync` and `fetch` each as one plain command, nothing chained, piped, redirected or wrapped around it (not `fetch <branch> 2>&1 | tail`), so the call itself asks nothing and the runner's approval, for `publish` and `sync`, is the only one; written any other way, it gets no token, so it may be held as a Bash call and the runner refuses it. Write a multi-line body to a file with the Write tool and pass `--body @<path>`, rather than a heredoc or `$(…)` in the command: the runner reads that file itself, only from your worktree or the run's scratch directory, and shows the person the body's size and first 500 characters. The runner serves a request only while that plain call runs, in the foreground, and only on that call's one-time token. Your commands are not given the GitHub connector: don't look for a GitHub credential or call GitHub's API any other way.",
   ].join("\n");
 
 /**
@@ -1241,8 +1243,8 @@ export async function runSession(
     }
     return { approved: false, reason: visibleReason(decision) };
   };
-  // set once the broker listens: the agent's `publish` and `sync` ask nothing as Bash calls, since
-  // the broker opens their one approval
+  // set once the broker listens: the agent's `publish`, `sync` and `fetch` ask nothing as Bash
+  // calls, since the broker opens the one approval `publish` and `sync` get, and `fetch` needs none
   let brokerListening = false;
   const brokerRunner = { execPath: process.execPath, script: process.argv[1] };
   const autoApproveReason = () =>
@@ -1254,16 +1256,17 @@ export async function runSession(
   /**
    * What the policy does with one call, and for a Bash call it lets through unasked under a policy
    * that holds Bash, why: that note is posted with the call's `claude.PreToolUse`. The agent's own
-   * `publish` or `sync`, as one plain command, is let through whatever the policy names: the
-   * broker's approval is the one asked, and nothing in the environment skips it.
+   * `publish`, `sync` or `fetch`, as one plain command, is let through whatever the policy names:
+   * the broker's approval is the one asked, and nothing in the environment skips it; `fetch` only
+   * reads GitHub and writes git objects here, so it has none.
    */
   const classify = (
     input: PreToolUseHookInput,
   ): {
     outcome: ReturnType<typeof policyOutcome>;
     note?: AutoApproved;
-    /** Set for the agent's own `publish` or `sync` call, which the runner gives a one-time token. */
-    brokerOp?: "publish" | "sync";
+    /** Set for the agent's own `publish`, `sync` or `fetch` call, which the runner gives a one-time token. */
+    brokerOp?: BrokerOp;
   } => {
     const outcome = policyOutcome(
       config.approvalPolicy,
@@ -1286,7 +1289,9 @@ export async function runSession(
         note: {
           verdict: "broker",
           reason:
-            "the agent's publish or sync: the runner opens its own approval for it, with the branch, commits, files and diff stat",
+            brokerOp === "fetch"
+              ? "the agent's fetch of another branch: the runner only reads GitHub and writes git objects in the sandbox, so it asks no approval"
+              : "the agent's publish or sync: the runner opens its own approval for it, with the branch, commits, files and diff stat",
         },
       };
     }
@@ -1315,7 +1320,7 @@ export async function runSession(
     if (note)
       warn(
         note.verdict === "broker"
-          ? `runner: let ${input.tool_name} call ${input.tool_use_id} through: the runner opens its own approval for it`
+          ? `runner: let ${input.tool_name} call ${input.tool_use_id} through: ${brokerOp === "fetch" ? "the runner asks no approval for a fetch" : "the runner opens its own approval for it"}`
           : `runner: auto-approved ${input.tool_name} call ${input.tool_use_id} without an approval request`,
       );
     // the agent's own call: the broker serves a request only while it runs, on the one-time token
@@ -1531,7 +1536,7 @@ export async function runSession(
           killedCommands.push(bash.command);
       }
       letThrough.delete(toolUseId);
-      // the agent's own publish or sync call is over: its token serves nothing more
+      // the agent's own publish, sync or fetch call is over: its token serves nothing more
       broker?.release(toolUseId);
       heartbeat.ended(toolUseId);
     },
@@ -1603,7 +1608,7 @@ export async function runSession(
   let commandEnv: CommandEnv | undefined;
   let nestedLogin: NestedLogin | undefined;
   let broker: Broker | undefined;
-  // the runner holds a connector: `publish` and `sync` work, through the broker
+  // the runner holds a connector: `publish`, `sync` and `fetch` work, through the broker
   const publishing = Boolean(deps.connector?.[CONNECTOR_ENV]);
   try {
     // inside the try: an API-key run that can't hide Sky's key from its commands must not start
@@ -1612,8 +1617,9 @@ export async function runSession(
       sessionEnvOf(config),
     );
     scratch = scratchDirOf(runId);
-    // `publish` and `sync` ask this socket, which opens one approval each and does the sending with
-    // the connector: a run with no connector has no socket, and the commands say so
+    // `publish`, `sync` and `fetch` ask this socket, which opens one approval each for `publish` and
+    // `sync` and does the GitHub work with the connector: a run with no connector has no socket, and
+    // the commands say so
     if (publishing) {
       broker = await startBroker({
         socketPath: brokerSocketIn(scratch),

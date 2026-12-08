@@ -1221,7 +1221,7 @@ test("with a GitHub connector held by the runner, the session is told to publish
       "The runner refreshed this repo from GitHub when this run started; what that changed, if anything, is in the notes at the end.",
     );
     expect(append).toContain(
-      `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\` and \`sync\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`,
+      `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\`, \`sync\` and \`fetch\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`,
     );
   } finally {
     vi.unstubAllEnvs();
@@ -1252,6 +1252,29 @@ test("a run that can publish raises the Bash tool's ceiling to the wait a publis
   const append = prompt?.append ?? "";
   expect(append).toContain(`timeout: ${holdMs}`);
   expect(append).not.toContain("10-minute");
+  // a fetch walks commits through the gateway and can outlast the tool's stock two minutes
+  const fetchLine = append
+    .split("\n")
+    .find((line) => line.includes(" fetch <branch>`"));
+  expect(fetchLine).toContain(`give that call \`timeout: ${holdMs}\``);
+});
+
+test("the run's prompt holds fetch to the same plain-command form as publish and sync", async () => {
+  const query = scripted([init, success]);
+  await runSession(config, {
+    query,
+    post: recorder().post,
+    signal: new AbortController().signal,
+    awaitDecision: noDecision,
+    connector: { GITHUB_CONNECTOR: "conn_123" },
+  });
+  const prompt = query.calls[0]?.options.systemPrompt as
+    | { append?: string }
+    | undefined;
+  expect(prompt?.append).toContain(
+    "Run `publish`, `sync` and `fetch` each as one plain command, nothing chained, piped, redirected or wrapped around it (not `fetch <branch> 2>&1 | tail`)",
+  );
+  expect(prompt?.append).not.toContain("Run each as one plain command");
 });
 
 const appendOf = async (
@@ -3949,6 +3972,36 @@ test("the agent's plain publish call asks nothing as a Bash call, because the ru
     "broker",
   ]);
   expect(pre[0]?.autoApproved?.reason).toContain("opens its own approval");
+});
+
+test("the agent's plain fetch call asks nothing and gets a token of its own, because the runner asks no approval for it; the same words chained still ask", async () => {
+  const FETCH_CALL = `${process.execPath} ${process.argv[1]} fetch sync/upstream`;
+  const { sent, deps } = api(decided({ decision: "approve" }));
+  const tokens: (string | undefined)[] = [];
+  const query = scripted([
+    init,
+    async (options: Options) => {
+      for (const [i, command] of [
+        FETCH_CALL,
+        `${FETCH_CALL} && echo done`,
+      ].entries())
+        tokens.push(await callWithToken(options, command, `t${i + 1}`));
+    },
+    success,
+  ]);
+  await runSession(
+    { ...config, approvalPolicy: ["Bash"] },
+    { ...deps, query, connector: { GITHUB_CONNECTOR: "conn_123" } },
+  );
+  expect(waitingSummaries(sent)).toEqual([`${FETCH_CALL} && echo done`]);
+  const pre = preToolUse(sent);
+  expect(pre.map((p) => p.autoApproved?.verdict)).toEqual([
+    "broker",
+    undefined,
+  ]);
+  expect(pre[0]?.autoApproved?.reason).toContain("so it asks no approval");
+  expect(tokens[0]).toMatch(/^[0-9a-f]{32}$/);
+  expect(tokens[1]).toBeUndefined();
 });
 
 test("with no connector there is no broker, and the same call asks like any command", async () => {

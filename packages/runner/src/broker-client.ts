@@ -7,14 +7,21 @@ import {
   type BrokerReply,
 } from "./broker.js";
 import { readPublishArgs } from "./publish.js";
-import { SYNC_HELP, SYNC_USAGE, syncArgs } from "./sync.js";
+import {
+  FETCH_HELP,
+  FETCH_USAGE,
+  SYNC_HELP,
+  SYNC_USAGE,
+  syncArgs,
+} from "./sync.js";
 
 /**
  * Set in the env of a Codex run's commands, and not a secret: `tools` when the run serves the
  * `sky_publish` and `sky_sync` tools, `none` when its environment has no connector to serve them with.
- * `runner.mjs publish` and `sync` work only in Claude Code runs, where the runner hands its commands a
- * broker socket, so on a Codex run the shell form says which of the two holds instead of failing for
- * want of a socket. Any other non-empty value reads as `tools`.
+ * `runner.mjs publish`, `sync` and `fetch` work only in Claude Code and fx runs, where the runner
+ * hands its commands a broker socket, so on a Codex run `publish` and `sync` say which of the two
+ * holds, and `fetch` says a Codex run can't fetch, instead of failing for want of a socket. Any
+ * other non-empty value reads as `tools`.
  */
 export const CODEX_RUN_ENV = "SKY_CODEX_RUN";
 
@@ -141,6 +148,34 @@ export async function brokerPublishMain(
     env,
     io,
   );
+}
+
+/**
+ * `runner.mjs fetch <branch>`, the agent's own command: asks the run's runner to bring another GitHub
+ * branch, and its history down to the merge base with the default branch, into the clone. It asks no
+ * approval: the runner only reads GitHub and writes git objects and refs in the sandbox.
+ */
+export async function brokerFetchMain(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  io: Io,
+): Promise<number> {
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.stdout(`usage: ${FETCH_USAGE}\n${FETCH_HELP}\n`);
+    return 0;
+  }
+  const [branch, ...rest] = argv;
+  if (!branch || rest.length > 0) {
+    io.stderr(`sky fetch: takes one branch name\nusage: ${FETCH_USAGE}\n`);
+    return 2;
+  }
+  if (env[CODEX_RUN_ENV]) {
+    io.stderr(
+      "sky fetch: runner.mjs fetch works only in Claude Code runs; this Codex run can't fetch another branch. Nothing was fetched.\n",
+    );
+    return 2;
+  }
+  return askBroker("sky fetch", { op: "fetch", branch }, env, io);
 }
 
 /** `runner.mjs sync …`, the agent's own command: asks the run's runner to sync the worktree, after one approval. */

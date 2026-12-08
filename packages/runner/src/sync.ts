@@ -36,8 +36,27 @@ export class BranchNotFoundError extends Error {
   }
 }
 
-/** The branch is more commits ahead of anything here than a fetch takes. */
-export class TooFarError extends Error {}
+/** A `fetch` argument that can't name a GitHub branch: a usage error, not a refusal. */
+export class BranchNameError extends Error {}
+
+/**
+ * The branch is more commits ahead of anything here than a fetch takes. A walk run with `measure`
+ * says how many commits it counted: `exact` when it reached the end, else the count where it stopped.
+ */
+export class TooFarError extends Error {
+  constructor(
+    message: string,
+    readonly needed?: { count: number; exact: boolean },
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * How many times `maxCommits` a `measure`d walk counts before it gives up and says "more than":
+ * each commit counted is a connector call made only for the number.
+ */
+const MEASURE_FACTOR = 3;
 
 /**
  * Commits a start branch's fetch took alone, their history left out, other than the merge base it
@@ -47,7 +66,7 @@ export class TooFarError extends Error {}
 const FETCHED_JOINS = "refs/sky/joins/";
 
 export const DEFAULT_MAX_COMMITS = 100;
-/** Pages of the default branch's listing `fetchStartBranch` reads before calling a branch too far. */
+/** Pages of the default branch's listing `fetchOverDefault` reads before calling a branch too far. */
 const MAX_LISTING_PAGES = 10;
 
 const segments = (branch: string) =>
@@ -119,6 +138,28 @@ export function cachingCommits(call: Call): Call {
   return Object.assign(cached, call);
 }
 
+/** `call`, rejecting each read with `signal`'s reason, unsent, once `signal` is aborted. */
+function stoppingOn(call: Call, signal: AbortSignal): Call {
+  const checked = async <T>(
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<T> => {
+    signal.throwIfAborted();
+    return call<T>(method, path, body);
+  };
+  return Object.assign(checked, call, {
+    bytes: async (path: string) => {
+      signal.throwIfAborted();
+      return call.bytes(path);
+    },
+    stream: async (path: string) => {
+      signal.throwIfAborted();
+      return call.stream(path);
+    },
+  });
+}
+
 /**
  * Brings GitHub's `branch` into `repoDir` through the gateway and points
  * `refs/remotes/origin/<branch>` at it. Walks from the tip over every parent until it reaches
@@ -150,8 +191,18 @@ export async function fetchBranch(options: {
    * ignored: a worktree's own head can hold the cut-off history that is being mended.
    */
   joinTo?: string[];
+  /**
+   * Walks through every `shallow` commit under a present one that no present commit of `stopAt`
+   * covers, as a missing one is, so the history reaches `stopAt` however it was cut. Ignored with
+   * `joinTo`.
+   */
+  walkCuts?: boolean;
   /** Leaves `origin/<branch>` where it is: for a `tip` that is the worktree's own, not GitHub's. */
   keepRef?: boolean;
+  /** Walks and returns what it would fetch, writing nothing. */
+  dryRun?: boolean;
+  /** Past `maxCommits`, keeps counting (to a ceiling) so the `TooFarError` says how many it takes. */
+  measure?: boolean;
 }): Promise<{
   branch: string;
   sha: string;
@@ -182,14 +233,28 @@ export async function fetchBranch(options: {
   };
   // where a walk or a cut-off root ends at a commit of `stopAt`, which a caller fetched alone on purpose
   const anchors = new Set<string>();
-  /** The `shallow` commits under `commit` that no join point reaches: where its history is cut off. */
+  /**
+   * The `shallow` commits under `commit` that no join point (with `walkCuts`, no stop commit)
+   * reaches: where its history is cut off.
+   */
   const cutOffUnder = async (commit: string) => {
-    if (!joinPoints) return [];
-    const listed = await g([
-      "rev-list",
-      commit,
-      ...(joinPoints.length > 0 ? ["--not", ...joinPoints] : []),
-    ]);
+    let listed: string;
+    if (joinPoints) {
+      listed = await g([
+        "rev-list",
+        commit,
+        ...(joinPoints.length > 0 ? ["--not", ...joinPoints] : []),
+      ]);
+    } else if (options.walkCuts) {
+      listed = await g(["rev-list", commit]);
+      // `--not` takes only commits that exist, so the stop commits here come from the listing itself
+      const covering = listed.split("\n").filter((c) => stopAt.has(c));
+      if (covering.length > 0) {
+        listed = await g(["rev-list", commit, "--not", ...covering]);
+      }
+    } else {
+      return [];
+    }
     const roots: string[] = [];
     for (const root of listed.split("\n")) {
       if (!shallow.has(root)) continue;
@@ -204,6 +269,14 @@ export async function fetchBranch(options: {
   // set once the walk goes under a cut-off root, so the cap counts the mending too
   let belowCut = false;
   let bodies = 0;
+  const ceiling = options.measure ? maxCommits * MEASURE_FACTOR : maxCommits;
+  const tooFar = (needed?: { count: number; exact: boolean }) =>
+    new TooFarError(
+      belowCut
+        ? `${branch}'s history here is cut off, and joining it to the default branch or a commit this clone recorded takes more than ${maxCommits} commits`
+        : `${branch} on GitHub is more than ${maxCommits} commits past anything this clone has`,
+      needed,
+    );
   const queue = [sha];
   while (queue.length > 0) {
     const next = queue.shift() as string;
@@ -223,11 +296,9 @@ export async function fetchBranch(options: {
       if (stopAt.has(next)) anchors.add(next);
       continue;
     }
-    if (bodies >= maxCommits) {
-      throw new TooFarError(
-        belowCut
-          ? `${branch}'s history here is cut off, and joining it to the default branch or a commit this clone recorded takes more than ${maxCommits} commits`
-          : `${branch} on GitHub is more than ${maxCommits} commits past anything this clone has`,
+    if (bodies >= ceiling) {
+      throw tooFar(
+        options.measure ? { count: bodies, exact: false } : undefined,
       );
     }
     bodies++;
@@ -240,6 +311,13 @@ export async function fetchBranch(options: {
       parents.map((p) => p.sha),
     );
     queue.push(...parents.map((p) => p.sha));
+  }
+  // only a `measure`d walk gets past the cap
+  if (bodies > maxCommits) throw tooFar({ count: bodies, exact: true });
+  if (options.dryRun) {
+    const previous =
+      (await resolved(g, `refs/remotes/origin/${branch}`)) || null;
+    return { branch, sha, previous, walked: parentsOf, anchors: [...anchors] };
   }
   for (const commit of oldestFirst([...parentsOf.keys()], parentsOf)) {
     // a shallow commit walked through is already written; only its parents were missing
@@ -1183,34 +1261,94 @@ async function fetchStartBranch(options: {
     }
     throw error;
   });
+  const { fetched, mergeBase } = await fetchOverDefault({
+    repoDir: options.repoDir,
+    call,
+    branch: startBranch,
+    tip,
+    defaultBranch,
+  }).catch((error: unknown) => {
+    if (error instanceof TooFarError) {
+      throw new TooFarError(
+        `the start branch ${startBranch} has more than ${DEFAULT_MAX_COMMITS} commits that ${defaultBranch} doesn't; a run fetches at most ${DEFAULT_MAX_COMMITS}`,
+      );
+    }
+    throw error;
+  });
+  await recordJoins(g, mergeBase, fetched.anchors);
+  return tip;
+}
+
+/** Records a fetch's merge base under `FETCHED_BASES` and the other commits it fetched alone under `FETCHED_JOINS`. */
+async function recordJoins(g: Git, mergeBase: string, anchors: string[]) {
+  if (mergeBase) {
+    await g(["update-ref", `${FETCHED_BASES}${mergeBase}`, mergeBase]);
+  }
+  for (const anchor of anchors) {
+    if (anchor !== mergeBase) {
+      await g(["update-ref", `${FETCHED_JOINS}${anchor}`, anchor]);
+    }
+  }
+}
+
+/**
+ * Fetches `branch` (GitHub's `tip`) as far as the default branch's own commits, which are fetched
+ * alone, and names the newest of them the branch touches: its merge base with the default branch,
+ * "" when none. The default branch's commit listing is read a page at a time: a branch cut further
+ * back than the pages read so far walks the default branch's history as its own until it hits the
+ * cap, and the listing is then read a page deeper and the walk redone. A `listing` already read
+ * skips that. Past the last page a `TooFarError` reaches the caller; with `measure` it says how many.
+ */
+async function fetchOverDefault(options: {
+  repoDir: string;
+  call: Call;
+  branch: string;
+  tip: string;
+  defaultBranch: string;
+  maxCommits?: number;
+  dryRun?: boolean;
+  measure?: boolean;
+  keepRef?: boolean;
+  listing?: string[];
+}) {
+  const { call, branch, tip, defaultBranch } = options;
+  const g = git(options.repoDir);
   const onDefault = await resolved(g, `refs/remotes/origin/${defaultBranch}`);
   const cached = cachingCommits(call);
-  // newest first. A branch cut further back than the pages read so far walks the default branch's
-  // history as its own until it hits the cap; the listing is then read a page deeper and the walk redone
-  const onDefaultBranch: string[] = [];
-  let fetched: { walked: Map<string, string[]>; anchors: string[] };
-  for (let page = 1; ; page++) {
-    const listed = await call<{ sha: string }[]>(
-      "GET",
-      `/commits?sha=${encodeURIComponent(defaultBranch)}&per_page=${DEFAULT_MAX_COMMITS}${page > 1 ? `&page=${page}` : ""}`,
-    );
-    onDefaultBranch.push(...listed.map(({ sha }) => sha));
-    try {
-      fetched = await fetchBranch({
-        repoDir: options.repoDir,
-        call: cached,
-        branch: startBranch,
-        tip,
-        stopAt: onDefaultBranch,
-        joinTo: onDefault ? [onDefault] : [],
-      });
-      break;
-    } catch (error) {
-      if (!(error instanceof TooFarError)) throw error;
-      if (listed.length < DEFAULT_MAX_COMMITS || page >= MAX_LISTING_PAGES) {
-        throw new TooFarError(
-          `the start branch ${startBranch} has more than ${DEFAULT_MAX_COMMITS} commits that ${defaultBranch} doesn't; a run fetches at most ${DEFAULT_MAX_COMMITS}`,
-        );
+  // newest first
+  const onDefaultBranch: string[] = [...(options.listing ?? [])];
+  const walk = (measure: boolean) =>
+    fetchBranch({
+      repoDir: options.repoDir,
+      call: cached,
+      branch,
+      tip,
+      stopAt: onDefaultBranch,
+      joinTo: onDefault ? [onDefault] : [],
+      ...(options.maxCommits !== undefined && {
+        maxCommits: options.maxCommits,
+      }),
+      ...(options.dryRun && { dryRun: true }),
+      ...(options.keepRef && { keepRef: true }),
+      ...(measure && { measure: true }),
+    });
+  let fetched: Awaited<ReturnType<typeof fetchBranch>>;
+  if (options.listing) {
+    fetched = await walk(options.measure === true);
+  } else {
+    for (let page = 1; ; page++) {
+      const listed = await call<{ sha: string }[]>(
+        "GET",
+        `/commits?sha=${encodeURIComponent(defaultBranch)}&per_page=${DEFAULT_MAX_COMMITS}${page > 1 ? `&page=${page}` : ""}`,
+      );
+      onDefaultBranch.push(...listed.map(({ sha }) => sha));
+      const last =
+        listed.length < DEFAULT_MAX_COMMITS || page >= MAX_LISTING_PAGES;
+      try {
+        fetched = await walk(last && options.measure === true);
+        break;
+      } catch (error) {
+        if (!(error instanceof TooFarError) || last) throw error;
       }
     }
   }
@@ -1221,16 +1359,201 @@ async function fetchStartBranch(options: {
   );
   const mergeBase =
     onDefaultBranch.find((sha) => touching.has(sha)) ??
-    (onDefault ? await mergeBaseOf(g, [onDefault, tip]) : "");
-  if (mergeBase) {
-    await g(["update-ref", `${FETCHED_BASES}${mergeBase}`, mergeBase]);
+    (onDefault ? await mergeBaseHere(g, onDefault, tip, fetched.walked) : "");
+  return { fetched, mergeBase, onDefaultBranch };
+}
+
+/**
+ * The merge base of `onDefault` with a walk that ended at commits already here (an earlier fetch of
+ * the same branch, a branch it is stacked on) rather than at the listing: taken over the tip and the
+ * present commits the walk stopped at, since a dry run's tip isn't written yet. "" when none.
+ */
+async function mergeBaseHere(
+  g: Git,
+  onDefault: string,
+  tip: string,
+  walked: Map<string, string[]>,
+): Promise<string> {
+  const ends = new Set([
+    tip,
+    ...[...walked.values()].flat().filter((sha) => !walked.has(sha)),
+  ]);
+  const here: string[] = [];
+  for (const sha of ends) if (await present(g, sha)) here.push(sha);
+  return here.length > 0 ? await mergeBaseOf(g, [onDefault, ...here]) : "";
+}
+
+/** What `fetch` did, for the lines `fetchMain` prints. */
+export type FetchedBranch = {
+  branch: string;
+  sha: string;
+  defaultBranch: string;
+  mergeBase: string;
+  /** Commits written for each side, the merge base itself not counted. */
+  branchWalked: number;
+  defaultWalked: number;
+};
+
+/** A `TooFarError` as the refusal the agent reads, with how many commits a fetch would need. */
+function tooFarRefusal(
+  side: string,
+  base: string,
+  max: number,
+): (error: unknown) => never {
+  return (error) => {
+    if (!(error instanceof TooFarError)) throw error;
+    const needed = error.needed
+      ? error.needed.exact
+        ? `${commits(error.needed.count)}`
+        : `more than ${commits(error.needed.count)}`
+      : `more than ${commits(max)}`;
+    throw new Error(
+      `${side} is too far from its merge base with ${base} to fetch: it takes ${needed}, and a fetch takes at most ${max}. Nothing was fetched`,
+    );
+  };
+}
+
+/**
+ * Brings GitHub's `branch` into the clone with enough history on both sides to reach its merge
+ * base with the default branch: `branch` down to the merge base, and the clone's `origin/<default>`
+ * down to the same commit, so the two join there and `git merge origin/<branch>` has a base to
+ * work from. The merge base is the newest commit of GitHub's default-branch listing the branch's
+ * history touches; the compare endpoint would say it directly, but the gateway refuses `..` in a
+ * path. Both walks are planned before anything is written, so one past `maxCommits`, a merge base
+ * `origin/<default>` hasn't reached (the default branch moved on: `sync` first) or none at all
+ * refuses with the clone as it was. Points `origin/<branch>` at the tip and records the merge base
+ * the way a start branch's fetch does. It reads GitHub and writes objects and refs here, nothing else.
+ */
+export async function fetchOtherBranch(options: {
+  repoDir: string;
+  call: Call;
+  branch: string;
+  maxCommits?: number;
+}): Promise<FetchedBranch> {
+  const { repoDir, call, branch } = options;
+  const g = git(repoDir);
+  const max = options.maxCommits ?? DEFAULT_MAX_COMMITS;
+  const defaultBranch = await defaultBranchOf(g);
+  const valid =
+    !branch.startsWith("-") &&
+    branch !== "HEAD" &&
+    !/^(refs|origin)\//.test(branch) &&
+    (await g(["check-ref-format", `refs/heads/${branch}`]).then(
+      () => true,
+      () => false,
+    ));
+  if (!valid) {
+    const bare = branch.replace(
+      /^(refs\/(remotes\/origin|heads)|origin)\//,
+      "",
+    );
+    throw new BranchNameError(
+      bare !== branch && bare !== ""
+        ? `${branch} is not a branch name; name the branch as GitHub does, without its prefix: fetch ${bare}`
+        : branch === "HEAD"
+          ? "HEAD is not a branch on GitHub; name the branch to bring in: fetch <branch>"
+          : branch.startsWith("refs/")
+            ? `${branch} is a ref, not a branch name; fetch takes only a branch name as GitHub shows it: fetch <branch>`
+            : branch.startsWith("-")
+              ? `${branch} is not a branch name (it starts with a dash); pass the branch's own name: fetch <branch>`
+              : `${branch} is not a valid branch name; pass the name GitHub shows for the branch (see \`git check-ref-format\` for what a name may hold)`,
+    );
   }
-  for (const anchor of fetched.anchors) {
-    if (anchor !== mergeBase) {
-      await g(["update-ref", `${FETCHED_JOINS}${anchor}`, anchor]);
+  if (branch === defaultBranch) {
+    throw new Error(
+      `${branch} is the default branch; \`sync\` brings it up to date. Nothing was fetched`,
+    );
+  }
+  const tip = await remoteTip(call, branch);
+  const defaultTip = await resolved(g, `refs/remotes/origin/${defaultBranch}`);
+  if (!defaultTip) {
+    throw new Error(
+      `this clone has no origin/${defaultBranch} to join ${branch} to. Nothing was fetched`,
+    );
+  }
+  const cached = cachingCommits(call);
+  const over = { repoDir, call: cached, branch, tip, defaultBranch };
+  const planned = await fetchOverDefault({
+    ...over,
+    maxCommits: max,
+    dryRun: true,
+    measure: true,
+  }).catch(tooFarRefusal(branch, defaultBranch, max));
+  const { mergeBase, onDefaultBranch } = planned;
+  if (!mergeBase) {
+    throw new Error(
+      `GitHub shows no merge base between ${defaultBranch} and ${branch}, so there is nothing to join them at. Nothing was fetched`,
+    );
+  }
+  const newer = new Error(
+    `the merge base of ${defaultBranch} and ${branch} (${short(mergeBase)}) is newer than this clone's origin/${defaultBranch} (${short(defaultTip)}); run \`sync\` first to bring ${defaultBranch} up to date. Nothing was fetched`,
+  );
+  // the listing is newest first and read without gaps: a lower index is a newer commit, and a
+  // clone tip past the pages read is older than any of them
+  const tipAt = onDefaultBranch.indexOf(defaultTip);
+  const baseAt = onDefaultBranch.indexOf(mergeBase);
+  if (baseAt !== -1 && (tipAt === -1 || baseAt < tipAt)) throw newer;
+  // every listed commit from the merge base down: a branch merged into the default branch after the
+  // merge base but cut before it would otherwise lead the walk down its own history to the root
+  const stopAt = baseAt === -1 ? [mergeBase] : onDefaultBranch.slice(baseAt);
+  const defaultSide = {
+    repoDir,
+    call: cached,
+    branch: defaultBranch,
+    tip: defaultTip,
+    stopAt,
+    maxCommits: max,
+    walkCuts: true,
+    keepRef: true,
+  };
+  const defaultPlan = await fetchBranch({
+    ...defaultSide,
+    dryRun: true,
+    measure: true,
+  }).catch(tooFarRefusal(defaultBranch, branch, max));
+  const reached =
+    defaultPlan.anchors.includes(mergeBase) ||
+    defaultPlan.walked.has(mergeBase) ||
+    [...defaultPlan.walked.values()].some((parents) =>
+      parents.includes(mergeBase),
+    ) ||
+    ((await present(g, mergeBase)) &&
+      (await isAncestorIn(g, mergeBase, defaultTip)));
+  if (!reached) throw newer;
+
+  // origin/<branch> moves last, so a fetch that stops part-way leaves every ref as it was
+  const { fetched } = await fetchOverDefault({
+    ...over,
+    maxCommits: max,
+    listing: onDefaultBranch,
+    keepRef: true,
+  });
+  const defaultFetched = await fetchBranch(defaultSide);
+  for (const side of [defaultTip, tip]) {
+    if (!(await isAncestorIn(g, mergeBase, side))) {
+      throw new Error(
+        `${short(mergeBase)} is not in the history of ${short(side)} after the fetch, so ${branch} and ${defaultBranch} are not joined there; origin/${branch} was left where it was`,
+      );
     }
   }
-  return tip;
+  await recordJoins(g, mergeBase, [
+    ...fetched.anchors,
+    ...defaultFetched.anchors,
+  ]);
+  await moveRef(g, `refs/remotes/origin/${branch}`, tip, fetched.previous);
+  const listed = new Set(onDefaultBranch);
+  const stops = new Set(stopAt);
+  return {
+    branch,
+    sha: tip,
+    defaultBranch,
+    mergeBase,
+    branchWalked: [...fetched.walked.keys()].filter((c) => !listed.has(c))
+      .length,
+    defaultWalked: [...defaultFetched.walked.keys()].filter(
+      (c) => !stops.has(c),
+    ).length,
+  };
 }
 
 export { STARTS };
@@ -1458,6 +1781,117 @@ export async function syncMain(
   }
 }
 
+export const FETCH_USAGE = "fetch <branch>";
+
+/** What `fetch --help` prints under the usage line. */
+export const FETCH_HELP = [
+  "Brings another GitHub branch into this sandbox, with its history and the default branch's down",
+  "to their merge base, so `git merge origin/<branch>` or `git diff origin/<branch>` works.",
+  "`git fetch` always fails here for a private repo: the run's runner does this one, through the",
+  "connector this command never holds. It only reads GitHub and writes git objects and refs here,",
+  "so it asks no approval. It refuses, leaving the clone as it was, for a branch GitHub doesn't have,",
+  "the default branch itself, a branch with no merge base with the default branch, a merge base newer",
+  `than origin/<default> (run \`sync\` first), or a side more than ${DEFAULT_MAX_COMMITS} commits from the merge base.`,
+  "Name the branch as GitHub does, without `origin/`.",
+].join("\n");
+
+/**
+ * `runner.mjs fetch <branch>`, run by the agent through the runner: `fetchOtherBranch` under the
+ * repo lock. Prints the branch, its tip, the merge base and the commits walked on each side, and
+ * returns 0; 2 for a usage or config error, 1 for a refusal, with the reason on stderr.
+ */
+export async function fetchMain(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  io: { cwd: string; stdout: (s: string) => void; stderr: (s: string) => void },
+  deps: {
+    lockWaitS?: number;
+    warn?: (message: string) => void;
+    /** Lowers the most commits a side may walk, for a test. */
+    maxCommits?: number;
+    /**
+     * Aborted when the caller has gone: stops the fetch while it waits for the repo lock or at its
+     * next GitHub read, so the lock is let go. Refs move last, so they stay where they were.
+     */
+    signal?: AbortSignal;
+  } = {},
+): Promise<number> {
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.stdout(`usage: ${FETCH_USAGE}\n${FETCH_HELP}\n`);
+    return 0;
+  }
+  const [branch, ...rest] = argv;
+  if (!branch || rest.length > 0) {
+    io.stderr(`sky fetch: takes one branch name\nusage: ${FETCH_USAGE}\n`);
+    return 2;
+  }
+  const connectorId = env[CONNECTOR_ENV];
+  if (!connectorId) {
+    io.stderr(
+      `sky fetch: ${CONNECTOR_ENV} is not set; set a connector secret: sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>\n`,
+    );
+    return 2;
+  }
+  try {
+    const common = await inTree(
+      io.cwd,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    );
+    const repoDir = dirname(common);
+    const { owner, repo } = parseOrigin(
+      await git(repoDir)(["remote", "get-url", "origin"]),
+    );
+    const reach = gateway({
+      gatewayUrl: env[GATEWAY_URL_ENV] || DEFAULT_GATEWAY_URL,
+      connectorId,
+      owner,
+      repo,
+      progress: (line) => io.stderr(`${line}\n`),
+      ...(deps.warn && { warn: deps.warn }),
+    });
+    const call = deps.signal ? stoppingOn(reach, deps.signal) : reach;
+    const done = await withRepoLock(
+      repoDir,
+      () =>
+        fetchOtherBranch({
+          repoDir,
+          call,
+          branch,
+          ...(deps.maxCommits !== undefined && {
+            maxCommits: deps.maxCommits,
+          }),
+        }),
+      deps.lockWaitS ?? SYNC_LOCK_WAIT_S,
+      deps.signal,
+    );
+    io.stdout(
+      [
+        `branch: ${done.branch}`,
+        `tip: ${done.sha}`,
+        `merge base with ${done.defaultBranch}: ${done.mergeBase}`,
+        `walked: ${commits(done.branchWalked)} of ${done.branch}, ${commits(done.defaultWalked)} of ${done.defaultBranch}`,
+        `origin/${done.branch} points at the tip, joined to origin/${done.defaultBranch} at the merge base; \`git merge origin/${done.branch}\` has its base.`,
+      ]
+        .map((line) => `${line}\n`)
+        .join(""),
+    );
+    return 0;
+  } catch (error) {
+    if (error instanceof BranchNameError) {
+      io.stderr(`sky fetch: ${error.message}\nusage: ${FETCH_USAGE}\n`);
+      return 2;
+    }
+    io.stderr(
+      error instanceof RepoLockBusyError
+        ? "sky fetch: the repo is busy: another run is writing the shared repo; try again in a minute\n"
+        : `sky fetch: ${messageOf(error)}\n`,
+    );
+    return 1;
+  }
+}
+
 /**
  * `syncOwnBranch` for the worktree at `cwd`, on the GitHub branch `branch` names or else the one
  * `publish` would send it to. A failure is reported as a refusal, so the default branch's result
@@ -1510,7 +1944,9 @@ async function syncWorktreeBranch(options: {
       return {
         ok: false,
         lines: [
-          `${branch} is not a valid branch name; see \`git check-ref-format\`. Nothing was changed.`,
+          branch.startsWith("refs/")
+            ? `${branch} is a ref, not a branch name; \`--branch\` takes only a branch name as GitHub shows it. Nothing was changed.`
+            : `${branch} is not a valid branch name; see \`git check-ref-format\`. Nothing was changed.`,
         ],
       };
     }

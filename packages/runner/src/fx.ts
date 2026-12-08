@@ -17,11 +17,12 @@
  * call runs, `reject_once` when a person denies it, `cancelled` when the run ends first, and never
  * `allow_always`, which would let the rest of the session's calls past the policy.
  *
- * The agent's `publish` and `sync` are shell commands, as in Claude Code: `node /opt/sky/runner.mjs
- * publish …`. The runner can't put the call's one-time token in front of a command fx runs as written,
- * so the permission request for exactly that command writes the token to a file only the call reads
- * (`BROKER_TOKEN_FILE_ENV`), and removes it when the call ends. The broker's own approval is the
- * person's, so the Bash call itself asks nothing.
+ * The agent's `publish`, `sync` and `fetch` are shell commands, as in Claude Code: `node
+ * /opt/sky/runner.mjs publish …`. The runner can't put the call's one-time token in front of a
+ * command fx runs as written, so the permission request for exactly that command writes the token to
+ * a file only the call reads (`BROKER_TOKEN_FILE_ENV`), and removes it when the call ends. The
+ * broker's own approval of a `publish` or `sync` is the person's, and a `fetch` needs none, so the
+ * Bash call itself asks nothing.
  *
  * Not carried over: the gateway key leaves the runner's env but is handed to fx, whose shell tool
  * inherits it, so the agent's commands can read it (Codex's proxy keeps it away from them; doing the

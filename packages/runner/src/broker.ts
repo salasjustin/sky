@@ -18,7 +18,7 @@ import {
 } from "./publish.js";
 import { recordPublished } from "./published.js";
 import { STORED_OBJECTS_ENV } from "./store.js";
-import { syncMain } from "./sync.js";
+import { fetchMain, syncMain } from "./sync.js";
 
 const run = promisify(execFile);
 
@@ -50,6 +50,11 @@ const BrokerRequest = z.discriminatedUnion("op", [
     token: z.string().optional(),
     branch: z.string().optional(),
   }),
+  z.object({
+    op: z.literal("fetch"),
+    token: z.string().optional(),
+    branch: z.string(),
+  }),
 ]);
 export type BrokerRequest = z.infer<typeof BrokerRequest>;
 
@@ -59,17 +64,21 @@ export type BrokerReply =
   | { t: "err"; s: string }
   | { t: "exit"; code: number };
 
+/** The agent's own commands the broker serves: `fetch` asks no approval, the others open one. */
+export type BrokerOp = "publish" | "sync" | "fetch";
+
 /**
- * Whether `command` is exactly the agent's own `publish` or `sync` call: the runner's script run by
- * the runner's node, named by its full path or by the bare word `node` (see `onRunnerNode`), as one
- * plain command, nothing chained, substituted, redirected or wrapped. Those
- * ask nothing as Bash calls, because the broker opens the approval for them; any other form of the
- * same words is judged by the approval policy like any command.
+ * Whether `command` is exactly the agent's own `publish`, `sync` or `fetch` call: the runner's
+ * script run by the runner's node, named by its full path or by the bare word `node` (see
+ * `onRunnerNode`), as one plain command, nothing chained, substituted, redirected or wrapped. Those
+ * ask nothing as Bash calls, because the broker opens the approval for them (`fetch` has none: it
+ * only reads GitHub); any other form of the same words is judged by the approval policy like any
+ * command.
  */
 export function brokerCallOp(
   command: string,
   runner: { execPath: string; script: string | undefined },
-): "publish" | "sync" | undefined {
+): BrokerOp | undefined {
   if (runner.script === undefined) return undefined;
   let words: string[] | undefined;
   try {
@@ -85,7 +94,7 @@ export function brokerCallOp(
     !(program === "node" && startsWithBareNode(command))
   )
     return undefined;
-  return op === "publish" || op === "sync" ? op : undefined;
+  return op === "publish" || op === "sync" || op === "fetch" ? op : undefined;
 }
 
 // the bare word `node`, unquoted, as the command's first word, with only space or tab around it: the
@@ -106,7 +115,7 @@ export function onRunnerNode(command: string, execPath: string): string {
   return command.replace(BARE_NODE, (_, lead: string) => `${lead}${program}`);
 }
 
-/** Whether `command` is the agent's own `publish` or `sync` call; see `brokerCallOp`. */
+/** Whether `command` is the agent's own `publish`, `sync` or `fetch` call; see `brokerCallOp`. */
 export const isBrokerCall = (
   command: string,
   runner: { execPath: string; script: string | undefined },
@@ -382,6 +391,8 @@ export type BrokerDeps = {
   warn: (message: string) => void;
   /** Runs `sync`; `syncMain` unless a test stands in. */
   syncRun?: typeof syncMain;
+  /** Runs `fetch`; `fetchMain` unless a test stands in. */
+  fetchRun?: typeof fetchMain;
   /** Runs `publish`; `publishWith` unless a test stands in. */
   publishRun?: typeof publishWith;
 };
@@ -393,7 +404,7 @@ export type Broker = {
    * call carries: the runner puts it in front of the command, so the client sends it. Used once,
    * and void when the call ends (`release`).
    */
-  issue: (toolUseId: string, op: "publish" | "sync") => string;
+  issue: (toolUseId: string, op: BrokerOp) => string;
   /** The call ended: its token, used or not, serves nothing more. */
   release: (toolUseId: string) => void;
 };
@@ -478,10 +489,11 @@ export async function readBodyFile(
 }
 
 /**
- * The runner's socket for the agent's `publish` and `sync`. The commands are thin clients: they
- * send their arguments, and the runner, which alone holds the GitHub connector, does the work,
- * after one approval each that it opens itself. The worktree and branch are the runner's own state,
- * never the request's. A request that arrives while another is being served waits its turn.
+ * The runner's socket for the agent's `publish`, `sync` and `fetch`. The commands are thin clients:
+ * they send their arguments, and the runner, which alone holds the GitHub connector, does the work,
+ * after one approval each for `publish` and `sync` that it opens itself; `fetch` asks none. The
+ * worktree and branch are the runner's own state, never the request's. A request that arrives while
+ * another is being served waits its turn.
  */
 export async function startBroker(deps: BrokerDeps): Promise<Broker> {
   rmSync(deps.socketPath, { force: true });
@@ -490,7 +502,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
   // the one-time tokens of the agent's own calls that are running: a request is served only on one
   const grants = new Map<
     string,
-    { toolUseId: string; op: "publish" | "sync"; used: boolean; live: boolean }
+    { toolUseId: string; op: BrokerOp; used: boolean; live: boolean }
   >();
   const refused = (op: BrokerRequest["op"]) =>
     `sky ${op}: refused: the runner serves a request only for the agent's own plain ${op} call while it runs, and this request doesn't carry that call's unused token; nothing was sent. Run the command exactly as the session instructions give it, as one plain command: nothing chained, piped, redirected or wrapped\n`;
@@ -506,7 +518,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
       stdout: (s: string) => send({ t: "out", s }),
       stderr: (s: string) => send({ t: "err", s }),
     };
-    const name = request.op === "publish" ? "sky publish" : "sky sync";
+    const name = `sky ${request.op}`;
     // before anything is read or sent: while the connector could be read from the runner, no request
     // is served
     const exposed = deps.sealProblem();
@@ -556,6 +568,18 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
             );
           });
         }
+        send({ t: "exit", code });
+        return;
+      }
+      if (request.op === "fetch") {
+        // reads GitHub and writes objects and refs in the clone: no approval, nothing leaves the
+        // sandbox. A call that has gone stops it, queued or at its next GitHub read, freeing the lock
+        const code = await (deps.fetchRun ?? fetchMain)(
+          [request.branch],
+          deps.env,
+          io,
+          { warn: deps.warn, signal: gone },
+        );
         send({ t: "exit", code });
         return;
       }

@@ -2,7 +2,11 @@ import { appendFileSync, existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { brokerPublishMain, brokerSyncMain } from "./broker-client.js";
+import {
+  brokerFetchMain,
+  brokerPublishMain,
+  brokerSyncMain,
+} from "./broker-client.js";
 import {
   removeCredentialFilesNow,
   removeCredentialFilesOnExit,
@@ -70,7 +74,7 @@ function refuse(message: string): void {
 }
 
 const NOT_A_RUN =
-  "only the Sky API starts a run (an agent's own commands are `runner.mjs publish` and `runner.mjs sync`)";
+  "only the Sky API starts a run (an agent's own commands are `runner.mjs publish`, `sync` and `fetch`)";
 
 async function step<T>(name: string, task: () => Promise<T>): Promise<T> {
   const started = Date.now();
@@ -382,6 +386,8 @@ const commands: Record<
   publish: (argv, env) =>
     brokerPublishMain(argv, env, { cwd: process.cwd(), ...io }),
   sync: (argv, env) => brokerSyncMain(argv, env, { cwd: process.cwd(), ...io }),
+  fetch: (argv, env) =>
+    brokerFetchMain(argv, env, { cwd: process.cwd(), ...io }),
   // the stdio MCP server a Codex run starts for `sky_publish` and `sky_sync`: it holds no connector,
   // only the run's tools socket and secret that Codex passes it
   "codex-tools": (argv, env) =>

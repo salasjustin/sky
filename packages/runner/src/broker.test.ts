@@ -35,9 +35,13 @@ import {
   startBroker,
   syncAsk,
 } from "./broker.js";
-import { brokerPublishMain, brokerSyncMain } from "./broker-client.js";
+import {
+  brokerFetchMain,
+  brokerPublishMain,
+  brokerSyncMain,
+} from "./broker-client.js";
 import { readPublished } from "./published.js";
-import type { syncMain } from "./sync.js";
+import type { fetchMain, syncMain } from "./sync.js";
 
 const GATEWAY = "https://gateway.test/v1/gateway/github";
 const CONNECTOR = "conn_123";
@@ -207,7 +211,11 @@ async function client(
     token === undefined
       ? running?.issue(
           `call_${++calls}`,
-          command === brokerPublishMain ? "publish" : "sync",
+          command === brokerPublishMain
+            ? "publish"
+            : command === brokerFetchMain
+              ? "fetch"
+              : "sync",
         )
       : token || undefined;
   const status = await command(
@@ -430,6 +438,114 @@ test("sync asks the same way: one approval naming the branch and the work it may
   expect(syncRun.mock.calls[0]?.[0]).toEqual(["--branch", "feature/x"]);
   // the runner's own env, with the connector, and not anything the request said
   expect(syncRun.mock.calls[0]?.[1]).toMatchObject(ENV);
+});
+
+test("fetch asks no one: the runner runs it on the branch named, with its own env", async () => {
+  const asked = vi.fn(async () => approved);
+  const fetchRun = vi.fn<typeof fetchMain>(async (_argv, _env, io) => {
+    io.stdout("branch: sync/upstream\n");
+    return 0;
+  });
+  const { socketPath } = await broker(asked, { fetchRun });
+
+  const { status, stdout } = await client(
+    brokerFetchMain,
+    ["sync/upstream"],
+    socketPath,
+  );
+
+  expect({ status, stdout }).toEqual({
+    status: 0,
+    stdout: "branch: sync/upstream\n",
+  });
+  expect(asked).not.toHaveBeenCalled();
+  expect(fetchRun).toHaveBeenCalledOnce();
+  expect(fetchRun.mock.calls[0]?.[0]).toEqual(["sync/upstream"]);
+  expect(fetchRun.mock.calls[0]?.[1]).toMatchObject(ENV);
+});
+
+test("fetch takes one branch name, and a request without the running call's token is refused", async () => {
+  const fetchRun = vi.fn<typeof fetchMain>(async () => 0);
+  const { socketPath } = await broker(async () => approved, { fetchRun });
+
+  const none = await client(brokerFetchMain, [], socketPath);
+  const two = await client(brokerFetchMain, ["a", "b"], socketPath);
+  const tokenless = await client(brokerFetchMain, ["a"], socketPath, false);
+
+  expect([none.status, two.status]).toEqual([2, 2]);
+  expect(tokenless.status).toBe(1);
+  expect(tokenless.stderr).toContain("refused");
+  expect(fetchRun).not.toHaveBeenCalled();
+});
+
+test("a token issued for one command serves no other", async () => {
+  const asked = vi.fn(async () => approved);
+  const fetchRun = vi.fn<typeof fetchMain>(async () => 0);
+  const syncRun = vi.fn<typeof syncMain>(async () => 0);
+  const { socketPath, started } = await broker(asked, { fetchRun, syncRun });
+
+  const publishOnFetch = await client(
+    brokerPublishMain,
+    ["--title", "T"],
+    socketPath,
+    started.issue("call_a", "fetch"),
+  );
+  const syncOnFetch = await client(
+    brokerSyncMain,
+    [],
+    socketPath,
+    started.issue("call_b", "fetch"),
+  );
+  const fetchOnSync = await client(
+    brokerFetchMain,
+    ["a"],
+    socketPath,
+    started.issue("call_c", "sync"),
+  );
+
+  for (const [name, result] of [
+    ["publish", publishOnFetch],
+    ["sync", syncOnFetch],
+    ["fetch", fetchOnSync],
+  ] as const) {
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(`sky ${name}: refused`);
+  }
+  expect(asked).not.toHaveBeenCalled();
+  expect(fetchRun).not.toHaveBeenCalled();
+  expect(syncRun).not.toHaveBeenCalled();
+});
+
+test("a fetch token serves one request, and the second use is refused", async () => {
+  const fetchRun = vi.fn<typeof fetchMain>(async () => 0);
+  const { socketPath, started } = await broker(async () => approved, {
+    fetchRun,
+  });
+  const token = started.issue("call_once", "fetch");
+
+  const first = await client(brokerFetchMain, ["a"], socketPath, token);
+  const second = await client(brokerFetchMain, ["a"], socketPath, token);
+
+  expect(first.status).toBe(0);
+  expect(second.status).toBe(1);
+  expect(second.stderr).toContain("sky fetch: refused");
+  expect(fetchRun).toHaveBeenCalledOnce();
+});
+
+test("fetch on a codex run says it works only in Claude Code runs, and sends the runner nothing", async () => {
+  let stderr = "";
+
+  const status = await brokerFetchMain(
+    ["sync/upstream"],
+    { SKY_CODEX_RUN: "tools" },
+    { cwd: work, stdout: () => {}, stderr: (s) => (stderr += s) },
+  );
+
+  expect(status).toBe(2);
+  expect(stderr).toBe(
+    "sky fetch: runner.mjs fetch works only in Claude Code runs; this Codex run can't fetch another branch. Nothing was fetched.\n",
+  );
 });
 
 test("the approval names the agent's call the request came from", async () => {
@@ -939,6 +1055,8 @@ test.each([
   ],
   ["/usr/bin/node /opt/sky/runner.mjs sync", true],
   ["/usr/bin/node /opt/sky/runner.mjs sync --branch feature/x", true],
+  ["/usr/bin/node /opt/sky/runner.mjs fetch sync/upstream-abc", true],
+  ["/usr/bin/node /opt/sky/runner.mjs fetch sync/upstream-abc | cat", false],
   // chained, piped, wrapped, substituted, redirected: judged as any command is
   ["/usr/bin/node /opt/sky/runner.mjs publish --title T && echo done", false],
   ["/usr/bin/node /opt/sky/runner.mjs publish --title T | cat", false],
@@ -968,6 +1086,8 @@ test.each([
   ],
   ["node /opt/sky/runner.mjs sync", true],
   ["node /opt/sky/runner.mjs sync --branch feature/x", true],
+  ["node /opt/sky/runner.mjs fetch sync/upstream-abc", true],
+  ["node /opt/sky/runner.mjs fetch sync/upstream-abc && git merge x", false],
   ["node /opt/sky/runner.mjs publish --title T && echo done", false],
   ["node /opt/sky/runner.mjs publish --title T | cat", false],
   ["node /opt/sky/runner.mjs sync 2>&1", false],
