@@ -182,10 +182,10 @@ export type UsageProbe = ReturnType<typeof createUsageProbe>;
  * An accepted probe with no window full clears the subscription's stored limit. A subscription the
  * probe finds full is marked limited until its full window resets, or for `UNKNOWN_RESET_MS` when
  * the answer gives no reset. One refused with a 429 and no window full is held until the earliest
- * reset the answer gives, else for `UNKNOWN_RESET_MS`, unless it is already limited for longer. A probe that fails,
- * or whose token is refused (401, 403), is logged by name, leaves the stored reading as it was, and
- * is not tried again for `USAGE_STALE_MS`; meanwhile `failedRecently` is true for that
- * subscription, and `refusedRecently` too when its token was refused.
+ * reset the answer gives, else for `UNKNOWN_RESET_MS`, unless it is already limited for longer. A
+ * probe that fails, or whose token is refused (401, 403), is logged by name, leaves the stored
+ * reading as it was, and is not tried again for `USAGE_STALE_MS`; meanwhile `failedRecently` is
+ * true for that subscription, and `refusedRecently` too when its token was refused.
  */
 export function createUsageProbe({
   db,
