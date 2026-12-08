@@ -19,6 +19,7 @@ import { internalRoutes } from "./internal.js";
 import { keyRoutes } from "./keys.js";
 import { laneRoutes } from "./lanes.js";
 import { createLauncher } from "./launch.js";
+import { createLeases, type Leases } from "./leases.js";
 import { createPreviews } from "./previews.js";
 import { wakeLaunch } from "./probe.js";
 import { createProvisioner } from "./provision.js";
@@ -49,6 +50,11 @@ export type AppDeps = {
   launchWakeMs?: number;
   /** The pauses between a retry's waits for the failed run's runner to exit, one per extra wait; 5, 15, 30 and 60 s unless a test shortens them. */
   runnerExitBackoffMs?: number[];
+  /** How often a v2 sprite's memory is read again while under the floor, and for how long; 5 s and 60 s unless a test shortens them. */
+  memoryRereadMs?: number;
+  memoryRereadWindowMs?: number;
+  /** Holds v2 sprites with working runs; `boot` renews its leases on a timer. One that is never renewed by default. */
+  leases?: Leases;
   /** The bound on a Sprites call that should answer promptly; 60 s unless a test shortens it. */
   spritesTimeoutMs?: number;
   /** How long the sprite calls before a launch may take (the follow-up's wait for the previous runner, the branch check); 20 s, inside the CLI's 30 s request timeout, unless a test shortens it. */
@@ -81,6 +87,9 @@ export function createApp({
   launchWatchMs = 3_000,
   launchWakeMs = 90_000,
   runnerExitBackoffMs,
+  memoryRereadMs,
+  memoryRereadWindowMs,
+  leases = createLeases({ db, log, nudgeDeliveries }),
   spritesTimeoutMs = SPRITES_TIMEOUT_MS,
   preLaunchDeadlineMs = 20_000,
   previewBuildCapMs,
@@ -101,6 +110,7 @@ export function createApp({
     longTimeoutMs: config.spritesLongTimeoutMs,
     onExecKilled,
     health,
+    leases,
   };
   const ensureBundle = createBundleInstaller(
     spriteOps,
@@ -129,6 +139,8 @@ export function createApp({
     watchMs: launchWatchMs,
     wakeAfterMs: launchWakeMs,
     runnerExitBackoffMs,
+    memoryRereadMs,
+    memoryRereadWindowMs,
     wake: (runId, spriteName) => wakeLaunch(spriteOps, runId, spriteName, log),
   });
   // a drain lives in one process, so launches a previous one held are released as this one comes up

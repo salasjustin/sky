@@ -44,12 +44,17 @@ export const spriteApiFrom = (env: NodeJS.ProcessEnv) => {
   return { socketPath, onSprite: socketPath === undefined };
 };
 
+/** Whether the API set this runner up on a Sprites 2 sprite, which it holds with a keep-awake lease. */
+export const onSpritesV2 = (env: NodeJS.ProcessEnv) =>
+  env.SKY_SPRITES_VERSION === "v2";
+
 /**
  * Keeps the sprite from pausing while the runner lives, except from `pause` to `resume`: a sprite
  * pauses once idle and drops open connections even on a warm pause, so the run is held by a Tasks
  * API task the API takes before the runner starts; the runner refreshes it, or creates it if that
- * hold failed, on an interval (a task lives an hour at most) and deletes it on `release`. Never
- * throws: a failed call is one line on `warn`. `report`, which also never throws, sends the API what
+ * hold failed, on an interval (a task lives an hour at most) and deletes it on `release`. On a
+ * Sprites 2 sprite (`v2`) the API holds the sprite with its own lease, and this takes no hold.
+ * Never throws: a failed call is one line on `warn`. `report`, which also never throws, sends the API what
  * the runner's local log can't show once the sprite is asleep: the first hold giving up on its quick
  * retries and, once a hold has landed, the first failure of each streak of failed refreshes.
  */
@@ -64,6 +69,8 @@ export function holdSprite(options: {
    * said once on `warn`, never retried or reported. Defaults to true when `socketPath` is unset.
    */
   onSprite?: boolean;
+  /** True on a Sprites 2 sprite, which the API holds itself: no hold is taken and the socket is never called. */
+  v2?: boolean;
   refreshMs?: number;
   firstRetryMs?: number;
   /** How long after the start the first hold may begin another attempt; one begun in time runs to its own timeout. */
@@ -71,6 +78,16 @@ export function holdSprite(options: {
   /** The run's stop: abandons the first hold's retries and its in-flight PUT, settling `ready` unheld. */
   signal?: AbortSignal;
 }): SpriteHold {
+  // the API holds a v2 sprite with its own keep-awake lease and Sprites 2 serves no Tasks API, so
+  // there is nothing to take, refresh or let go, and the socket is never touched
+  if (options.v2) {
+    return {
+      ready: Promise.resolve(true),
+      release: async () => {},
+      pause: async () => {},
+      resume: async () => {},
+    };
+  }
   const socketPath = options.socketPath ?? SPRITE_API_SOCKET;
   const onSprite = options.onSprite ?? options.socketPath === undefined;
   const path = `/v1/tasks/${spriteTaskNameFor(options.runId)}`;

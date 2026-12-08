@@ -8,6 +8,7 @@ import { createApp } from "./app.js";
 import type { Config } from "./config.js";
 import { createDispatcher } from "./deliveries.js";
 import { signalRunner } from "./launch.js";
+import { createLeases } from "./leases.js";
 import { failInterruptedPreviews, sweepExpiredPreviews } from "./previews.js";
 import { createRunProber } from "./probe.js";
 import { failInterruptedProvisioning } from "./provision.js";
@@ -115,6 +116,7 @@ export function boot(
     onExecKilled: (spriteName) => void prober.probeSprite(spriteName),
     health: createSpriteHealth({ db, secrets, log }),
   };
+  const leases = createLeases({ db, log, nudgeDeliveries: dispatcher.nudge });
   const prober = createRunProber({
     db,
     sprites: spriteOps,
@@ -172,6 +174,8 @@ export function boot(
   );
   sweeper.unref();
   dispatcher.start();
+  // the first renewal picks up the runs a previous process left active, from their rows
+  const stopLeasing = leases.start(spriteOps);
   const closing = new AbortController();
   // one listener per open stream or parked poll; past 10, Node would warn of a leak that isn't one
   setMaxListeners(0, closing.signal);
@@ -184,6 +188,7 @@ export function boot(
       spritesBeta,
       log,
       nudgeDeliveries: dispatcher.nudge,
+      leases,
       onExecKilled: spriteOps.onExecKilled,
       health: spriteOps.health,
       secrets,
@@ -191,7 +196,10 @@ export function boot(
     }),
     /** Ends every event stream with a `server.shutdown` frame and answers parked event polls; call before `shutdown`. */
     closeStreams: () => closing.abort(),
-    stopSweeping: () => clearInterval(sweeper),
+    stopSweeping: () => {
+      clearInterval(sweeper);
+      stopLeasing();
+    },
     stopDelivering: dispatcher.stop,
   };
 }

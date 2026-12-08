@@ -6,6 +6,7 @@ import {
   type SpritesClient,
 } from "@fly/sprites";
 import type { SpritesVersion } from "@sky/shared";
+import type { Leases } from "./leases.js";
 import { type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import type { SpriteHealth } from "./sprite-health.js";
 
@@ -54,6 +55,8 @@ export type SpriteOps = {
    * sprite stopped answering, and clear it when one does.
    */
   health?: SpriteHealth;
+  /** Holds each v2 sprite that has a run working with a renewed keep-awake lease; absent, a hold is one plain lease. */
+  leases?: Leases;
 };
 
 export const SPRITES_TIMEOUT_MS = 60_000;
@@ -279,8 +282,9 @@ async function createV2Sprite(
 }
 
 /**
- * Holds a v2 sprite awake for `durationMs` (the API allows an hour at most) with a keep-awake lease.
- * Sky lets a lease lapse to let a sprite go; `DELETE /keep-awake` would end one early.
+ * Holds a v2 sprite awake for `durationMs` (the API allows an hour at most) with a keep-awake lease,
+ * which also starts the sprite if it is stopped. Each lease replaces the last, so it is renewed
+ * before it ends; `endKeepAwake` ends one early.
  */
 export function keepSpriteAwake(
   ops: SpriteOps,
@@ -296,6 +300,27 @@ export function keepSpriteAwake(
       const res = await v2Request(clientFor(ops, name), name, {
         path: "/keep-awake",
         body: { duration_ms: durationMs },
+        signal,
+      });
+      await res.body?.cancel().catch(() => {});
+    }),
+  );
+}
+
+/** Ends a v2 sprite's keep-awake lease, so it can idle at once. */
+export function endKeepAwake(
+  ops: SpriteOps,
+  name: string,
+  options: CallOptions,
+): Promise<void> {
+  return tracked(
+    ops,
+    name,
+    options,
+    spriteCall(ops, name, options, async (signal) => {
+      const res = await v2Request(clientFor(ops, name), name, {
+        path: "/keep-awake",
+        method: "DELETE",
         signal,
       });
       await res.body?.cancel().catch(() => {});

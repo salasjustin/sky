@@ -143,6 +143,14 @@ export function stubSprites() {
     >(),
     /** Each `POST …/keep-awake` lease on a v2 sprite. */
     keepAwake: [] as { sprite: string; durationMs: number }[],
+    /** The sprite of each `DELETE …/keep-awake`, which ends its lease. */
+    keepAwakeEnded: [] as string[],
+    /** When each v2 sprite's current lease ends, by name; a DELETE removes it. */
+    leaseUntil: new Map<string, number>(),
+    /** The status a `POST …/keep-awake` answers; anything but 200 changes no lease. */
+    keepAwakeStatus: 200,
+    /** The status a `DELETE …/keep-awake` answers. */
+    keepAwakeEndStatus: 200,
     /** WebSocket exec connections the client has not closed. */
     openSockets: 0,
     // answers `sha256sum <path>` and `mv -f <from> <to>` from `files`, as coreutils would
@@ -582,7 +590,48 @@ export function stubSprites() {
       }
       const { duration_ms } = (await request.json()) as { duration_ms: number };
       wire.keepAwake.push({ sprite: name, durationMs: duration_ms });
-      return HttpResponse.json({ until_ms: Date.now() + duration_ms });
+      if (wire.keepAwakeStatus !== 200) {
+        return HttpResponse.json(
+          { error: "keep-awake refused" },
+          { status: wire.keepAwakeStatus },
+        );
+      }
+      const until = Date.now() + duration_ms;
+      wire.leaseUntil.set(name, until);
+      return HttpResponse.json({ until_ms: until });
+    }),
+    http.get(`${SPRITES}/:name/keep-awake`, ({ request, params }) => {
+      const name = String(params.name);
+      if (!authorized(request, name))
+        return new HttpResponse(null, { status: 401 });
+      wire.calls.push(`keep-awake-read ${name}`);
+      if (spriteVersionOf(name) !== "v2" || !wire.sprites.has(name)) {
+        return HttpResponse.json({ error: "not found" }, { status: 404 });
+      }
+      return HttpResponse.json({
+        keep_awake_until_ms: wire.leaseUntil.get(name) ?? null,
+        auto_idle: "suspend",
+        idle_timeout_ms: 30_000,
+        max_keep_awake_ms: 3_600_000,
+      });
+    }),
+    http.delete(`${SPRITES}/:name/keep-awake`, ({ request, params }) => {
+      const name = String(params.name);
+      if (!authorized(request, name))
+        return new HttpResponse(null, { status: 401 });
+      wire.calls.push(`keep-awake-end ${name}`);
+      if (spriteVersionOf(name) !== "v2" || !wire.sprites.has(name)) {
+        return HttpResponse.json({ error: "not found" }, { status: 404 });
+      }
+      wire.keepAwakeEnded.push(name);
+      if (wire.keepAwakeEndStatus !== 200) {
+        return HttpResponse.json(
+          { error: "keep-awake end refused" },
+          { status: wire.keepAwakeEndStatus },
+        );
+      }
+      wire.leaseUntil.delete(name);
+      return new HttpResponse(null, { status: 204 });
     }),
     // the WebSocket upgrade's headers are out of MSW's reach, so this one can't check the bearer
     execLink.addEventListener("connection", ({ client, params }) => {

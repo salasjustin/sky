@@ -46,6 +46,7 @@ const reservedNames = new Set<string>([
   "SESSION_ID",
   "START_BRANCH",
   "SKY_SPRITE_API_SOCKET",
+  "SKY_SPRITES_VERSION",
   "PATH",
   "HOME",
   "NODE_OPTIONS",

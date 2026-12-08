@@ -71,6 +71,7 @@ const RUNNER_ENV_NAMES: ReadonlySet<string> = new Set([
   "PUBLISH_WAIT_MINUTES",
   "SESSION_ID",
   "SKY_SPRITE_API_SOCKET",
+  "SKY_SPRITES_VERSION",
   "PATH",
   "HOME",
   "NODE_OPTIONS",

@@ -370,7 +370,7 @@ test("a run's hold on a v2 sprite is the lease, not an exec to the sprite's own 
       (l) => logged.push(l),
     ),
   ).toBe("alive");
-  expect(wire.keepAwake).toEqual([{ sprite: v2, durationMs: 120_000 }]);
+  expect(wire.keepAwake).toEqual([{ sprite: v2, durationMs: 900_000 }]);
   expect(wire.calls.some((c) => c.includes("curl"))).toBe(false);
   // the runner is told its decision by the same touch as on v1
   expect(
