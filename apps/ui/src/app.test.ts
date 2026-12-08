@@ -883,6 +883,24 @@ test("a switch change that saved is announced, and one that failed says it went 
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
 });
 
+test("after a failed switch write the switch shows what the server holds, even when that moved meanwhile", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  const reads = () =>
+    calls.filter(
+      (c) => c.path === "/v1/claude-credentials" && c.method === "GET",
+    ).length;
+  const before = reads();
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() =>
+    expect(liveText()).toBe(
+      "Couldn't save the switch, it is back where it was",
+    ),
+  );
+  await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+});
+
 test("after a failed write the list shows what the server holds, even when that moved meanwhile", async () => {
   const w = makeWorld();
   const calls = await onSubscriptions(w);

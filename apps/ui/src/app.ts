@@ -416,6 +416,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         switchFeedback = { kind: "failed" };
         announce("Couldn't save the switch, it is back where it was");
         render();
+        // what the server holds may differ from what this page last read (a crossing write, the CLI)
+        void readCredentials();
         return;
       }
       if (mine !== switchSeq) return;
