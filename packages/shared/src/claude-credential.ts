@@ -123,9 +123,9 @@ export const ClaudeCredentialSummary = z.object({
    * ranked, and null while none is recorded.
    */
   weight: ClaudeWeight.nullable().default(null),
-  /** Its 1-based place in the order Sky uses every credential, API keys included; null while unranked. */
+  /** Its 1-based place in the order Sky uses every credential, API keys included; null only when a server predating the order omits it. */
   position: z.int().positive().nullable().default(null),
-  /** When a subscription's stored weight was last set; null with none stored, and for an API key. */
+  /** When a subscription's stored weight was last set; null with none stored, and for an API key no order has ranked. */
   weightChangedAt: z.iso.datetime().nullable().default(null),
   /** The pool environments that may use this subscription. */
   poolEnvironments: z

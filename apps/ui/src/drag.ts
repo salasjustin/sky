@@ -306,8 +306,9 @@ export function attachDrag(host: DragHost) {
           ? row.previousElementSibling
           : row.nextElementSibling;
       if (!sibling?.classList.contains("srow")) return;
-      if (e.key === "ArrowUp") sibling.before(row);
-      else sibling.after(row);
+      // move the neighbour past the row: re-inserting the focused row would drop its focus
+      if (e.key === "ArrowUp") row.after(sibling);
+      else row.before(sibling);
       pin(held.switchEl);
       grip.focus();
       host.announce(`Moved ${name} to position ${position(row)} of ${total}`);

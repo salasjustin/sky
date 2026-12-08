@@ -269,10 +269,8 @@ function lane(segments: Segment[], now: number, offline: boolean) {
     const bar = h("i", { class: BAR[seg.mark] });
     bar.style.left = pct(((seg.from - start) / WINDOW_MS) * 100);
     if (seg.mark === "failed") {
-      // a failure is a short cap at the end of the bar before it
+      // a failure is a short cap starting where the run ended
       bar.style.width = "2.5%";
-    } else if (seg.mark === "stalled") {
-      bar.style.width = pct(((seg.to - seg.from) / WINDOW_MS) * 100);
     } else {
       bar.style.width = pct(((seg.to - seg.from) / WINDOW_MS) * 100);
     }

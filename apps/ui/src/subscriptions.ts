@@ -82,5 +82,5 @@ export function switchNote(top: Credential, exhaustFirst: boolean) {
   const name = spoken(top);
   return exhaustFirst
     ? `${name} is used until it's limited, then the next`
-    : `${name} is preferred. Use is spread by what each has left`;
+    : `${name} is preferred. Only credentials of equal rank are spread by what each has left`;
 }

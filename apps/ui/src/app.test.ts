@@ -711,7 +711,7 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
   ).toEqual([JSON.stringify({ exhaustFirst: false })]);
   expect(w.exhaustFirst).toBe(false);
   expect(text()).toContain(
-    "Default is preferred. Use is spread by what each has left",
+    "Default is preferred. Only credentials of equal rank are spread by what each has left",
   );
 });
 

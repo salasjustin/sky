@@ -284,6 +284,8 @@ svg.ic {
   color: var(--color-ink);
 }
 .st .msg {
+  min-width: 0;
+  overflow-wrap: anywhere;
   margin-top: 2px;
   color: var(--color-ink-2);
   font-size: 13px;
@@ -380,6 +382,8 @@ svg.ic {
 .names {
   display: flex;
   flex-wrap: wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
   gap: 8px 28px;
   color: var(--color-ink-2);
 }
@@ -423,15 +427,19 @@ svg.ic {
   width: 20px;
   height: 20px;
 }
-.srow.held .grip,
 .lift .swc {
   display: none;
+}
+.srow.held .grip {
+  color: var(--color-ink);
 }
 .lift .grip {
   color: var(--color-ink);
   cursor: grabbing;
 }
 .nm {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-weight: 600;
   font-size: 15px;
   line-height: 40px;

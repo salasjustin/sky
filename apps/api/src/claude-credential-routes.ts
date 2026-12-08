@@ -50,7 +50,7 @@ const noSubscription = (c: Context<AppEnv>, name: string) =>
  * left to the validator after it.
  */
 const ranksEveryCredential = factory.createMiddleware(async (c, next) => {
-  const { order } = (await c.req.json()) as { order?: unknown };
+  const { order } = ((await c.req.json()) ?? {}) as { order?: unknown };
   const problem =
     Array.isArray(order) && order.every((name) => typeof name === "string")
       ? orderProblem(c.var.config, order)
