@@ -8,7 +8,7 @@ import type { EnvironmentId, RunId } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
-import { V2_RUNNER_START } from "./launch.js";
+import { RUNNER_ENV_NAMES, V2_RUNNER_START } from "./launch.js";
 import { createLeases, LEASE_MS, type Leases } from "./leases.js";
 import { KnownSecrets } from "./redact.js";
 import { type SpriteOps, spriteNameFor, spriteNameIn } from "./sprites.js";
@@ -417,22 +417,92 @@ test("a v2 runner that exits inside the launch window fails the launch with its 
   );
 });
 
+const CAPABILITIES =
+  "-all,+chown,+dac_override,+fowner,+fsetid,+kill,+setgid,+setuid,+setpcap,+net_bind_service,+net_admin,+net_raw,+sys_chroot,+sys_admin,+mknod,+audit_write,+setfcap";
+
+describe("the v2 start script's shape", () => {
+  test("it starts the runner through absolute sudo -n and setpriv, with one capability set in all three flags and the ids read at run time", () => {
+    expect(V2_RUNNER_START).toContain("SUDO=/usr/bin/sudo");
+    expect(V2_RUNNER_START).toContain("SETPRIV=/usr/bin/setpriv");
+    expect(V2_RUNNER_START).toContain(`\nC=${CAPABILITIES}\n`);
+    expect(V2_RUNNER_START).toContain(
+      'setsid nohup "$SUDO" -n "$SETPRIV" --reuid="$(id -u)" --regid="$(id -g)" --init-groups --inh-caps="$C" --ambient-caps="$C" --bounding-set="$C" -- /usr/bin/env -i',
+    );
+    expect(V2_RUNNER_START).not.toContain("sys_ptrace");
+    expect(V2_RUNNER_START).not.toContain("dac_read_search");
+    expect(V2_RUNNER_START).not.toMatch(/\b1001\b/);
+  });
+
+  test("the argv carries no secret: the command, the window and the run's own paths only", async () => {
+    const { envId } = readyEnv("v2");
+    await launch(envId);
+    await sessionOpened();
+    const session = wire.sessions[0];
+    expect(session?.argv.slice(0, 4)).toEqual([
+      "bash",
+      "-c",
+      V2_RUNNER_START,
+      "bash",
+    ]);
+    expect(session?.argv).toHaveLength(6);
+    expect(session?.argv[4]).toContain('. "$ENV_FILE" && set +a && rm -f');
+    expect(session?.argv.join(" ")).not.toMatch(/token|secret|api_key/i);
+  });
+
+  test("every variable the launch gives the runner is one the start hands across sudo", async () => {
+    const { envId } = readyEnv("v2");
+    await launch(envId);
+    await sessionOpened();
+    const names = Object.keys(wire.sessions[0]?.env ?? {});
+    expect(names).toContain("ENV_FILE");
+    for (const name of names) expect(RUNNER_ENV_NAMES).toContain(name);
+  });
+});
+
 describe("the v2 start script, run by a real shell", () => {
-  const runStart = (runnerCommand: string) =>
+  const sudoReset =
+    '#!/bin/bash\n[ "$1" = -n ] && shift\nexec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LOGNAME=root USER=root SUDO_USER=sprite SUDO_UID=1001 MAIL=/var/mail/root "$@"\n';
+  const setprivExec = (record: string) =>
+    `#!/bin/bash\n[ "$1" = --version ] && exit 0\nprintf '%s\\n' "$@" >"${record}"\nwhile [ "$1" != -- ]; do shift; done; shift\nexec "$@"\n`;
+
+  const stand = (name: string, body: string) => {
+    const path = join(dir, name);
+    writeFileSync(path, body, { mode: 0o755 });
+    return path;
+  };
+
+  const runnerEnv = {
+    PATH: "/usr/local/share/mise/bin:/usr/bin:/bin",
+    HOME: "/home/sprite",
+    USER: "sprite",
+    RUN_ID: "run_x",
+    ENV_FILE: "/workspace/runs/run_x.env",
+    PROMPT_FILE: "/workspace/runs/run_x.prompt",
+    AGENT_ID: "agt_1",
+    APPROVAL_POLICY: '{"mode":"ask first"}',
+    SKY_SPRITES_VERSION: "v2",
+  };
+
+  const runStart = (
+    runnerCommand: string,
+    {
+      sudo = stand("sudo", sudoReset),
+      setpriv = stand("setpriv", setprivExec(join(dir, "setpriv.args"))),
+      env = runnerEnv,
+    }: { sudo?: string; setpriv?: string; env?: Record<string, string> } = {},
+  ) =>
     spawnSync(
       "bash",
       [
         "-c",
-        V2_RUNNER_START.replaceAll("/workspace/runs", dir),
+        V2_RUNNER_START.replaceAll("/workspace/runs", dir)
+          .replaceAll("/usr/bin/sudo", sudo)
+          .replaceAll("/usr/bin/setpriv", setpriv),
         "bash",
         runnerCommand,
         "0.3",
       ],
-      {
-        env: { ...process.env, RUN_ID: "run_x" },
-        encoding: "utf8",
-        timeout: 10_000,
-      },
+      { env, encoding: "utf8", timeout: 10_000 },
     );
 
   test("a runner still alive after the window ends the session cleanly and keeps running", () => {
@@ -443,9 +513,71 @@ describe("the v2 start script, run by a real shell", () => {
     process.kill(pid, "SIGKILL");
   });
 
+  test("the runner gets the environment it gets without sudo, and the ids and capabilities setpriv is given", () => {
+    const result = runStart(
+      `env | sort >"${dir}/seen"; echo $$ >"${dir}/pid"; exec sleep 3`,
+      { env: { ...runnerEnv, UNLISTED: "x" } },
+    );
+    expect(result.status).toBe(0);
+    process.kill(Number(readFileSync(join(dir, "pid"), "utf8")), "SIGKILL");
+    const seen = Object.fromEntries(
+      readFileSync(join(dir, "seen"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => [
+          line.slice(0, line.indexOf("=")),
+          line.slice(line.indexOf("=") + 1),
+        ]),
+    );
+    for (const [name, value] of Object.entries(runnerEnv)) {
+      expect(seen[name]).toBe(value);
+    }
+    expect(seen.UNLISTED).toBeUndefined();
+    expect(seen.SUDO_USER).toBeUndefined();
+    expect(seen.MAIL).toBeUndefined();
+    const args = readFileSync(join(dir, "setpriv.args"), "utf8").split("\n");
+    expect(args).toContain(`--reuid=${process.getuid?.()}`);
+    expect(args).toContain(`--regid=${process.getgid?.()}`);
+    expect(args).toContain("--init-groups");
+    for (const flag of ["--inh-caps", "--ambient-caps", "--bounding-set"]) {
+      expect(args).toContain(`${flag}=${CAPABILITIES}`);
+    }
+  });
+
   test("a runner gone inside the window fails the session with the tail of its output", () => {
     const result = runStart("echo boom >&2; exit 3");
     expect(result.status).toBe(1);
     expect(result.stdout).toContain("boom");
+  });
+
+  test("a setpriv that is missing fails the start, and no runner starts", () => {
+    const result = runStart(`touch "${dir}/started"`, {
+      setpriv: join(dir, "no-such-setpriv"),
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toMatch(/no-such-setpriv is missing/);
+    expect(() => readFileSync(join(dir, "started"))).toThrow();
+  });
+
+  test("a sudo that is missing fails the start, and no runner starts", () => {
+    const result = runStart(`touch "${dir}/started"`, {
+      sudo: join(dir, "no-such-sudo"),
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toMatch(/no-such-sudo is missing/);
+    expect(() => readFileSync(join(dir, "started"))).toThrow();
+  });
+
+  test("a sudo -n that refuses fails the start with its message, and no runner starts", () => {
+    const result = runStart(`touch "${dir}/started"`, {
+      sudo: stand(
+        "refusing-sudo",
+        '#!/bin/bash\necho "sudo: a password is required" >&2\nexit 1\n',
+      ),
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toMatch(/was refused/);
+    expect(result.stdout).toContain("a password is required");
+    expect(() => readFileSync(join(dir, "started"))).toThrow();
   });
 });
