@@ -15,6 +15,7 @@ import type { Options, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { REPO_LOCK_WAIT_S, type RunnerEventPost } from "@sky/shared";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { landedSha } from "../../../test/commit-sha.js";
 import { server } from "../../../test/msw.js";
 import { gateway, publish as publishRun } from "./publish.js";
 import { fetchCommit, pullRepo } from "./repo.js";
@@ -638,7 +639,10 @@ function githubWrites() {
     ),
     http.post(`${REPO}/git/commits`, async ({ request }) => {
       sent.commits.push((await request.json()) as never);
-      return HttpResponse.json({ sha: "d".repeat(40) }, { status: 201 });
+      return HttpResponse.json(
+        { sha: landedSha(sent.commits) },
+        { status: 201 },
+      );
     }),
     http.patch(`${REPO}/git/refs/*`, async ({ request }) => {
       sent.refs.push(
@@ -704,7 +708,7 @@ test("start branch present: worktree is made from it and publish targets it", as
   expect(result).toMatchObject({ branch: "feature/login", base: "trunk" });
   expect(sent.commits.map((c) => c.parents)).toEqual([[tip]]);
   expect(sent.refs).toEqual([
-    `PATCH heads/feature/login {"sha":"${"d".repeat(40)}","force":false}`,
+    `PATCH heads/feature/login {"sha":"${landedSha(sent.commits)}","force":false}`,
   ]);
   expect(sent.pulls).toEqual([
     "GET head=acme:feature/login",
@@ -1705,7 +1709,7 @@ test("a follow-up after a publish from the switched branch updates that GitHub b
   });
   expect(sent.commits.map((c) => c.parents)).toEqual([[head]]);
   expect(sent.refs).toEqual([
-    `PATCH heads/small-fixes-1 {"sha":"${"d".repeat(40)}","force":false}`,
+    `PATCH heads/small-fixes-1 {"sha":"${landedSha(sent.commits)}","force":false}`,
   ]);
   expect(sent.pulls).toEqual(["GET head=acme:small-fixes-1"]);
 });
@@ -2500,7 +2504,7 @@ test("sync rebases unpublished commits onto commits pushed to the branch, and th
   expect(published).toMatchObject({ branch: "feature/login" });
   expect(sent.commits.map((c) => c.parents)).toEqual([[pushed]]);
   expect(sent.refs).toEqual([
-    `PATCH heads/feature/login {"sha":"${"d".repeat(40)}","force":false}`,
+    `PATCH heads/feature/login {"sha":"${landedSha(sent.commits)}","force":false}`,
   ]);
 });
 
@@ -2787,7 +2791,7 @@ test("after sync brings in a commit pushed to the agent's own branch, publish fa
   // the pushed commit stays as GitHub has it: no rebase onto trunk, no force-update over it
   expect(sent.commits.map((c) => c.parents)).toEqual([[outside]]);
   expect(sent.refs).toEqual([
-    `PATCH heads/claude/agt_1 {"sha":"${"d".repeat(40)}","force":false}`,
+    `PATCH heads/claude/agt_1 {"sha":"${landedSha(sent.commits)}","force":false}`,
   ]);
 });
 
@@ -3203,7 +3207,7 @@ test("publish after sync moved the worktree onto GitHub's recreated commits fast
 
   expect(sent.commits.map((c) => c.parents)).toEqual([[recreated]]);
   expect(sent.refs).toEqual([
-    `PATCH heads/claude/agt_1 {"sha":"${"d".repeat(40)}","force":false}`,
+    `PATCH heads/claude/agt_1 {"sha":"${landedSha(sent.commits)}","force":false}`,
   ]);
 });
 

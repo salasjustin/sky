@@ -18,6 +18,11 @@ import {
   test,
   vi,
 } from "vitest";
+import {
+  type CommitBody,
+  hashedCommit,
+  landedSha,
+} from "../../../test/commit-sha.js";
 import { server } from "../../../test/msw.js";
 import {
   type ApprovalAnswer,
@@ -142,13 +147,10 @@ function github() {
       return HttpResponse.json({ sha: "tree1" }, { status: 201 });
     }),
     http.post(`${REPO}/git/commits`, async ({ request }) => {
-      const body = (await request.json()) as { message: string };
+      const body = (await request.json()) as CommitBody;
       state.commits.push(body);
       write("POST", "/git/commits", body);
-      return HttpResponse.json(
-        { sha: `commit${state.commits.length}` },
-        { status: 201 },
-      );
+      return HttpResponse.json({ sha: hashedCommit(body) }, { status: 201 });
     }),
     http.post(`${REPO}/git/refs`, async ({ request }) => {
       write("POST", "/git/refs", await request.json());
@@ -232,14 +234,14 @@ const approved = { approved: true } as const;
 test("publish over the socket opens exactly one approval, and sends only the commits it showed", async () => {
   const gh = github();
   writeFileSync(join(work, "a.txt"), "first\nsecond\n");
-  const first = commit("Add a");
+  commit("Add a");
   writeFileSync(join(work, "b.txt"), "b\n");
-  const second = commit("Add b");
+  commit("Add b");
   const asks: ApprovalAsk[] = [];
   const { socketPath } = await broker(async (ask) => {
     asks.push(ask);
-    // nothing has been written to GitHub while the person is being asked
-    expect(gh.writes).toEqual([]);
+    // no branch or pull request has been written while the person is being asked
+    expect(branchWrites(gh)).toEqual([]);
     return approved;
   });
 
@@ -261,8 +263,13 @@ test("publish over the socket opens exactly one approval, and sends only the com
   expect(summary).toContain("claude/agt_1");
   expect(summary).toContain("opens a pull request into main");
   expect(summary).toContain("2 commits, 2 files, +3 -0");
-  expect(summary).toContain(`${first.slice(0, 7)} Add a`);
-  expect(summary).toContain(`${second.slice(0, 7)} Add b`);
+  // the shas shown are the ones GitHub holds, not the local ones
+  expect(summary).toContain(
+    `${hashedCommit(gh.commits[0] as never).slice(0, 7)} Add a`,
+  );
+  expect(summary).toContain(
+    `${hashedCommit(gh.commits[1] as never).slice(0, 7)} Add b`,
+  );
   expect(summary).toContain("+2 -0 a.txt");
   expect(summary.length).toBeLessThanOrEqual(2000);
   const input = JSON.parse(ask?.toolInput ?? "{}");
@@ -271,11 +278,11 @@ test("publish over the socket opens exactly one approval, and sends only the com
     branch: "claude/agt_1",
     localBranch: "claude/agt_1",
     base: "main",
-    head: second,
+    head: landedSha(gh.commits),
     stat: { commits: 2, files: 2, added: 3, removed: 0 },
     commits: [
-      { sha: first, subject: "Add a" },
-      { sha: second, subject: "Add b" },
+      { sha: hashedCommit(gh.commits[0] as never), subject: "Add a" },
+      { sha: landedSha(gh.commits), subject: "Add b" },
     ],
     files: [
       { path: "a.txt", added: 2, removed: 0 },
@@ -306,8 +313,8 @@ test("a head that moved while the person was asked is refused and nothing is sen
   expect(status).toBe(1);
   expect(stderr).toContain("moved from");
   expect(stderr).toContain("while the publish waited for approval");
-  expect(stderr).toContain("nothing was sent");
-  expect(gh.writes).toEqual([]);
+  expect(stderr).toContain("no branch or pull request was changed");
+  expect(branchWrites(gh)).toEqual([]);
 });
 
 test("a denied approval sends nothing", async () => {
@@ -327,7 +334,7 @@ test("a denied approval sends nothing", async () => {
 
   expect({ status, stdout }).toEqual({ status: 1, stdout: "" });
   expect(stderr).toContain("The user denied this tool call.; nothing was sent");
-  expect(gh.writes).toEqual([]);
+  expect(branchWrites(gh)).toEqual([]);
 });
 
 test("a publish that fails its checks before anything is shown asks no one", async () => {
@@ -378,7 +385,7 @@ test("a runner whose seal can't be confirmed refuses publish and sync with a war
   expect(asked).not.toHaveBeenCalled();
   expect(syncRun).not.toHaveBeenCalled();
   expect(gh.gets).toBe(0);
-  expect(gh.writes).toEqual([]);
+  expect(branchWrites(gh)).toEqual([]);
 });
 
 test("sync asks the same way: one approval naming the branch and the work it may rebase, then it runs", async () => {
@@ -683,7 +690,7 @@ test("a request that isn't the agent's own running call is refused at once, with
   expect(asked).not.toHaveBeenCalled();
   expect(syncRun).not.toHaveBeenCalled();
   expect(gh.gets).toBe(0);
-  expect(gh.writes).toEqual([]);
+  expect(branchWrites(gh)).toEqual([]);
 });
 
 test("a publish's body is in the person's summary: its size, and its first 500 characters with line breaks as spaces", async () => {
@@ -876,7 +883,7 @@ test("--body @path outside the worktree and the scratch directory, or under /pro
     expect(`${stdout}${stderr}`).not.toContain("not for a pull request");
   }
   expect(asked).not.toHaveBeenCalled();
-  expect(gh.writes).toEqual([]);
+  expect(branchWrites(gh)).toEqual([]);
 });
 
 test("a token serves one request, and a refused request doesn't hold up the agent's real call", async () => {
@@ -1086,9 +1093,9 @@ test("a title, subject, path or branch with line breaks stays on its own line in
 });
 
 test("a publish that went through notes its head and branch for a rebuild to compare against; one that sent nothing notes nothing", async () => {
-  github();
+  const gh = github();
   writeFileSync(join(work, "a.txt"), "first\n");
-  const head = commit("Add a");
+  commit("Add a");
   const denied = await broker(async () => ({ approved: false, reason: "no" }));
   await client(brokerPublishMain, ["--title", "T"], denied.socketPath);
   expect(await readPublished(work, "claude/agt_1")).toBeUndefined();
@@ -1102,7 +1109,7 @@ test("a publish that went through notes its head and branch for a rebuild to com
   );
   expect(status).toBe(0);
   expect(await readPublished(work, "claude/agt_1")).toEqual({
-    head,
+    head: landedSha(gh.commits),
     branch: "claude/agt_1",
   });
 });
@@ -1162,3 +1169,7 @@ test("a publish that was approved but then failed notes nothing, so a rebuild do
   expect(status).toBe(1);
   expect(await readPublished(work, "claude/agt_1")).toBeUndefined();
 });
+
+/** What a publish changes on GitHub for a reader: the branch and the pull request, not the objects built for them. */
+const branchWrites = (gh: ReturnType<typeof github>) =>
+  gh.writes.filter((w) => !/^\/git\/(blobs|trees|commits)$/.test(w.path));

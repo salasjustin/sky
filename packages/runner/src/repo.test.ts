@@ -19,6 +19,7 @@ import { Readable } from "node:stream";
 import { createGzip, gzipSync } from "node:zlib";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { hashedCommit, landedSha } from "../../../test/commit-sha.js";
 import { server } from "../../../test/msw.js";
 import {
   DEFAULT_GATEWAY_URL,
@@ -220,7 +221,10 @@ function fakeGitHub(base = REPO) {
     ),
     http.post(`${base}/git/commits`, async ({ request }) => {
       seen.commits.push((await request.json()) as never);
-      return HttpResponse.json({ sha: "d".repeat(40) }, { status: 201 });
+      return HttpResponse.json(
+        { sha: landedSha(seen.commits) },
+        { status: 201 },
+      );
     }),
     http.post(`${base}/git/refs`, async ({ request }) => {
       seen.refs.push((await request.json()) as never);
@@ -305,7 +309,7 @@ test("publishing a branch from the checkout builds its first commit on GitHub's 
   expect(seen.commits[0]?.parents).toEqual([headSha]);
   expect(seen.commits[0]?.tree).toBe("c".repeat(40));
   expect(seen.refs).toEqual([
-    { ref: "refs/heads/claude/agt_1", sha: "d".repeat(40) },
+    { ref: "refs/heads/claude/agt_1", sha: landedSha(seen.commits) },
   ]);
 });
 
@@ -347,7 +351,7 @@ test("a stale clone publishes on GitHub's current head: it is fetched over REST 
   expect(seen.commits).toHaveLength(1);
   expect(seen.commits[0]?.parents).toEqual([fresh]);
   expect(seen.refs).toEqual([
-    { ref: "refs/heads/claude/agt_1", sha: "d".repeat(40) },
+    { ref: "refs/heads/claude/agt_1", sha: landedSha(seen.commits) },
   ]);
   // every agent's worktree reads origin/HEAD, so one agent's refresh leaves it alone
   expect(git(dir, "rev-parse", "origin/HEAD")).toBe(headSha);
@@ -857,7 +861,7 @@ test("a merge commit on the agent's branch is flattened by the rebase into its c
   ]);
   expect(seen.commits.map((c) => c.parents)).toEqual([
     [fresh],
-    [expect.stringMatching(/^d{40}$/)],
+    [hashedCommit(seen.commits[0] as never)],
   ]);
   expect(readFileSync(join(tree, "b.txt"), "utf8")).toBe("side work\n");
   expect(readFileSync(join(tree, "a.txt"), "utf8")).toBe("agent work\n");

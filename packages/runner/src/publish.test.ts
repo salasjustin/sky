@@ -19,8 +19,10 @@ import {
   test,
   vi,
 } from "vitest";
+import { hashedCommit } from "../../../test/commit-sha.js";
 import { server } from "../../../test/msw.js";
 import {
+  configuredIdentity,
   GatewayError,
   PUBLISH_USAGE,
   PublishError,
@@ -156,6 +158,8 @@ function fakeGitHub(
     objectsFrom?: string;
     /** The GitHub branch published to; the worktree's own, claude/agt_1, unless given. */
     branch?: string;
+    /** Answers the nth created commit with this sha instead of the hash of what was sent. */
+    commitAnswer?: (n: number) => string;
   } = {},
 ) {
   const remoteBranch = options.branch ?? "claude/agt_1";
@@ -172,6 +176,8 @@ function fakeGitHub(
       author: unknown;
       committer: unknown;
     }[],
+    /** The sha GitHub answered each created commit with, in order. */
+    landed: [] as string[],
     refWrites: [] as { method: string; body: unknown }[],
     pullCreates: [] as unknown[],
     pullUpdates: [] as { number: string; body: Record<string, unknown> }[],
@@ -271,11 +277,14 @@ function fakeGitHub(
     }),
     http.post(`${REPO}/git/commits`, async ({ request }) => {
       seen(request);
-      state.commits.push((await request.json()) as never);
-      return HttpResponse.json(
-        { sha: `commit${state.commits.length}` },
-        { status: 201 },
-      );
+      const body = (await request.json()) as (typeof state.commits)[number];
+      state.commits.push(body);
+      // GitHub names a commit by the hash of what it stores, its dates in UTC
+      const sha = options.commitAnswer
+        ? options.commitAnswer(state.commits.length)
+        : hashedCommit(body as Parameters<typeof hashedCommit>[0]);
+      state.landed.push(sha);
+      return HttpResponse.json({ sha }, { status: 201 });
     }),
     http.get(`${REPO}/git/ref/heads/${remoteBranch}`, ({ request }) => {
       seen(request);
@@ -399,7 +408,7 @@ test("a new branch: each commit becomes blobs, a tree on the base tree and a com
     {
       message: "Add a script and a link\n",
       tree: "tree2",
-      parents: ["commit1"],
+      parents: [gh.landed[0]],
       author: { ...author, date: "2026-10-30T13:00:00Z" },
       committer: { ...author, date: "2026-10-30T13:00:00Z" },
     },
@@ -407,7 +416,7 @@ test("a new branch: each commit becomes blobs, a tree on the base tree and a com
   expect(gh.refWrites).toEqual([
     {
       method: "POST",
-      body: { ref: "refs/heads/claude/agt_1", sha: "commit2" },
+      body: { ref: "refs/heads/claude/agt_1", sha: gh.landed[1] },
     },
   ]);
   expect(gh.pullCreates).toEqual([
@@ -421,7 +430,7 @@ test("a new branch: each commit becomes blobs, a tree on the base tree and a com
   expect(result).toEqual({
     branch: "claude/agt_1",
     base: "main",
-    sha: "commit2",
+    sha: gh.landed[1],
     created: true,
     updated: false,
     pullRequest: { number: 7, url: "https://github.com/acme/widgets/pull/7" },
@@ -455,9 +464,9 @@ test("an existing ref is fast-forwarded with force off, replaying only the commi
   ]);
   expect(gh.commits.map((c) => c.parents)).toEqual([[first]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
-  expect(result.sha).toBe("commit1");
+  expect(result.sha).toBe(gh.landed[0]);
 });
 
 test("an open PR for the branch is returned, not duplicated", async () => {
@@ -822,7 +831,7 @@ test("a re-publish whose earlier commits GitHub holds under other shas resumes f
   ]);
   expect(gh.commits.map((c) => c.parents)).toEqual([["gh_first"]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -840,7 +849,7 @@ test("a head GitHub holds with this branch's tree but on a base that has since m
 
   expect(gh.commits.map((c) => c.parents)).toEqual([[baseSha]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: true } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: true } },
   ]);
 });
 
@@ -943,12 +952,12 @@ test("publishes to the start branch and skips the base rebase", async () => {
   expect(gh.commits.map((c) => [c.message, c.parents])).toEqual([
     ["Agent change\n", [theirs]],
   ]);
-  expect(refWrites).toEqual([{ sha: "commit1", force: false }]);
+  expect(refWrites).toEqual([{ sha: gh.landed[0], force: false }]);
   expect(gh.refWrites).toEqual([]);
   expect(result).toEqual({
     branch: "feature/x",
     base: "main",
-    sha: "commit1",
+    sha: gh.landed[0],
     created: false,
     updated: false,
     pullRequest: { number: 4, url: "https://github.com/acme/widgets/pull/4" },
@@ -1097,7 +1106,7 @@ test("--branch sends the commits to the named GitHub branch and opens the PR fro
   expect(gh.refWrites).toEqual([
     {
       method: "POST",
-      body: { ref: "refs/heads/feature/widgets", sha: "commit1" },
+      body: { ref: "refs/heads/feature/widgets", sha: gh.landed[0] },
     },
   ]);
   expect(gh.pullCreates).toMatchObject([
@@ -1366,10 +1375,13 @@ test("--branch over a continued branch sends every commit onto the base as a new
   expect(status).toBe(0);
   expect(gh.commits.map((c) => [c.message, c.parents])).toEqual([
     ["Their change\n", [baseSha]],
-    ["Agent change\n", ["commit1"]],
+    ["Agent change\n", [gh.landed[0]]],
   ]);
   expect(gh.refWrites).toMatchObject([
-    { method: "POST", body: { ref: "refs/heads/cli/branch", sha: "commit2" } },
+    {
+      method: "POST",
+      body: { ref: "refs/heads/cli/branch", sha: gh.landed[1] },
+    },
   ]);
   expect(gh.pullCreates).toMatchObject([{ head: "cli/branch", base: "main" }]);
 });
@@ -1612,7 +1624,7 @@ test.each(WORKFLOW_CHANGES)(
     expect(gh.refWrites).toEqual([
       {
         method: "POST",
-        body: { ref: "refs/heads/claude/agt_1", sha: "commit1" },
+        body: { ref: "refs/heads/claude/agt_1", sha: gh.landed[0] },
       },
     ]);
     expect(result.created).toBe(true);
@@ -1792,7 +1804,7 @@ test("continuing a branch whose GitHub commits already change workflows sends th
   });
   expect(gh.commits.map((c) => c.parents)).toEqual([[theirs]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -1818,7 +1830,7 @@ test("a rewrite over a head that carries workflow changes the amended history la
   expect(gh.commits.map((c) => c.parents)).toEqual([[baseSha]]);
   expect(sentPaths(gh)).toEqual(["a.txt"]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: true } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: true } },
   ]);
 });
 
@@ -1844,7 +1856,7 @@ test("a head this branch held before an amend, with workflow changes the amended
 
   expect(sentPaths(gh)).toEqual(["a.txt"]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: true } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: true } },
   ]);
 });
 
@@ -1947,7 +1959,7 @@ test("the base changes a workflow between two publishes of a branch that changes
   ]);
   expect(gh.commits.map((c) => c.parents)).toEqual([[newBase]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: true } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: true } },
   ]);
 });
 
@@ -1972,7 +1984,7 @@ test("a branch with a workflow change, re-published after the base moves, force-
   await run();
 
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: true } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: true } },
   ]);
   expect(gh.trees[0]).toMatchObject({
     base_tree: git(work, "rev-parse", `${newBase}^{tree}`),
@@ -2065,9 +2077,9 @@ test("a merge of the base GitHub holds is sent with the base tip as its second p
 
   expect(gh.commits.map((c) => c.parents)).toEqual([[first, base]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
-  expect(result.sha).toBe("commit1");
+  expect(result.sha).toBe(gh.landed[0]);
 });
 
 test("an octopus merge of commits GitHub holds keeps every parent, in order", async () => {
@@ -2092,12 +2104,12 @@ test("an octopus merge of commits GitHub holds keeps every parent, in order", as
   expect(lookedUp).toEqual([other]);
   expect(gh.commits.map((c) => c.parents)).toEqual([
     [base],
-    ["commit1", base, other],
+    [gh.landed[0], base, other],
   ]);
   expect(gh.refWrites).toEqual([
     {
       method: "POST",
-      body: { ref: "refs/heads/claude/agt_1", sha: "commit2" },
+      body: { ref: "refs/heads/claude/agt_1", sha: gh.landed[1] },
     },
   ]);
 });
@@ -2173,7 +2185,7 @@ test("history without a merge sends one parent per commit and looks up no commit
 
   await run();
 
-  expect(gh.commits.map((c) => c.parents)).toEqual([[baseSha], ["commit1"]]);
+  expect(gh.commits.map((c) => c.parents)).toEqual([[baseSha], [gh.landed[0]]]);
   expect(gh.gets.filter((path) => path.includes("/git/commits/"))).toEqual([]);
 });
 
@@ -2188,7 +2200,10 @@ test("a merge of the base after a workflow change keeps both parents and sends t
 
   await run();
 
-  expect(gh.commits.map((c) => c.parents)).toEqual([[base], ["commit1", base]]);
+  expect(gh.commits.map((c) => c.parents)).toEqual([
+    [base],
+    [gh.landed[0], base],
+  ]);
   expect(sentPaths(gh)).toContain(`${WORKFLOWS}/ci.yml`);
 });
 
@@ -2202,7 +2217,10 @@ test("a merge bringing in the base's workflow changes is published, with those c
 
   await run();
 
-  expect(gh.commits.map((c) => c.parents)).toEqual([[base], ["commit1", base]]);
+  expect(gh.commits.map((c) => c.parents)).toEqual([
+    [base],
+    [gh.landed[0], base],
+  ]);
   // the merge's tree brings ci.yml to the base's version
   expect(gh.trees[1]?.tree).toEqual([
     { path: `${WORKFLOWS}/ci.yml`, mode: "100644", type: "blob", sha: "blob3" },
@@ -2223,7 +2241,7 @@ test("a branch already on GitHub that merges a base which since changed a workfl
   expect(gh.commits.map((c) => c.parents)).toEqual([[first, base]]);
   expect(sentPaths(gh)).toEqual([`${WORKFLOWS}/ci.yml`]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -2240,7 +2258,7 @@ test("a branch already on GitHub that merges a base whose workflows haven't chan
   expect(gh.commits.map((c) => c.parents)).toEqual([[first, base]]);
   expect(treePaths(gh)).toEqual(["b.txt"]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -2261,7 +2279,7 @@ test("a branch published before, whose head GitHub holds under another sha, merg
 
   expect(gh.commits.map((c) => c.parents)).toEqual([["gh_first", base]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -2285,7 +2303,7 @@ test("a continued branch whose head GitHub holds under another sha merges the mo
 
   expect(gh.commits.map((c) => c.parents)).toEqual([["gh_first", base]]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -2310,7 +2328,7 @@ test("a continued branch with its own workflow changes merges an unchanged base 
   expect(gh.commits.map((c) => c.parents)).toEqual([[theirs, base]]);
   expect(treePaths(gh)).toEqual(["b.txt"]);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -2925,10 +2943,10 @@ test("a 502 on the fast-forward of an existing ref is retried and succeeds", asy
 
   const { result, lines } = retryRun();
 
-  expect((await result).sha).toBe("commit1");
+  expect((await result).sha).toBe(gh.landed[0]);
   expect(lines).toHaveLength(1);
   expect(gh.refWrites).toEqual([
-    { method: "PATCH", body: { sha: "commit1", force: false } },
+    { method: "PATCH", body: { sha: gh.landed[0], force: false } },
   ]);
 });
 
@@ -2986,7 +3004,7 @@ test("a forced update made but answered 502 is found made on the read after the 
 
   const { result, sleeps } = retryRun();
 
-  expect((await result).sha).toBe("commit1");
+  expect((await result).sha).toBe(gh.landed[0]);
   expect(patches).toBe(1);
   expect(sleeps).toEqual([1000]);
 });
@@ -3005,9 +3023,9 @@ test("a forced update answered 502 and not made is sent again once the ref is re
 
   const { result, sleeps, lines } = retryRun();
 
-  expect((await result).sha).toBe("commit1");
+  expect((await result).sha).toBe(gh.landed[0]);
   expect(patches).toBe(2);
-  expect(gh.ref).toBe("commit1");
+  expect(gh.ref).toBe(gh.landed[0]);
   expect(sleeps).toEqual([1000]);
   expect(lines).toEqual([
     "GitHub gateway: PATCH /repos/acme/widgets/git/refs/heads/claude/agt_1 answered 502; retrying in 1 s (retry 1/3)",
@@ -3249,13 +3267,13 @@ const fastForwardLostAnswer = (landsAt: (sent: string) => string) => {
     }),
   );
   const { result } = retryRun();
-  return { result, patches: () => patches };
+  return { result, patches: () => patches, gh };
 };
 
 test("a fast-forward made but answered 502 is accepted on the retry's 422 when the ref holds the commit", async () => {
-  const { result, patches } = fastForwardLostAnswer((sent) => sent);
+  const { result, patches, gh } = fastForwardLostAnswer((sent) => sent);
 
-  expect((await result).sha).toBe("commit1");
+  expect((await result).sha).toBe(gh.landed[0]);
   expect(patches()).toBe(2);
 });
 
@@ -3292,4 +3310,140 @@ test.each([
   expect(attempts).toBe(1);
   expect(sleeps).toEqual([]);
   expect(lines).toEqual([]);
+});
+
+const SESSION_ENV = {
+  GIT_AUTHOR_NAME: "Claude",
+  GIT_AUTHOR_EMAIL: "noreply@anthropic.com",
+};
+
+const footed = (subject: string) =>
+  `${subject}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n`;
+
+test("the head on the approval is the head the branch lands on, with the session's identity applied and the footer stripped", async () => {
+  const gh = fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit(footed("Add a"));
+  writeFileSync(join(work, "b.txt"), "second\n");
+  commit(footed("Add b"));
+  const local = git(work, "rev-parse", "HEAD");
+  const plans: Parameters<
+    NonNullable<Parameters<typeof publish>[0]["review"]>
+  >[0][] = [];
+
+  const result = await run({
+    identity: configuredIdentity({
+      GIT_AUTHOR_NAME: "Dana",
+      GIT_AUTHOR_EMAIL: "dana@example.com",
+    }),
+    review: async (plan) => {
+      plans.push(plan);
+      // nothing is on the branch while the ask is open
+      expect(gh.refWrites).toEqual([]);
+    },
+  });
+
+  expect(plans).toHaveLength(1);
+  expect(plans[0]?.head).not.toBe(local);
+  expect(plans[0]?.head).toBe(gh.ref);
+  expect(plans[0]?.head).toBe(result.sha);
+  expect(plans[0]?.commits).toEqual([
+    { sha: gh.landed[0], subject: "Add a" },
+    { sha: gh.landed[1], subject: "Add b" },
+  ]);
+  expect(gh.commits.map((c) => c.author)).toEqual([
+    expect.objectContaining({ name: "Dana", email: "dana@example.com" }),
+    expect.objectContaining({ name: "Dana", email: "dana@example.com" }),
+  ]);
+  for (const sent of gh.commits) {
+    expect(sent.message).not.toMatch(/Claude Code|Co-Authored-By/i);
+  }
+});
+
+test("with no identity set and no footer the commits keep their shas, and the reviewed head is the local one", async () => {
+  const gh = fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  // the same date's UTC form: a recreated commit keeps its sha only when the offset is +0000
+  commit("Add a\n", "2026-10-30T12:00:00+00:00");
+  const local = git(work, "rev-parse", "HEAD");
+  // GitHub names a tree by its content, as git does: the one tree sent is this commit's own
+  server.use(
+    http.post(`${REPO}/git/trees`, () =>
+      HttpResponse.json(
+        { sha: git(work, "rev-parse", `${local}^{tree}`) },
+        { status: 201 },
+      ),
+    ),
+  );
+  let reviewed = "";
+
+  const result = await run({
+    review: async (plan) => {
+      reviewed = plan.head;
+    },
+  });
+
+  expect(reviewed).toBe(local);
+  expect(gh.ref).toBe(local);
+  expect(result.sha).toBe(local);
+});
+
+test("a declined review leaves the remote branch, the refs and the pull requests as they were", async () => {
+  const gh = fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit(footed("Add a"));
+
+  await expect(
+    run({
+      identity: configuredIdentity(SESSION_ENV),
+      review: async () => {
+        throw new Error("declined");
+      },
+    }),
+  ).rejects.toThrow("declined");
+
+  expect(gh.refWrites).toEqual([]);
+  expect(gh.ref).toBeUndefined();
+  expect(gh.pullCreates).toEqual([]);
+  expect(gh.pullUpdates).toEqual([]);
+});
+
+test("a commit GitHub creates under another sha fails the publish and updates no ref", async () => {
+  const gh = fakeGitHub({ commitAnswer: () => "f".repeat(40) });
+  writeFileSync(join(work, "a.txt"), "first\n");
+  const local = commit("Add a\n");
+  const reviewed = vi.fn();
+
+  const error = await run({ review: reviewed }).catch((e: unknown) => e);
+
+  expect(error).toBeInstanceOf(PublishError);
+  expect((error as Error).message).toContain("f".repeat(40));
+  expect((error as Error).message).toContain(local);
+  expect((error as Error).message).toContain(
+    "no branch or pull request was changed",
+  );
+  expect(reviewed).not.toHaveBeenCalled();
+  expect(gh.refWrites).toEqual([]);
+  expect(gh.pullCreates).toEqual([]);
+});
+
+test("a base that moved on GitHub while the publish waited is refused, and no ref is updated", async () => {
+  const gh = fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a\n");
+
+  const error = await run({
+    review: async () => {
+      server.use(
+        http.get(`${REPO}/git/ref/heads/main`, () =>
+          HttpResponse.json({ object: { sha: "a".repeat(40) } }),
+        ),
+      );
+    },
+  }).catch((e: unknown) => e);
+
+  expect(error).toBeInstanceOf(PublishError);
+  expect((error as Error).message).toContain("moved on GitHub");
+  expect(gh.refWrites).toEqual([]);
+  expect(gh.pullCreates).toEqual([]);
 });
