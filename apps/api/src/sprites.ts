@@ -166,17 +166,27 @@ export const baseSpriteLabels = (envId: string, repo: string) => [
 ];
 
 /**
+ * A label as a v2 sprite carries it. Sprites 2 refuses the whole create with `invalid_config`
+ * ("labels.2 has invalid format") for the `/` in `repo:owner/name`, which v1 takes. Letters,
+ * digits, `_` and `:` passed in that create, so a v2 label keeps those and puts `_` for any other
+ * character: `repo:owner/name` goes out as `repo:owner_name`.
+ */
+export const v2Label = (label: string) => label.replace(/[^A-Za-z0-9_:]/g, "_");
+
+/**
  * Creates the sprite unless it exists, so a rerun after any interruption starts from one, then
  * sets `labels` on it, new or existing: the update writes the full list, so a changed repo or a
  * sprite whose earlier label call never landed is brought up to date on the next provision. Only
  * `labels` is sent; the update leaves the fields it omits, url settings included, as they stand.
+ * A v2 sprite gets its labels through `v2Label`.
  */
 export async function ensureSprite(
   ops: SpriteOps,
   name: string,
-  labels: string[],
+  given: string[],
   size?: V2Size,
 ): Promise<void> {
+  const labels = spriteVersionOf(name) === "v2" ? given.map(v2Label) : given;
   if (!(await spriteExists(ops, name))) {
     // a v2 create returns once the sprite is running, which the API says can take minutes
     const timeoutMs =

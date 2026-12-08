@@ -137,7 +137,10 @@ export function stubSprites() {
     stored: new Map<string, { labels: string[]; url_settings?: unknown }>(),
     sessions: [] as Session[],
     /** The body of each create, by sprite: a v2 sprite's carries its `config`. */
-    createBodies: new Map<string, { config?: Record<string, unknown> }>(),
+    createBodies: new Map<
+      string,
+      { labels?: string[]; config?: Record<string, unknown> }
+    >(),
     /** Each `POST …/keep-awake` lease on a v2 sprite. */
     keepAwake: [] as { sprite: string; durationMs: number }[],
     /** WebSocket exec connections the client has not closed. */
@@ -344,6 +347,7 @@ export function stubSprites() {
     http.post(SPRITES, async ({ request }) => {
       const body = (await request.json()) as {
         name: string;
+        labels?: string[];
         config?: Record<string, unknown>;
       };
       const { name } = body;
@@ -354,6 +358,19 @@ export function stubSprites() {
       // a create that takes as long as the test holds it, as a v2 create does while its sprite boots
       await wire.gate(`create ${name}`);
       if (!VALID_NAME.test(name)) return invalidName();
+      // Sprites 2 refuses a label with a `/` (seen live on the beta), and refuses the whole create
+      const badLabel = (body.labels ?? []).findIndex((l) => l.includes("/"));
+      if (spriteVersionOf(name) === "v2" && badLabel >= 0) {
+        return HttpResponse.json(
+          {
+            error: {
+              code: "invalid_config",
+              message: `Invalid config: labels.${badLabel} has invalid format.`,
+            },
+          },
+          { status: 400 },
+        );
+      }
       if (wire.createStatus !== 201) {
         return HttpResponse.json(
           { error: "sprite quota exceeded" },
