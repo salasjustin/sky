@@ -167,9 +167,9 @@ export const releaseArgv = (runId: RunId) => taskArgv(runId, "DELETE", []);
  * Takes the hold that keeps the run's sprite awake for `HOLD_EXPIRE`. On Sprites 1 it is the run's
  * keep-awake task, taken by a curl on the sprite's own socket. A v2 sprite is held by the API's
  * keep-awake lease instead, the same two minutes, which needs no exec and so no awake sprite to
- * ask. The runner then refreshes its hold through the sprite's Tasks socket, as on v1; nobody has
- * checked yet that Sprites 2 serves that socket, and where it doesn't, the runner sends a `runner.warning`
- * and the sprite stays up past the lease only while it isn't idle. Throws when the hold fails.
+ * ask. The runner then refreshes its hold through the sprite's Tasks socket, as on v1. That Sprites 2
+ * serves that socket is unconfirmed; where it doesn't, the runner sends a `runner.warning` and, once
+ * the lease ends, the sprite stays up only while it isn't idle. Throws when the hold fails.
  */
 async function takeHold(
   sprites: SpriteOps,
