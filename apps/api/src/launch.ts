@@ -190,7 +190,7 @@ async function takeHold(
 
 /**
  * Lets the run's sprite pause on its next idle window. A v1 hold is a task, deleted here; a v2 lease
- * can't be taken back and lapses within `HOLD_EXPIRE` by itself, so there is nothing to send.
+ * lapses within `HOLD_EXPIRE` by itself, so nothing is sent (`DELETE /keep-awake` would end it early).
  */
 async function dropHold(
   sprites: SpriteOps,

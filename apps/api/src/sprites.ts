@@ -195,9 +195,9 @@ export type V2Size = { memoryGb: number; cpus: number };
 
 /**
  * The `config` a v2 sprite is created with. Memory and CPU are limits of the sprite; `auto_idle` is
- * `warm`, which pauses an idle sprite with its processes kept, so a runner that waits on a person is
- * still there when the sprite wakes (`suspend` is not used: a checkpoint holds no memory, and
- * `wakeDecidedRun` reads a missing runner as one the sprite slept away).
+ * `warm`, which warm-stops an idle sprite: its processes stop, so a runner still waiting on a person
+ * when the sprite idles is gone when it wakes, and `wakeDecidedRun` reports the run as `runner_lost`.
+ * `suspend` would keep them, but a sprite over 16 GiB can't suspend.
  */
 export const v2ConfigFor = ({ memoryGb, cpus }: V2Size) => ({
   max_ram_gb: memoryGb,
@@ -261,7 +261,7 @@ async function createV2Sprite(
 
 /**
  * Holds a v2 sprite awake for `durationMs` (the API allows an hour at most) with a keep-awake lease.
- * A lease can't be taken back: it lapses, which is how a sprite is let go.
+ * Sky lets a lease lapse to let a sprite go; `DELETE /keep-awake` would end one early.
  */
 export function keepSpriteAwake(
   ops: SpriteOps,
@@ -733,8 +733,10 @@ export async function execCapped(
   }
 }
 
-// the API names the new checkpoint only in the `complete` message's text
+// Sprites 1 names the new checkpoint only in the `complete` message's text; Sprites 2 ends the stream
+// with an `info` line, `  ID: vN`
 const CREATED = /^Checkpoint (\S+) created/;
+const ID_LINE = /^\s*ID:\s*(\S+)\s*$/;
 
 /** Checkpoints the sprite, bounded by `ops.longTimeoutMs`, and resolves with the new checkpoint's id. */
 export function checkpointSprite(
@@ -759,7 +761,9 @@ export function checkpointSprite(
           throw new Error(message.error ?? "checkpoint failed");
         }
         if (message.type === "complete") {
-          id = CREATED.exec(message.data ?? "")?.[1];
+          id = CREATED.exec(message.data ?? "")?.[1] ?? id;
+        } else if (message.type === "info") {
+          id = ID_LINE.exec(message.data ?? "")?.[1] ?? id;
         }
       }
       if (!id) throw new Error("checkpoint completed without naming its id");

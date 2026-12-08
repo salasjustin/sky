@@ -6,6 +6,7 @@ import { loadConfig } from "./config.js";
 import { wakeDecidedRun } from "./launch.js";
 import { KnownSecrets, redact } from "./redact.js";
 import {
+  checkpointSprite,
   clientFor,
   execCapped,
   keepSpriteAwake,
@@ -281,6 +282,21 @@ test("a keep-awake lease and a restore reach a v2 sprite on its own paths", asyn
   expect(wire.keepAwake).toEqual([{ sprite: v2, durationMs: 120_000 }]);
   await restoreSprite(opsFor(), v2, "v3");
   expect(wire.restores).toEqual([{ sprite: v2, id: "v3" }]);
+});
+
+test("a v2 checkpoint is named by the stream's closing `ID:` info line, and a v1 one by its complete message", async () => {
+  wire.sprites.add(v2);
+  const time = "2026-12-08T00:00:00Z";
+  wire.checkpointLines = [
+    { type: "info", data: "Creating checkpoint...", time },
+    { type: "info", data: "  ID: v7", time },
+  ];
+  expect(await checkpointSprite(opsFor(), v2, "sky setup")).toBe("v7");
+  wire.checkpointLines = undefined;
+  wire.sprites.add(spriteNameFor("env_a"));
+  expect(
+    await checkpointSprite(opsFor(), spriteNameFor("env_a"), "sky setup"),
+  ).toMatch(/^v\d+$/);
 });
 
 test("a run's hold on a v2 sprite is the lease, not an exec to the sprite's own socket", async () => {
