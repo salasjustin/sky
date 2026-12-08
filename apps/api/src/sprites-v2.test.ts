@@ -125,6 +125,16 @@ test("a v2 environment with no size gets 16 GB and 8 CPUs, stored as created", a
   expect(await shown.json()).toMatchObject({ memoryGb: 16, cpus: 8 });
 });
 
+test("a v2 sprite's repo label goes out without the `/` Sprites 2 refuses, and the environment gets ready", async () => {
+  const app = appWith(true);
+  const res = await post(app, { ...base, sprites: "v2" });
+  const created = (await res.json()) as { id: string; spriteName: string };
+  expect(await settled(app, created.id)).toMatchObject({ status: "ready" });
+  const labels = ["sky", `env:${created.id}`, "repo:acme_kru", "role:base"];
+  expect(wire.createBodies.get(created.spriteName)?.labels).toEqual(labels);
+  expect(wire.stored.get(created.spriteName)?.labels).toEqual(labels);
+});
+
 test("a v2 environment reports no memory cap, even with a memoryMb, which is stored but not applied", async () => {
   const app = appWith(true);
   const res = await post(app, { ...base, sprites: "v2", memoryMb: 12288 });
