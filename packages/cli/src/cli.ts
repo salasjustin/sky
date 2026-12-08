@@ -146,8 +146,9 @@ const help = (io: Io) => `Usage:
       one in credit first. Needs the admin key.
   sky claude-credentials set-weight <name> <weight> [options]
       Set a subscription's weight, a whole number from 1 to 100. With
-      exhaust-first on a pool uses the highest-weight subscription that isn't
-      limited or refused; off, each scores its weight times the room it has
+      exhaust-first on a pool uses the highest-ranked credential that isn't
+      limited, refused or out of credit, an API key included where it is
+      ranked; off, each subscription scores its weight times the room it has
       left, and an API key is used only once every subscription is out. Ties
       go by weight, then a stored weight before none, then a subscription
       before an API key, then name. One with no weight counts as 1.
