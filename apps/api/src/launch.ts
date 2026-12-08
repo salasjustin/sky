@@ -1506,10 +1506,10 @@ export function createLauncher({
   }
 
   /**
-   * Where a run in `envId` whose API key ran out of credit goes next, if anywhere: the next key with
-   * credit that its chain of retries hasn't tried or, in a pool, whatever `nextInPool` ranks next
-   * (a subscription, with Exhaust first on and the key ranked above it). With none left, `unavailable` is the
-   * `claude_unavailable` error that says every key is out.
+   * Where a run in `envId` whose API key ran out of credit goes next, if anywhere. In a pool,
+   * whatever `nextInPool` ranks next, a subscription included (with Exhaust first on and the key
+   * ranked above it); otherwise the next key with credit that the run's chain hasn't tried. With
+   * none left, `unavailable` is the `claude_unavailable` error that says every key is out.
    */
   function creditTarget(
     failedId: RunId,
