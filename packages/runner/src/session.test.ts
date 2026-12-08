@@ -1252,6 +1252,29 @@ test("a run that can publish raises the Bash tool's ceiling to the wait a publis
   const append = prompt?.append ?? "";
   expect(append).toContain(`timeout: ${holdMs}`);
   expect(append).not.toContain("10-minute");
+  // a fetch walks commits through the gateway and can outlast the tool's stock two minutes
+  const fetchLine = append
+    .split("\n")
+    .find((line) => line.includes(" fetch <branch>`"));
+  expect(fetchLine).toContain(`give that call \`timeout: ${holdMs}\``);
+});
+
+test("the run's prompt holds fetch to the same plain-command form as publish and sync", async () => {
+  const query = scripted([init, success]);
+  await runSession(config, {
+    query,
+    post: recorder().post,
+    signal: new AbortController().signal,
+    awaitDecision: noDecision,
+    connector: { GITHUB_CONNECTOR: "conn_123" },
+  });
+  const prompt = query.calls[0]?.options.systemPrompt as
+    | { append?: string }
+    | undefined;
+  expect(prompt?.append).toContain(
+    "Run `publish`, `sync` and `fetch` each as one plain command, nothing chained, piped, redirected or wrapped around it (not `fetch <branch> 2>&1 | tail`)",
+  );
+  expect(prompt?.append).not.toContain("Run each as one plain command");
 });
 
 const appendOf = async (

@@ -138,6 +138,28 @@ export function cachingCommits(call: Call): Call {
   return Object.assign(cached, call);
 }
 
+/** `call`, rejecting each read with `signal`'s reason, unsent, once `signal` is aborted. */
+function stoppingOn(call: Call, signal: AbortSignal): Call {
+  const checked = async <T>(
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<T> => {
+    signal.throwIfAborted();
+    return call<T>(method, path, body);
+  };
+  return Object.assign(checked, call, {
+    bytes: async (path: string) => {
+      signal.throwIfAborted();
+      return call.bytes(path);
+    },
+    stream: async (path: string) => {
+      signal.throwIfAborted();
+      return call.stream(path);
+    },
+  });
+}
+
 /**
  * Brings GitHub's `branch` into `repoDir` through the gateway and points
  * `refs/remotes/origin/<branch>` at it. Walks from the tip over every parent until it reaches
@@ -1430,9 +1452,11 @@ export async function fetchOtherBranch(options: {
         ? `${branch} is not a branch name; name the branch as GitHub does, without its prefix: fetch ${bare}`
         : branch === "HEAD"
           ? "HEAD is not a branch on GitHub; name the branch to bring in: fetch <branch>"
-          : branch.startsWith("-")
-            ? `${branch} is not a branch name (it starts with a dash); pass the branch's own name: fetch <branch>`
-            : `${branch} is not a valid branch name; pass the name GitHub shows for the branch (see \`git check-ref-format\` for what a name may hold)`,
+          : branch.startsWith("refs/")
+            ? `${branch} is a ref, not a branch name; fetch takes only a branch name as GitHub shows it: fetch <branch>`
+            : branch.startsWith("-")
+              ? `${branch} is not a branch name (it starts with a dash); pass the branch's own name: fetch <branch>`
+              : `${branch} is not a valid branch name; pass the name GitHub shows for the branch (see \`git check-ref-format\` for what a name may hold)`,
     );
   }
   if (branch === defaultBranch) {
@@ -1785,6 +1809,11 @@ export async function fetchMain(
     warn?: (message: string) => void;
     /** Lowers the most commits a side may walk, for a test. */
     maxCommits?: number;
+    /**
+     * Aborted when the caller has gone: stops the fetch while it waits for the repo lock or at its
+     * next GitHub read, so the lock is let go. Refs move last, so they stay where they were.
+     */
+    signal?: AbortSignal;
   } = {},
 ): Promise<number> {
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
@@ -1814,7 +1843,7 @@ export async function fetchMain(
     const { owner, repo } = parseOrigin(
       await git(repoDir)(["remote", "get-url", "origin"]),
     );
-    const call = gateway({
+    const reach = gateway({
       gatewayUrl: env[GATEWAY_URL_ENV] || DEFAULT_GATEWAY_URL,
       connectorId,
       owner,
@@ -1822,6 +1851,7 @@ export async function fetchMain(
       progress: (line) => io.stderr(`${line}\n`),
       ...(deps.warn && { warn: deps.warn }),
     });
+    const call = deps.signal ? stoppingOn(reach, deps.signal) : reach;
     const done = await withRepoLock(
       repoDir,
       () =>
@@ -1834,6 +1864,7 @@ export async function fetchMain(
           }),
         }),
       deps.lockWaitS ?? SYNC_LOCK_WAIT_S,
+      deps.signal,
     );
     io.stdout(
       [
@@ -1913,7 +1944,9 @@ async function syncWorktreeBranch(options: {
       return {
         ok: false,
         lines: [
-          `${branch} is not a valid branch name; see \`git check-ref-format\`. Nothing was changed.`,
+          branch.startsWith("refs/")
+            ? `${branch} is a ref, not a branch name; \`--branch\` takes only a branch name as GitHub shows it. Nothing was changed.`
+            : `${branch} is not a valid branch name; see \`git check-ref-format\`. Nothing was changed.`,
         ],
       };
     }

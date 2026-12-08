@@ -18,9 +18,10 @@ import {
 /**
  * Set in the env of a Codex run's commands, and not a secret: `tools` when the run serves the
  * `sky_publish` and `sky_sync` tools, `none` when its environment has no connector to serve them with.
- * `runner.mjs publish` and `sync` work only in Claude Code runs, where the runner hands its commands a
- * broker socket, so on a Codex run the shell form says which of the two holds instead of failing for
- * want of a socket. Any other non-empty value reads as `tools`.
+ * `runner.mjs publish`, `sync` and `fetch` work only in Claude Code and fx runs, where the runner
+ * hands its commands a broker socket, so on a Codex run `publish` and `sync` say which of the two
+ * holds, and `fetch` says a Codex run can't fetch, instead of failing for want of a socket. Any
+ * other non-empty value reads as `tools`.
  */
 export const CODEX_RUN_ENV = "SKY_CODEX_RUN";
 

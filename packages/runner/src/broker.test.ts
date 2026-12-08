@@ -478,7 +478,7 @@ test("fetch takes one branch name, and a request without the running call's toke
   expect(fetchRun).not.toHaveBeenCalled();
 });
 
-test("a token issued for one command serves no other, and fetch refuses a codex run before it asks the runner", async () => {
+test("a token issued for one command serves no other", async () => {
   const asked = vi.fn(async () => approved);
   const fetchRun = vi.fn<typeof fetchMain>(async () => 0);
   const syncRun = vi.fn<typeof syncMain>(async () => 0);
@@ -515,6 +515,22 @@ test("a token issued for one command serves no other, and fetch refuses a codex 
   expect(asked).not.toHaveBeenCalled();
   expect(fetchRun).not.toHaveBeenCalled();
   expect(syncRun).not.toHaveBeenCalled();
+});
+
+test("a fetch token serves one request, and the second use is refused", async () => {
+  const fetchRun = vi.fn<typeof fetchMain>(async () => 0);
+  const { socketPath, started } = await broker(async () => approved, {
+    fetchRun,
+  });
+  const token = started.issue("call_once", "fetch");
+
+  const first = await client(brokerFetchMain, ["a"], socketPath, token);
+  const second = await client(brokerFetchMain, ["a"], socketPath, token);
+
+  expect(first.status).toBe(0);
+  expect(second.status).toBe(1);
+  expect(second.stderr).toContain("sky fetch: refused");
+  expect(fetchRun).toHaveBeenCalledOnce();
 });
 
 test("fetch on a codex run says it works only in Claude Code runs, and sends the runner nothing", async () => {

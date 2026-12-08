@@ -489,10 +489,11 @@ export async function readBodyFile(
 }
 
 /**
- * The runner's socket for the agent's `publish` and `sync`. The commands are thin clients: they
- * send their arguments, and the runner, which alone holds the GitHub connector, does the work,
- * after one approval each that it opens itself. The worktree and branch are the runner's own state,
- * never the request's. A request that arrives while another is being served waits its turn.
+ * The runner's socket for the agent's `publish`, `sync` and `fetch`. The commands are thin clients:
+ * they send their arguments, and the runner, which alone holds the GitHub connector, does the work,
+ * after one approval each for `publish` and `sync` that it opens itself; `fetch` asks none. The
+ * worktree and branch are the runner's own state, never the request's. A request that arrives while
+ * another is being served waits its turn.
  */
 export async function startBroker(deps: BrokerDeps): Promise<Broker> {
   rmSync(deps.socketPath, { force: true });
@@ -571,12 +572,13 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
         return;
       }
       if (request.op === "fetch") {
-        // reads GitHub and writes objects and refs in the clone: no approval, nothing leaves the sandbox
+        // reads GitHub and writes objects and refs in the clone: no approval, nothing leaves the
+        // sandbox. A call that has gone stops it at its next GitHub read, which frees the repo lock
         const code = await (deps.fetchRun ?? fetchMain)(
           [request.branch],
           deps.env,
           io,
-          { warn: deps.warn },
+          { warn: deps.warn, signal: gone },
         );
         send({ t: "exit", code });
         return;

@@ -3810,7 +3810,7 @@ const fetchMain = track(sync.fetchMain);
 const fetchRun = async (
   cwd: string,
   argv: string[],
-  deps: { maxCommits?: number; lockWaitS?: number } = {},
+  deps: { maxCommits?: number; lockWaitS?: number; signal?: AbortSignal } = {},
   env: NodeJS.ProcessEnv = ENV,
 ) => {
   const io = { out: "", err: "" };
@@ -3970,6 +3970,16 @@ test.each([
     "sync..upstream",
     "sync..upstream is not a valid branch name; pass the name GitHub shows for the branch (see `git check-ref-format` for what a name may hold)",
   ],
+  [
+    "a tag's ref",
+    "refs/tags/v1",
+    "refs/tags/v1 is a ref, not a branch name; fetch takes only a branch name as GitHub shows it: fetch <branch>",
+  ],
+  [
+    "another remote's ref",
+    "refs/remotes/upstream/main",
+    "refs/remotes/upstream/main is a ref, not a branch name; fetch takes only a branch name as GitHub shows it: fetch <branch>",
+  ],
 ])(
   "fetch of %s exits 2 with the usage line and writes nothing",
   async (_what, name, message) => {
@@ -4033,6 +4043,30 @@ test("fetch that can't take the repo lock in time says the repo is busy and asks
     release();
     await holder;
   }
+});
+
+test("fetch whose caller has gone stops at its next GitHub read, moves no ref and lets go of the repo lock", async () => {
+  const { cwd } = await flavor();
+  const before = written();
+  const gone = new AbortController();
+  const onStart = () => gone.abort();
+  server.events.on("request:start", onStart);
+  requests = [];
+  let result: Awaited<ReturnType<typeof fetchRun>>;
+  try {
+    result = await fetchRun(cwd, ["sync/upstream"], { signal: gone.signal });
+  } finally {
+    server.events.removeListener("request:start", onStart);
+  }
+
+  expect(result.code).toBe(1);
+  expect(result.out).toBe("");
+  expect(requests).toHaveLength(1);
+  expect(written()).toEqual(before);
+  // the lock is free again
+  await expect(withRepoLock(repoDir, async () => "taken", 1)).resolves.toBe(
+    "taken",
+  );
 });
 
 test("fetch refuses a merge base newer than the clone's default branch, which sync brings up to date", async () => {
