@@ -960,10 +960,11 @@ export async function publish(options: {
   /** The gateway's rate-limit policy, whose `sleep` also paces retries; a test sets its own. */
   rateLimit?: Partial<RateLimitPolicy>;
   /**
-   * Told what is about to go out, once the branch is checked and refreshed onto GitHub's base and
-   * before anything is written to GitHub. It resolves to send, and throws to send nothing. The
-   * worktree's head is read again after it settles: a head that moved while it waited fails the
-   * publish, so what is sent is the plan's commits and no others.
+   * Told what is about to land, once the branch is checked and refreshed onto GitHub's base and the
+   * plan's commits are created on GitHub, and before the branch or a pull request is touched. It
+   * resolves to go on, and throws to leave the branch and pull requests as they were (the created
+   * objects stay, unreferenced). The worktree's head and GitHub's base are read again after it
+   * settles: either having moved while it waited fails the publish.
    */
   review?: (plan: PublishPlan) => Promise<void>;
 }): Promise<PublishResult> {
@@ -1366,7 +1367,7 @@ export async function publish(options: {
     ).sha;
     if (created !== expected) {
       throw new PublishError(
-        `GitHub created commit ${created} for ${sha}, not the ${expected} this publish built it as; nothing was sent, and no branch or pull request was changed`,
+        `GitHub created commit ${created} for ${sha}, not the ${expected} this publish built it as; no branch or pull request was changed`,
       );
     }
     parent = created;
@@ -1394,13 +1395,13 @@ export async function publish(options: {
     const now = (await git(cwd, "rev-parse", "HEAD")).trim();
     if (now !== localHead) {
       throw new PublishError(
-        `${localBranch} moved from ${localHead} to ${now} while the publish waited for approval; nothing was sent, publish again to ask for the new head`,
+        `${localBranch} moved from ${localHead} to ${now} while the publish waited for approval; no branch or pull request was changed, publish again to ask for the new head`,
       );
     }
     const baseNow = await baseRefAt();
     if (baseNow !== baseBuiltOn) {
       throw new PublishError(
-        `${base} moved on GitHub from ${baseBuiltOn ?? "nothing"} to ${baseNow ?? "nothing"} while the publish waited for approval; nothing was sent, publish again to ask for the new head`,
+        `${base} moved on GitHub from ${baseBuiltOn ?? "nothing"} to ${baseNow ?? "nothing"} while the publish waited for approval; no branch or pull request was changed, publish again to ask for the new head`,
       );
     }
   }
@@ -1583,8 +1584,9 @@ export const PUBLISH_HELP = [
   "Sends the worktree's commits to GitHub and opens a pull request into the base branch.",
   "The run's runner does the sending, with credentials this command never holds: it opens one",
   "approval for the person watching the run, naming the branch and showing the commits, the",
-  "files and the diff stat. Nothing is sent until that is approved, and a branch head that",
-  "moved after the approval is refused. Environment settings can't skip the approval.",
+  "files and the diff stat. The commits are built on GitHub first, but no branch or pull request",
+  "changes until that is approved, and a branch head that moved after the approval is refused.",
+  "Environment settings can't skip the approval.",
 ].join("\n");
 
 export type PublishValues = {

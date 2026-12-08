@@ -3419,13 +3419,15 @@ test("a commit GitHub creates under another sha fails the publish and updates no
   expect(error).toBeInstanceOf(PublishError);
   expect((error as Error).message).toContain("f".repeat(40));
   expect((error as Error).message).toContain(local);
-  expect((error as Error).message).toContain("nothing was sent");
+  expect((error as Error).message).toContain(
+    "no branch or pull request was changed",
+  );
   expect(reviewed).not.toHaveBeenCalled();
   expect(gh.refWrites).toEqual([]);
   expect(gh.pullCreates).toEqual([]);
 });
 
-test("a base that moved on GitHub while the publish waited is refused, and nothing is sent", async () => {
+test("a base that moved on GitHub while the publish waited is refused, and no ref is updated", async () => {
   const gh = fakeGitHub();
   writeFileSync(join(work, "a.txt"), "first\n");
   commit("Add a\n");

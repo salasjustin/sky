@@ -240,7 +240,7 @@ test("publish over the socket opens exactly one approval, and sends only the com
   const asks: ApprovalAsk[] = [];
   const { socketPath } = await broker(async (ask) => {
     asks.push(ask);
-    // nothing has been written to GitHub while the person is being asked
+    // no branch or pull request has been written while the person is being asked
     expect(branchWrites(gh)).toEqual([]);
     return approved;
   });
@@ -313,7 +313,7 @@ test("a head that moved while the person was asked is refused and nothing is sen
   expect(status).toBe(1);
   expect(stderr).toContain("moved from");
   expect(stderr).toContain("while the publish waited for approval");
-  expect(stderr).toContain("nothing was sent");
+  expect(stderr).toContain("no branch or pull request was changed");
   expect(branchWrites(gh)).toEqual([]);
 });
 
