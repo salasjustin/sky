@@ -209,6 +209,7 @@ export const env: AgentCommand = {
           return 0;
         }
         const lines = [envLine(env), runtimeLine(env)];
+        if (env.owner !== null) lines.push(`owner: ${env.owner}`);
         if (env.refresh !== "") lines.push(refreshLine(env));
         if (env.webhook) lines.push(webhookLine(env.webhook));
         if (env.claudeCredential !== null || env.claudeFallback !== "api-key") {

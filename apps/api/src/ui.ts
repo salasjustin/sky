@@ -16,10 +16,17 @@ const FILES = new Map([
   ["app.js", { file: "app.js", type: "text/javascript; charset=utf-8" }],
   ["style.css", { file: "style.css", type: "text/css; charset=utf-8" }],
   ["index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
+  ["inter.woff2", { file: "inter.woff2", type: "font/woff2" }],
+  [
+    "OFL-Inter.txt",
+    { file: "OFL-Inter.txt", type: "text/plain; charset=utf-8" },
+  ],
+  ["sky-light.svg", { file: "sky-light.svg", type: "image/svg+xml" }],
+  ["sky-dark.svg", { file: "sky-dark.svg", type: "image/svg+xml" }],
 ]);
 
 /**
- * The read-only dashboard at `/ui`, public like the CLI bundle: the files hold no data or
+ * The dashboard at `/ui`, public like the CLI bundle: the files hold no data or
  * credentials, and the page reads everything from `/v1` with the key the person types in.
  */
 export function uiRoutes(dir: string) {

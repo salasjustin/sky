@@ -1,5 +1,5 @@
 node_modules/
-.claude/agent-memory-local/
+**/.claude/agent-memory-local/
 .claude/settings.local.json
 dist/
 *.tsbuildinfo

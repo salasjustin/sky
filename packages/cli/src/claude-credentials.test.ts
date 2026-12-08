@@ -18,6 +18,8 @@ const data = [
     },
     poolEnvironments: [{ id: "env_4", name: "pooled" }],
     weight: 4,
+    position: 1,
+    weightChangedAt: "2026-11-10T09:00:00.000Z",
   },
   {
     name: "personal",
@@ -32,6 +34,8 @@ const data = [
     usage: null,
     poolEnvironments: [],
     weight: 1,
+    position: 3,
+    weightChangedAt: null,
   },
   {
     name: "api-key",
@@ -43,6 +47,8 @@ const data = [
     usage: null,
     poolEnvironments: [],
     weight: null,
+    position: 4,
+    weightChangedAt: null,
   },
   {
     name: "api-key:backup",
@@ -53,33 +59,48 @@ const data = [
     runsToday: 3,
     usage: null,
     poolEnvironments: [],
-    weight: null,
+    weight: 30,
+    position: 2,
+    weightChangedAt: "2026-11-11T09:00:00.000Z",
   },
 ];
 
 const listed = http.get(`${apiUrl}/v1/claude-credentials`, () =>
-  HttpResponse.json({ data }),
+  HttpResponse.json({ data, exhaustFirst: true }),
 );
 
-test("claude-credentials prints name, kind, limit, runs today and env ids per credential", async () => {
+test("claude-credentials prints the pool's exhaust-first state, then each credential in order with its position, name, kind, limit, runs today and env ids", async () => {
   server.use(listed);
   const r = await runCli(["claude-credentials"]);
   expect(r.code).toBe(0);
   expect(r.stdout).toBe(
     [
-      "default subscription - 4 env_1 5h=42% 7d=10% env_4 weight=4",
-      "personal subscription limited-until=2026-11-12T10:20:00.000Z 2 env_2,env_3 - - - weight=1",
-      "api-key api-key - 1 - - - - -",
-      "api-key:backup api-key out-of-credit 3 - - - - -",
+      "exhaust-first=on",
+      "1 default subscription - 4 env_1 5h=42% 7d=10% env_4 weight=4",
+      "2 api-key:backup api-key out-of-credit 3 - - - - weight=30",
+      "3 personal subscription limited-until=2026-11-12T10:20:00.000Z 2 env_2,env_3 - - - weight=1",
+      "unranked api-key api-key - 1 - - - - -",
       "",
     ].join("\n"),
   );
 });
 
-test("--json passes the list through", async () => {
+test("claude-credentials prints exhaust-first=off, and off when an older API sends no state", async () => {
+  server.use(
+    http.get(`${apiUrl}/v1/claude-credentials`, () =>
+      HttpResponse.json({ data: [data[0]] }),
+    ),
+  );
+  const r = await runCli(["claude-credentials"]);
+  expect(r.stdout.split("\n")[0]).toBe("exhaust-first=off");
+  const json = await runCli(["claude-credentials", "--json"]);
+  expect(JSON.parse(json.stdout).exhaustFirst).toBe(false);
+});
+
+test("--json passes the list through with the pool's exhaustFirst", async () => {
   server.use(listed);
   const r = await runCli(["claude-credentials", "--json"]);
-  expect(JSON.parse(r.stdout)).toEqual({ data });
+  expect(JSON.parse(r.stdout)).toEqual({ data, exhaustFirst: true });
 });
 
 test("a runs key's 403 is the CLI's failure", async () => {
@@ -300,4 +321,146 @@ test("a value in the API's answer never reaches the output: only the fields the 
   );
   const r = await runCli(["claude-credentials"]);
   expect(r.stdout).not.toContain("should-never-print");
+});
+
+test("exhaust-first on|off puts the pool setting and prints the new state; --json prints the API's answer", async () => {
+  const sent: unknown[] = [];
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/pool`, async ({ request }) => {
+      const body = (await request.json()) as { exhaustFirst: boolean };
+      sent.push(body);
+      return HttpResponse.json({ exhaustFirst: body.exhaustFirst });
+    }),
+  );
+  const on = await runCli(["claude-credentials", "exhaust-first", "on"]);
+  expect(on.code).toBe(0);
+  expect(on.stdout).toBe("exhaust-first: on\n");
+  const off = await runCli(["claude-credentials", "exhaust-first", "off"]);
+  expect(off.stdout).toBe("exhaust-first: off\n");
+  const json = await runCli([
+    "claude-credentials",
+    "exhaust-first",
+    "on",
+    "--json",
+  ]);
+  expect(JSON.parse(json.stdout)).toEqual({ exhaustFirst: true });
+  expect(sent).toEqual([
+    { exhaustFirst: true },
+    { exhaustFirst: false },
+    { exhaustFirst: true },
+  ]);
+});
+
+test("exhaust-first without on or off, or with more, is a usage error that sends nothing", async () => {
+  let calls = 0;
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/pool`, () => {
+      calls++;
+      return HttpResponse.json({ exhaustFirst: true });
+    }),
+  );
+  for (const args of [[], ["yes"], ["true"], ["ON"], ["on", "extra"]]) {
+    const r = await runCli(["claude-credentials", "exhaust-first", ...args]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("on or off");
+  }
+  expect(calls).toBe(0);
+});
+
+test("exhaust-first refused by the API is the CLI's failure", async () => {
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/pool`, () =>
+      HttpResponse.json(
+        {
+          error: {
+            code: "forbidden",
+            message: "only the admin key can do this",
+          },
+        },
+        { status: 403 },
+      ),
+    ),
+  );
+  const r = await runCli(["claude-credentials", "exhaust-first", "on"]);
+  expect(r.code).toBe(1);
+  expect(r.stderr).toContain("only the admin key");
+});
+
+test("order puts the names, top first, and prints the order; --json prints the API's answer", async () => {
+  const sent: unknown[] = [];
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/order`, async ({ request }) => {
+      const body = (await request.json()) as { order: string[] };
+      sent.push(body);
+      return HttpResponse.json({ order: body.order });
+    }),
+  );
+  const names = ["work", "default", "api-key:backup", "api-key"];
+  const r = await runCli(["claude-credentials", "order", ...names]);
+  expect(r.code).toBe(0);
+  expect(r.stdout).toBe(
+    "order: 1 work, 2 default, 3 api-key:backup, 4 api-key\n",
+  );
+  const json = await runCli([
+    "claude-credentials",
+    "order",
+    ...names,
+    "--json",
+  ]);
+  expect(JSON.parse(json.stdout)).toEqual({ order: names });
+  expect(sent).toEqual([{ order: names }, { order: names }]);
+});
+
+test("order with no names, or a name twice, is a usage error that sends nothing", async () => {
+  let calls = 0;
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/order`, () => {
+      calls++;
+      return HttpResponse.json({ order: [] });
+    }),
+  );
+  const none = await runCli(["claude-credentials", "order"]);
+  expect(none.code).toBe(2);
+  expect(none.stderr).toContain("every credential once");
+  const twice = await runCli(["claude-credentials", "order", "a", "b", "a"]);
+  expect(twice.code).toBe(2);
+  expect(twice.stderr).toContain("names a more than once");
+  expect(calls).toBe(0);
+});
+
+test("order the server answers invalid_order for fails with its reason and how to list the credentials", async () => {
+  server.use(
+    http.put(`${apiUrl}/v1/claude-credentials/order`, () =>
+      HttpResponse.json(
+        {
+          error: {
+            code: "invalid_order",
+            message:
+              'the order leaves out "api-key"; list every credential this server holds: default, work, api-key',
+          },
+        },
+        { status: 400 },
+      ),
+    ),
+  );
+  const r = await runCli(["claude-credentials", "order", "work", "default"]);
+  expect(r.code).toBe(1);
+  expect(r.stdout).toBe("");
+  expect(r.stderr).toBe(
+    [
+      'sky: the order leaves out "api-key"; list every credential this server holds: default, work, api-key (invalid_order)',
+      "  sky claude-credentials order takes every credential once, top first, as sky claude-credentials lists them",
+      "",
+    ].join("\n"),
+  );
+  const json = await runCli([
+    "claude-credentials",
+    "order",
+    "work",
+    "default",
+    "--json",
+  ]);
+  expect(json.code).toBe(1);
+  expect(json.stdout).toBe("");
+  expect(JSON.parse(json.stderr).error.code).toBe("invalid_order");
 });

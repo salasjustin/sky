@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { type Db, type environmentFailureSteps, environments } from "@sky/db";
-import type { BaseProfile, EnvironmentId } from "@sky/shared";
+import type {
+  BaseProfile,
+  EnvironmentId,
+  EnvironmentStatus,
+} from "@sky/shared";
 import { eq, sql } from "drizzle-orm";
 import { storeEnv } from "./base-profile.js";
 import { ensureMemoryCap } from "./cgroup.js";
@@ -708,14 +712,14 @@ export function createProvisioner({
       await removeEnvFiles([REPO_ENV_FILE, STORE_ENV_FILE], "rm-env-files");
       const checkpointId = await checkpointSprite(sprites, name, "sky setup");
       db.update(environments)
-        .set({ status: "ready", checkpointId, failureStep: null })
+        .set({ ...statusTo("ready"), checkpointId, failureStep: null })
         .where(eq(environments.id, env.id))
         .run();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       db.update(environments)
         .set({
-          status: "failed",
+          ...statusTo("failed"),
           failureStep: step,
           failureStderr: redact(detail, [
             ...secrets.values(),
@@ -739,6 +743,12 @@ export function createProvisioner({
 
 export type Provisioner = ReturnType<typeof createProvisioner>;
 
+/** The fields of an environment update to `status`; `statusChangedAt` moves only when the row's status really changes. */
+export const statusTo = (status: EnvironmentStatus) => ({
+  status,
+  statusChangedAt: sql<string>`case when ${environments.status} = ${status} then ${environments.statusChangedAt} else ${new Date().toISOString()} end`,
+});
+
 /**
  * Provisioning jobs die with the process; call at boot so none stays `provisioning` forever. Each is
  * failed at the step it was in, `create` when it never started one.
@@ -746,7 +756,7 @@ export type Provisioner = ReturnType<typeof createProvisioner>;
 export function failInterruptedProvisioning(db: Db): void {
   db.update(environments)
     .set({
-      status: "failed",
+      ...statusTo("failed"),
       failureStep: sql`coalesce(${environments.failureStep}, 'create')`,
       failureStderr: INTERRUPTED,
     })

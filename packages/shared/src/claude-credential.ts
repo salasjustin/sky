@@ -83,8 +83,25 @@ export const ClaudeUsage = z.object({
 });
 export type ClaudeUsage = z.infer<typeof ClaudeUsage>;
 
-/** A subscription's weight: a pool uses up the higher weights first. A subscription with none set counts as 1. */
+/** A subscription's weight: with exhaust-first on a pool uses up the higher weights first; off, a weight scales the room left. A subscription with none set counts as 1. */
 export const ClaudeWeight = z.int().min(1).max(100);
+
+/**
+ * The weight the server gives the credential at `index` (0 is the top) of `total` ranked ones:
+ * `100 * (total - index) / total`, rounded, and never under 1 so a long order stays a valid
+ * {@link ClaudeWeight}. Throws a `RangeError` for an index outside `0..total-1` or a total under 1.
+ */
+export const weightForPosition = (index: number, total: number): number => {
+  if (!Number.isInteger(total) || total < 1) {
+    throw new RangeError(`expected a total of 1 or more, got ${total}`);
+  }
+  if (!Number.isInteger(index) || index < 0 || index >= total) {
+    throw new RangeError(
+      `expected an index from 0 to ${total - 1}, got ${index}`,
+    );
+  }
+  return Math.max(1, Math.round((100 * (total - index)) / total));
+};
 
 /** One credential as `GET /v1/claude-credentials` lists it. */
 export const ClaudeCredentialSummary = z.object({
@@ -101,14 +118,29 @@ export const ClaudeCredentialSummary = z.object({
   runsToday: z.int().nonnegative(),
   /** A subscription's last-seen usage; null before it has been probed, and for an API key. */
   usage: ClaudeUsage.nullable().default(null),
-  /** A subscription's weight, 1 when none is set; null for an API key. */
+  /**
+   * Its weight: a subscription's is 1 when none is set; an API key's is a number once one was
+   * ranked, and null while none is recorded.
+   */
   weight: ClaudeWeight.nullable().default(null),
+  /** Its 1-based place in the order Sky uses every credential, API keys included; null only when a server predating the order omits it. */
+  position: z.int().positive().nullable().default(null),
+  /** When a subscription's stored weight was last set; null with none stored, and for an API key no order has ranked. */
+  weightChangedAt: z.iso.datetime().nullable().default(null),
   /** The pool environments that may use this subscription. */
   poolEnvironments: z
     .array(z.object({ id: EnvironmentId, name: z.string() }))
     .default(() => []),
 });
 export type ClaudeCredentialSummary = z.infer<typeof ClaudeCredentialSummary>;
+
+/** What `GET /v1/claude-credentials` answers. */
+export const ClaudeCredentialList = z.object({
+  data: z.array(ClaudeCredentialSummary),
+  /** Whether a pool spends each credential to its limit before moving to the next one down. */
+  exhaustFirst: z.boolean().default(false),
+});
+export type ClaudeCredentialList = z.infer<typeof ClaudeCredentialList>;
 
 /** What `POST /v1/claude-credentials/:name/clear-credit` answers: the key's credential and whether it was marked. */
 export const ClaudeCreditCleared = z.object({
@@ -130,3 +162,33 @@ export const ClaudeWeightSet = z.object({
   wasSet: z.boolean(),
 });
 export type ClaudeWeightSet = z.infer<typeof ClaudeWeightSet>;
+
+const firstRepeat = (names: readonly string[]) =>
+  names.find((name, index) => names.indexOf(name) !== index);
+
+/**
+ * The body that ranks the credentials: every credential Sky may use, top first, by its
+ * {@link ClaudeCredentialSummary} `name` (a subscription, `api-key` or `api-key:<name>`); each once.
+ */
+export const ClaudeOrderInput = z.strictObject({
+  order: z
+    .array(z.string())
+    .min(1)
+    .refine((names) => firstRepeat(names) === undefined, {
+      error: (issue) =>
+        `the order names ${firstRepeat(issue.input as string[])} more than once; list each credential once`,
+    }),
+});
+export type ClaudeOrderInput = z.infer<typeof ClaudeOrderInput>;
+
+/** What setting the order answers: the order now recorded, top first. */
+export const ClaudeOrderSet = z.object({ order: z.array(z.string()) });
+export type ClaudeOrderSet = z.infer<typeof ClaudeOrderSet>;
+
+/** The body that sets how a pool spends the ranked credentials. */
+export const ClaudePoolInput = z.strictObject({ exhaustFirst: z.boolean() });
+export type ClaudePoolInput = z.infer<typeof ClaudePoolInput>;
+
+/** What setting the pool answers: the setting now recorded. */
+export const ClaudePoolSet = z.object({ exhaustFirst: z.boolean() });
+export type ClaudePoolSet = z.infer<typeof ClaudePoolSet>;

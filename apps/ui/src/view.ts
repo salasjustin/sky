@@ -1,19 +1,13 @@
-import type { Credential, RunSummary } from "./api.js";
+import type { Item, Mark, Overview, Segment } from "./overview.js";
+import { WINDOW_MS } from "./overview.js";
 import {
-  type AgentRow,
-  ago,
-  BADGE_LABEL,
-  type Badge,
-  badgeOf,
-  countByBadge,
-  type EnvironmentRow,
-  isWaiting,
-  localTime,
-  type PendingRequest,
-  type StreamEvent,
-  span,
-  truncate,
-} from "./model.js";
+  type Credential,
+  displayName,
+  heading,
+  statusOf,
+  switchNote,
+} from "./subscriptions.js";
+import { clock, when } from "./time.js";
 
 type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | boolean | EventListener | undefined>;
@@ -34,546 +28,635 @@ export function h(tag: string, attrs: Attrs = {}, ...children: Child[]) {
   return el;
 }
 
-export const badge = (b: Badge) =>
-  h("span", { class: `badge badge-${b}` }, BADGE_LABEL[b]);
+const SVG = "http://www.w3.org/2000/svg";
 
-/** A link only to an https URL, so a stray value can't become a `javascript:` link. */
-function link(href: string, text: string, title?: string) {
-  if (!/^https:\/\//.test(href)) return h("span", {}, text);
-  return h(
-    "a",
-    { href, target: "_blank", rel: "noopener noreferrer", title },
-    text,
-  );
-}
+/** Tabler icons (MIT), as the path data the canvas uses. */
+const ICONS = {
+  clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 0 0-18 0", "M12 7v5l3 3"],
+  "circle-x": ["M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0m7-2l4 4m0-4l-4 4"],
+  hourglass: [
+    "M6 20v-2a6 6 0 1 1 12 0v2a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1",
+    "M6 4v2a6 6 0 1 0 12 0V4a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1",
+  ],
+  play: ["M7 4v16l13-8z"],
+  copy: [
+    "M7 9.667A2.667 2.667 0 0 1 9.667 7h8.666A2.667 2.667 0 0 1 21 9.667v8.666A2.667 2.667 0 0 1 18.333 21H9.667A2.667 2.667 0 0 1 7 18.333z",
+    "M4.012 16.737A2 2 0 0 1 3 15V5c0-1.1.9-2 2-2h10c.75 0 1.158.385 1.5 1",
+  ],
+  check: ["m5 12l5 5L20 7"],
+  grip: [
+    "M8 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m6-14a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0",
+  ],
+} as const;
+export type IconName = keyof typeof ICONS;
 
-const TEXT_PREVIEW = 300;
-
-/** The first 300 characters, with the rest behind a disclosure. */
-export function expandable(text: string, max = TEXT_PREVIEW) {
-  const { head, rest } = truncate(text, max);
-  if (!rest) return h("span", { class: "wrap" }, head);
-  return h(
-    "details",
-    { class: "more" },
-    h("summary", {}, h("span", { class: "wrap" }, `${head}…`)),
-    h("span", { class: "wrap" }, rest),
-  );
-}
-
-export const approveCommand = (agentId: string, requestId: string) =>
-  `sky approve ${agentId} ${requestId}`;
-export const answerCommand = (agentId: string, requestId: string) =>
-  `sky answer ${agentId} ${requestId} -- "<your answer>"`;
-
-export function requestSummary(request: PendingRequest) {
-  return request.kind === "approval"
-    ? { tool: request.toolName, text: request.toolSummary }
-    : { tool: "question", text: request.prompt };
-}
-
-/** The strip of agents waiting on a person: read-only, with the command to run. */
-export function attentionStrip(rows: AgentRow[], now: number) {
-  const waiting = rows.filter(isWaiting);
-  const section = h("section", { class: "attention", id: "attention" });
-  section.append(h("h2", {}, `Needs attention (${waiting.length})`));
-  if (waiting.length === 0) {
-    section.append(h("p", { class: "muted" }, "Nothing is waiting on you."));
-    return section;
+export function icon(name: IconName, size?: number) {
+  const el = document.createElementNS(SVG, "svg");
+  el.setAttribute("viewBox", "0 0 24 24");
+  el.setAttribute("class", "ic");
+  el.setAttribute("aria-hidden", "true");
+  if (size) {
+    el.setAttribute("width", String(size));
+    el.setAttribute("height", String(size));
   }
-  for (const row of waiting) {
-    const run = row.run;
-    if (!run) continue;
-    const since = run.waitingSince ?? run.lastEventAt;
-    const card = h(
-      "article",
-      { class: "card attention-item", "data-agent": row.id },
-      h(
-        "div",
-        { class: "attention-head" },
-        badge(badgeOf(row)),
-        h("strong", {}, row.envName),
-        h(
-          "a",
-          {
-            href: `#/agent/${encodeURIComponent(row.id)}/${encodeURIComponent(run.id)}`,
-          },
-          row.id,
-        ),
-        h(
-          "span",
-          { class: "muted" },
-          `waiting ${span(now - Date.parse(since))}`,
-        ),
-      ),
+  for (const d of ICONS[name]) {
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", d);
+    el.append(path);
+  }
+  return el;
+}
+
+export type Tab = "environments" | "subscriptions";
+
+export type Shell = {
+  tab: Tab;
+  /** Hidden for a key that can't read credentials. */
+  showSubscriptions: boolean;
+  /** The blocked count on the Environments tab. */
+  blocked: number | null;
+  title: string;
+  stamp: string | null;
+  banner: Node | null;
+  body: Node;
+  onTab: (tab: Tab) => void;
+  onSignOut: () => void;
+};
+
+export function shell(s: Shell) {
+  const tab = (id: Tab, label: string, count?: number | null) =>
+    h(
+      "button",
+      {
+        type: "button",
+        "aria-current": s.tab === id ? "page" : undefined,
+        "data-key": `tab-${id}`,
+        click: () => s.onTab(id),
+      },
+      label,
+      count ? h("b", { class: "fig" }, String(count)) : null,
     );
-    const request = run.pending;
-    if (request) {
-      const { tool, text } = requestSummary(request);
-      card.append(
-        h(
-          "div",
-          { class: "request" },
-          h("code", {}, tool),
-          " ",
-          expandable(text),
-        ),
-        h(
-          "div",
-          { class: "command" },
-          h(
-            "code",
-            {},
-            request.kind === "approval"
-              ? approveCommand(row.id, request.requestId)
-              : answerCommand(row.id, request.requestId),
-          ),
-        ),
-      );
-    } else {
-      card.append(h("p", { class: "muted" }, "Reading the request…"));
-    }
-    section.append(card);
-  }
-  return section;
-}
-
-const BADGE_ORDER: Badge[] = [
-  "running",
-  "waiting_approval",
-  "waiting_answer",
-  "failed",
-  "stopped",
-  "finished",
-  "idle",
-];
-
-export function agentLine(row: AgentRow, now: number, changes?: string) {
-  const run = row.run;
   return h(
-    "li",
-    { class: "agent", "data-agent": row.id },
+    "div",
+    { class: s.tab === "subscriptions" ? "page subs" : "page" },
+    h(
+      "header",
+      { class: "top" },
+      h("img", { class: "lock", src: "/ui/sky-light.svg", alt: "sky" }),
+      h(
+        "nav",
+        { class: "nav", "aria-label": "Sections" },
+        tab("environments", "Environments", s.blocked),
+        s.showSubscriptions ? tab("subscriptions", "Subscriptions") : null,
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "out",
+          "data-key": "signout",
+          click: s.onSignOut,
+        },
+        "Sign out",
+      ),
+    ),
+    s.banner,
     h(
       "div",
-      { class: "agent-main" },
-      badge(badgeOf(row)),
-      h(
-        "a",
+      { class: "head" },
+      h("h1", {}, s.title),
+      s.stamp ? h("span", { class: "stamp fig" }, s.stamp) : null,
+    ),
+    s.body,
+  );
+}
+
+export function loginView(o: {
+  message: string;
+  checking: boolean;
+  onSubmit: (key: string) => void;
+}) {
+  const input = h("input", {
+    type: "password",
+    id: "key",
+    name: "key",
+    autocomplete: "off",
+    required: true,
+    disabled: o.checking,
+    "aria-describedby": "key-help",
+  }) as HTMLInputElement;
+  const form = h(
+    "form",
+    { class: "login" },
+    h("h1", { class: "sr" }, "Sign in"),
+    h("label", { for: "key" }, "Key"),
+    input,
+    h("button", { type: "submit", disabled: o.checking }, "Sign in"),
+    h(
+      "p",
+      { class: "help", id: "key-help", role: "status" },
+      o.checking ? "Checking the key" : o.message,
+    ),
+  ) as HTMLFormElement;
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const key = input.value.trim();
+    if (key) o.onSubmit(key);
+  });
+  return h(
+    "div",
+    { class: "signin" },
+    h(
+      "div",
+      { class: "top" },
+      h("img", { class: "lock", src: "/ui/sky-dark.svg", alt: "sky" }),
+    ),
+    form,
+  );
+}
+
+export function deniedView() {
+  return h("p", { class: "denied" }, "Not allowed for this key");
+}
+
+export function errorView(message: string, onRetry: () => void) {
+  return h(
+    "div",
+    { class: "denied" },
+    h("p", {}, message),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        "data-key": "retry-read",
+        click: onRetry,
+      },
+      "Retry",
+    ),
+  );
+}
+
+export function offlineBanner(o: {
+  lastAt: string | null;
+  secondsLeft: number | null;
+  onRetry: () => void;
+}) {
+  return h(
+    "div",
+    { class: "lost" },
+    h("b", {}, "Offline"),
+    h(
+      "span",
+      { class: "why" },
+      o.lastAt === null
+        ? "Could not reach Sky."
+        : `Lost the connection to Sky. This page shows what it had at ${o.lastAt}.`,
+    ),
+    h("span", { class: "sp" }),
+    o.secondsLeft === null
+      ? null
+      : h(
+          "span",
+          { class: "count fig" },
+          `Retrying in ${o.secondsLeft} ${o.secondsLeft === 1 ? "second" : "seconds"}`,
+        ),
+    h(
+      "button",
+      { type: "button", class: "btn", "data-key": "retry", click: o.onRetry },
+      "Retry now",
+    ),
+  );
+}
+
+// environments ----------------------------------------------------------------
+
+const BAR: Record<Mark, string> = {
+  running: "b run",
+  past: "b past",
+  waiting: "b wait",
+  failed: "b fail",
+  stalled: "b stall",
+  provisioning: "b prov",
+};
+
+/** The whole hours inside the window, as a share of its width; none near either edge, where its label would crowd the edge or "Now". */
+function hours(now: number) {
+  const start = now - WINDOW_MS;
+  const d = new Date(start);
+  d.setMinutes(0, 0, 0);
+  const out: { left: number; label: string }[] = [];
+  for (let i = 0; i < 6; i++) {
+    const at = d.getTime();
+    if (at > start + 0.06 * WINDOW_MS && at < now - 20 * 60_000)
+      out.push({ left: ((at - start) / WINDOW_MS) * 100, label: clock(at) });
+    d.setHours(d.getHours() + 1);
+  }
+  return out;
+}
+
+const pct = (value: number) => `${value.toFixed(2)}%`;
+
+function lane(segments: Segment[], now: number, offline: boolean) {
+  const start = now - WINDOW_MS;
+  const track = h("div", { class: "lane", "aria-hidden": "true" });
+  for (const tick of hours(now)) {
+    const line = h("i", { class: "tick" });
+    line.style.left = pct(tick.left);
+    track.append(line);
+  }
+  for (const seg of segments) {
+    const bar = h("i", { class: BAR[seg.mark] });
+    bar.style.left = pct(((seg.from - start) / WINDOW_MS) * 100);
+    if (seg.mark === "failed") {
+      // a failure is a short cap starting where the run ended
+      bar.style.width = "2.5%";
+    } else {
+      bar.style.width = pct(((seg.to - seg.from) / WINDOW_MS) * 100);
+    }
+    track.append(bar);
+  }
+  track.append(h("i", { class: offline ? "now off" : "now" }));
+  return track;
+}
+
+function axis(now: number, offline: boolean, cls: string) {
+  const ax = h("div", { class: cls, "aria-hidden": "true" });
+  for (const tick of hours(now)) {
+    const label = h("i", {}, tick.label);
+    label.style.left = pct(tick.left);
+    ax.append(label);
+  }
+  ax.append(h("i", { class: "n" }, offline ? clock(now) : "Now"));
+  return ax;
+}
+
+export type CopyState = "idle" | "copied" | "select";
+
+export type EnvView = {
+  overview: Overview;
+  now: number;
+  offline: boolean;
+  copy: (envId: string) => CopyState;
+  hint: string;
+  onCopy: (item: Item) => void;
+};
+
+function itemRow(item: Item, v: EnvView) {
+  const owner = item.owner;
+  const state = v.copy(item.env.id);
+  const copied = state === "copied";
+  const button = item.blocked
+    ? h(
+        "button",
         {
-          class: "agent-id",
-          href: `#/agent/${encodeURIComponent(row.id)}${run ? `/${encodeURIComponent(run.id)}` : ""}`,
+          type: "button",
+          class: copied ? "btn ok" : "btn",
+          "data-key": `copy-${item.env.id}`,
+          click: () => v.onCopy(item),
         },
-        row.id,
-      ),
-      h("code", { class: "branch wrap" }, row.remoteBranch ?? row.branch),
+        icon(copied ? "check" : "copy"),
+        copied ? "Copied" : "Copy message",
+      )
+    : null;
+  return h(
+    "li",
+    {
+      class: item.blocked ? "row grid" : "row sm grid",
+      "data-env": item.env.id,
+      role: "row",
+    },
+    h("div", { class: "env", role: "cell" }, item.env.name),
+    h(
+      "div",
+      { class: owner ? "pm" : "pm none", role: "cell" },
+      owner ?? "Not set",
     ),
     h(
       "div",
-      { class: "agent-meta muted" },
-      run
-        ? h(
-            "span",
-            { title: localTime(run.createdAt) },
-            `started ${localTime(run.createdAt)} · ${ago(run.createdAt, now)}`,
-          )
-        : "no runs yet",
-      changes
-        ? link(changes, "changes ↗", "the branch's changes on GitHub")
+      { class: `st ${item.tone}`, role: "cell" },
+      icon(item.icon),
+      h(
+        "div",
+        {},
+        h("b", {}, item.state),
+        item.detail ? h("small", {}, item.detail) : null,
+        item.blocked && state === "select"
+          ? h(
+              "p",
+              { class: "msg", "data-msg": item.env.id },
+              item.message ?? "",
+            )
+          : null,
+      ),
+    ),
+    h("div", { class: "for fig", role: "cell" }, item.forText),
+    lane(item.segments, v.now, v.offline),
+    h(
+      "div",
+      { class: "act", role: "cell" },
+      button,
+      item.blocked && state === "select"
+        ? h("span", { class: "hint" }, v.hint)
         : null,
     ),
   );
 }
 
-export type OverviewInput = {
-  envs: EnvironmentRow[];
-  rows: AgentRow[];
-  /** The rows the filters keep, newest first. */
-  visible: AgentRow[];
-  now: number;
-  changes: Map<string, string>;
-  denied?: boolean;
-};
-
-export function overview({
-  envs,
-  rows,
-  visible,
-  now,
-  changes,
-  denied,
-}: OverviewInput) {
-  const root = h("section", { class: "overview", id: "overview" });
-  if (denied) {
-    root.append(
-      h("p", { class: "muted" }, "Environments: not allowed for this key"),
-    );
-    return root;
-  }
-  for (const env of envs) {
-    const own = rows.filter((r) => r.envId === env.id);
-    const shown = visible.filter((r) => r.envId === env.id);
-    const counts = countByBadge(own);
-    const countChips = BADGE_ORDER.flatMap((b) =>
-      counts[b]
-        ? [
-            h(
-              "span",
-              { class: `count count-${b}` },
-              `${counts[b]} ${BADGE_LABEL[b]}`,
-            ),
-          ]
-        : [],
-    );
-    const list = h("ul", { class: "agents" });
-    for (const row of shown) {
-      list.append(
-        agentLine(row, now, row.run ? changes.get(row.run.id) : undefined),
-      );
-    }
-    root.append(
+export function environmentsView(v: EnvView) {
+  const { overview } = v;
+  if (overview.total === 0)
+    return h(
+      "main",
+      { class: "envs" },
       h(
-        "article",
-        { class: "card env", "data-env": env.id },
-        h(
-          "header",
-          { class: "env-head" },
-          h("h3", {}, env.name),
-          h(
-            "span",
-            { class: `env-status env-${env.status}` },
-            env.health ? `${env.status} · sprite not answering` : env.status,
-          ),
-        ),
-        h(
-          "dl",
-          { class: "env-facts" },
-          h("dt", {}, "repo"),
-          h("dd", {}, env.repo),
-          h("dt", {}, "runtime"),
-          h("dd", {}, env.runtime ?? "default"),
-          h("dt", {}, "credential"),
-          h("dd", {}, env.claudeCredential ?? "default"),
-        ),
-        h(
-          "div",
-          { class: "counts" },
-          ...(countChips.length
-            ? countChips
-            : [h("span", { class: "muted" }, "no agents")]),
-        ),
-        shown.length ? list : null,
+        "p",
+        { class: "denied" },
+        "Describe an environment in an env.yaml and run sky apply to create it.",
       ),
     );
-  }
-  if (envs.length === 0)
-    root.append(h("p", { class: "muted" }, "No environments."));
-  return root;
-}
-
-/** One subscription and API key per row; bars hold the share of each window used. */
-export function subscriptionsPanel(credentials: Credential[]) {
-  const root = h(
-    "section",
-    { class: "subs", id: "subs" },
-    h("h2", {}, "Claude subscriptions"),
-  );
-  const bar = (
-    label: string,
-    window: { utilization: number; resetsAt: string | null } | null | undefined,
-  ) => {
-    const pct = window ? Math.round(window.utilization * 100) : null;
-    const fill = h("div", { class: "fill" });
-    // set through CSSOM: a `style` attribute would need an inline-style allowance in the CSP
-    fill.style.width = `${Math.min(100, pct ?? 0)}%`;
-    if (pct !== null && pct >= 90) fill.classList.add("hot");
-    return h(
+  const group = (title: string, count: number) =>
+    h(
       "div",
-      { class: "bar-row" },
-      h("span", { class: "bar-label" }, label),
+      { class: "gl" },
+      title,
+      h("span", { class: "fig" }, String(count)),
+    );
+  // a table for a screen reader: the column names are read with each cell, the groups are row groups,
+  // and the lane (a drawing) stays out of it, its header too
+  const head = (text: string, cls = "") =>
+    h("div", { class: cls, role: "columnheader" }, text);
+  return h(
+    "main",
+    { class: "envs" },
+    axis(v.now, v.offline, "axis axis-m"),
+    h(
+      "div",
+      { role: "table", "aria-label": "Environments" },
       h(
         "div",
-        {
-          class: "bar",
-          role: "progressbar",
-          "aria-label": `${label} use`,
-          "aria-valuemin": "0",
-          "aria-valuemax": "100",
-          "aria-valuenow": String(pct ?? 0),
-        },
-        fill,
+        { class: "grid cols", role: "row" },
+        head("Environment"),
+        head("PM"),
+        head("State"),
+        head("For", "r"),
+        h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
+        head("Actions", "sr"),
       ),
-      h(
-        "span",
-        { class: "bar-value" },
-        pct === null ? "unknown" : `${pct}%`,
-        window?.resetsAt ? ` · resets ${localTime(window.resetsAt)}` : "",
-      ),
-    );
-  };
-  for (const c of credentials) {
-    const card = h(
-      "article",
-      { class: "card cred", "data-credential": c.name },
-      h("h3", {}, c.name),
-    );
-    if (c.kind === "subscription") {
-      card.append(
-        bar("5 h", c.usage?.fiveHour),
-        bar("7 d", c.usage?.sevenDay),
-        h(
-          "p",
-          { class: "muted" },
-          `weight ${c.weight ?? 1} · ${c.runsToday} runs today`,
-          c.limitedUntil ? ` · limited until ${localTime(c.limitedUntil)}` : "",
-        ),
-      );
-    } else {
-      card.append(
-        h(
-          "p",
-          {},
-          c.outOfCredit
-            ? h("span", { class: "badge badge-failed" }, "out of credit")
-            : "API key · has credit",
-        ),
-        h("p", { class: "muted" }, `${c.runsToday} runs today`),
-      );
-    }
-    root.append(card);
-  }
-  if (credentials.length === 0)
-    root.append(h("p", { class: "muted" }, "No credentials."));
-  return root;
-}
-
-export const OUTPUT_MAX = 4_000;
-
-/** The one line a tool call shows collapsed: its name, and its command or path. */
-export function toolLine(toolName: string, input: string) {
-  let detail = "";
-  try {
-    const parsed = JSON.parse(input) as Record<string, unknown>;
-    for (const field of [
-      "command",
-      "file_path",
-      "path",
-      "pattern",
-      "url",
-      "query",
-      "description",
-    ]) {
-      const v = parsed[field];
-      if (typeof v === "string" && v) {
-        detail = v;
-        break;
-      }
-    }
-  } catch {
-    detail = input;
-  }
-  if (!detail) detail = input;
-  return { toolName, detail: detail.replace(/\s+/g, " ").slice(0, 200) };
-}
-
-export function limitedOutput(text: string) {
-  const { head, rest } = truncate(text, OUTPUT_MAX);
-  return rest ? `${head}\n… ${rest.length} more characters not shown` : head;
-}
-
-const PR_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/;
-
-/** A run's live feed: messages as text, tool calls as one collapsed line each. */
-export class RunFeed {
-  readonly el = h("div", { class: "feed", "aria-live": "off" });
-  follow = true;
-  summary: string | null = null;
-  ended = false;
-  prUrl: string | null = null;
-  private tools = new Map<string, HTMLElement>();
-  private seen = new Set<string>();
-
-  add(event: StreamEvent) {
-    if (this.seen.has(event.id)) return;
-    this.seen.add(event.id);
-    const p = event.payload as Record<string, string | undefined> & {
-      request?: PendingRequest;
-    };
-    switch (event.type) {
-      case "claude.Message":
-        this.push(h("p", { class: "msg wrap" }, p.text ?? ""));
-        break;
-      case "claude.PreToolUse": {
-        const line = toolLine(p.toolName ?? "tool", p.input ?? "");
-        const body = h("pre", { class: "output" }, "running…");
-        const details = h(
-          "details",
-          { class: "tool" },
-          h(
-            "summary",
-            {},
-            h("code", { class: "tool-name" }, line.toolName),
-            " ",
-            h("span", { class: "wrap" }, line.detail),
-          ),
-          body,
-        );
-        if (p.toolUseId) this.tools.set(p.toolUseId, details);
-        this.push(details);
-        break;
-      }
-      case "claude.PostToolUse":
-      case "claude.PostToolUseFailure": {
-        const failed = event.type === "claude.PostToolUseFailure";
-        const text = (failed ? p.error : p.output) ?? "";
-        if (!failed) this.prUrl ??= PR_URL.exec(text)?.[0] ?? null;
-        const details = p.toolUseId ? this.tools.get(p.toolUseId) : undefined;
-        const out = h("pre", { class: "output" }, limitedOutput(text));
-        if (details) {
-          details.querySelector("pre")?.replaceWith(out);
-          if (failed) details.classList.add("failed");
-        } else {
-          this.push(
-            h(
-              "details",
-              { class: failed ? "tool failed" : "tool" },
-              h(
-                "summary",
-                {},
-                h("code", { class: "tool-name" }, p.toolName ?? "tool"),
-              ),
-              out,
-            ),
-          );
-        }
-        break;
-      }
-      case "run.waiting": {
-        const request = p.request;
-        if (!request) break;
-        const { tool, text } = requestSummary(request);
-        this.push(
-          h(
-            "div",
-            { class: "note note-wait" },
-            h(
-              "strong",
-              {},
-              request.kind === "approval"
-                ? "Waiting for approval: "
-                : "Waiting for an answer: ",
-            ),
-            h("code", {}, tool),
-            " ",
-            expandable(text),
-          ),
-        );
-        break;
-      }
-      case "run.resumed":
-        this.push(
-          h(
-            "div",
-            { class: "note note-ok" },
-            `Request ${p.decision ?? "decided"}`,
-          ),
-        );
-        break;
-      case "run.withdrawn":
-        this.push(
-          h(
-            "div",
-            { class: "note note-warn" },
-            `Request withdrawn (${p.reason ?? "no reason"})`,
-          ),
-        );
-        break;
-      case "runner.warning":
-        this.push(
-          h(
-            "div",
-            { class: "note note-warn" },
-            h("strong", {}, "Warning: "),
-            p.message ?? "",
-          ),
-        );
-        break;
-      case "claude.Notification":
-        this.push(h("div", { class: "note" }, p.message ?? ""));
-        break;
-      case "run.finished": {
-        this.ended = true;
-        this.summary = p.summary ?? "";
-        this.push(
-          h(
+      overview.blocked.length > 0
+        ? h(
+            "ul",
+            {
+              class: "rows",
+              role: "rowgroup",
+              "aria-label": "Blocked or not running",
+            },
+            ...overview.blocked.map((i) => itemRow(i, v)),
+          )
+        : null,
+      overview.running.length > 0
+        ? h(
             "section",
-            { class: "note note-ok summary" },
-            h("h3", {}, "Summary"),
-            h("p", { class: "msg wrap" }, this.summary),
-          ),
-        );
-        break;
-      }
-      case "run.failed":
-        this.ended = true;
-        this.push(
+            {
+              role: "rowgroup",
+              "aria-label": `Running, ${overview.running.length}`,
+            },
+            h(
+              "div",
+              { "aria-hidden": "true" },
+              group("Running", overview.running.length),
+            ),
+            h(
+              "ul",
+              { class: "rows", role: "presentation" },
+              ...overview.running.map((i) => itemRow(i, v)),
+            ),
+          )
+        : null,
+    ),
+    overview.idle.length > 0
+      ? h(
+          "div",
+          { class: "idle" },
+          group("Idle", overview.idle.length),
           h(
             "div",
-            { class: "note note-fail" },
-            h("strong", {}, "Run failed: "),
-            p.error ?? "",
+            { class: "names" },
+            ...overview.idle.map((e) => h("span", {}, e.name)),
           ),
-        );
-        break;
-      case "run.stopped":
-        this.ended = true;
-        this.push(h("div", { class: "note note-warn" }, "Run stopped"));
-        break;
-    }
-  }
-
-  private push(node: Node) {
-    this.el.append(node);
-    if (this.follow) this.scrollToEnd();
-  }
-
-  scrollToEnd() {
-    const last = this.el.lastElementChild;
-    if (last && "scrollIntoView" in last) {
-      (last as HTMLElement).scrollIntoView({ block: "end" });
-    }
-  }
-}
-
-export function runHeader(run: RunSummary, pr: string | null) {
-  const ended =
-    run.status === "finished" ||
-    run.status === "failed" ||
-    run.status === "stopped";
-  const usage = run.usage;
-  const fact = (k: string, v: Child) => [h("dt", {}, k), h("dd", {}, v)];
-  return h(
-    "dl",
-    { class: "run-facts" },
-    ...fact(
-      "state",
-      h(
-        "span",
-        {
-          class: `badge badge-${run.status === "waiting" ? "waiting_approval" : run.status === "starting" || run.status === "queued" ? "running" : run.status}`,
-        },
-        run.status,
-      ),
-    ),
-    ...fact("credential", run.claudeCredential ?? "default"),
-    ...fact("started", localTime(run.createdAt)),
-    ...fact(
-      "duration",
-      usage ? span(usage.durationMs) : ended ? "unknown" : "running",
-    ),
-    ...fact("cost", usage ? `$${usage.costUsd.toFixed(2)}` : "n/a"),
-    ...fact("turns", usage ? String(usage.turns) : "n/a"),
-    ...(pr
-      ? fact("pull request", link(pr, pr.replace("https://github.com/", "")))
-      : []),
+        )
+      : null,
   );
 }
+
+// subscriptions ---------------------------------------------------------------
+
+/** What the row (or the switch) shows after a write. */
+export type Feedback =
+  | { kind: "none" }
+  | { kind: "saved"; undo: boolean }
+  | { kind: "failed" };
+
+export type SubsView = {
+  /** Every credential in the order shown. */
+  rows: Credential[];
+  exhaustFirst: boolean;
+  now: number;
+  /** The row the order feedback belongs to, and what it says. */
+  rowFeedback: { name: string; feedback: Feedback } | null;
+  switchFeedback: Feedback;
+  onToggle: () => void;
+  onUndo: () => void;
+  onRetry: () => void;
+  onRetrySwitch: () => void;
+};
+
+const percent = (n: number) => Math.round(n * 100);
+
+function meter(
+  label: string,
+  cls: string,
+  window: { utilization: number; resetsAt: string | null } | null,
+  now: number,
+  show: boolean,
+) {
+  if (!show) return h("div", { class: `use ${cls}` });
+  const reset = window?.resetsAt ? Date.parse(window.resetsAt) : null;
+  const over = reset !== null && reset <= now;
+  const value = !window ? null : over ? 0 : percent(window.utilization);
+  const fill = h("i", {});
+  fill.style.width = `${Math.min(100, value ?? 0)}%`;
+  return h(
+    "div",
+    { class: `use ${cls}` },
+    h("span", { class: "lab" }, label),
+    h(
+      "span",
+      { class: "pc fig" },
+      value === null ? "No reading yet" : `${value}%`,
+    ),
+    h(
+      "div",
+      {
+        class: "meter",
+        role: "meter",
+        "aria-label": label,
+        "aria-valuemin": "0",
+        "aria-valuemax": "100",
+        "aria-valuenow": value === null ? undefined : String(value),
+        "aria-valuetext": value === null ? "No reading yet" : undefined,
+      },
+      fill,
+    ),
+    window && reset !== null && !over
+      ? h("span", { class: "rs fig" }, `Resets ${when(reset, now)}`)
+      : null,
+  );
+}
+
+function statusEl(c: Credential, now: number, cls = "") {
+  const s = statusOf(c, now);
+  if (s.kind === "limited")
+    return h(
+      "div",
+      { class: `stt wait ${cls}` },
+      icon("clock"),
+      h("b", {}, `Limited until ${s.until}`),
+    );
+  if (s.kind === "no-credit")
+    return h(
+      "div",
+      { class: `stt fail ${cls}` },
+      icon("circle-x"),
+      h("b", {}, "Out of credit"),
+    );
+  return h("div", { class: `stt ok ${cls}` }, h("b", {}, "Available"));
+}
+
+function feedbackEl(
+  fb: Feedback,
+  actions: { undo?: () => void; retry: () => void },
+  cls = "cf",
+  retryKey = "retry-save",
+) {
+  if (fb.kind === "none") return null;
+  if (fb.kind === "saved")
+    return h(
+      "div",
+      { class: cls },
+      h("span", { class: "sd" }, icon("check"), "Saved"),
+      fb.undo
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "btn",
+              "data-key": "undo",
+              click: actions.undo,
+            },
+            "Undo",
+          )
+        : null,
+    );
+  return h(
+    "div",
+    { class: cls },
+    h("span", { class: "sd f" }, "Couldn't save"),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        "data-key": retryKey,
+        click: actions.retry,
+      },
+      "Try again",
+    ),
+  );
+}
+
+function subRow(c: Credential, index: number, v: SubsView) {
+  const top = index === 0;
+  const total = v.rows.length;
+  const name = displayName(c);
+  const hasUse = c.kind === "subscription";
+  const fb = v.rowFeedback?.name === c.name ? v.rowFeedback.feedback : null;
+  return h(
+    "li",
+    { class: "srow sgrid", "data-name": c.name },
+    h(
+      "button",
+      {
+        type: "button",
+        class: "grip",
+        "data-key": `grip-${c.name}`,
+        "aria-label": `Move ${name}, position ${index + 1} of ${total}`,
+      },
+      icon("grip"),
+    ),
+    h(
+      "div",
+      { class: "nmc" },
+      h("div", { class: "nm" }, name),
+      statusEl(c, v.now, "in-name"),
+      fb ? feedbackEl(fb, { undo: v.onUndo, retry: v.onRetry }) : null,
+    ),
+    meter("5-hour use", "m5", c.usage?.fiveHour ?? null, v.now, hasUse),
+    meter("7-day use", "m7", c.usage?.sevenDay ?? null, v.now, hasUse),
+    statusEl(c, v.now),
+    h(
+      "div",
+      { class: "swc" },
+      top
+        ? h(
+            "div",
+            { class: "ex" },
+            h(
+              "div",
+              { class: "swline" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "swr",
+                  role: "switch",
+                  "aria-checked": String(v.exhaustFirst),
+                  "data-key": "switch",
+                  click: v.onToggle,
+                },
+                h("span", { class: "tg" }, h("i", {})),
+                h("span", { class: "swl" }, "Use up before the others"),
+              ),
+              feedbackEl(
+                v.switchFeedback,
+                { retry: v.onRetrySwitch },
+                "cf bare",
+                "retry-switch",
+              ),
+            ),
+            h("p", { class: "sx" }, switchNote(c, v.exhaustFirst)),
+          )
+        : null,
+    ),
+  );
+}
+
+export function subscriptionsView(v: SubsView) {
+  return h(
+    "main",
+    { class: "subsmain" },
+    h(
+      "div",
+      { class: "sgrid scols", "aria-hidden": "true" },
+      h("div", {}),
+      h("div", {}, "Subscription"),
+      h("div", {}, "5-hour use"),
+      h("div", {}, "7-day use"),
+      h("div", {}, "Status"),
+      h("div", {}),
+    ),
+    h("ul", { class: "slist" }, ...v.rows.map((c, i) => subRow(c, i, v))),
+  );
+}
+
+export { heading };

@@ -1,24 +1,25 @@
-import { type Db, runs } from "@sky/db";
+import { claudePool, type Db, runs } from "@sky/db";
 import { POOL_CREDENTIAL } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import {
   type ApiKeyCredit,
   apiKeyAuth,
   apiKeyCredentials,
+  byRank,
   type ClaudeAssignment,
   type ClaudeAuth,
   ClaudeCredentialError,
-  DEFAULT_WEIGHT,
+  credentialWeights,
   limitedUntil,
-  nextApiKey,
+  type Rank,
+  rankOf,
   subscriptionAuth,
   subscriptionNames,
-  subscriptionWeights,
 } from "./claude-credentials.js";
 import { storedUsage, type UsageProbe, usageScore } from "./claude-usage.js";
 import type { Config } from "./config.js";
 
-/** An environment's pool assignment: the subscriptions it may use, in failover order; null is every one. */
+/** An environment's pool assignment: the subscriptions it may use; null is every one. */
 export type PoolAssignment = ClaudeAssignment & { claudePool: string[] | null };
 
 /** Why `pool` can't be set beside `credential` on this server; undefined when it can. */
@@ -36,6 +37,24 @@ export function poolProblem(
   return unknown.length === 0
     ? undefined
     : `the pool names ${unknown.map((n) => JSON.stringify(n)).join(", ")}, which this server holds no subscription token for; it has: ${held.join(", ") || "none"}`;
+}
+
+/**
+ * Whether a pool spends its top-ranked credential until it is limited before moving down, with no
+ * headroom tie-break; off until set.
+ */
+export const exhaustsFirst = (db: Db): boolean =>
+  db.select().from(claudePool).get()?.exhaustFirst ?? false;
+
+export function setExhaustFirst(db: Db, exhaustFirst: boolean): void {
+  const updatedAt = new Date().toISOString();
+  db.insert(claudePool)
+    .values({ id: 1, exhaustFirst, updatedAt })
+    .onConflictDoUpdate({
+      target: claudePool.id,
+      set: { exhaustFirst, updatedAt },
+    })
+    .run();
 }
 
 /** The subscriptions a pool environment may use, in order; one the server no longer holds is skipped. */
@@ -78,8 +97,8 @@ export function earliestReset(
 
 /**
  * Why a pool has nothing to run on: every subscription in it is at its usage limit, or `refused`
- * by Anthropic, and the earliest limit lifts at the time named. The API key, when set and allowed,
- * is the caller's.
+ * by Anthropic, and the earliest limit lifts at the time named. API keys are candidates the pick
+ * has already considered; this is what is left when none can run.
  */
 export function poolExhausted(
   db: Db,
@@ -98,17 +117,83 @@ export function poolExhausted(
   );
 }
 
+/** A subscription a pool may pick, with what ranks it. */
+type Subscription = Rank & {
+  /**
+   * The share of it left: 1 less the larger of its 5-hour and 7-day use, floored at 0; 1 when its
+   * usage was never read or its last probe failed, so it gets used and read.
+   */
+  room: number;
+};
+
+/** What a pool environment may pick, its subscriptions apart from its API keys. */
+type Candidates = { subscriptions: Subscription[]; keys: Rank[] };
+
+/**
+ * What a pool environment may pick: its subscriptions that aren't limited and whose token the probe
+ * didn't find refused, with the room their stored usage leaves; and, unless its fallback is off,
+ * each API key with credit. Any name in `tried` is left out.
+ */
+function candidates(
+  deps: { db: Db; config: Config; usage: UsageProbe; credit?: ApiKeyCredit },
+  env: PoolAssignment,
+  now: Date,
+  tried: ReadonlySet<string> = new Set(),
+): Candidates {
+  const { db, config, usage, credit } = deps;
+  const weights = credentialWeights(db);
+  const subscriptions = poolMembers(config, env.claudePool)
+    .filter(
+      (name) =>
+        !tried.has(name) &&
+        limitedUntil(db, name, now) === undefined &&
+        !usage.refusedRecently(name, now),
+    )
+    .map((name) => {
+      const used = usage.failedRecently(name, now)
+        ? undefined
+        : usageScore(storedUsage(db, name), now);
+      return {
+        ...rankOf(name, weights),
+        room: used === undefined ? 1 : Math.max(0, 1 - used),
+      };
+    });
+  const keys =
+    env.claudeFallback === "none"
+      ? []
+      : apiKeyCredentials(config)
+          .filter((name) => !tried.has(name) && !credit?.outOfCredit(name))
+          .map((name) => rankOf(name, weights));
+  return { subscriptions, keys };
+}
+
+/**
+ * The best candidate. With `exhaustFirst` on, the top by `byRank` of subscriptions and keys
+ * together, room never asked, so each is used until it is limited. Off, the subscription with the
+ * highest weight times room, ties by `byRank`; an API key only when no subscription is left, the
+ * top key by `byRank`, wherever the saved order puts it against the subscriptions.
+ */
+function bestOf(
+  { subscriptions, keys }: Candidates,
+  exhaustFirst: boolean,
+): Rank | undefined {
+  if (exhaustFirst) return [...subscriptions, ...keys].sort(byRank)[0];
+  const score = (s: Subscription) => s.weight * s.room;
+  return (
+    [...subscriptions].sort((a, b) => score(b) - score(a) || byRank(a, b))[0] ??
+    [...keys].sort(byRank)[0]
+  );
+}
+
 /**
  * The credential a launch in a pool environment runs on, after probing every member whose reading
  * is stale, limited ones too, so one whose limit has lifted rejoins at once. Of the subscriptions in
- * its pool that aren't limited, the highest weight (1 when none is set; see `setWeight`), so a
- * lower weight is used only when every higher one is out. Within a weight, the one with the most
- * headroom (the lowest of the larger of its 5-hour and 7-day use), from usage no older than
- * `USAGE_STALE_MS`;
- * ties go to the earlier in the list, and a subscription never probed, or whose last probe failed,
- * ranks after those that answered. One whose token the probe found refused is left out, like a
- * limited one. With every subscription out, an API key with credit when the environment allows it
- * and the server has one, else an error naming the earliest reset in UTC.
+ * its pool that aren't limited, and the API keys with credit when the environment's fallback allows
+ * them, the best by `bestOf` (a subscription with no weight set weighs 1, a key 0; see `setWeight`,
+ * `setOrder`): with `exhaustsFirst` the top-ranked, subscription or key; else the subscription with
+ * the highest weight times room, from usage no older than `USAGE_STALE_MS`, and a key only once no
+ * subscription is left. One whose token the probe found refused is left out, like a limited one.
+ * With nothing left, an error naming the earliest reset in UTC.
  */
 export async function resolvePoolAuth(
   deps: { db: Db; config: Config; usage: UsageProbe; credit?: ApiKeyCredit },
@@ -124,93 +209,40 @@ export async function resolvePoolAuth(
   // a limited member is probed too: a probe that shows headroom clears its stored limit
   await Promise.all(members.map((name) => usage.refresh(name)));
   const now = new Date();
-  const weights = subscriptionWeights(db);
-  const best = members
-    .map((name, order) => {
-      const reading = usage.failedRecently(name, now)
-        ? undefined
-        : storedUsage(db, name);
-      return {
-        name,
-        order,
-        weight: weights.get(name) ?? DEFAULT_WEIGHT,
-        score: usageScore(reading, now) ?? 2,
-      };
-    })
-    .filter(
-      ({ name }) =>
-        limitedUntil(db, name, now) === undefined &&
-        !usage.refusedRecently(name, now),
-    )
-    .sort(
-      (a, b) => b.weight - a.weight || a.score - b.score || a.order - b.order,
-    )[0];
+  const best = bestOf(
+    candidates({ db, config, usage, credit }, env, now),
+    exhaustsFirst(db),
+  );
+  if (best?.isKey) return apiKeyAuth(config, "the pool", credit, best.name);
   if (best) return subscriptionAuth(config, best.name);
   const refused = members.filter((name) => usage.refusedRecently(name, now));
-  if (env.claudeFallback === "none") {
-    throw poolExhausted(
-      db,
-      members,
-      now,
-      "this environment's API key fallback is off, so launch again after the reset",
-      refused,
-    );
-  }
-  if (apiKeyCredentials(config).length === 0) {
-    throw poolExhausted(
-      db,
-      members,
-      now,
-      "this server has no SKY_ANTHROPIC_API_KEY to fall back on, so launch again after the reset",
-      refused,
-    );
-  }
-  if (credit && !nextApiKey(config, credit)) {
-    throw poolExhausted(
-      db,
-      members,
-      now,
-      "the Anthropic API keys it falls back on are out of credit, so launch again after the reset",
-      refused,
-    );
-  }
-  return apiKeyAuth(config, "the fallback", credit);
+  throw poolExhausted(
+    db,
+    members,
+    now,
+    env.claudeFallback === "none"
+      ? "this environment's API key fallback is off, so launch again after the reset"
+      : apiKeyCredentials(config).length === 0
+        ? "this server has no SKY_ANTHROPIC_API_KEY to fall back on, so launch again after the reset"
+        : "the Anthropic API keys it falls back on are out of credit, so launch again after the reset",
+    refused,
+  );
 }
 
 /**
- * The subscription a pool run that hit its limit goes on to. Candidates are those not limited,
- * whose token the probe didn't find refused, and that the run's chain hasn't tried, so none is
- * tried twice. Of them, the highest weight wins, then the most headroom within a weight (from the
- * stored usage, with no new probe; one never read, or whose last probe failed, ranks after those
- * that were), then the earlier in the pool's order.
+ * The credential a pool run that hit its limit goes on to. Candidates are the subscriptions not
+ * limited, whose token the probe didn't find refused, and the API keys with credit when the
+ * environment's fallback allows them, less whatever the run's chain has tried, so none is tried
+ * twice. The pick is `bestOf`'s, as at launch (see `resolvePoolAuth`): with `exhaustsFirst` the
+ * top-ranked; else a subscription by weight times room, from the stored usage with no new probe,
+ * and a key only once no subscription is left.
  */
 export function nextInPool(
-  deps: { db: Db; config: Config; usage: UsageProbe },
+  deps: { db: Db; config: Config; usage: UsageProbe; credit?: ApiKeyCredit },
   env: PoolAssignment,
   tried: Set<string>,
   now: Date = new Date(),
 ): string | undefined {
-  const { db, config, usage } = deps;
-  const weights = subscriptionWeights(db);
-  return poolMembers(config, env.claudePool)
-    .filter(
-      (name) =>
-        !tried.has(name) &&
-        limitedUntil(db, name, now) === undefined &&
-        !usage.refusedRecently(name, now),
-    )
-    .map((name, order) => {
-      const reading = usage.failedRecently(name, now)
-        ? undefined
-        : storedUsage(db, name);
-      return {
-        name,
-        order,
-        weight: weights.get(name) ?? DEFAULT_WEIGHT,
-        score: usageScore(reading, now) ?? 2,
-      };
-    })
-    .sort(
-      (a, b) => b.weight - a.weight || a.score - b.score || a.order - b.order,
-    )[0]?.name;
+  return bestOf(candidates(deps, env, now, tried), exhaustsFirst(deps.db))
+    ?.name;
 }

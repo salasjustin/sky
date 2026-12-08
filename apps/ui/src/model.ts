@@ -1,24 +1,17 @@
 import type { AgentState, EnvironmentStatus, RunStatus } from "@sky/shared";
+import { clock, minutes } from "./time.js";
 
 /** What the API answers; only the fields the page reads. */
 export type EnvironmentRow = {
   id: string;
   name: string;
-  repo: string;
   status: EnvironmentStatus;
-  runtime: string | null;
-  claudeCredential: string | null;
-  health: { status: string } | null;
+  /** The PM's name, when one is set. */
+  owner?: string | null;
+  createdAt: string;
+  /** When the status last changed. */
+  statusChangedAt?: string;
 };
-
-export type PendingRequest =
-  | { kind: "question"; requestId: string; prompt: string }
-  | {
-      kind: "approval";
-      requestId: string;
-      toolName: string;
-      toolSummary: string;
-    };
 
 export type AgentRun = {
   id: string;
@@ -27,20 +20,15 @@ export type AgentRun = {
   createdAt: string;
   lastEventAt: string;
   endedAt: string | null;
-  openRequests: number;
-  /** The open request, once the page knows it: from the stream's `run.waiting`, else a read of the run. */
-  pending?: PendingRequest;
-  /** When the page saw the run begin waiting. */
+  /** Why a failed run failed: a code, never the raw error. */
+  errorCode?: string | null;
+  /** When the page saw the run begin waiting; the list doesn't carry it. */
   waitingSince?: string;
 };
 
 export type AgentRow = {
   id: string;
   envId: string;
-  envName: string;
-  branch: string;
-  remoteBranch: string | null;
-  createdAt: string;
   archivedAt: string | null;
   run: AgentRun | null;
 };
@@ -54,40 +42,6 @@ export type StreamEvent = {
   type: string;
   payload: Record<string, unknown>;
 };
-
-/** What a badge says; an agent with no run is idle. */
-export type Badge =
-  | "running"
-  | "waiting_approval"
-  | "waiting_answer"
-  | "finished"
-  | "failed"
-  | "stopped"
-  | "idle";
-
-export const BADGE_LABEL: Record<Badge, string> = {
-  running: "running",
-  waiting_approval: "waiting on approval",
-  waiting_answer: "waiting on answer",
-  finished: "finished",
-  failed: "failed",
-  stopped: "stopped",
-  idle: "idle",
-};
-
-export function badgeOf(row: Pick<AgentRow, "run">): Badge {
-  const state = row.run?.state;
-  if (!state) return "idle";
-  if (state === "queued" || state === "starting") return "running";
-  return state;
-}
-
-export const isWaiting = (row: Pick<AgentRow, "run">) => {
-  const badge = badgeOf(row);
-  return badge === "waiting_approval" || badge === "waiting_answer";
-};
-
-const ENDED: ReadonlySet<string> = new Set(["finished", "failed", "stopped"]);
 
 /**
  * Applies one account event to the rows. `refetch` is set when the event names something the rows
@@ -112,7 +66,6 @@ export function applyEvent(
       createdAt: event.ts,
       lastEventAt: event.ts,
       endedAt: null,
-      openRequests: 0,
     };
     // the real start time and state come with the list
     refetch = true;
@@ -124,18 +77,14 @@ export function applyEvent(
     case "run.withdrawn":
       next.status = "running";
       next.state = "running";
-      next.openRequests = 0;
-      delete next.pending;
       delete next.waitingSince;
       break;
     case "run.waiting": {
-      const request = event.payload.request as PendingRequest | undefined;
-      if (!request) break;
+      const kind = (event.payload.request as { kind?: string } | undefined)
+        ?.kind;
+      if (kind !== "approval" && kind !== "question") break;
       next.status = "waiting";
-      next.state =
-        request.kind === "approval" ? "waiting_approval" : "waiting_answer";
-      next.openRequests = 1;
-      next.pending = request;
+      next.state = kind === "approval" ? "waiting_approval" : "waiting_answer";
       next.waitingSince = event.ts;
       break;
     }
@@ -146,8 +95,8 @@ export function applyEvent(
       next.status = status;
       next.state = status as AgentState;
       next.endedAt = event.ts;
-      next.openRequests = 0;
-      delete next.pending;
+      if (status === "failed")
+        next.errorCode = errorCodeOf(event.payload.error);
       delete next.waitingSince;
       break;
     }
@@ -158,122 +107,82 @@ export function applyEvent(
 }
 
 /**
- * A list read replaces the rows, but keeps what the page learned that the list doesn't carry: the
- * open request and when it began waiting, while the run is still waiting on the same request.
+ * A list read replaces the rows, but keeps what the page learned that the list doesn't carry: when
+ * a run began waiting, while it is still waiting.
  */
 export function mergeList(prev: AgentRow[], next: AgentRow[]): AgentRow[] {
   const known = new Map(prev.map((r) => [r.id, r]));
   return next.map((row) => {
     const old = known.get(row.id)?.run;
     const run = row.run;
-    if (!run || !old || old.id !== run.id || !old.pending) return row;
+    if (!run || !old?.waitingSince || old.id !== run.id) return row;
     if (run.state !== "waiting_approval" && run.state !== "waiting_answer")
       return row;
-    return {
-      ...row,
-      run: {
-        ...run,
-        pending: old.pending,
-        ...(old.waitingSince ? { waitingSince: old.waitingSince } : {}),
-      },
-    };
+    return { ...row, run: { ...run, waitingSince: old.waitingSince } };
   });
 }
 
-export type StateFilter =
-  | "recent"
-  | "all"
+/** How a run in the lane history ended, or that it hasn't. */
+export type LaneOutcome =
+  | "queued"
+  | "starting"
   | "running"
   | "waiting"
   | "finished"
   | "failed"
-  | "idle";
+  | "stopped";
 
-export type Filters = { env: string; state: StateFilter; text: string };
+/** One run that overlaps the last four hours, as `GET /v1/lanes` lists it. */
+export type LaneRun = {
+  runId: string;
+  agentId: string;
+  startedAt: string;
+  endedAt: string | null;
+  outcome: LaneOutcome;
+  errorCode?: string | null;
+  /** For a waiting run: when the open request began. */
+  waitingSince?: string | null;
+};
 
-export const DAY_MS = 24 * 60 * 60 * 1000;
+export type LaneEnv = { environmentId: string; runs: LaneRun[] };
 
-export function matches(row: AgentRow, f: Filters, now: number): boolean {
-  if (f.env && row.envId !== f.env) return false;
-  const badge = badgeOf(row);
-  switch (f.state) {
-    case "recent": {
-      // everything except what finished over a day ago
-      const ended = row.run?.endedAt;
-      if (badge === "finished" && ended && now - Date.parse(ended) > DAY_MS)
-        return false;
-      break;
-    }
-    case "running":
-      if (badge !== "running") return false;
-      break;
-    case "waiting":
-      if (!isWaiting(row)) return false;
-      break;
-    case "failed":
-      if (badge !== "failed" && badge !== "stopped") return false;
-      break;
-    case "finished":
-    case "idle":
-      if (badge !== f.state) return false;
-      break;
-    case "all":
-      break;
-  }
-  const q = f.text.trim().toLowerCase();
-  if (!q) return true;
-  return [row.envName, row.id, row.branch, row.remoteBranch ?? ""].some((s) =>
-    s.toLowerCase().includes(q),
-  );
+/** The code at the start of a run's error text ("runner_lost: its runner is gone"), or null. */
+export function errorCodeOf(error: unknown) {
+  return typeof error === "string"
+    ? (/^([a-z][a-z0-9_]*)(?::|$)/.exec(error)?.[1] ?? null)
+    : null;
 }
 
-/** Newest first, by when the agent's latest run began. */
-export function newestFirst(rows: AgentRow[]): AgentRow[] {
-  return rows
-    .slice()
-    .sort((a, b) =>
-      (b.run?.createdAt ?? b.createdAt).localeCompare(
-        a.run?.createdAt ?? a.createdAt,
-      ),
-    );
-}
+type Reason = { detail: string; because: string };
 
-export function countByBadge(rows: AgentRow[]): Partial<Record<Badge, number>> {
-  const counts: Partial<Record<Badge, number>> = {};
-  for (const row of rows) {
-    const b = badgeOf(row);
-    counts[b] = (counts[b] ?? 0) + 1;
-  }
-  return counts;
-}
+/** The words for a failure code: a line for the state, and the clause after "because". None for a code the page doesn't know. */
+const REASONS: Record<string, Reason> = {
+  runner_killed: {
+    detail: "Ran out of memory",
+    because: "it ran out of memory",
+  },
+  runner_lost: { detail: "Runner lost", because: "its runner was lost" },
+  runner_timeout: {
+    detail: "Runner timed out",
+    because: "its runner timed out",
+  },
+  sandbox_restarted: {
+    detail: "Sandbox restarted",
+    because: "its sandbox restarted",
+  },
+  launch_timeout: {
+    detail: "Did not start in time",
+    because: "it did not start in time",
+  },
+  waiting_timeout: {
+    detail: "Waited too long for an answer",
+    because: "it waited too long for an answer",
+  },
+  settings_redirect: {
+    detail: "Settings redirect Claude",
+    because: "its settings redirect Claude to another credential",
+  },
+};
 
-export const isEnded = (state: string) => ENDED.has(state);
-
-/** "12 min ago"; `now` is injected so tests don't read the clock. */
-export function ago(iso: string, now: number): string {
-  const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
-  if (s < 45) return "just now";
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m} min ago`;
-  const h = Math.round(m / 60);
-  if (h < 48) return `${h} h ago`;
-  return `${Math.round(h / 24)} d ago`;
-}
-
-/** How long something has lasted: "3 min", "1 h 5 min". */
-export function span(ms: number): string {
-  const m = Math.floor(ms / 60_000);
-  if (m < 1) return `${Math.max(0, Math.round(ms / 1000))} s`;
-  if (m < 60) return `${m} min`;
-  const h = Math.floor(m / 60);
-  return `${h} h ${m % 60} min`;
-}
-
-/** The browser's local time. */
-export const localTime = (iso: string) => new Date(iso).toLocaleString();
-
-export function truncate(text: string, max: number) {
-  return text.length > max
-    ? { head: text.slice(0, max), rest: text.slice(max) }
-    : { head: text, rest: "" };
-}
+export const failureReason = (code: string | null | undefined) =>
+  code && Object.hasOwn(REASONS, code) ? REASONS[code] : undefined;

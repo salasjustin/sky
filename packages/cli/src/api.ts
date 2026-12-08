@@ -1,8 +1,10 @@
 import {
   AgentState,
   ApiKey,
-  ClaudeCredentialSummary,
+  ClaudeCredentialList,
   ClaudeCreditCleared,
+  ClaudeOrderSet,
+  ClaudePoolSet,
   ClaudeWeightSet,
   CreatedApiKey,
   DrainStatus,
@@ -20,6 +22,8 @@ import type { Config } from "./config.js";
 
 /** An env as the API returns it; loose so `--json` passes through fields this CLI doesn't read. */
 export const ApiEnvironment = Environment.extend({
+  /** Absent from an older API. */
+  statusChangedAt: Environment.shape.statusChangedAt.optional(),
   failure: z.object({ step: z.string(), stderr: z.string() }).nullable(),
   /** Set while the env's sprite isn't answering; absent from an older API. A shape this CLI can't read is dropped, not an error. */
   health: EnvironmentHealth.nullish().catch(undefined),
@@ -619,15 +623,15 @@ export function createApi(config: Config) {
       const { status, json } = await request("DELETE", "/v1/admin/drain");
       return parseKey(DrainStatus, status, json, "a drain");
     },
-    /** Admin only. Names, kinds, assignments, limits and counts; the API has no value to send. */
-    async listClaudeCredentials(): Promise<ClaudeCredentialSummary[]> {
+    /** Admin only. Names, kinds, assignments, limits, counts and order; the API has no value to send. */
+    async listClaudeCredentials(): Promise<ClaudeCredentialList> {
       const { status, json } = await request("GET", "/v1/claude-credentials");
       return parseKey(
-        z.object({ data: z.array(ClaudeCredentialSummary) }),
+        ClaudeCredentialList,
         status,
         json,
         "a Claude credential list",
-      ).data;
+      );
     },
     /** Admin only: clears an API key's out-of-credit mark, by name or credential; 404 for a key the server doesn't hold. */
     async clearCredit(name: string) {
@@ -653,6 +657,24 @@ export function createApi(config: Config) {
         `/v1/claude-credentials/${encodeURIComponent(name)}/weight`,
       );
       return parseKey(ClaudeWeightSet, status, json, "a subscription weight");
+    },
+    /** Admin only: whether a pool spends each ranked credential to its limit before the next one down. */
+    async setExhaustFirst(exhaustFirst: boolean) {
+      const { status, json } = await request(
+        "PUT",
+        "/v1/claude-credentials/pool",
+        { exhaustFirst },
+      );
+      return parseKey(ClaudePoolSet, status, json, "a pool setting");
+    },
+    /** Admin only: ranks every credential, top first; 400 `invalid_order` unless it names each one the server holds once. */
+    async setOrder(order: string[]) {
+      const { status, json } = await request(
+        "PUT",
+        "/v1/claude-credentials/order",
+        { order },
+      );
+      return parseKey(ClaudeOrderSet, status, json, "a credential order");
     },
     async listSecrets(envId: string): Promise<SecretSummary[]> {
       const { status, json } = await request(

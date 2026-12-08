@@ -63,10 +63,10 @@ const envVarName = (column: AnyColumn) =>
   sql`${c(column)} glob '[A-Za-z_]*' and ${c(column)} not glob '*[^A-Za-z0-9_]*'`;
 
 // stamped by the database, so no insert path can omit or misformat it
-const createdAt = () =>
-  text("created_at")
-    .notNull()
-    .default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`);
+const stampedAt = (name: string) =>
+  text(name).notNull().default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`);
+
+const createdAt = () => stampedAt("created_at");
 
 export const environments = sqliteTable(
   "environments",
@@ -80,6 +80,8 @@ export const environments = sqliteTable(
     // the name of a base profile in the API's config; null applies none
     base: text(),
     status: text().$type<EnvironmentStatus>().notNull(),
+    // when `status` last changed; the API sets it with every change
+    statusChangedAt: stampedAt("status_changed_at"),
     spriteName: text("sprite_name").notNull(),
     checkpointId: text("checkpoint_id"),
     concurrency: integer().notNull().default(3),
@@ -100,6 +102,8 @@ export const environments = sqliteTable(
       .default("api-key"),
     // "claude-code", "codex" or "fx", set by `sky env set-runtime`; null follows the env's SKY_RUNTIME secret. No CHECK, for the same reason as claude_fallback
     runtime: text({ enum: ["claude-code", "codex", "fx"] }),
+    // the PM's name, free text capped by OWNER_MAX in @sky/shared; null is not set. No CHECK, for the same reason as claude_fallback
+    owner: text(),
     // set when the sprite stopped answering ("unreachable") after three failed calls in a row, with the last error and when; cleared by the next call that gets through and by every reprovision. status stays the provisioning status. No CHECK, for the same reason as claude_fallback
     health: text({ enum: ["unreachable"] }),
     healthError: text("health_error"),
@@ -137,6 +141,7 @@ export const environments = sqliteTable(
       sql`length(${c(t.failureStderr)}) <= 4000`,
     ),
     check("environments_created_at", isoUtc(t.createdAt)),
+    check("environments_status_changed_at", isoUtc(t.statusChangedAt)),
   ],
 );
 
@@ -546,10 +551,30 @@ export const claudeWeights = sqliteTable(
     credential: text().primaryKey(),
     weight: integer().notNull(),
     createdAt: createdAt(),
+    // when the weight was last set; the API sets it on every update, which keeps created_at
+    updatedAt: stampedAt("updated_at"),
   },
   (t) => [
     check("claude_weights_weight", sql`${c(t.weight)} between 1 and 100`),
     check("claude_weights_created_at", isoUtc(t.createdAt)),
+    check("claude_weights_updated_at", isoUtc(t.updatedAt)),
+  ],
+);
+
+// the pool's own settings, one row at most; no row means every setting is off
+export const claudePool = sqliteTable(
+  "claude_pool",
+  {
+    id: integer().primaryKey(),
+    exhaustFirst: integer("exhaust_first", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    updatedAt: stampedAt("updated_at"),
+  },
+  (t) => [
+    check("claude_pool_singleton", sql`${c(t.id)} = 1`),
+    check("claude_pool_exhaust_first", sql`${c(t.exhaustFirst)} in (0, 1)`),
+    check("claude_pool_updated_at", isoUtc(t.updatedAt)),
   ],
 );
 
