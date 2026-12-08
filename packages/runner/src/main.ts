@@ -386,7 +386,6 @@ const commands: Record<
   publish: (argv, env) =>
     brokerPublishMain(argv, env, { cwd: process.cwd(), ...io }),
   sync: (argv, env) => brokerSyncMain(argv, env, { cwd: process.cwd(), ...io }),
-  // no approval: it only reads GitHub and writes git objects and refs in the clone
   fetch: (argv, env) =>
     brokerFetchMain(argv, env, { cwd: process.cwd(), ...io }),
   // the stdio MCP server a Codex run starts for `sky_publish` and `sky_sync`: it holds no connector,

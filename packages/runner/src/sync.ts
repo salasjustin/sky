@@ -1361,7 +1361,7 @@ async function mergeBaseHere(
   return here.length > 0 ? await mergeBaseOf(g, [onDefault, ...here]) : "";
 }
 
-/** What `fetch` did, for the line the agent reads. */
+/** What `fetch` did, for the lines `fetchMain` prints. */
 export type FetchedBranch = {
   branch: string;
   sha: string;
@@ -1754,8 +1754,8 @@ export const FETCH_USAGE = "fetch <branch>";
 
 /** What `fetch --help` prints under the usage line. */
 export const FETCH_HELP = [
-  "Brings another GitHub branch into this sandbox, with the history of it and of the default branch",
-  "down to their merge base, so `git merge origin/<branch>` or `git diff origin/<branch>` works.",
+  "Brings another GitHub branch into this sandbox, with its history and the default branch's down",
+  "to their merge base, so `git merge origin/<branch>` or `git diff origin/<branch>` works.",
   "`git fetch` always fails here for a private repo: the run's runner does this one, through the",
   "connector this command never holds. It only reads GitHub and writes git objects and refs here,",
   "so it asks no approval. It refuses, leaving the clone as it was, for a branch GitHub doesn't have,",

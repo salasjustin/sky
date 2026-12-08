@@ -2000,7 +2000,7 @@ test("the run's prompt allows publish and sync and fetch in one sentence and say
   );
   expect(append).toContain("more than 100 commits ahead");
   expect(append).toContain(
-    `\`${process.execPath} ${process.argv[1]} fetch <branch>\` to merge or diff another GitHub branch`,
+    `\`${process.execPath} ${process.argv[1]} fetch <branch>\` before you merge or diff another GitHub branch`,
   );
   expect(append).toContain(
     "asks no approval; it refuses past 100 commits on either side, with the clone as it was.",
