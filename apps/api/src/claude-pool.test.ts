@@ -2285,3 +2285,52 @@ test("a retry after a usage limit follows the same rules: off by weight times ro
   expect(nextPick(["default"])).toBe("api-key:backup");
   expect(nextPick(["default", "api-key:backup"])).toBe("personal");
 });
+
+// --- a key that runs out of credit, in a pool and out of one ------------------------------------------------------
+
+const CREDIT_LOW =
+  "Claude Code returned an error result: Credit balance is too low";
+const credit = (
+  r: Awaited<ReturnType<typeof launchedRun>>,
+  error = CREDIT_LOW,
+) => failWith(r, error);
+
+test("on, in a pool, a key ranked above a subscription with room runs out of credit and the retry lands on the subscription", async () => {
+  buildApp(KEYED);
+  setExhaustFirst(db, true);
+  setOrder(db, ["api-key", "default", "personal", "work", "api-key:backup"]);
+  readings[DEFAULT_TOKEN] = { h5: 0.1, d7: 0.1 };
+  const r = await launchedRun(poolEnv());
+  expect(credentialsUsed()).toEqual(["api-key"]);
+  await credit(r);
+  await sessionOpened(2);
+  // the next credential down the order is the subscription, not the next key
+  expect(credentialsUsed()).toEqual(["api-key", "default"]);
+  expect(tokenOfFile(envFileOf(wire, wire.sessions[1]))).toBe(DEFAULT_TOKEN);
+  expect(retryOf(r.run.id)?.claudeCredential).toBe("default");
+});
+
+test("off, in a pool, a key that runs out of credit moves to the next key in credit once every subscription is out", async () => {
+  buildApp(KEYED);
+  setOrder(db, ["default", "personal", "work", "api-key", "api-key:backup"]);
+  for (const name of ["default", "personal", "work"])
+    markLimited(db, name, inAnHour());
+  const r = await launchedRun(poolEnv());
+  expect(credentialsUsed()).toEqual(["api-key"]);
+  await credit(r);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["api-key", "api-key:backup"]);
+  expect(tokenOfFile(envFileOf(wire, wire.sessions[1]))).toBe(BACKUP_KEY);
+});
+
+test("a non-pool environment on a key that runs out of credit moves to the next key, as before", async () => {
+  buildApp(KEYED);
+  // a ranked subscription below the key is not where a non-pool environment goes
+  setOrder(db, ["api-key", "default", "personal", "work", "api-key:backup"]);
+  setExhaustFirst(db, true);
+  const r = await launchedRun(readyEnv({ claudeCredential: "api-key" }));
+  expect(credentialsUsed()).toEqual(["api-key"]);
+  await credit(r);
+  await sessionOpened(2);
+  expect(credentialsUsed()).toEqual(["api-key", "api-key:backup"]);
+});
