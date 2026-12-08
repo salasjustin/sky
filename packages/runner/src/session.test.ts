@@ -1221,7 +1221,7 @@ test("with a GitHub connector held by the runner, the session is told to publish
       "The runner refreshed this repo from GitHub when this run started; what that changed, if anything, is in the notes at the end.",
     );
     expect(append).toContain(
-      `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\` and \`sync\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`,
+      `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\`, \`sync\` and \`fetch\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`,
     );
   } finally {
     vi.unstubAllEnvs();

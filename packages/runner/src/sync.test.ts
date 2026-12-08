@@ -1987,10 +1987,10 @@ test("a run whose default branch was too far ahead to fetch claims no refreshed 
   expect(append).toContain(SYNC_COMMAND);
 });
 
-test("the run's prompt allows publish and sync in one sentence and says sync goes through the connector with a 100-commit limit", async () => {
+test("the run's prompt allows publish and sync and fetch in one sentence and says sync goes through the connector with a 100-commit limit", async () => {
   const { append = "" } = await runOnce();
 
-  const allowed = `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\` and \`sync\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`;
+  const allowed = `Run \`${process.execPath} ${process.argv[1]}\` only for its \`publish\`, \`sync\` and \`fetch\` commands. Its other subcommands are the Sky API's, and run with no subcommand it refuses, since only the Sky API starts a run.`;
   expect(append.split(allowed)).toHaveLength(2);
   expect(append).not.toContain("only for its `publish` command");
   expect(append).not.toContain("one other command");
@@ -3797,4 +3797,193 @@ test("a fetch with no default-branch tip to join to asks for no join", async () 
   });
 
   expect(fetched.sha).toBe(root);
+});
+
+const fetchMain = track(sync.fetchMain);
+
+const fetchRun = async (
+  cwd: string,
+  argv: string[],
+  deps: { maxCommits?: number } = {},
+  env: NodeJS.ProcessEnv = ENV,
+) => {
+  const io = { out: "", err: "" };
+  const code = await fetchMain(
+    argv,
+    env,
+    {
+      cwd,
+      stdout: (s) => {
+        io.out += s;
+      },
+      stderr: (s) => {
+        io.err += s;
+      },
+    },
+    deps,
+  );
+  return { code, ...io };
+};
+
+/**
+ * A flavor repo's sync branch: GitHub's `trunk` is `merged` <- `ahead` <- `tip` and `sync/upstream`
+ * was cut from `merged`, with `extra` more commits on it. The sandbox's clone holds `tip` alone,
+ * shallow, as provisioning leaves it, so the two branches share no commit it can see.
+ */
+async function flavor(extra = 0) {
+  const merged = pushToGitHub("trunk", "merged.txt", "m\n");
+  const upstream = pushToGitHub("sync/upstream", "upstream.txt", "u\n");
+  let branchTip = upstream;
+  for (let i = 0; i < extra; i++) {
+    branchTip = pushToGitHub("sync/upstream", `more-${i}.txt`, `${i}\n`);
+  }
+  const ahead = pushToGitHub("trunk", "ahead.txt", "a\n");
+  const tip = pushToGitHub("trunk", "tip.txt", "t\n");
+  rmSync(repoDir, { recursive: true, force: true });
+  await pullRepo({
+    repo: "acme/private",
+    dir: repoDir,
+    gatewayUrl: GATEWAY,
+    connectorId: CONNECTOR,
+  });
+  requests = [];
+  const { cwd } = await prepare();
+  return { merged, upstream, branchTip, ahead, tip, cwd };
+}
+
+const written = () => ({
+  refs: git(repoDir, "for-each-ref"),
+  shallow: readFileSync(join(repoDir, ".git", "shallow"), "utf8"),
+});
+
+test("fetch joins another branch to the one-commit default branch at their merge base, so git merge needs no unrelated histories", async () => {
+  const { merged, upstream, ahead, tip, cwd } = await flavor();
+  expect(git(repoDir, "rev-list", "--count", "origin/trunk")).toBe("1");
+  expect(() => git(repoDir, "rev-parse", "origin/sync/upstream")).toThrow();
+
+  const result = await fetchRun(cwd, ["sync/upstream"]);
+
+  expect(result.err).toBe("");
+  expect(result.code).toBe(0);
+  expect(result.out).toContain("branch: sync/upstream\n");
+  expect(result.out).toContain(`tip: ${upstream}\n`);
+  expect(result.out).toContain(`merge base with trunk: ${merged}\n`);
+  expect(result.out).toContain(
+    "walked: 1 commit of sync/upstream, 2 commits of trunk\n",
+  );
+  expect(originRef("sync/upstream")).toBe(upstream);
+  expect(originRef("trunk")).toBe(tip);
+  expect(git(repoDir, "rev-parse", `refs/sky/bases/${merged}`)).toBe(merged);
+  expect(git(cwd, "merge-base", "origin/trunk", "origin/sync/upstream")).toBe(
+    merged,
+  );
+  // the default branch is connected down to the merge base, not cut off above it
+  expect(git(repoDir, "rev-parse", `${tip}^`)).toBe(ahead);
+  expect(written().shallow.trim().split("\n")).toEqual([merged]);
+  expect(requests.filter((r) => r.includes(".."))).toEqual([]);
+
+  git(cwd, "merge", "--no-edit", "origin/sync/upstream");
+  expect(git(cwd, "log", "-1", "--format=%P").split(" ")).toEqual([
+    tip,
+    upstream,
+  ]);
+  expect(git(cwd, "show", "HEAD:upstream.txt")).toBe("u");
+});
+
+test("fetch refuses a branch whose walk to the merge base passes the cap, saying how many commits it needs, and writes nothing", async () => {
+  const { cwd, upstream } = await flavor();
+  const before = written();
+
+  const result = await fetchRun(cwd, ["sync/upstream"], { maxCommits: 1 });
+
+  expect(result.code).toBe(1);
+  expect(result.out).toBe("");
+  expect(result.err).toContain(
+    "sky fetch: trunk is too far from its merge base with sync/upstream to fetch: it takes 2 commits, and a fetch takes at most 1. Nothing was fetched",
+  );
+  expect(written()).toEqual(before);
+  expect(() => git(repoDir, "cat-file", "-e", upstream)).toThrow();
+});
+
+test("fetch refuses a branch more commits past the merge base than the cap, and writes nothing", async () => {
+  const { cwd, branchTip } = await flavor(3);
+  const before = written();
+
+  const result = await fetchRun(cwd, ["sync/upstream"], { maxCommits: 3 });
+
+  expect(result.code).toBe(1);
+  expect(result.err).toContain(
+    "sky fetch: sync/upstream is too far from its merge base with trunk to fetch: it takes 4 commits, and a fetch takes at most 3. Nothing was fetched",
+  );
+  expect(written()).toEqual(before);
+  expect(() => git(repoDir, "cat-file", "-e", branchTip)).toThrow();
+});
+
+test("fetch refuses a branch GitHub doesn't have, naming it, and writes nothing", async () => {
+  const { cwd } = await flavor();
+  const before = written();
+
+  const result = await fetchRun(cwd, ["sync/nope"]);
+
+  expect(result.code).toBe(1);
+  expect(result.err).toMatch(
+    /^sky fetch: sync\/nope doesn't exist on GitHub \(/,
+  );
+  expect(written()).toEqual(before);
+});
+
+test("fetch refuses the default branch, a bad name and a missing connector", async () => {
+  const { cwd } = await flavor();
+
+  expect(await fetchRun(cwd, ["trunk"])).toMatchObject({
+    code: 1,
+    err: expect.stringContaining("trunk is the default branch"),
+  });
+  expect(await fetchRun(cwd, ["--evil"])).toMatchObject({
+    code: 1,
+    err: expect.stringContaining("--evil is not a valid branch name"),
+  });
+  expect(await fetchRun(cwd, [])).toMatchObject({ code: 2 });
+  expect(await fetchRun(cwd, ["sync/upstream"], {}, {})).toMatchObject({
+    code: 2,
+    err: expect.stringContaining("GITHUB_CONNECTOR is not set"),
+  });
+});
+
+test("fetch refuses a merge base newer than the clone's default branch, which sync brings up to date", async () => {
+  const { cwd } = await flavor();
+  // GitHub's trunk moves on and the sync branch merges it, so their merge base is past the clone's tip
+  const newer = pushToGitHub("trunk", "newer.txt", "n\n");
+  git(seed, "checkout", "-q", "sync/upstream");
+  git(seed, "merge", "--no-edit", "-q", newer);
+  git(seed, "push", "-q", remote, "sync/upstream:refs/heads/sync/upstream");
+  const before = written();
+
+  const result = await fetchRun(cwd, ["sync/upstream"]);
+
+  expect(result.code).toBe(1);
+  expect(result.err).toContain(
+    `the merge base of trunk and sync/upstream (${newer.slice(0, 7)}) is newer than this clone's origin/trunk`,
+  );
+  expect(written()).toEqual(before);
+});
+
+test("a publish of the worktree after merging a fetched branch finds its base", async () => {
+  const { cwd } = await flavor();
+  await fetchRun(cwd, ["sync/upstream"]);
+  git(cwd, "merge", "--no-edit", "origin/sync/upstream");
+  commitIn(cwd, "flavor.txt", "flavor\n", "flavor change");
+  githubWrites();
+
+  const message = await publish({
+    cwd,
+    gatewayUrl: GATEWAY,
+    connectorId: CONNECTOR,
+    title: "t",
+  }).then(
+    () => "sent",
+    (error: unknown) => (error as Error).message,
+  );
+
+  expect(message).not.toMatch(/shares no commit here/);
 });
