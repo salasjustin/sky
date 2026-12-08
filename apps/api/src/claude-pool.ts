@@ -99,10 +99,12 @@ export function poolExhausted(
 }
 
 /**
- * The credential a launch in a pool environment runs on: of the subscriptions in its pool that
- * aren't limited, the highest weight (1 when none is set; see `setWeight`), so a lower weight is
- * used only when every higher one is out. Within a weight, the one with the most headroom (the
- * lowest of the larger of its 5-hour and 7-day use), from usage no older than `USAGE_STALE_MS`;
+ * The credential a launch in a pool environment runs on, after probing every member whose reading
+ * is stale, limited ones too, so one whose limit has lifted rejoins at once. Of the subscriptions in
+ * its pool that aren't limited, the highest weight (1 when none is set; see `setWeight`), so a
+ * lower weight is used only when every higher one is out. Within a weight, the one with the most
+ * headroom (the lowest of the larger of its 5-hour and 7-day use), from usage no older than
+ * `USAGE_STALE_MS`;
  * ties go to the earlier in the list, and a subscription never probed, or whose last probe failed,
  * ranks after those that answered. One whose token the probe found refused is left out, like a
  * limited one. With every subscription out, an API key with credit when the environment allows it
@@ -119,11 +121,8 @@ export async function resolvePoolAuth(
       "claude_credential_missing: none of the subscriptions in this environment's pool is held by this server",
     );
   }
-  await Promise.all(
-    members
-      .filter((name) => limitedUntil(db, name) === undefined)
-      .map((name) => usage.refresh(name)),
-  );
+  // a limited member is probed too: a probe that shows headroom clears its stored limit
+  await Promise.all(members.map((name) => usage.refresh(name)));
   const now = new Date();
   const weights = subscriptionWeights(db);
   const best = members
