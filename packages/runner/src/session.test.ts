@@ -3951,6 +3951,33 @@ test("the agent's plain publish call asks nothing as a Bash call, because the ru
   expect(pre[0]?.autoApproved?.reason).toContain("opens its own approval");
 });
 
+test("the agent's plain fetch call asks nothing and gets a token of its own, because the runner asks no approval for it; the same words chained still ask", async () => {
+  const FETCH_CALL = `${process.execPath} ${process.argv[1]} fetch sync/upstream`;
+  const { sent, deps } = api(decided({ decision: "approve" }));
+  const tokens: (string | undefined)[] = [];
+  const query = scripted([
+    init,
+    async (options: Options) => {
+      for (const [i, command] of [
+        FETCH_CALL,
+        `${FETCH_CALL} && echo done`,
+      ].entries())
+        tokens.push(await callWithToken(options, command, `t${i + 1}`));
+    },
+    success,
+  ]);
+  await runSession(
+    { ...config, approvalPolicy: ["Bash"] },
+    { ...deps, query, connector: { GITHUB_CONNECTOR: "conn_123" } },
+  );
+  expect(waitingSummaries(sent)).toEqual([`${FETCH_CALL} && echo done`]);
+  const pre = preToolUse(sent);
+  expect(pre.map((p) => p.autoApproved?.verdict)).toEqual(["broker", undefined]);
+  expect(pre[0]?.autoApproved?.reason).toContain("so it asks no approval");
+  expect(tokens[0]).toMatch(/^[0-9a-f]{32}$/);
+  expect(tokens[1]).toBeUndefined();
+});
+
 test("with no connector there is no broker, and the same call asks like any command", async () => {
   const { sent, deps } = api(decided({ decision: "approve" }));
   const query = scripted([

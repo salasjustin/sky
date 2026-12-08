@@ -478,6 +478,60 @@ test("fetch takes one branch name, and a request without the running call's toke
   expect(fetchRun).not.toHaveBeenCalled();
 });
 
+test("a token issued for one command serves no other, and fetch refuses a codex run before it asks the runner", async () => {
+  const asked = vi.fn(async () => approved);
+  const fetchRun = vi.fn<typeof fetchMain>(async () => 0);
+  const syncRun = vi.fn<typeof syncMain>(async () => 0);
+  const { socketPath, started } = await broker(asked, { fetchRun, syncRun });
+
+  const publishOnFetch = await client(
+    brokerPublishMain,
+    ["--title", "T"],
+    socketPath,
+    started.issue("call_a", "fetch"),
+  );
+  const syncOnFetch = await client(
+    brokerSyncMain,
+    [],
+    socketPath,
+    started.issue("call_b", "fetch"),
+  );
+  const fetchOnSync = await client(
+    brokerFetchMain,
+    ["a"],
+    socketPath,
+    started.issue("call_c", "sync"),
+  );
+
+  for (const [name, result] of [
+    ["publish", publishOnFetch],
+    ["sync", syncOnFetch],
+    ["fetch", fetchOnSync],
+  ] as const) {
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(`sky ${name}: refused`);
+  }
+  expect(asked).not.toHaveBeenCalled();
+  expect(fetchRun).not.toHaveBeenCalled();
+  expect(syncRun).not.toHaveBeenCalled();
+});
+
+test("fetch on a codex run says it works only in Claude Code runs, and sends the runner nothing", async () => {
+  let stderr = "";
+
+  const status = await brokerFetchMain(
+    ["sync/upstream"],
+    { SKY_CODEX_RUN: "tools" },
+    { cwd: work, stdout: () => {}, stderr: (s) => (stderr += s) },
+  );
+
+  expect(status).toBe(2);
+  expect(stderr).toBe(
+    "sky fetch: runner.mjs fetch works only in Claude Code runs; this Codex run can't fetch another branch. Nothing was fetched.\n",
+  );
+});
+
 test("the approval names the agent's call the request came from", async () => {
   writeFileSync(join(work, "a.txt"), "first\n");
   commit("Add a");
