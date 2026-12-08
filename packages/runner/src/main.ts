@@ -26,7 +26,7 @@ import { takeConnector } from "./connector.js";
 import { removeSkyLogin } from "./credentials.js";
 import { createPoster, warningReporter } from "./events.js";
 import { runFxSession } from "./fx.js";
-import { holdSprite, spriteApiFrom } from "./keepalive.js";
+import { holdSprite, onSpritesV2, spriteApiFrom } from "./keepalive.js";
 import { enterMemoryCap, watchJoined } from "./memory-cap.js";
 import {
   killRefreshCommands,
@@ -207,6 +207,7 @@ async function main(): Promise<void> {
     // the local log is unreadable once the sprite sleeps, so a hold that fails also reaches the run's events
     report: warningReporter(post, config.runId),
     ...spriteApiFrom(process.env),
+    v2: onSpritesV2(process.env),
     signal: controller.signal,
   });
   await step("sprite hold", () => hold.ready);

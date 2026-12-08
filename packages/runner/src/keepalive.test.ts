@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   FIRST_HOLD_BUDGET_MS,
   holdSprite,
+  onSpritesV2,
   REQUEST_TIMEOUT_MS,
   spriteApiFrom,
 } from "./keepalive.js";
@@ -670,4 +671,73 @@ test("a pause before the first hold lands waits for it, then deletes the task", 
   await sleep(60);
   expect(calls.map((c) => c.method)).toEqual(["PUT", "DELETE"]);
   await hold.release();
+});
+
+test("on a v2 sprite the hold is settled at once, never calls the socket, and pause and resume do nothing", async () => {
+  const { calls, socketPath } = await spriteApi();
+  const warnings: string[] = [];
+  const reports: string[] = [];
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath,
+    v2: true,
+    refreshMs: 5,
+    warn: (m) => warnings.push(m),
+    report: (m) => reports.push(m),
+  });
+  await expect(hold.ready).resolves.toBe(true);
+  await hold.pause();
+  await hold.resume();
+  await sleep(40);
+  await hold.release();
+  expect(calls).toEqual([]);
+  expect(warnings).toEqual([]);
+  expect(reports).toEqual([]);
+});
+
+test("a v2 hold with no socket at all warns of nothing", async () => {
+  const warnings: string[] = [];
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath: join(dir, "missing.sock"),
+    v2: true,
+    warn: (m) => warnings.push(m),
+  });
+  await expect(hold.ready).resolves.toBe(true);
+  await hold.release();
+  expect(warnings).toEqual([]);
+});
+
+test("a sprite socket that answers 404 on every path never ends the hold: it settles unheld at its budget, reports once, and keeps retrying quietly", async () => {
+  const { calls, socketPath } = await spriteApi(404);
+  const reports: string[] = [];
+  const warnings: string[] = [];
+  const started = performance.now();
+  const hold = holdSprite({
+    runId: "run_1",
+    socketPath,
+    onSprite: true,
+    refreshMs: 10,
+    firstRetryMs: 5,
+    firstBudgetMs: 40,
+    warn: (m) => warnings.push(m),
+    report: (m) => reports.push(m),
+  });
+  await expect(hold.ready).resolves.toBe(false);
+  // settled within the budget plus one request, which is what lets the runner go on into setup
+  expect(performance.now() - started).toBeLessThan(40 + REQUEST_TIMEOUT_MS);
+  await vi.waitFor(() => expect(calls.length).toBeGreaterThan(8));
+  await hold.pause();
+  await hold.resume();
+  await hold.release();
+  expect(reports).toEqual([
+    "runner: sprite not held after the first retries; it may pause the run",
+  ]);
+  expect(warnings.some((w) => /HTTP 404/.test(w))).toBe(true);
+});
+
+test("the runner is on Sprites 2 only when the API says so", () => {
+  expect(onSpritesV2({ SKY_SPRITES_VERSION: "v2" })).toBe(true);
+  expect(onSpritesV2({ SKY_SPRITES_VERSION: "" })).toBe(false);
+  expect(onSpritesV2({})).toBe(false);
 });

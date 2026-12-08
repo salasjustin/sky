@@ -67,6 +67,7 @@ import type { UsageProbe } from "./claude-usage.js";
 import type { Config } from "./config.js";
 import { open, runLaunchAad, seal } from "./crypto.js";
 import { mintId } from "./ids.js";
+import { LEASE_MS } from "./leases.js";
 import { readMemory } from "./memory.js";
 import {
   CodexInstallError,
@@ -80,7 +81,7 @@ import {
   WITH_PACKAGE_MANAGERS,
   WORKTREES_DIR,
 } from "./provision.js";
-import { eventText, type KnownSecrets } from "./redact.js";
+import { eventText, type KnownSecrets, REDACTION_MARGIN } from "./redact.js";
 import type { BundleInstaller } from "./runner-bundle.js";
 import {
   activeRunOf,
@@ -115,6 +116,7 @@ import {
 import {
   execInSprite,
   keepSpriteAwake,
+  OUTPUT_TAIL,
   type SpriteOps,
   spriteExists,
   spriteVersionOf,
@@ -129,7 +131,6 @@ import {
 // own start; a hold that outlasts it is given up on, and the sprite is left to the runner's hold, if any
 const SPRITE_API_SOCKET = "/.sprite/api.sock";
 const HOLD_EXPIRE = "2m";
-const HOLD_EXPIRE_MS = 120_000;
 const CURL_MAX_TIME_S = 5;
 const HOLD_TIMEOUT_MS = 10_000;
 
@@ -164,12 +165,12 @@ export const holdArgv = (runId: RunId) =>
 export const releaseArgv = (runId: RunId) => taskArgv(runId, "DELETE", []);
 
 /**
- * Takes the hold that keeps the run's sprite awake for `HOLD_EXPIRE`. On Sprites 1 it is the run's
- * keep-awake task, taken by a curl on the sprite's own socket. A v2 sprite is held by the API's
- * keep-awake lease instead, the same two minutes, which needs no exec and so no awake sprite to
- * ask. The runner then refreshes its hold through the sprite's Tasks socket, as on v1. That Sprites 2
- * serves that socket is unconfirmed; where it doesn't, the runner sends a `runner.warning` and, once
- * the lease ends, the sprite stays up only while it isn't idle. Throws when the hold fails.
+ * Takes the hold that keeps the run's sprite awake. On Sprites 1 it is the run's keep-awake task for
+ * `HOLD_EXPIRE`, taken by a curl on the sprite's own socket and then refreshed by the runner. A v2
+ * sprite is held by the API instead, with a keep-awake lease that needs no exec and so no awake
+ * sprite to ask, and that also starts a stopped one. `leases` renews it every few minutes while any
+ * run on the sprite works and ends it when none does; the runner takes no hold of its own there
+ * (Sprites 2 serves no Tasks API). Throws when the hold fails.
  */
 async function takeHold(
   sprites: SpriteOps,
@@ -177,10 +178,15 @@ async function takeHold(
   runId: RunId,
 ): Promise<void> {
   if (spriteVersionOf(spriteName) === "v2") {
-    await keepSpriteAwake(sprites, spriteName, HOLD_EXPIRE_MS, {
-      op: "hold",
-      timeoutMs: HOLD_TIMEOUT_MS,
-    });
+    const options = { timeoutMs: HOLD_TIMEOUT_MS };
+    if (sprites.leases) {
+      await sprites.leases.take(sprites, spriteName, options);
+    } else {
+      await keepSpriteAwake(sprites, spriteName, LEASE_MS, {
+        op: "hold",
+        ...options,
+      });
+    }
     return;
   }
   const out = await execInSprite(sprites, spriteName, holdArgv(runId), {
@@ -193,8 +199,9 @@ async function takeHold(
 }
 
 /**
- * Lets the run's sprite pause on its next idle window. A v1 hold is a task, deleted here; a v2 lease
- * lapses within `HOLD_EXPIRE` by itself, so nothing is sent (`DELETE /keep-awake` would end it early).
+ * Lets the run's sprite pause on its next idle window. A v1 hold is a run's task, deleted here. A v2
+ * lease is the sprite's, shared by its runs, so nothing is sent: the next renewal sees the run is
+ * over and ends the lease when no other run on the sprite needs it.
  */
 async function dropHold(
   sprites: SpriteOps,
@@ -222,6 +229,37 @@ const isMissingTask = (out: { exitCode: number; stderr: string }) =>
 // then deleted, and the prompt in PROMPT_FILE, which a query param is too short for;
 // the run id in argv is what `runnerPattern` matches; the runner refuses to start unless it equals RUN_ID
 const RUNNER_COMMAND = `${WITH_PACKAGE_MANAGERS} && set -a && . "$ENV_FILE" && set +a && rm -f "$ENV_FILE" && PROMPT="$(cat "$PROMPT_FILE")" && export PROMPT && exec node ${RUNNER} "$RUN_ID"`;
+
+/**
+ * How a v2 sprite starts the runner. Sprites 2 reaps a session's process some 30 s after the API's
+ * socket closes (a non-TTY or a TTY one alike, whatever it asks for after a disconnect), so the runner
+ * is started under `setsid nohup` inside the session, with its output in `<run>.start.log`, and the
+ * session leaves it running. The session stays the launch watch: it checks the runner's pid after
+ * `$2` seconds, and exits nonzero with the log's tail when the runner is gone, so an early failure
+ * still fails the launch with its output. The tail is longer than the one the error keeps, by the
+ * margin the watch redacts across, so a secret the cut falls inside is whole to the redaction. `$1` is `RUNNER_COMMAND`.
+ */
+export const V2_RUNNER_START = `LOG="/workspace/runs/$RUN_ID.start.log"; setsid nohup bash -c "$1" >"$LOG" 2>&1 </dev/null & pid=$!; sleep "$2"; if kill -0 "$pid" 2>/dev/null; then exit 0; fi; tail -c ${OUTPUT_TAIL + REDACTION_MARGIN} "$LOG"; exit 1`;
+
+/**
+ * The argv that starts the runner: the plain command on v1, and on v2 `V2_RUNNER_START`, whose check
+ * falls inside the launch watch (`watchMs`, which the session's own timer ends) so a dead runner is
+ * seen before the session is let go.
+ */
+export const runnerStartArgv = (
+  spriteName: string,
+  watchMs: number,
+): [string, ...string[]] =>
+  spriteVersionOf(spriteName) === "v2"
+    ? [
+        "bash",
+        "-c",
+        V2_RUNNER_START,
+        "bash",
+        RUNNER_COMMAND,
+        String((watchMs * 0.8) / 1000),
+      ]
+    : ["bash", "-c", RUNNER_COMMAND];
 
 /**
  * The env-file entries that hand the runner exactly one Claude credential, under the names it reads
@@ -344,7 +382,7 @@ export async function wakeDecidedRun(
   try {
     await takeHold(sprites, spriteName, runId);
   } catch (err) {
-    // the runner holds the sprite itself once it reads the decision
+    // on v1 the runner holds the sprite itself once it reads the decision; on v2 the next lease renewal does
     log(`holding ${spriteName} for ${runId} after its decision failed: ${err}`);
   }
   try {
@@ -496,6 +534,9 @@ type Deps = {
    * `DEFAULT_RUNNER_EXIT_BACKOFF_MS` unless a test shortens them.
    */
   runnerExitBackoffMs?: number[];
+  /** How often a v2 sprite's low memory reading is read again, and for how long; 5 s and 60 s unless a test shortens them. */
+  memoryRereadMs?: number;
+  memoryRereadWindowMs?: number;
   /**
    * Wakes the run's sprite and looks for its runner (see `wakeLaunch`): whether it is alive, or
    * `undefined` when the check failed; never throws.
@@ -645,6 +686,8 @@ export function createLauncher({
   watchMs,
   wakeAfterMs,
   runnerExitBackoffMs = DEFAULT_RUNNER_EXIT_BACKOFF_MS,
+  memoryRereadMs = 5_000,
+  memoryRereadWindowMs = 60_000,
   wake,
 }: Deps) {
   // the API keys, by credential, whose run failed with "Credit balance is too low", so launches that
@@ -713,14 +756,34 @@ export function createLauncher({
   /**
    * Refuses a launch on a sprite with less than the configured floor of memory available: a runner
    * started there is killed mid-build, and the work since its last commit with it. A sprite whose
-   * memory can't be read is launched on, as the floor is a guard, not a gate.
+   * memory can't be read is launched on, as the floor is a guard, not a gate. A v2 sprite just woken
+   * reports little memory for a while with nothing holding it, so there a figure under the floor is
+   * read again every `memoryRereadMs` for up to `memoryRereadWindowMs`, and refuses only if it stays under.
    */
   async function checkMemory(
     launch: Launch,
     cap: MemoryCap | undefined,
   ): Promise<void> {
+    const rereads = spriteVersionOf(launch.spriteName) === "v2";
+    const deadline = Date.now() + memoryRereadWindowMs;
+    for (;;) {
+      const low = await lowMemory(launch, cap);
+      if (!low) return;
+      if (!rereads || Date.now() >= deadline) throw low;
+      log(
+        `launching ${launch.runId}: ${launch.spriteName} is low on memory; reading it again in ${Math.round(memoryRereadMs / 1000)}s`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, memoryRereadMs));
+    }
+  }
+
+  /** The refusal one read of the sprite's memory gives, if it is under the floor. */
+  async function lowMemory(
+    launch: Launch,
+    cap: MemoryCap | undefined,
+  ): Promise<LowMemoryError | undefined> {
     const floorMb = config.spriteMinFreeMb;
-    if (floorMb <= 0) return;
+    if (floorMb <= 0) return undefined;
     // what is left under the cap is what a run can claim, whatever the guest reports of its own total
     if (cap) {
       const used = await readCapUsage(sprites, launch.spriteName).catch(
@@ -741,11 +804,11 @@ export function createLauncher({
             skyLeftMb <= cappedLeftMb
               ? `its ${cap.maxMb} MB cap`
               : `the sprite's ${cap.parentMb} MB limit`;
-          throw new LowMemoryError(
+          return new LowMemoryError(
             `sprite_low_memory: sprite ${launch.spriteName} has ${leftMb} MB of memory left under ${under}, below the ${floorMb} MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
           );
         }
-        return;
+        return undefined;
       }
     }
     const memory = await readMemory(sprites, launch.spriteName).catch(
@@ -760,13 +823,14 @@ export function createLauncher({
       log(
         `launching ${launch.runId}: the memory of ${launch.spriteName} could not be read; launching anyway`,
       );
-      return;
+      return undefined;
     }
     if (memory.availableMb < floorMb) {
-      throw new LowMemoryError(
+      return new LowMemoryError(
         `sprite_low_memory: sprite ${launch.spriteName} has ${memory.availableMb} MB of memory available (of ${memory.totalMb} MB), below the ${floorMb} MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
       );
     }
+    return undefined;
   }
 
   /**
@@ -1185,7 +1249,7 @@ export function createLauncher({
       startDetached(
         sprites,
         launch.spriteName,
-        ["bash", "-c", RUNNER_COMMAND],
+        runnerStartArgv(launch.spriteName, watchMs),
         {
           cwd: REPO_DIR,
           env: {
@@ -1200,6 +1264,10 @@ export function createLauncher({
             AUTO_APPROVE: JSON.stringify(launch.autoApprove),
             APPROVAL_WAIT_MINUTES: String(config.approvalWaitMs / 60_000),
             PUBLISH_WAIT_MINUTES: String(config.publishWaitMs / 60_000),
+            // the API holds a v2 sprite itself, so its runner takes no hold
+            ...(spriteVersionOf(launch.spriteName) === "v2"
+              ? { SKY_SPRITES_VERSION: "v2" }
+              : {}),
             ...(cap ? { SKY_MEMORY_CAP_MB: String(cap.maxMb) } : {}),
             LAUNCH_DEADLINE_MINUTES: String(launchMinutesLeft(launch.runId)),
             ...(session.sessionId ? { SESSION_ID: session.sessionId } : {}),
