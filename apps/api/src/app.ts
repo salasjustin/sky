@@ -34,6 +34,8 @@ export type AppDeps = {
   db: Db;
   config: Config;
   sprites: SpritesClient;
+  /** The Sprites 2 beta client; absent when the server has no beta key, and v2 environments are then refused at create. */
+  spritesBeta?: SpritesClient;
   log: (line: string) => void;
   /** Wakes the delivery loop after ingestion enqueues webhook deliveries; must not block. */
   nudgeDeliveries: () => void;
@@ -71,6 +73,7 @@ export function createApp({
   db,
   config,
   sprites,
+  spritesBeta,
   log,
   nudgeDeliveries,
   heartbeatMs = 15_000,
@@ -91,6 +94,7 @@ export function createApp({
   registerStoredValues(db, config.secretEncryptionKey, secrets);
   const spriteOps: SpriteOps = {
     client: sprites,
+    betaClient: spritesBeta,
     log,
     secrets,
     timeoutMs: spritesTimeoutMs,

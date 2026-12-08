@@ -35,11 +35,14 @@ import {
   openEnvSecrets,
 } from "./secrets.js";
 import {
+  clientFor,
   execInSprite,
   execLogged,
+  removeSpritePath,
   type SpriteOps,
   SpriteTimeoutError,
   spriteCall,
+  spriteVersionOf,
   writeSpriteFile,
 } from "./sprites.js";
 
@@ -150,12 +153,9 @@ function removeFiles(
   name: string,
   tokenHash: string,
 ): Promise<void> {
-  return spriteCall(sprites, name, { op: "rm-preview-files" }, () =>
-    sprites.client
-      .sprite(name)
-      .filesystem("/")
-      .rm(previewDir(tokenHash), { recursive: true, force: true }),
-  );
+  return removeSpritePath(sprites, name, previewDir(tokenHash), {
+    op: "rm-preview-files",
+  });
 }
 
 /**
@@ -168,14 +168,16 @@ async function takeDown(
   { spriteName: name, tokenHash }: Pick<Running, "spriteName" | "tokenHash">,
 ): Promise<void> {
   await spriteCall(sprites, name, { op: "url-private" }, () =>
-    sprites.client.updateSprite(name, { urlSettings: { auth: "sprite" } }),
+    clientFor(sprites, name).updateSprite(name, {
+      urlSettings: { auth: "sprite" },
+    }),
   ).catch((err: unknown) => {
     if (!isGone(err)) throw err;
   });
   // the app first: it was created needing the proxy, which then outlives it
   for (const service of [PREVIEW_APP_SERVICE, PREVIEW_PROXY_SERVICE]) {
     await spriteCall(sprites, name, { op: "service-delete" }, () =>
-      sprites.client.sprite(name).deleteService(service),
+      clientFor(sprites, name).sprite(name).deleteService(service),
     ).catch((err: unknown) => {
       if (!isGone(err)) throw err;
     });
@@ -219,6 +221,8 @@ export type StartResult =
   | { kind: "archived" }
   | { kind: "not_ready" }
   | { kind: "no_worktree" }
+  /** The environment's sandbox is on Sprites 2, whose service API a preview isn't ported to. */
+  | { kind: "v2_unsupported" }
   /** The worktree holds no lockfile to choose commands from, and a command wasn't given. */
   | { kind: "commands_needed"; missing: ("build" | "start")[] }
   | { kind: "port_busy"; port: number }
@@ -366,7 +370,7 @@ export function createPreviews({
       spriteName,
       { op: "service-create", known },
       async () => {
-        const stream = await sprites.client
+        const stream = await clientFor(sprites, spriteName)
           .sprite(spriteName)
           .createService(service, request, WATCH);
         const seen: ServiceLogEvent[] = [];
@@ -578,7 +582,7 @@ export function createPreviews({
       s.spriteName,
       { op: "service-logs", known: s.known },
       async () => {
-        const stream = await sprites.client
+        const stream = await clientFor(sprites, s.spriteName)
           .sprite(s.spriteName)
           .getServiceLogs(PREVIEW_APP_SERVICE, { lines: 40 });
         let out = "";
@@ -689,6 +693,10 @@ export function createPreviews({
       if (found.agent.archivedAt) return { kind: "archived" };
       if (found.envStatus !== "ready") return { kind: "not_ready" };
       const { agent, spriteName } = found;
+      // before any Sprites call: a v2 service takes `process` and `endpoint`, not the body a preview sends
+      if (spriteVersionOf(spriteName) === "v2") {
+        return { kind: "v2_unsupported" };
+      }
       return serialized(agent.envId, async (): Promise<StartResult> => {
         const current = runningOf(db)
           .where(eq(previews.envId, agent.envId))
@@ -720,7 +728,7 @@ export function createPreviews({
         // every refusal that doesn't hinge on the running preview's own services comes before it is ended
         const url = (
           await spriteCall(sprites, spriteName, { op: "get-url" }, () =>
-            sprites.client.getSprite(spriteName),
+            clientFor(sprites, spriteName).getSprite(spriteName),
           )
         ).url;
         if (!url) {
@@ -811,7 +819,7 @@ export function createPreviews({
             known,
           );
           await spriteCall(sprites, spriteName, { op: "url-public" }, () =>
-            sprites.client.updateSprite(spriteName, {
+            clientFor(sprites, spriteName).updateSprite(spriteName, {
               urlSettings: { auth: "public" },
             }),
           );
@@ -920,7 +928,10 @@ export function createPreviews({
         sprites,
         found.spriteName,
         { op: "services-list" },
-        () => sprites.client.sprite(found.spriteName).listServices(),
+        () =>
+          clientFor(sprites, found.spriteName)
+            .sprite(found.spriteName)
+            .listServices(),
       ).catch((err: unknown) => {
         log(`listing the services of ${found.spriteName} failed: ${err}`);
         return undefined;

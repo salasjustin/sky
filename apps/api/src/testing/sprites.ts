@@ -2,9 +2,17 @@ import { createHash } from "node:crypto";
 import { HttpResponse, http, ws } from "msw";
 import { server } from "../../../../test/msw.js";
 import type { Config } from "../config.js";
-import { CAPPED_EXEC, CAPPED_WRAPPER_FAILED, LOGGED_EXEC } from "../sprites.js";
+import {
+  CAPPED_EXEC,
+  CAPPED_WRAPPER_FAILED,
+  LOGGED_EXEC,
+  READ_BY_EXEC,
+  spriteVersionOf,
+} from "../sprites.js";
 
 export const spritesToken = "sprites-test-token";
+/** The Sprites 2 beta org's key; a v2 sprite's calls carry it and no other. */
+export const spritesBetaToken = "sprites-beta-test-token";
 const SPRITES = "https://api.sprites.dev/v1/sprites";
 
 export const testConfig = (overrides: Partial<Config> = {}): Config => ({
@@ -128,6 +136,10 @@ export function stubSprites() {
     /** Each sprite's labels and url settings as the API holds them; an update keeps the fields its body omits. */
     stored: new Map<string, { labels: string[]; url_settings?: unknown }>(),
     sessions: [] as Session[],
+    /** The body of each create, by sprite: a v2 sprite's carries its `config`. */
+    createBodies: new Map<string, { config?: Record<string, unknown> }>(),
+    /** Each `POST …/keep-awake` lease on a v2 sprite. */
+    keepAwake: [] as { sprite: string; durationMs: number }[],
     /** WebSocket exec connections the client has not closed. */
     openSockets: 0,
     // answers `sha256sum <path>` and `mv -f <from> <to>` from `files`, as coreutils would
@@ -274,16 +286,73 @@ export function stubSprites() {
   // a sprite the test seeded straight into `sprites` has the default settings
   const storedOf = (name: string) =>
     wire.stored.get(name) ?? { labels: [], url_settings: { auth: "sprite" } };
-  const authorized = (request: Request) =>
-    request.headers.get("authorization") === `Bearer ${spritesToken}`;
+  // a v2 sprite is reached with the beta org's key, a v1 sprite with the main one
+  const authorized = (request: Request, name: unknown) =>
+    request.headers.get("authorization") ===
+    `Bearer ${spriteVersionOf(String(name)) === "v2" ? spritesBetaToken : spritesToken}`;
+  // what Sprites 2 dropped: a call to it is recorded and answered 410, as for an endpoint that is gone
+  const gone = (call: string) => {
+    wire.calls.push(call);
+    return HttpResponse.json(
+      { error: "gone in this version" },
+      { status: 410 },
+    );
+  };
+  // the three shell reads, removes and lists a v2 sprite's file calls arrive as, answered from `files`
+  const v2Fs = (argv: string[]): ExecOutcome | undefined => {
+    if (argv[0] === "bash" && argv[2] === READ_BY_EXEC) {
+      const bytes = wire.files.get(argv[4] ?? "");
+      if (!bytes) {
+        return {
+          exitCode: 1,
+          stderr: `head: cannot open '${argv[4]}' for reading: No such file or directory\n`,
+        };
+      }
+      const kept = bytes.slice(0, Number(argv[5]));
+      return { exitCode: 0, stdout: Buffer.from(kept).toString("base64") };
+    }
+    if (argv[0] === "rm" && argv[1] === "-rf" && argv[2] === "--") {
+      const path = argv[3] ?? "";
+      for (const p of [...wire.files.keys()]) {
+        if (p === path || p.startsWith(`${path}/`)) wire.files.delete(p);
+      }
+      wire.dirs.delete(path);
+      madeDirs.get(path)?.resolve();
+      return { exitCode: 0 };
+    }
+    if (argv[0] === "ls" && argv[1] === "-A" && argv[2] === "--") {
+      const path = argv[3] ?? "";
+      const names = new Set(
+        [...wire.files.keys()]
+          .filter((p) => p.startsWith(`${path}/`))
+          .map((p) => p.slice(path.length + 1).split("/")[0] ?? ""),
+      );
+      if (names.size === 0 && !wire.dirs.has(path)) {
+        return {
+          exitCode: 2,
+          stderr: "ls: cannot access: No such file or directory\n",
+        };
+      }
+      return { exitCode: 0, stdout: [...names].map((n) => `${n}\n`).join("") };
+    }
+    return undefined;
+  };
 
   const execLink = ws.link("wss://api.sprites.dev/v1/sprites/:name/exec");
 
   server.use(
     http.post(SPRITES, async ({ request }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
-      const { name } = (await request.json()) as { name: string };
+      const body = (await request.json()) as {
+        name: string;
+        config?: Record<string, unknown>;
+      };
+      const { name } = body;
+      if (!authorized(request, name))
+        return new HttpResponse(null, { status: 401 });
+      wire.createBodies.set(name, body);
       wire.calls.push(`create ${name}`);
+      // a create that takes as long as the test holds it, as a v2 create does while its sprite boots
+      await wire.gate(`create ${name}`);
       if (!VALID_NAME.test(name)) return invalidName();
       if (wire.createStatus !== 201) {
         return HttpResponse.json(
@@ -305,7 +374,8 @@ export function stubSprites() {
       );
     }),
     http.post(`${SPRITES}/:name/exec`, async ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       const url = new URL(request.url);
       wire.execUrls.push(url.href);
@@ -344,7 +414,9 @@ export function stubSprites() {
       }
       // a long-running exec, as a build is: held here until the test lets it finish
       await wire.gate(call);
-      let outcome = wire.exec(logged?.argv ?? capped?.argv ?? argv, name);
+      let outcome =
+        (spriteVersionOf(name) === "v2" ? v2Fs(argv) : undefined) ??
+        wire.exec(logged?.argv ?? capped?.argv ?? argv, name);
       if (capped) outcome = runCapped(capped, outcome);
       if (logged) {
         if (outcome.exitCode !== 0) {
@@ -394,7 +466,8 @@ export function stubSprites() {
       });
     }),
     http.put(`${SPRITES}/:name/fs/write`, async ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       const query = new URL(request.url).searchParams;
       const path = query.get("path") ?? "";
@@ -412,9 +485,13 @@ export function stubSprites() {
       return HttpResponse.json({ path, size: wire.files.get(path)?.length });
     }),
     http.get(`${SPRITES}/:name/fs/read`, ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const path = new URL(request.url).searchParams.get("path") ?? "";
       wire.calls.push(`read ${String(params.name)} ${path}`);
+      if (spriteVersionOf(String(params.name)) === "v2") {
+        return HttpResponse.json({ error: "gone" }, { status: 410 });
+      }
       if (wire.readStatus !== 200) {
         return HttpResponse.json(
           { error: "read failed" },
@@ -443,10 +520,14 @@ export function stubSprites() {
     }),
     // a missing path is a 404, which the SDK's `rm` swallows under `force`
     http.delete(`${SPRITES}/:name/fs/delete`, ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const query = new URL(request.url).searchParams;
       const path = query.get("path") ?? "";
       wire.calls.push(`rm ${String(params.name)} ${path}`);
+      if (spriteVersionOf(String(params.name)) === "v2") {
+        return HttpResponse.json({ error: "gone" }, { status: 410 });
+      }
       const inside = [...wire.files.keys()].filter((p) =>
         p.startsWith(`${path}/`),
       );
@@ -466,6 +547,25 @@ export function stubSprites() {
         );
       }
       return HttpResponse.json({ path });
+    }),
+    http.get(`${SPRITES}/:name/fs/list`, ({ params }) =>
+      gone(`list ${String(params.name)}`),
+    ),
+    // the policy endpoints Sprites 2 dropped; a v1 sprite has none either in this stub, so a call to one is a bug
+    http.all(`${SPRITES}/:name/policy/:which`, ({ params }) =>
+      gone(`policy ${String(params.name)} ${String(params.which)}`),
+    ),
+    http.post(`${SPRITES}/:name/keep-awake`, async ({ request, params }) => {
+      const name = String(params.name);
+      if (!authorized(request, name))
+        return new HttpResponse(null, { status: 401 });
+      wire.calls.push(`keep-awake ${name}`);
+      if (spriteVersionOf(name) !== "v2" || !wire.sprites.has(name)) {
+        return HttpResponse.json({ error: "not found" }, { status: 404 });
+      }
+      const { duration_ms } = (await request.json()) as { duration_ms: number };
+      wire.keepAwake.push({ sprite: name, durationMs: duration_ms });
+      return HttpResponse.json({ until_ms: Date.now() + duration_ms });
     }),
     // the WebSocket upgrade's headers are out of MSW's reach, so this one can't check the bearer
     execLink.addEventListener("connection", ({ client, params }) => {
@@ -512,22 +612,36 @@ export function stubSprites() {
       }
     }),
     http.post(`${SPRITES}/:name/checkpoint`, ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       wire.calls.push(`checkpoint ${name}`);
       checkpoints += 1;
       const time = "2026-10-29T00:00:00Z";
-      const lines = wire.checkpointLines ?? [
-        { type: "info", data: "Creating checkpoint...", time },
-        { type: "complete", data: `Checkpoint v${checkpoints} created`, time },
-      ];
+      // Sprites 2 closes the stream with an `info` line naming the id; Sprites 1 says it in `complete`
+      const lines =
+        wire.checkpointLines ??
+        (spriteVersionOf(name) === "v2"
+          ? [
+              { type: "info", data: "Creating checkpoint...", time },
+              { type: "info", data: `  ID: v${checkpoints}`, time },
+            ]
+          : [
+              { type: "info", data: "Creating checkpoint...", time },
+              {
+                type: "complete",
+                data: `Checkpoint v${checkpoints} created`,
+                time,
+              },
+            ]);
       return new HttpResponse(
         `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`,
         { headers: { "content-type": "application/x-ndjson" } },
       );
     }),
     http.get(`${SPRITES}/:name`, ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       wire.calls.push(`get ${name}`);
       if (!VALID_NAME.test(name)) return invalidName();
@@ -545,7 +659,8 @@ export function stubSprites() {
       });
     }),
     http.get(`${SPRITES}/:name/services`, ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       wire.calls.push(`services-list ${name}`);
       if (!wire.sprites.has(name)) {
@@ -562,7 +677,7 @@ export function stubSprites() {
     http.put(
       `${SPRITES}/:name/services/:service`,
       async ({ request, params }) => {
-        if (!authorized(request))
+        if (!authorized(request, params.name))
           return new HttpResponse(null, { status: 401 });
         const name = String(params.name);
         const service = String(params.service);
@@ -597,7 +712,7 @@ export function stubSprites() {
     http.get(
       `${SPRITES}/:name/services/:service/logs`,
       ({ request, params }) => {
-        if (!authorized(request))
+        if (!authorized(request, params.name))
           return new HttpResponse(null, { status: 401 });
         const name = String(params.name);
         const service = String(params.service);
@@ -614,7 +729,8 @@ export function stubSprites() {
       },
     ),
     http.delete(`${SPRITES}/:name/services/:service`, ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       const service = String(params.service);
       wire.calls.push(`service-delete ${name} ${service}`);
@@ -633,7 +749,8 @@ export function stubSprites() {
       return new HttpResponse(null, { status: 204 });
     }),
     http.put(`${SPRITES}/:name`, async ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       wire.calls.push(`label ${name}`);
       if (wire.hangs(`label ${name}`)) return hang(request);
@@ -668,7 +785,8 @@ export function stubSprites() {
       });
     }),
     http.delete(`${SPRITES}/:name`, ({ request, params }) => {
-      if (!authorized(request)) return new HttpResponse(null, { status: 401 });
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
       const name = String(params.name);
       wire.calls.push(`delete ${name}`);
       if (wire.deleteStatus !== 204) {

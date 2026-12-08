@@ -944,6 +944,13 @@ export function agentRoutes(
             return archived(c);
           case "not_ready":
             return refuseEnv(c, "not_ready");
+          case "v2_unsupported":
+            return apiError(
+              c,
+              400,
+              "preview_unsupported_on_sprites_v2",
+              "previews aren't available on a Sprites 2 environment yet; the beta's service API differs from Sprites 1's. Use a sprites: v1 environment to preview",
+            );
           case "no_worktree":
             return apiError(
               c,

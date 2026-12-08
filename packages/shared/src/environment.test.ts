@@ -17,6 +17,9 @@ test("accepts an environment and defaults its cap and approval policy", () => {
     ...env,
     refresh: "",
     base: null,
+    sprites: "v1",
+    memoryGb: null,
+    cpus: null,
     concurrency: 3,
     memoryMb: null,
     approvalPolicy: [],
@@ -28,6 +31,16 @@ test("accepts an environment and defaults its cap and approval policy", () => {
     owner: null,
     webhook: null,
   });
+});
+
+test("a v2 size stays within Fly's limits, and the generation is v1 or v2", () => {
+  const ok = (over: Record<string, unknown>) =>
+    Environment.safeParse({ ...env, ...over }).success;
+  expect(ok({ sprites: "v2", memoryGb: 32, cpus: 16 })).toBe(true);
+  expect(ok({ memoryGb: 33 })).toBe(false);
+  expect(ok({ memoryGb: 0 })).toBe(false);
+  expect(ok({ cpus: 17 })).toBe(false);
+  expect(ok({ sprites: "v3" })).toBe(false);
 });
 
 test("keeps an explicit cap and approval policy", () => {

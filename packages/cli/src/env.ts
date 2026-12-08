@@ -130,6 +130,10 @@ function parsePool(value: string | undefined): string[] | null | undefined {
 const claudeLine = (env: ApiEnvironment) =>
   `claude credential: ${env.claudeCredential ?? "default"}${env.claudePool ? ` [${env.claudePool.join(", ")}]` : ""} (fallback: ${env.claudeFallback})`;
 
+/** `env show` names a v2 environment's generation and size; a v1 one prints nothing. */
+const spritesLine = (env: ApiEnvironment) =>
+  `sprites: v2 (Fly's beta), ${env.memoryGb} GB memory, ${env.cpus} CPUs`;
+
 /** The runtime `env show` and `env set-runtime` print; null follows the env's `SKY_RUNTIME` secret. */
 const runtimeLine = (env: ApiEnvironment) =>
   `runtime: ${env.runtime ?? "default (the SKY_RUNTIME secret, else claude-code)"}`;
@@ -220,6 +224,7 @@ export const env: AgentCommand = {
           return 0;
         }
         const lines = [envLine(env), runtimeLine(env)];
+        if (env.sprites === "v2") lines.push(spritesLine(env));
         const memory = memoryLine(env);
         if (memory !== undefined) lines.push(memory);
         if (env.owner !== null) lines.push(`owner: ${env.owner}`);

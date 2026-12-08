@@ -5,6 +5,7 @@ import {
   FilesystemError,
   type SpritesClient,
 } from "@fly/sprites";
+import type { SpritesVersion } from "@sky/shared";
 import { type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import type { SpriteHealth } from "./sprite-health.js";
 
@@ -12,17 +13,36 @@ import type { SpriteHealth } from "./sprite-health.js";
  * The one sprite an environment owns. Hashed because the API rejects names outside lowercase
  * letters, digits and hyphens, and env ids carry uppercase and an underscore.
  */
-export const spriteNameFor = (envId: string) =>
-  `sky-${createHash("sha256").update(envId).digest("hex").slice(0, 24)}`;
+export const spriteNameFor = (envId: string) => spriteNameIn("v1", envId);
+
+/** The sprite an environment owns on the given Sprites generation; `v2` names carry `V2_NAME_PREFIX`. */
+export const spriteNameIn = (version: SpritesVersion, envId: string) =>
+  `${version === "v2" ? V2_NAME_PREFIX : "sky-"}${createHash("sha256").update(envId).digest("hex").slice(0, 24)}`;
+
+// a Sprites 2 sprite carries its generation in its name, so every call that holds only a name
+// (a probe, a sweep, a signal) reaches the right API without a database lookup
+// `sky-v2-`, not `sky2-`: the org's GitHub connector policy matches the `sky-` prefix, and a v1 name is
+// `sky-` and 24 hex digits, which a `v` never starts, so the two are never mistaken
+const V2_NAME_PREFIX = "sky-v2-";
+
+/** Which Sprites generation hosts the sprite called `name`. */
+export const spriteVersionOf = (name: string): SpritesVersion =>
+  name.startsWith(V2_NAME_PREFIX) ? "v2" : "v1";
+
+/** Why a v2 environment can't be created or reached on a server with no beta key. */
+export const NO_BETA_TOKEN =
+  "this server has no SPRITES_TOKEN_BETA, so it can't create or reach Sprites 2 environments; set the secret and redeploy, or create the environment with sprites: v1";
 
 /** The Sprites client, with what every call through `spriteCall` logs to and is bounded by. */
 export type SpriteOps = {
   client: SpritesClient;
+  /** The Sprites 2 beta org's client; absent when the server has no beta key. */
+  betaClient?: SpritesClient;
   log: (line: string) => void;
   secrets: KnownSecrets;
   /** The bound on a call that should answer promptly: a file write, a check, a short command. */
   timeoutMs: number;
-  /** The bound on clone, installs, the setup script, the store steps and checkpoint. */
+  /** The bound on clone, installs, the setup script, the store steps, checkpoint and a Sprites 2 create. */
   longTimeoutMs: number;
   /**
    * Called with the sprite's name when an exec on it exits 137 (SIGKILL): something on the sprite is
@@ -37,6 +57,13 @@ export type SpriteOps = {
 };
 
 export const SPRITES_TIMEOUT_MS = 60_000;
+
+/** The client for the Sprites generation that hosts `name`; a v2 sprite on a server without a beta key throws `NO_BETA_TOKEN`. */
+export function clientFor(ops: SpriteOps, name: string): SpritesClient {
+  if (spriteVersionOf(name) === "v1") return ops.client;
+  if (!ops.betaClient) throw new Error(NO_BETA_TOKEN);
+  return ops.betaClient;
+}
 
 export type CallOptions = {
   /** A fixed short name for the log and a timeout's error; never argv or a user's script. */
@@ -116,7 +143,7 @@ export function spriteExists(ops: SpriteOps, name: string): Promise<boolean> {
     { op: "get" },
     async () => {
       try {
-        await ops.client.getSprite(name);
+        await clientFor(ops, name).getSprite(name);
         return true;
       } catch (err) {
         if (isNotFound(err)) return false;
@@ -148,16 +175,122 @@ export async function ensureSprite(
   ops: SpriteOps,
   name: string,
   labels: string[],
+  size?: V2Size,
 ): Promise<void> {
   if (!(await spriteExists(ops, name))) {
-    await spriteCall(ops, name, { op: "create" }, () =>
-      ops.client.createSprite(name),
-    );
+    // a v2 create returns once the sprite is running, which the API says can take minutes
+    const timeoutMs =
+      spriteVersionOf(name) === "v2" ? ops.longTimeoutMs : undefined;
+    await spriteCall(ops, name, { op: "create", timeoutMs }, async (signal) => {
+      if (spriteVersionOf(name) === "v2") {
+        await createV2Sprite(clientFor(ops, name), name, labels, size, signal);
+      } else {
+        await ops.client.createSprite(name);
+      }
+    });
   }
   // best-effort: a sprite without labels still works, so a failure is logged by `spriteCall` and not thrown
   await spriteCall(ops, name, { op: "label" }, () =>
-    ops.client.updateSprite(name, { labels }),
+    clientFor(ops, name).updateSprite(name, { labels }),
   ).catch(() => {});
+}
+
+/** A v2 sprite's size, set in `config` at create and fixed after. */
+export type V2Size = { memoryGb: number; cpus: number };
+
+/** The most memory a sprite can have and still suspend; past it Sprites 2 warm-stops instead. */
+export const V2_SUSPEND_MAX_GB = 16;
+
+/**
+ * The `config` a v2 sprite is created with. Memory and CPU are limits of the sprite. `auto_idle` is
+ * `suspend` up to `V2_SUSPEND_MAX_GB`, which keeps an idle sprite's processes and memory, so a runner
+ * waiting on a person is still there when it wakes. Above that a sprite can't save its memory, and a
+ * suspend falls back to a warm stop; `warm` is sent instead, which stops its processes, so a runner
+ * still waiting when the sprite idles is gone and `wakeDecidedRun` reports `runner_lost`.
+ */
+export const v2ConfigFor = ({ memoryGb, cpus }: V2Size) => ({
+  max_ram_gb: memoryGb,
+  max_cpus: cpus,
+  auto_idle: memoryGb <= V2_SUSPEND_MAX_GB ? "suspend" : "warm",
+});
+
+async function v2Request(
+  client: SpritesClient,
+  name: string,
+  {
+    path,
+    method = "POST",
+    body,
+    signal,
+  }: {
+    path: string;
+    method?: string;
+    body?: unknown;
+    signal?: AbortSignal;
+  },
+): Promise<Response> {
+  const res = await fetch(
+    `${client.baseURL}/v1/sprites${name ? `/${encodeURIComponent(name)}` : ""}${path}`,
+    {
+      method,
+      headers: {
+        Authorization: `Bearer ${client.token}`,
+        "Content-Type": "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    },
+  );
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new APIError(
+      `sprites ${method} ${path || "/"} failed with status ${res.status}${detail ? `: ${detail.slice(0, 300)}` : ""}`,
+      { statusCode: res.status },
+    );
+  }
+  return res;
+}
+
+async function createV2Sprite(
+  client: SpritesClient,
+  name: string,
+  labels: string[],
+  size: V2Size | undefined,
+  signal: AbortSignal,
+): Promise<void> {
+  if (!size)
+    throw new Error(`sprite ${name}: a v2 sprite is created with a size`);
+  const res = await v2Request(client, "", {
+    path: "",
+    body: { name, labels, config: v2ConfigFor(size) },
+    signal,
+  });
+  await res.body?.cancel().catch(() => {});
+}
+
+/**
+ * Holds a v2 sprite awake for `durationMs` (the API allows an hour at most) with a keep-awake lease.
+ * Sky lets a lease lapse to let a sprite go; `DELETE /keep-awake` would end one early.
+ */
+export function keepSpriteAwake(
+  ops: SpriteOps,
+  name: string,
+  durationMs: number,
+  options: CallOptions,
+): Promise<void> {
+  return tracked(
+    ops,
+    name,
+    options,
+    spriteCall(ops, name, options, async (signal) => {
+      const res = await v2Request(clientFor(ops, name), name, {
+        path: "/keep-awake",
+        body: { duration_ms: durationMs },
+        signal,
+      });
+      await res.body?.cancel().catch(() => {});
+    }),
+  );
 }
 
 export type ExecOutcome = { exitCode: number; stdout: string; stderr: string };
@@ -235,7 +368,7 @@ export function execInSprite(
           ? AbortSignal.any([bound, options.signal])
           : bound;
         try {
-          const result = await ops.client
+          const result = await clientFor(ops, name)
             .sprite(name)
             .execFileHTTP(file, args, { cwd: options.cwd, signal });
           return toOutcome(result);
@@ -329,8 +462,7 @@ export async function execLogged(
     ops,
     name,
     { op: "read-tail", known: options.known },
-    () =>
-      ops.client.sprite(name).filesystem("/").readFile(`${log}.tail`, "utf8"),
+    () => readSpriteText(ops, name, `${log}.tail`),
   ).catch(() => "");
   return { exitCode, tail };
 }
@@ -366,12 +498,16 @@ const SIZE_FILE_MAX = 64;
  * any process in the sprite can swap a file for a larger one, or a link to one, before it is read.
  */
 async function readBounded(
-  client: SpritesClient,
+  ops: SpriteOps,
   name: string,
   path: string,
   maxBytes: number,
   signal: AbortSignal,
 ): Promise<Buffer> {
+  if (spriteVersionOf(name) === "v2") {
+    return readBoundedByExec(ops, name, path, maxBytes, signal);
+  }
+  const client = ops.client;
   const url = new URL(
     `${client.baseURL}/v1/sprites/${encodeURIComponent(name)}/fs/read`,
   );
@@ -410,6 +546,94 @@ async function readBounded(
     await reader.cancel().catch(() => {});
   }
   return Buffer.concat(chunks);
+}
+
+// Sprites 2 has no file-read endpoint, so a read there is `head`, which stops at the bound however large
+// the file, piped through `base64` so what crosses the exec is plain ASCII. $1 the path, $2 the byte count
+export const READ_BY_EXEC =
+  'set -o pipefail; head -c "$2" -- "$1" | base64 -w0';
+
+/** `readBounded` for a sprite with no filesystem read: the same bound and the same errors, over exec. */
+async function readBoundedByExec(
+  ops: SpriteOps,
+  name: string,
+  path: string,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  const out = await execInSprite(
+    ops,
+    name,
+    ["bash", "-c", READ_BY_EXEC, "bash", path, `${maxBytes + 1}`],
+    // the call's own bound is the caller's `spriteCall`; this one only passes its abort on
+    { op: "read-exec", signal },
+  );
+  if (out.exitCode !== 0) {
+    throw new FilesystemError(
+      `read failed with exit code ${out.exitCode}`,
+      /No such file/.test(out.stderr) ? "ENOENT" : "UNKNOWN",
+      path,
+      "read",
+    );
+  }
+  const bytes = Buffer.from(out.stdout.trim(), "base64");
+  if (bytes.length > maxBytes) {
+    throw new SpriteExecStreamError(
+      `sprite ${name}: ${path} holds more than ${maxBytes} bytes`,
+    );
+  }
+  return bytes;
+}
+
+/** A small file in the sprite as text: the filesystem read on v1, `readBoundedByExec` on v2. */
+export async function readSpriteText(
+  ops: SpriteOps,
+  name: string,
+  path: string,
+  maxBytes = 1_000_000,
+): Promise<string> {
+  if (spriteVersionOf(name) === "v1") {
+    return ops.client.sprite(name).filesystem("/").readFile(path, "utf8");
+  }
+  return (
+    await readBoundedByExec(
+      ops,
+      name,
+      path,
+      maxBytes,
+      new AbortController().signal,
+    )
+  ).toString("utf8");
+}
+
+/**
+ * Removes `path` and what is under it, and counts one already gone as removed: the filesystem
+ * delete on v1, `rm -rf` over exec on v2, which has no delete endpoint.
+ */
+export async function removeSpritePath(
+  ops: SpriteOps,
+  name: string,
+  path: string,
+  options: CallOptions,
+): Promise<void> {
+  if (spriteVersionOf(name) === "v1") {
+    await spriteCall(ops, name, options, () =>
+      ops.client
+        .sprite(name)
+        .filesystem("/")
+        .rm(path, { recursive: true, force: true }),
+    );
+    return;
+  }
+  const out = await execInSprite(ops, name, ["rm", "-rf", "--", path], options);
+  if (out.exitCode !== 0) {
+    throw new FilesystemError(
+      `remove failed with exit code ${out.exitCode}`,
+      "UNKNOWN",
+      path,
+      "rm",
+    );
+  }
 }
 
 export type CappedOutput = {
@@ -454,11 +678,10 @@ export async function execCapped(
         ops,
         name,
         { op: "read-capped", known: options.known },
-        (signal) =>
-          readBounded(ops.client, name, `${dir}/head`, maxBytes, signal),
+        (signal) => readBounded(ops, name, `${dir}/head`, maxBytes, signal),
       ),
       spriteCall(ops, name, { op: "read-size" }, (signal) =>
-        readBounded(ops.client, name, `${dir}/size`, SIZE_FILE_MAX, signal),
+        readBounded(ops, name, `${dir}/size`, SIZE_FILE_MAX, signal),
       ).then((bytes) => bytes.toString("utf8")),
     ]);
     const total = Number.parseInt(size.trim(), 10);
@@ -487,17 +710,14 @@ export async function execCapped(
   } finally {
     // not awaited: on a hung sprite it would hold the answer for another bound, and a failure leaves
     // only files in the sprite's /tmp
-    void spriteCall(ops, name, { op: "rm-capped" }, () =>
-      ops.client
-        .sprite(name)
-        .filesystem("/")
-        .rm(dir, { recursive: true, force: true }),
-    ).catch(() => {});
+    void removeSpritePath(ops, name, dir, { op: "rm-capped" }).catch(() => {});
   }
 }
 
-// the API names the new checkpoint only in the `complete` message's text
+// Sprites 1 names the new checkpoint only in the `complete` message's text; Sprites 2 ends the stream
+// with an `info` line, `  ID: vN`, and no `complete`
 const CREATED = /^Checkpoint (\S+) created/;
+const ID_LINE = /^\s*ID:\s*(\S+)\s*$/;
 
 /** Checkpoints the sprite, bounded by `ops.longTimeoutMs`, and resolves with the new checkpoint's id. */
 export function checkpointSprite(
@@ -510,7 +730,9 @@ export function checkpointSprite(
     name,
     { op: "checkpoint", timeoutMs: ops.longTimeoutMs },
     async (signal) => {
-      const stream = await ops.client.sprite(name).createCheckpoint(comment);
+      const stream = await clientFor(ops, name)
+        .sprite(name)
+        .createCheckpoint(comment);
       if (signal.aborted) stream.close();
       else
         signal.addEventListener("abort", () => stream.close(), { once: true });
@@ -520,7 +742,12 @@ export function checkpointSprite(
           throw new Error(message.error ?? "checkpoint failed");
         }
         if (message.type === "complete") {
-          id = CREATED.exec(message.data ?? "")?.[1];
+          id = CREATED.exec(message.data ?? "")?.[1] ?? id;
+        } else if (message.type === "info") {
+          id = ID_LINE.exec(message.data ?? "")?.[1] ?? id;
+          // the last line a v2 create sends: it has no `complete` after it, which the SDK's stream
+          // reads as a dropped connection once it runs out of lines, so it is left here
+          if (id) break;
         }
       }
       if (!id) throw new Error("checkpoint completed without naming its id");
@@ -537,7 +764,7 @@ export function destroySprite(ops: SpriteOps, name: string): Promise<void> {
     { op: "delete" },
     async () => {
       try {
-        await ops.client.deleteSprite(name);
+        await clientFor(ops, name).deleteSprite(name);
         return "ok";
       } catch (err) {
         if (isNotFound(err)) return "already gone";
@@ -564,7 +791,10 @@ export async function writeSpriteFile(
     name,
     options,
     spriteCall(ops, name, options, () =>
-      ops.client.sprite(name).filesystem("/").writeFile(path, data, { mode }),
+      clientFor(ops, name)
+        .sprite(name)
+        .filesystem("/")
+        .writeFile(path, data, { mode }),
     ),
   );
 }
@@ -609,7 +839,7 @@ export function startDetached(
       name,
       { ...options, timeoutMs: ops.timeoutMs + watchMs },
       (signal) =>
-        watchSession(ops.client, name, [file, ...args], {
+        watchSession(clientFor(ops, name), name, [file, ...args], {
           cwd,
           env,
           watchMs,

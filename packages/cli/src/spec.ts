@@ -16,6 +16,9 @@ const {
   setup,
   refresh,
   base,
+  sprites,
+  memoryGb,
+  cpus,
   concurrency,
   memoryMb,
   approvalPolicy,
@@ -37,6 +40,10 @@ const keptWhenOmitted = {
   claudeCredential: claudeCredential.unwrap().optional(),
   claudePool: claudePool.unwrap().optional(),
   claudeFallback: claudeFallback.unwrap().optional(),
+  // fixed at create, so a file that names a different one than the environment has is refused by the API
+  sprites: sprites.unwrap().optional(),
+  memoryGb: memoryGb.unwrap().optional(),
+  cpus: cpus.unwrap().optional(),
   owner: owner.unwrap().optional(),
 };
 

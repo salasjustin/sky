@@ -97,6 +97,9 @@ setup: pnpm install # shell script run once after the clone
 refresh: | # optional: shell script every run runs first (see Per-run refresh)
   git -C "$HOME/tools" pull --ff-only
 base: team # optional: a base profile the server defines (see Base profiles)
+sprites: v1 # optional: v1 (default) or v2, Fly's Sprites 2 beta (see Sprites 2 beta); fixed at create
+memoryGb: 16 # optional, v2 only: the sprite's memory in GB, 1 to 32 (default 16)
+cpus: 8 # optional, v2 only: the sprite's vCPUs, 1 to 16 (default 8)
 concurrency: 3 # agents running at once (default 3)
 memoryMb: 16384 # optional: the sprite's real memory limit in MB, at least 1024 (see Memory and concurrency)
 approvalPolicy: [Bash] # tool names whose calls wait for your approval
@@ -116,6 +119,19 @@ webhook: # optional: the environment's one event subscription (see Environment w
 The Claude fields and `refresh` are optional. A field the file omits keeps the environment's current value, so `sky apply` never undoes a `sky env set-claude` or a `sky env set-refresh`; `refresh: ""` in the file clears the script, and deleting `claudeCredential` from the file doesn't move an environment back to the default token: write `claudeCredential: default` for that. A new environment gets the defaults (the default token, every subscription if it is a pool, `api-key`).
 
 `owner` is the PM the environment belongs to, free text the dashboard shows as "PM". It is trimmed, and kept like the Claude fields: a file without it leaves the owner as it is, and `owner: null` or `owner: ""` clears it. Changing only `owner` updates the environment in place, with no reprovision, and is allowed while a run is active. `sky env show <env> --yaml` exports it.
+
+### Sprites 2 beta
+
+An environment's sandbox is a Sprites 1 sprite (`sprites: v1`, the default), whose memory is 8 GB unless its limit was raised (see `memoryMb` under Memory and `concurrency`). An environment can run on Fly's **Sprites 2 beta** instead, with `sprites: v2`: its sprites take up to 32 GB of memory and 16 vCPUs and go to sleep when idle. **Sprites 2 is Fly's beta, not a stable release**: its API can change, and it runs in a separate Fly org from the one `SPRITES_TOKEN` belongs to.
+
+- **Enable it** by setting the API's `SPRITES_TOKEN_BETA` secret to a key for the beta org (`fly secrets set SPRITES_TOKEN_BETA=...`), then deploy. The server starts without it; creating a `sprites: v2` environment on a server that has none is refused with `sprites_v2_unavailable`.
+- **Size** is set in the file and fixed when the sprite is created: `memoryGb` from 1 to 32 (default 16) and `cpus` from 1 to 16 (default 8). They are refused on a v1 environment, and a value outside the limits is a `400`.
+- **`sprites`, `memoryGb` and `cpus` can't change afterward.** `sky apply` with a different value, or a `PATCH`, is refused with `field_fixed`; create a new environment instead. `sky env show` prints a v2 environment's generation and size, and `sky env show --yaml` exports them.
+- **Every other environment is unchanged.** A v1 environment keeps its calls, its memory cap (`SPRITE_MEMORY_LIMIT_MB`, 8 GB by default, or the environment's own `memoryMb`) and its limits. A v2 environment's memory limit is its own `memoryGb`, so neither that server-wide cap nor an environment's `memoryMb` is applied to it. A `memoryMb` on a v2 environment is stored and shown but does nothing, and its `memory` reports no cap.
+- **Idle.** A v2 environment of 16 GB or less is created with `auto_idle: suspend`: an idle sprite keeps its processes and memory, so a run that waits on a person survives an idle pause and carries on when the sprite wakes. Sprites 2 can't suspend a sprite over 16 GB (it warm-stops it instead, which ends its processes), so a v2 environment above 16 GB is created with `auto_idle: warm`, and a run that waits on a person past the idle window (30 seconds by default) loses its runner: the decision then fails the run with `runner_lost`, and you send a follow-up (`sky agent follow-up`) to resume the session. While a run starts, or is told its decision, Sky holds the sprite awake with a keep-awake lease of two minutes. The runner then refreshes its own hold through the sprite's Tasks socket, as on v1, but that socket isn't confirmed on Sprites 2 yet. Where it's missing, the runner sends a `runner.warning`, and once the lease ends the sprite stays up only while it isn't idle. A run that waits on a person stops refreshing, and the sprite idles.
+- **What differs on the wire.** Sprites 2 has no file read, list or delete endpoint, so Sky reads and removes files on a v2 sprite by running `head` and `rm` in it (it lists none); writes keep `PUT fs/write`.
+- **Names and the GitHub connector.** A v2 sprite is named `sky-v2-` plus the same 24-hex hash a v1 name carries, so the connector policy's `name_prefix: sky-` (see Pull requests) covers it, and the prefix is how Sky picks the Sprites 2 client for a sprite. The Sprites 2 org needs its own GitHub connector with the same `name_prefix: sky-` policy, set up in that org.
+- **No previews.** A preview on a v2 environment is refused with `preview_unsupported_on_sprites_v2` (a `400`, before anything reaches the sprite): the beta's service API takes a different body than the one a preview sends, and isn't ported yet. Use a v1 environment to preview.
 
 ### Environment webhook
 
