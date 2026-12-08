@@ -2683,7 +2683,14 @@ test("sync --branch needs a branch name, and one that is a branch name", async (
   const bad = await syncRun(cwd, ENV, ["--branch", "refs/heads/x"]);
   expect(bad).toMatchObject({
     code: 1,
-    err: expect.stringContaining("refs/heads/x is not a valid branch name"),
+    err: expect.stringContaining(
+      "refs/heads/x is a ref, not a branch name; `--branch` takes only a branch name as GitHub shows it. Nothing was changed.",
+    ),
+  });
+  const malformed = await syncRun(cwd, ENV, ["--branch", "x..y"]);
+  expect(malformed).toMatchObject({
+    code: 1,
+    err: expect.stringContaining("x..y is not a valid branch name"),
   });
   const onDefault = await syncRun(cwd, ENV, ["--branch", "trunk"]);
   expect(onDefault).toMatchObject({
@@ -4061,7 +4068,8 @@ test("fetch whose caller has gone stops at its next GitHub read, moves no ref an
 
   expect(result.code).toBe(1);
   expect(result.out).toBe("");
-  expect(requests).toHaveLength(1);
+  // the one read that went out is the branch's tip, which comes before the default branch's listing
+  expect(requests).toEqual(["GET /git/ref/heads/sync/upstream"]);
   expect(written()).toEqual(before);
   // the lock is free again
   await expect(withRepoLock(repoDir, async () => "taken", 1)).resolves.toBe(
