@@ -573,7 +573,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
       }
       if (request.op === "fetch") {
         // reads GitHub and writes objects and refs in the clone: no approval, nothing leaves the
-        // sandbox. A call that has gone stops it at its next GitHub read, which frees the repo lock
+        // sandbox. A call that has gone stops it, queued or at its next GitHub read, freeing the lock
         const code = await (deps.fetchRun ?? fetchMain)(
           [request.branch],
           deps.env,

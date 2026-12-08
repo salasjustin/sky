@@ -1488,7 +1488,7 @@ export async function fetchOtherBranch(options: {
   const newer = new Error(
     `the merge base of ${defaultBranch} and ${branch} (${short(mergeBase)}) is newer than this clone's origin/${defaultBranch} (${short(defaultTip)}); run \`sync\` first to bring ${defaultBranch} up to date. Nothing was fetched`,
   );
-  // the listing is newest first and read without gaps: a smaller place is a newer commit, and a
+  // the listing is newest first and read without gaps: a lower index is a newer commit, and a
   // clone tip past the pages read is older than any of them
   const tipAt = onDefaultBranch.indexOf(defaultTip);
   const baseAt = onDefaultBranch.indexOf(mergeBase);
