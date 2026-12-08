@@ -129,7 +129,7 @@ const fixedFieldChange = (
 
 /** The refusal for `sprites`, `memoryGb` and `cpus` on a request that isn't a create: they pick the sandbox itself. */
 const fixedAtCreate = (field: string) =>
-  `${field} is fixed when an environment is created: the sprite's generation and size can't change after, so create a new environment instead`;
+  `${field} is fixed when an environment is created: the sprite's generation and size can't change afterward, so create a new environment instead`;
 
 /** `null` returns the environment to following its `SKY_RUNTIME` secret. */
 const RuntimeInput = z.strictObject({ runtime: Runtime.nullable() });

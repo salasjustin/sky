@@ -130,7 +130,7 @@ function parsePool(value: string | undefined): string[] | null | undefined {
 const claudeLine = (env: ApiEnvironment) =>
   `claude credential: ${env.claudeCredential ?? "default"}${env.claudePool ? ` [${env.claudePool.join(", ")}]` : ""} (fallback: ${env.claudeFallback})`;
 
-/** `env show` names a v2 environment's generation and size; a v1 one, which is every environment but a chosen few, prints nothing. */
+/** `env show` names a v2 environment's generation and size; a v1 one prints nothing. */
 const spritesLine = (env: ApiEnvironment) =>
   `sprites: v2 (Fly's beta), ${env.memoryGb} GB memory, ${env.cpus} CPUs`;
 

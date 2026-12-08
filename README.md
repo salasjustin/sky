@@ -125,7 +125,7 @@ An environment's sandbox is a Sprites 1 sprite (`sprites: v1`, the default), who
 - **`sprites`, `memoryGb` and `cpus` can't change afterward.** `sky apply` with a different value, or a `PATCH`, is refused with `field_fixed`; create a new environment instead. `sky env show` prints a v2 environment's generation and size, and `sky env show --yaml` exports them.
 - **Every other environment is unchanged.** A v1 environment keeps its calls, its 8 GB memory cap (`SPRITE_MEMORY_LIMIT_MB`) and its limits. A v2 environment's memory limit is its own `memoryGb`, so that server-wide cap is not applied to it.
 - **Idle.** A v2 sprite is created with `auto_idle: warm`, which warm-stops it when idle: its processes stop, so a run that waits on a person past the idle window (30 seconds by default) loses its runner, and the decision then fails the run with `runner_lost`; send a follow-up to resume the session. While a run starts, or is told its decision, Sky holds the sprite awake with a keep-awake lease of two minutes, which the runner's own refreshes then carry on; a run that waits on a person stops refreshing, and the sprite warm-stops.
-- **What differs on the wire.** Sprites 2 has no file read, list or delete endpoint, so Sky reads, lists and removes files on a v2 sprite by running `head`, `ls` and `rm` in it; writes keep `PUT fs/write`. Sky never calls the resource or privilege policy endpoints on a v2 sprite.
+- **What differs on the wire.** Sprites 2 has no file read, list or delete endpoint, so Sky reads, lists and removes files on a v2 sprite by running `head`, `ls` and `rm` in it; writes keep `PUT fs/write`.
 
 ### Environment webhook
 
