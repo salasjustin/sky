@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -157,7 +158,19 @@ const baseApplyCalls = (sprite: string) => [
 function runSetupLocally(home: string, corepack: string | null) {
   const nodeBin = join(home, "node-bin");
   mkdirSync(nodeBin);
+  // the host's /usr/bin may hold a corepack of its own, which would stop npm from ever running, so
+  // with none to install the setup gets only the tools it uses, linked from the host
+  let path = `${nodeBin}:/usr/bin:/bin`;
   if (corepack === null) {
+    const tools = join(home, "tools");
+    mkdirSync(tools);
+    for (const tool of ["sh", "bash", "mkdir", "cp", "dirname", "chmod"]) {
+      const host = [`/usr/bin/${tool}`, `/bin/${tool}`].find((p) =>
+        existsSync(p),
+      );
+      if (host) symlinkSync(host, join(tools, tool));
+    }
+    path = `${nodeBin}:${tools}`;
     writeFileSync(join(home, "corepack.pkg"), COREPACK_STAND_IN);
     writeFileSync(join(nodeBin, "npm"), NPM_STAND_IN, { mode: 0o755 });
   } else {
@@ -167,7 +180,7 @@ function runSetupLocally(home: string, corepack: string | null) {
     if (!isSetup(argv)) return { exitCode: 0 };
     const out = spawnSync(argv[0] ?? "", argv.slice(1), {
       cwd: home,
-      env: { HOME: home, PATH: `${nodeBin}:/usr/bin:/bin` },
+      env: { HOME: home, PATH: path },
       encoding: "utf8",
       timeout: 10_000,
     });
