@@ -1,0 +1,106 @@
+import { expect, test } from "vitest";
+import {
+  type Credential,
+  displayName,
+  heading,
+  inOrder,
+  isLimited,
+  move,
+  sameOrder,
+  sentenceCase,
+  statusOf,
+  switchNote,
+} from "./subscriptions.js";
+
+const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
+const cred = (name: string, over: Partial<Credential> = {}): Credential => ({
+  name,
+  kind: "subscription",
+  limitedUntil: null,
+  outOfCredit: false,
+  position: null,
+  usage: null,
+  ...over,
+});
+const key = (name: string, over: Partial<Credential> = {}) =>
+  cred(name, { kind: "api-key", ...over });
+
+test("credentials come in the order the server gives them, API keys included, as listed when it gives none", () => {
+  const ranked = [
+    key("api-key", { position: 4 }),
+    cred("work", { position: 3 }),
+    cred("default (hi@)", { position: 1 }),
+    cred("proton", { position: 2 }),
+  ];
+  expect(inOrder(ranked).map((c) => c.name)).toEqual([
+    "default (hi@)",
+    "proton",
+    "work",
+    "api-key",
+  ]);
+  const unranked = [cred("a"), cred("b"), key("api-key")];
+  expect(inOrder(unranked).map((c) => c.name)).toEqual(["a", "b", "api-key"]);
+});
+
+test("move takes one item out and puts it at a place, and stays within the list", () => {
+  const names = ["a", "b", "c", "d"];
+  expect(move(names, 1, 0)).toEqual(["b", "a", "c", "d"]);
+  expect(move(names, 0, 3)).toEqual(["b", "c", "d", "a"]);
+  expect(move(names, 2, 99)).toEqual(["a", "b", "d", "c"]);
+  expect(move(names, 9, 0)).toEqual(names);
+  expect(names).toEqual(["a", "b", "c", "d"]);
+  expect(sameOrder(names, ["a", "b", "c", "d"])).toBe(true);
+  expect(sameOrder(names, ["b", "a", "c", "d"])).toBe(false);
+});
+
+test("an API key reads as API key, or API key with its name", () => {
+  expect(displayName(key("api-key"))).toBe("API key");
+  expect(displayName(key("api-key:backup"))).toBe("API key backup");
+  expect(displayName(cred("default (hi@)"))).toBe("default (hi@)");
+  expect(sentenceCase("proton")).toBe("Proton");
+});
+
+test("the heading names the top row: used first with the switch on, preferred with it off", () => {
+  const rows = [cred("default (hi@)"), cred("proton")];
+  expect(heading(rows, true)).toBe("Default is used first");
+  expect(heading(rows, false)).toBe("Default is preferred");
+  expect(heading([cred("proton"), ...rows], true)).toBe("Proton is used first");
+  // with the switch off an API key is the last resort, so it is never named the preferred one
+  expect(heading([key("api-key")], false)).toBe("Subscriptions are preferred");
+  expect(switchNote(key("api-key"), false)).toContain(
+    "only once every subscription is out",
+  );
+  expect(heading([], true)).toBe("No credentials");
+});
+
+test("the line under the switch follows the switch", () => {
+  const top = cred("proton");
+  expect(switchNote(top, true)).toBe(
+    "Proton is used until it's limited, then the next",
+  );
+  expect(switchNote(top, false)).toBe(
+    "Proton is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out",
+  );
+});
+
+test("a status is available, limited until a day and time, or out of credit", () => {
+  const until = new Date(2026, 11, 7, 2, 10).toISOString();
+  expect(statusOf(cred("a"), NOW)).toEqual({ kind: "available" });
+  expect(statusOf(cred("a", { limitedUntil: until }), NOW)).toEqual({
+    kind: "limited",
+    until: "Mon 7 Dec 02:10",
+  });
+  // a limit that has passed is no limit
+  expect(
+    statusOf(
+      cred("a", { limitedUntil: new Date(NOW - 1000).toISOString() }),
+      NOW,
+    ),
+  ).toEqual({
+    kind: "available",
+  });
+  expect(statusOf(key("api-key", { outOfCredit: true }), NOW)).toEqual({
+    kind: "no-credit",
+  });
+  expect(isLimited(cred("a", { limitedUntil: until }), NOW)).toBe(true);
+});

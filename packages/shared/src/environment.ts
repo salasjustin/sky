@@ -42,6 +42,9 @@ export const AutoApproveConfig = z.strictObject({
 /** The longest `refresh` script, in characters; it rides in the runner's env file. */
 export const REFRESH_MAX = 20_000;
 
+/** The longest environment `owner`, in characters, after trimming. */
+export const OWNER_MAX = 60;
+
 /** What an environment's webhook delivers when `events` is left out. */
 export const DEFAULT_ENVIRONMENT_WEBHOOK_EVENTS: [EventType, ...EventType[]] = [
   "run.waiting",
@@ -79,6 +82,15 @@ export const V2_DEFAULT_CPUS = 8;
 /** The most a v2 sprite takes: `max_ram_gb` up to 32, `max_cpus` 1 to 16. */
 export const V2_MAX_MEMORY_GB = 32;
 export const V2_MAX_CPUS = 16;
+/** The least `memoryMb` an environment may name. */
+export const MEMORY_MB_MIN = 1024;
+
+/** The memory limit an environment's work is capped below, as the API reports it; `limitMb` 0 is the cap off. */
+export const EnvironmentMemory = z.object({
+  limitMb: z.int().min(0),
+  source: z.enum(["environment", "server"]),
+});
+export type EnvironmentMemory = z.infer<typeof EnvironmentMemory>;
 
 export const Environment = z.object({
   id: EnvironmentId,
@@ -101,6 +113,8 @@ export const Environment = z.object({
   /** Name of a server-side base profile applied before `setup`; null applies none. */
   base: BaseProfileName.nullable().default(null),
   status: EnvironmentStatus,
+  /** When `status` last changed: its creation, then each move between provisioning, ready and failed. */
+  statusChangedAt: z.iso.datetime(),
   spriteName: z.string().min(1),
   /** Null until the post-setup checkpoint exists. */
   checkpointId: z.string().min(1).nullable(),
@@ -112,6 +126,12 @@ export const Environment = z.object({
   cpus: z.int().min(1).max(V2_MAX_CPUS).nullable().default(null),
   /** Max agents running at once in this environment's sprite. */
   concurrency: z.int().positive().default(3),
+  /**
+   * The sprite's real host memory limit in MB, as the operator knows it; null uses the server's
+   * `SPRITE_MEMORY_LIMIT_MB`. Sky never sets it on Sprites: it only caps its work below it, so a value
+   * above the sprite's real limit lets the host kill the sprite.
+   */
+  memoryMb: z.int().min(MEMORY_MB_MIN).nullable().default(null),
   /** Tool-name patterns whose calls wait for an approval decision. */
   approvalPolicy: z.array(z.string().min(1)).default(() => []),
   /** Read-only Bash commands that skip `approvalPolicy`; anything unlisted keeps asking. */
@@ -135,6 +155,14 @@ export const Environment = z.object({
   claudeFallback: ClaudeFallback.default("api-key"),
   /** The runtime set by `PUT /v1/environments/:id/runtime`; null follows the env's `SKY_RUNTIME` secret, else Claude Code. */
   runtime: Runtime.nullable().default(null),
+  /** The PM's name, free text shown on the dashboard as "PM"; null is not set, and a blank one parses to null. */
+  owner: z
+    .string()
+    .trim()
+    .max(OWNER_MAX)
+    .transform((owner) => owner || null)
+    .nullable()
+    .default(null),
   /** The environment's one webhook, kept by `sky apply`; null has none. Never carries the signing secret. */
   webhook: EnvironmentWebhookSpec.extend({ id: WebhookId })
     .nullable()

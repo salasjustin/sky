@@ -144,6 +144,17 @@ const refreshLine = (env: ApiEnvironment) =>
     ? "refresh: none"
     : `refresh: set (${env.refresh.replace(/\n+$/, "").split("\n").length} lines, runs before every run)`;
 
+/** The limit Sky caps the environment's work below and whose it is; nothing from an API that doesn't report it. */
+const memoryLine = (env: ApiEnvironment) => {
+  const { memory } = env;
+  if (!memory) return undefined;
+  const source =
+    memory.source === "environment" ? "environment" : "server default";
+  return memory.limitMb === 0
+    ? `memory: no cap (${source})`
+    : `memory: ${memory.limitMb} MB (${source})`;
+};
+
 /** `env show` names the webhook's format, url and how many events; the signing secret is never printed. */
 const webhookLine = (webhook: NonNullable<ApiEnvironment["webhook"]>) =>
   `webhook: ${webhook.format} ${webhook.url} (${webhook.events.length} events)`;
@@ -214,6 +225,9 @@ export const env: AgentCommand = {
         }
         const lines = [envLine(env), runtimeLine(env)];
         if (env.sprites === "v2") lines.push(spritesLine(env));
+        const memory = memoryLine(env);
+        if (memory !== undefined) lines.push(memory);
+        if (env.owner !== null) lines.push(`owner: ${env.owner}`);
         if (env.refresh !== "") lines.push(refreshLine(env));
         if (env.webhook) lines.push(webhookLine(env.webhook));
         if (env.claudeCredential !== null || env.claudeFallback !== "api-key") {

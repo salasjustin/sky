@@ -7,6 +7,7 @@ const env = {
   repo: "ap-justin/kru",
   setup: "pnpm install",
   status: "ready",
+  statusChangedAt: "2026-12-01T10:00:00.000Z",
   spriteName: "sky-kru",
   checkpointId: "cp_abc",
 };
@@ -20,12 +21,14 @@ test("accepts an environment and defaults its cap and approval policy", () => {
     memoryGb: null,
     cpus: null,
     concurrency: 3,
+    memoryMb: null,
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
     claudeCredential: null,
     claudePool: null,
     claudeFallback: "api-key",
     runtime: null,
+    owner: null,
     webhook: null,
   });
 });
@@ -78,6 +81,24 @@ test("an environment keeps its Codex or fx runtime and rejects an unknown one", 
   expect(Environment.parse({ ...env, runtime: "codex" }).runtime).toBe("codex");
   expect(Environment.parse({ ...env, runtime: "fx" }).runtime).toBe("fx");
   expect(Environment.safeParse({ ...env, runtime: "gpt" }).success).toBe(false);
+});
+
+test("an owner is trimmed, a blank one is null, and past 60 characters it is rejected", () => {
+  const owner = (value: unknown) =>
+    Environment.parse({ ...env, owner: value }).owner;
+  expect(owner("  Ada Lovelace ")).toBe("Ada Lovelace");
+  expect(owner("")).toBeNull();
+  expect(owner("   ")).toBeNull();
+  expect(owner(null)).toBeNull();
+  expect(owner(` ${"x".repeat(60)} `)).toBe("x".repeat(60));
+  expect(Environment.safeParse({ ...env, owner: "x".repeat(61) }).success).toBe(
+    false,
+  );
+});
+
+test("a non-string owner is rejected", () => {
+  expect(Environment.safeParse({ ...env, owner: 5 }).success).toBe(false);
+  expect(Environment.safeParse({ ...env, owner: {} }).success).toBe(false);
 });
 
 test("a provisioning environment has no checkpoint yet", () => {
@@ -160,4 +181,13 @@ test("caps the number and length of command entries", () => {
   expect(parse(Array.from({ length: 65 }, (_, i) => `make t${i}`))).toBe(false);
   expect(parse([`make ${"x".repeat(195)}`])).toBe(true);
   expect(parse([`make ${"x".repeat(196)}`])).toBe(false);
+});
+
+test("memoryMb is absent as null, a positive integer of at least 1024 when set", () => {
+  expect(Environment.parse(env).memoryMb).toBeNull();
+  expect(Environment.parse({ ...env, memoryMb: 16384 }).memoryMb).toBe(16384);
+  expect(Environment.parse({ ...env, memoryMb: 1024 }).memoryMb).toBe(1024);
+  for (const memoryMb of [1023, 0, -8192, 8192.5, "8192"]) {
+    expect(Environment.safeParse({ ...env, memoryMb }).success).toBe(false);
+  }
 });

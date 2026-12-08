@@ -43,6 +43,7 @@ import {
   type ClaudeAuth,
   ClaudeCredentialError,
   credentialNameOf,
+  credentialWeights,
   creditRecovery,
   isCloudflareChallenge,
   isCreditExhausted,
@@ -75,6 +76,7 @@ import {
   FxInstallError,
   REPO_DIR,
   RUNNER,
+  statusTo,
   WITH_PACKAGE_MANAGERS,
   WORKTREES_DIR,
 } from "./provision.js";
@@ -850,12 +852,12 @@ export function createLauncher({
     const forced = launch.forceCredential;
     if (forced && launch.keepCredential) {
       return isApiKeyCredential(forced)
-        ? apiKeyAuth(config, "the retry", credit, forced)
+        ? apiKeyAuth(config, "the retry", credit, forced, credentialWeights(db))
         : subscriptionAuth(config, forced);
     }
     if (forced && stillAllowed(forced, currentAssignment(launch.envId))) {
       return isApiKeyCredential(forced)
-        ? apiKeyAuth(config, "the retry", credit, forced)
+        ? apiKeyAuth(config, "the retry", credit, forced, credentialWeights(db))
         : subscriptionAuth(config, forced);
     }
     // a pool's pick waits on usage probes: an admin change meanwhile sends it round again. Each round
@@ -918,13 +920,14 @@ export function createLauncher({
       .where(eq(environments.id, envId))
       .get();
 
-  /** The name, stored runtime and refresh script of the launch's environment. */
+  /** The name, stored runtime, refresh script and memory limit of the launch's environment. */
   function envOf(envId: EnvironmentId) {
     const row = db
       .select({
         name: environments.name,
         runtime: environments.runtime,
         refresh: environments.refresh,
+        memoryMb: environments.memoryMb,
       })
       .from(environments)
       .where(eq(environments.id, envId))
@@ -1057,14 +1060,15 @@ export function createLauncher({
     // the cgroup first, so the check below counts against its cap; a sprite that can't take it is
     // launched on uncapped, with one warning on the run
     const { cap, warning } = await step(launch, "memory cap", () =>
-      // a v2 sprite is limited by the size it was created with; the server-wide cap, sized for Sprites 1, is lifted there
-      ensureMemoryCap(
-        sprites,
-        launch.spriteName,
-        spriteVersionOf(launch.spriteName) === "v2"
-          ? { ...config, spriteMemoryLimitMb: 0 }
-          : config,
-      ),
+      // a v2 sprite is limited by the size it was created with; the server-wide cap, sized for Sprites 1, and an environment's `memoryMb` are lifted there
+      spriteVersionOf(launch.spriteName) === "v2"
+        ? ensureMemoryCap(
+            sprites,
+            launch.spriteName,
+            { ...config, spriteMemoryLimitMb: 0 },
+            null,
+          )
+        : ensureMemoryCap(sprites, launch.spriteName, config, env.memoryMb),
     );
     if (warning) {
       log(`launching ${launch.runId}: ${warning}`);
@@ -1235,7 +1239,7 @@ export function createLauncher({
     const marked = db
       .update(environments)
       .set({
-        status: "failed",
+        ...statusTo("failed"),
         failureStep: "create",
         failureStderr: `sprite ${launch.spriteName} no longer exists; a retry recreates it`,
       })
@@ -1425,7 +1429,13 @@ export function createLauncher({
     if (env?.status !== "ready") {
       return { skip: "not retried: its environment is not ready" };
     }
-    const key = nextApiKey(config, credit, credentialsTried(db, failedId));
+    const key = nextApiKey(
+      config,
+      credit,
+      credentialsTried(db, failedId),
+      undefined,
+      credentialWeights(db),
+    );
     const noKey =
       env.claudeFallback === "none"
         ? "this environment's API key fallback is off"
@@ -1451,7 +1461,7 @@ export function createLauncher({
       };
     }
     const next = nextInPool(
-      { db, config, usage },
+      { db, config, usage, credit },
       env,
       credentialsTried(db, failedId),
     );
@@ -1532,16 +1542,25 @@ export function createLauncher({
   }
 
   /**
-   * Where a run in `envId` whose API key ran out of credit goes next, if anywhere: the next key with
-   * credit that its chain of retries hasn't tried. With none left, `unavailable` is the
-   * `claude_unavailable` error that says every key is out.
+   * Where a run in `envId` whose API key ran out of credit goes next, if anywhere. In a pool,
+   * whatever `nextInPool` ranks next, a subscription included (with Exhaust first on and the key
+   * ranked above it); otherwise the next key with credit that the run's chain hasn't tried. With
+   * none left, `unavailable` is the `claude_unavailable` error that says every key is out.
    */
   function creditTarget(
     failedId: RunId,
     envId: EnvironmentId,
   ): RetryTarget | { skip: string; unavailable: string } {
     const tried = credentialsTried(db, failedId);
-    const next = nextApiKey(config, credit, tried);
+    // in a pool the order runs on past the key: the next credential down may be a subscription
+    const env = assignmentOf(envId);
+    const inPool =
+      env?.status === "ready" && env.claudeCredential === POOL_CREDENTIAL
+        ? nextInPool({ db, config, usage, credit }, env, tried)
+        : undefined;
+    const next =
+      inPool ??
+      nextApiKey(config, credit, tried, undefined, credentialWeights(db));
     if (next) {
       return stillAssigned(next, envId)
         ? { target: next }

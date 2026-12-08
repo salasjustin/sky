@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "cb8adf94-b31c-41db-a438-19de9023a819",
+  "id": "2bf0a266-a087-4251-a872-d140236240cc",
   "prevId": "c0543013-08ed-49a3-b0f6-9e3531d33538",
   "tables": {
     "agents": {
@@ -443,28 +443,6 @@
           "autoincrement": false,
           "default": 3
         },
-        "sprites": {
-          "name": "sprites",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": "'v1'"
-        },
-        "memory_gb": {
-          "name": "memory_gb",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "cpus": {
-          "name": "cpus",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
         "approval_policy": {
           "name": "approval_policy",
           "type": "text",
@@ -505,6 +483,13 @@
         },
         "runtime": {
           "name": "runtime",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "owner": {
+          "name": "owner",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

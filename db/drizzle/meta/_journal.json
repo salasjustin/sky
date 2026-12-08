@@ -215,8 +215,36 @@
     {
       "idx": 30,
       "version": "6",
-      "when": 1796703421502,
-      "tag": "0030_redundant_yellow_claw",
+      "when": 1796601349920,
+      "tag": "0030_real_sir_ram",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1796605881340,
+      "tag": "0031_luxuriant_gamora",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1796662339171,
+      "tag": "0032_amusing_lady_vermin",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1796718448410,
+      "tag": "0033_blushing_lady_mastermind",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796725171142,
+      "tag": "0034_faithful_adam_destine",
       "breakpoints": true
     }
   ]

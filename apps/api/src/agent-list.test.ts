@@ -96,7 +96,7 @@ type Seed = {
   runs?: {
     status: RunStatus;
     createdAt: number;
-    events?: { type: EventType; at: number }[];
+    events?: { type: EventType; at: number; payload?: object }[];
     /** An open request of this kind, or a decided one. */
     request?: { kind: "approval" | "question"; decided?: boolean };
   }[];
@@ -133,7 +133,7 @@ function seed(envId: EnvironmentId, s: Seed = {}) {
       .run();
     for (const e of r.events ?? []) {
       db.insert(events)
-        .values({ runId, ts: at(e.at), type: e.type, payload: {} })
+        .values({ runId, ts: at(e.at), type: e.type, payload: e.payload ?? {} })
         .run();
     }
     if (r.request) {
@@ -232,6 +232,7 @@ test("each agent lists with its env, branch and latest run, newest activity firs
     lastEventAt: at(30),
     endedAt: null,
     openRequests: 0,
+    errorCode: null,
   });
   expect(p.data[2]?.run).toEqual({
     id: quiet.runIds[0],
@@ -241,6 +242,7 @@ test("each agent lists with its env, branch and latest run, newest activity firs
     lastEventAt: at(9),
     endedAt: at(9),
     openRequests: 0,
+    errorCode: null,
   });
 });
 
@@ -473,6 +475,75 @@ test("endedAt is the terminal event's time even when a later event follows it", 
     lastEventAt: at(11),
     endedAt: at(8),
   });
+});
+
+test("errorCode is the leading code of a failed run's error, never its message", async () => {
+  const env = readyEnv("trail");
+  const failedRun = (error: string | undefined) =>
+    seed(env, {
+      runs: [
+        {
+          status: "failed",
+          createdAt: 1,
+          events: [
+            {
+              type: "run.failed",
+              at: 2,
+              ...(error === undefined ? {} : { payload: { error } }),
+            },
+          ],
+        },
+      ],
+    });
+  const lost = failedRun(
+    "runner_lost: its runner is gone and the run cannot resume",
+  );
+  const timeout = failedRun("launch_timeout");
+  const prose = failedRun("Sprite exec failed: connection reset");
+  const spaced = failedRun("runner lost: no code here");
+  const noPayload = failedRun(undefined);
+  const finished = seed(env, {
+    runs: [
+      {
+        status: "finished",
+        createdAt: 1,
+        events: [{ type: "run.finished", at: 2 }],
+      },
+    ],
+  });
+  const codeOf = Object.fromEntries(
+    (await page()).data.map((a) => [a.id, a.run?.errorCode]),
+  );
+  expect(codeOf).toEqual({
+    [lost.id]: "runner_lost",
+    [timeout.id]: "launch_timeout",
+    [prose.id]: null,
+    [spaced.id]: null,
+    [noPayload.id]: null,
+    [finished.id]: null,
+  });
+});
+
+test("errorCode reads only the latest run's failure", async () => {
+  const env = readyEnv("trail");
+  const a = seed(env, {
+    runs: [
+      {
+        status: "failed",
+        createdAt: 1,
+        events: [
+          { type: "run.failed", at: 2, payload: { error: "launch_timeout" } },
+        ],
+      },
+      {
+        status: "running",
+        createdAt: 3,
+        events: [{ type: "run.started", at: 4 }],
+      },
+    ],
+  });
+  const [row] = (await page()).data;
+  expect(row?.run).toMatchObject({ id: a.runIds[1], errorCode: null });
 });
 
 test("a cursor carries the activity time of runs' events, paging in activity order with ties split across pages", async () => {

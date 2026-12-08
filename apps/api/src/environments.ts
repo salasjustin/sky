@@ -19,6 +19,7 @@ import {
   Environment,
   type EnvironmentHealth,
   EnvironmentId,
+  type EnvironmentMemory,
   EnvironmentWebhookSpec,
   POOL_CREDENTIAL,
   RebuildInput,
@@ -36,7 +37,12 @@ import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
 import { mintId } from "./ids.js";
 import type { Previews } from "./previews.js";
-import { ensureCodex, ensureFx, type Provisioner } from "./provision.js";
+import {
+  ensureCodex,
+  ensureFx,
+  type Provisioner,
+  statusTo,
+} from "./provision.js";
 import { redact } from "./redact.js";
 import { activeRunStatuses, type Tx } from "./runs.js";
 import { runtimeName } from "./runtime.js";
@@ -60,11 +66,13 @@ const {
   memoryGb,
   cpus,
   concurrency,
+  memoryMb,
   approvalPolicy,
   autoApprove,
   claudeCredential,
   claudePool,
   claudeFallback,
+  owner,
 } = Environment.shape;
 // the same fields the environment presents, less the id the webhook row gets
 const webhookInput = EnvironmentWebhookSpec.nullable();
@@ -78,11 +86,13 @@ const EnvironmentInput = z.strictObject({
   memoryGb,
   cpus,
   concurrency,
+  memoryMb,
   approvalPolicy,
   autoApprove,
   claudeCredential,
   claudePool,
   claudeFallback,
+  owner,
   webhook: webhookInput.default(null),
 });
 // unwrapped: zod 4 applies a default even inside .optional(), which would reset omitted fields;
@@ -99,6 +109,8 @@ const EnvironmentPatch = z.strictObject({
   memoryGb: memoryGb.unwrap().optional(),
   cpus: cpus.unwrap().optional(),
   concurrency: concurrency.unwrap().optional(),
+  // null returns the environment to the server's limit
+  memoryMb: memoryMb.unwrap().optional(),
   approvalPolicy: approvalPolicy.unwrap().optional(),
   autoApprove: z
     .strictObject({
@@ -109,12 +121,14 @@ const EnvironmentPatch = z.strictObject({
   claudeCredential: claudeCredential.unwrap().optional(),
   claudePool: claudePool.unwrap().optional(),
   claudeFallback: claudeFallback.unwrap().optional(),
+  // null or blank clears it
+  owner: owner.unwrap().optional(),
   // null deletes the environment's webhook
   webhook: webhookInput.optional(),
 });
 
-/** What a request changes by itself without reprovisioning, so one may land while a run is active: a run reads `refresh` as it launches, and the webhook as each event is delivered. */
-const liveFields = new Set(["refresh", "webhook"]);
+/** What a request changes by itself without reprovisioning, so one may land while a run is active: a run reads `refresh` as it launches, and the webhook as each event is delivered; no run reads `owner`. */
+const liveFields = new Set(["refresh", "webhook", "owner"]);
 
 const FIXED_AT_CREATE = ["sprites", "memoryGb", "cpus"] as const;
 
@@ -154,7 +168,7 @@ const webhookOf = (db: Db | Tx, row: EnvRow): Environment["webhook"] => {
     : null;
 };
 
-const present = (db: Db | Tx, row: EnvRow) => ({
+const present = (db: Db | Tx, row: EnvRow, serverMemoryLimitMb: number) => ({
   ...({
     id: row.id,
     name: row.name,
@@ -163,20 +177,30 @@ const present = (db: Db | Tx, row: EnvRow) => ({
     refresh: row.refresh,
     base: row.base,
     status: row.status,
+    statusChangedAt: row.statusChangedAt,
     spriteName: row.spriteName,
     checkpointId: row.checkpointId,
     sprites: row.sprites,
     memoryGb: row.memoryGb,
     cpus: row.cpus,
     concurrency: row.concurrency,
+    memoryMb: row.memoryMb ?? null,
     approvalPolicy: row.approvalPolicy,
     autoApprove: row.autoApprove,
     claudeCredential: row.claudeCredential,
     claudePool: row.claudePool ?? null,
     claudeFallback: row.claudeFallback,
     runtime: row.runtime ?? null,
+    owner: row.owner ?? null,
     webhook: webhookOf(db, row),
   } satisfies Environment),
+  // the limit Sky caps this environment's work below, and whose it is; 0 is the cap off for the whole server
+  memory: (serverMemoryLimitMb <= 0 || row.memoryMb == null
+    ? { limitMb: serverMemoryLimitMb, source: "server" }
+    : {
+        limitMb: row.memoryMb,
+        source: "environment",
+      }) satisfies EnvironmentMemory,
   // set while the env's sprite isn't answering; `status` stays what provisioning left it
   health:
     row.health === null
@@ -283,8 +307,8 @@ const nameTakenMessage = "an environment with this name already exists";
 const stillProvisioning =
   "environment is still provisioning; wait for it to finish";
 
-const reprovisioning = {
-  status: "provisioning",
+const reprovisioning = () => ({
+  ...statusTo("provisioning"),
   checkpointId: null,
   failureStep: null,
   failureStderr: null,
@@ -292,7 +316,7 @@ const reprovisioning = {
   health: null,
   healthError: null,
   healthAt: null,
-} as const;
+});
 
 const envParam = zValidator(
   "param",
@@ -330,7 +354,14 @@ export function environmentRoutes(
           // ties within a millisecond go by insert order (rowid); ids are random
           .orderBy(asc(environments.createdAt), asc(sql`rowid`))
           .all();
-        return c.json({ data: rows.map((row) => present(c.var.db, row)) }, 200);
+        return c.json(
+          {
+            data: rows.map((row) =>
+              present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+            ),
+          },
+          200,
+        );
       })
       .post("/", jsonBody, body(EnvironmentInput), (c) => {
         const { webhook: sentWebhook, ...input } = c.req.valid("json");
@@ -398,6 +429,7 @@ export function environmentRoutes(
                     : {}),
                   id,
                   status: "provisioning",
+                  statusChangedAt: new Date().toISOString(),
                   spriteName: spriteNameIn(input.sprites, id),
                   checkpointId: null,
                 })
@@ -412,7 +444,10 @@ export function environmentRoutes(
         }
         provisioner.start(row);
         c.header("Location", `/v1/environments/${id}`);
-        return c.json(present(c.var.db, row), 202);
+        return c.json(
+          present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          202,
+        );
       })
       .get("/:id", envParam, (c) => {
         const { id } = c.req.valid("param");
@@ -420,7 +455,10 @@ export function environmentRoutes(
           ? findEnv(c.var.db, id)
           : undefined;
         if (!row) return apiError(c, 404, "not_found", notFound);
-        return c.json(present(c.var.db, row), 200);
+        return c.json(
+          present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          200,
+        );
       })
       .patch("/:id", envParam, jsonBody, body(EnvironmentPatch), (c) => {
         const { id } = c.req.valid("param");
@@ -457,7 +495,7 @@ export function environmentRoutes(
               if (fixed) return { kind: "fixed", field: fixed } as const;
               // a run takes `refresh` into its env file at launch, so one already going keeps the script it
               // started with: a body carrying only `refresh` may land mid-run, and later launches take the new one.
-              // The webhook is read as each event is delivered, so it is as safe to change.
+              // The webhook is read as each event is delivered, and no run reads `owner`, so both are as safe to change.
               const sent = [
                 ...Object.keys(patch),
                 ...(sentWebhook === undefined ? [] : ["webhook"]),
@@ -526,7 +564,7 @@ export function environmentRoutes(
                       autoApprove: { ...env.autoApprove, ...sentAutoApprove },
                     };
               const changes = reprovision
-                ? { ...fields, ...reprovisioning }
+                ? { ...fields, ...reprovisioning() }
                 : fields;
               // drizzle refuses an update with nothing to set
               if (Object.keys(changes).length > 0) {
@@ -582,7 +620,7 @@ export function environmentRoutes(
         }
         // what a webhook in the body did, so `sky apply` can tell a change from a no-op
         const presented = {
-          ...present(c.var.db, outcome.row),
+          ...present(c.var.db, outcome.row, c.var.config.spriteMemoryLimitMb),
           ...(outcome.webhookChange && {
             webhookChange: outcome.webhookChange,
           }),
@@ -644,7 +682,10 @@ export function environmentRoutes(
             .returning()
             .get();
           if (!row) return apiError(c, 404, "not_found", notFound);
-          return c.json(present(c.var.db, row), 200);
+          return c.json(
+            present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+            200,
+          );
         },
       )
       .post("/:id/retry", envParam, (c) => {
@@ -656,7 +697,7 @@ export function environmentRoutes(
             if (env.status !== "failed") return { kind: "not_failed" } as const;
             const row = tx
               .update(environments)
-              .set(reprovisioning)
+              .set(reprovisioning())
               .where(eq(environments.id, id))
               .returning()
               .get();
@@ -679,7 +720,10 @@ export function environmentRoutes(
             );
         }
         provisioner.start(outcome.row);
-        return c.json(present(c.var.db, outcome.row), 202);
+        return c.json(
+          present(c.var.db, outcome.row, c.var.config.spriteMemoryLimitMb),
+          202,
+        );
       })
       // reprovisions a ready or failed env and keeps its agents: each starts a new worktree on its
       // next run (`agents.ts`), so work that exists only on the sprite is refused unless `force`
@@ -748,7 +792,7 @@ export function environmentRoutes(
               if (again.kind !== "open") return again;
               const row = tx
                 .update(environments)
-                .set(reprovisioning)
+                .set(reprovisioning())
                 .where(eq(environments.id, id))
                 .returning()
                 .get();
@@ -773,7 +817,11 @@ export function environmentRoutes(
           provisioner.start(outcome.row);
           return c.json(
             {
-              ...present(c.var.db, outcome.row),
+              ...present(
+                c.var.db,
+                outcome.row,
+                c.var.config.spriteMemoryLimitMb,
+              ),
               ...(rebuildCheck && { rebuildCheck }),
             },
             202,
@@ -837,7 +885,7 @@ export function environmentRoutes(
         }
         // committed on its own: if the row delete below fails, the env must not stay ready on a destroyed sprite
         db.update(environments)
-          .set({ status: "failed" })
+          .set(statusTo("failed"))
           .where(eq(environments.id, id))
           .run();
         db.transaction(

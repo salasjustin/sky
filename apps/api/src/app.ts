@@ -17,6 +17,7 @@ import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
 import { internalRoutes } from "./internal.js";
 import { keyRoutes } from "./keys.js";
+import { laneRoutes } from "./lanes.js";
 import { createLauncher } from "./launch.js";
 import { createPreviews } from "./previews.js";
 import { wakeLaunch } from "./probe.js";
@@ -178,6 +179,7 @@ export function createApp({
         previews,
       ),
     )
+    .route("/lanes", laneRoutes())
     .route("/admin", adminRoutes(launcher))
     .route("/webhooks", webhookRoutes())
     .route("/keys", keyRoutes())

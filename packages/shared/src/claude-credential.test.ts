@@ -2,9 +2,13 @@ import { expect, test } from "vitest";
 import {
   apiKeyCredential,
   apiKeyNameOf,
+  ClaudeCredentialList,
   ClaudeCredentialName,
+  ClaudeOrderInput,
+  ClaudePoolInput,
   ClaudeSubscriptionName,
   isApiKeyCredential,
+  weightForPosition,
 } from "./claude-credential.js";
 import { Environment } from "./environment.js";
 
@@ -16,6 +20,7 @@ const env = {
   status: "ready",
   spriteName: "sky-kru",
   checkpointId: "cp_abc",
+  statusChangedAt: "2026-12-06T10:00:00.000Z",
 };
 
 test("pool is reserved and can't be a subscription name or a pool member", () => {
@@ -77,4 +82,102 @@ test("an environment can be assigned a named API key", () => {
   expect(ClaudeCredentialName.parse("api-key:backup")).toBe("api-key:backup");
   expect(ClaudeCredentialName.safeParse("api-key:Backup").success).toBe(false);
   expect(ClaudeCredentialName.safeParse("api-key:").success).toBe(false);
+});
+
+test.each([
+  { total: 1, weights: [100] },
+  { total: 2, weights: [100, 50] },
+  { total: 3, weights: [100, 67, 33] },
+  { total: 4, weights: [100, 75, 50, 25] },
+  { total: 5, weights: [100, 80, 60, 40, 20] },
+])(
+  "the $total ranked credentials weigh $weights from the top",
+  ({ total, weights }) => {
+    expect(
+      Array.from({ length: total }, (_, index) =>
+        weightForPosition(index, total),
+      ),
+    ).toEqual(weights);
+  },
+);
+
+test("every one of 200 ranked credentials weighs at least 1", () => {
+  const weights = Array.from({ length: 200 }, (_, index) =>
+    weightForPosition(index, 200),
+  );
+  expect(weights[0]).toBe(100);
+  expect(weights[199]).toBe(1);
+  expect(Math.min(...weights)).toBe(1);
+});
+
+test.each([
+  { label: "an index past the last row", index: 3, total: 3 },
+  { label: "a negative index", index: -1, total: 3 },
+  { label: "a fractional index", index: 0.5, total: 3 },
+  { label: "no rows", index: 0, total: 0 },
+])("weightForPosition throws for $label", ({ index, total }) => {
+  expect(() => weightForPosition(index, total)).toThrow(RangeError);
+});
+
+test("an order names subscriptions and API keys from the top", () => {
+  expect(
+    ClaudeOrderInput.parse({ order: ["work", "api-key:backup", "api-key"] }),
+  ).toEqual({ order: ["work", "api-key:backup", "api-key"] });
+});
+
+test.each([
+  { label: "an empty order", body: { order: [] } },
+  { label: "an unknown field", body: { order: ["work"], exhaustFirst: true } },
+])("an order rejects $label", ({ body }) => {
+  expect(ClaudeOrderInput.safeParse(body).success).toBe(false);
+});
+
+test("an order that names a credential twice says which", () => {
+  expect(
+    ClaudeOrderInput.safeParse({ order: ["work", "api-key", "work"] }).error
+      ?.issues[0]?.message,
+  ).toBe("the order names work more than once; list each credential once");
+});
+
+test("the pool setting takes exhaustFirst and nothing else", () => {
+  expect(ClaudePoolInput.parse({ exhaustFirst: true })).toEqual({
+    exhaustFirst: true,
+  });
+  expect(ClaudePoolInput.safeParse({}).success).toBe(false);
+  expect(ClaudePoolInput.safeParse({ exhaustFirst: "yes" }).success).toBe(
+    false,
+  );
+  expect(
+    ClaudePoolInput.safeParse({ exhaustFirst: false, order: [] }).success,
+  ).toBe(false);
+});
+
+const apiKey = {
+  name: "api-key",
+  kind: "api-key",
+  environments: [],
+  limitedUntil: null,
+  runsToday: 0,
+};
+
+test("a list from before ranking reads as unranked with exhaustFirst off", () => {
+  const list = ClaudeCredentialList.parse({ data: [apiKey] });
+  expect(list.exhaustFirst).toBe(false);
+  expect(list.data[0]?.position).toBeNull();
+  expect(list.data[0]?.weight).toBeNull();
+});
+
+test("a ranked API key carries its position and weight", () => {
+  const list = ClaudeCredentialList.parse({
+    data: [{ ...apiKey, position: 2, weight: 50 }],
+    exhaustFirst: true,
+  });
+  expect(list.exhaustFirst).toBe(true);
+  expect(list.data[0]).toMatchObject({ position: 2, weight: 50 });
+});
+
+test.each([0, 1.5])("a position of %s is rejected", (position) => {
+  expect(
+    ClaudeCredentialList.safeParse({ data: [{ ...apiKey, position }] }).success,
+  ).toBe(false);
 });

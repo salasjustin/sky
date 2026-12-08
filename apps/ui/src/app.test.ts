@@ -1,8 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { mountApp } from "./app.js";
+import { type AppDeps, mountApp } from "./app.js";
+import { clock } from "./time.js";
 
 const KEY = "sky-secret-key-0123456789abcdef0123456789";
+const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
+const MIN = 60_000;
+const ago = (min: number) => new Date(NOW - min * MIN).toISOString();
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -10,84 +14,209 @@ const json = (data: unknown, status = 200) =>
     headers: { "content-type": "application/json" },
   });
 
-const env = {
-  id: "env_1",
-  name: "web",
-  repo: "o/r",
-  status: "ready",
-  runtime: null,
-  claudeCredential: null,
-  health: null,
+const MESSAGE =
+  "Pia, design-system has waited 42 minutes on an approval. Please pick it up.";
+
+type Pipe = { push: (text: string) => void; close: () => void };
+
+type World = {
+  order: string[];
+  exhaustFirst: boolean;
+  /** Order and pool writes answer 500 while set. */
+  failWrites: boolean;
+  /** When set, the next order write waits for this promise before it lands. */
+  holdNext: Promise<void> | undefined;
+  /** After an order write lands, the server holds this order instead, as if another admin saved in the gap. */
+  rewriteAfterPut: string[] | undefined;
+  down: boolean;
+  deny: Set<string>;
+  expire: boolean;
+  gate: Promise<void> | undefined;
+  agents: unknown[];
+  envs: unknown[];
+  lanes: unknown[];
+  failCreds: boolean;
+  streamOn: boolean;
+  pipes: Pipe[];
 };
-const listed = {
-  id: "agt_a",
-  envId: "env_1",
-  envName: "web",
-  branch: "claude/agt_a",
-  remoteBranch: null,
-  createdAt: "2026-12-06T08:00:00.000Z",
-  archivedAt: null,
-  run: {
-    id: "run_a",
-    status: "waiting",
-    state: "waiting_approval",
-    createdAt: "2026-12-06T09:00:00.000Z",
-    lastEventAt: "2026-12-06T09:30:00.000Z",
-    endedAt: null,
-    openRequests: 1,
+
+const envs = [
+  {
+    id: "env_a",
+    name: "design-system",
+    status: "ready",
+    owner: "Pia",
+    createdAt: ago(9e5),
+  },
+  {
+    id: "env_b",
+    name: "bg-app",
+    status: "ready",
+    owner: null,
+    createdAt: ago(9e5),
+  },
+  {
+    id: "env_c",
+    name: "trail",
+    status: "ready",
+    owner: null,
+    createdAt: ago(9e5),
+  },
+];
+
+function makeWorld(): World {
+  return {
+    order: ["default (hi@)", "proton", "work", "api-key"],
+    exhaustFirst: true,
+    failWrites: false,
+    holdNext: undefined,
+    rewriteAfterPut: undefined,
+    down: false,
+    deny: new Set(),
+    expire: false,
+    gate: undefined,
+    envs,
+    lanes: [],
+    failCreds: false,
+    streamOn: false,
+    pipes: [],
+    agents: [
+      {
+        id: "agt_a",
+        envId: "env_a",
+        archivedAt: null,
+        run: {
+          id: "run_a",
+          status: "waiting",
+          state: "waiting_approval",
+          createdAt: ago(90),
+          lastEventAt: ago(42),
+          endedAt: null,
+        },
+      },
+      {
+        id: "agt_b",
+        envId: "env_b",
+        archivedAt: null,
+        run: {
+          id: "run_b",
+          status: "running",
+          state: "running",
+          createdAt: ago(80),
+          lastEventAt: ago(51),
+          endedAt: null,
+        },
+      },
+    ],
+  };
+}
+
+const INFO: Record<string, object> = {
+  "default (hi@)": {
+    kind: "subscription",
+    limitedUntil: null,
+    usage: {
+      fiveHour: {
+        utilization: 0.63,
+        resetsAt: new Date(NOW + 160 * MIN).toISOString(),
+      },
+      sevenDay: {
+        utilization: 0.41,
+        resetsAt: new Date(NOW + 3 * 24 * 60 * MIN).toISOString(),
+      },
+    },
+  },
+  proton: { kind: "subscription", limitedUntil: null, usage: null },
+  work: {
+    kind: "subscription",
+    limitedUntil: new Date(NOW + 700 * MIN).toISOString(),
+    usage: null,
+  },
+  "api-key": {
+    kind: "api-key",
+    limitedUntil: null,
+    outOfCredit: true,
+    usage: null,
   },
 };
 
-type Handler = (path: string, headers: Headers) => Response | undefined;
-function fakeFetch(extra: Handler = () => undefined) {
-  const calls: { path: string; headers: Headers }[] = [];
+const credentials = (w: World) =>
+  w.order.map((name, i) => ({
+    name,
+    outOfCredit: false,
+    ...INFO[name],
+    position: i + 1,
+  }));
+
+type Call = {
+  path: string;
+  method: string;
+  body: string | undefined;
+  headers: Headers;
+};
+
+function fakeFetch(w: World) {
+  const calls: Call[] = [];
   const fn = vi.fn(
     async (input: string | URL | Request, init?: RequestInit) => {
       const path = String(input);
       const headers = new Headers(init?.headers);
-      calls.push({ path, headers });
-      const custom = extra(path, headers);
-      if (custom) return custom;
+      const method = init?.method ?? "GET";
+      calls.push({
+        path,
+        method,
+        body: init?.body as string | undefined,
+        headers,
+      });
+      if (w.down) throw new TypeError("fetch failed");
+      await w.gate;
       if (headers.get("authorization") !== `Bearer ${KEY}`)
         return json({ error: { code: "unauthorized", message: "no" } }, 401);
-      if (path === "/v1/environments") return json({ data: [env] });
-      if (path.startsWith("/v1/agents?")) return json({ data: [listed] });
-      if (path === "/v1/agents/agt_a/runs")
-        return json({
-          data: [
-            {
-              id: "run_a",
-              status: "waiting",
-              summary: null,
-              usage: null,
-              error: null,
-              claudeCredential: null,
-              createdAt: listed.run.createdAt,
-              compareUrl: null,
-              rollup: null,
-              pendingRequest: {
-                kind: "approval",
-                requestId: "req_1",
-                toolName: "Bash",
-                toolSummary: "ls",
-              },
-            },
-          ],
-        });
+      if (w.expire)
+        return json({ error: { code: "unauthorized", message: "no" } }, 401);
+      if (w.deny.has(path.split("?")[0] ?? path))
+        return json({ error: { code: "forbidden", message: "no" } }, 403);
+      if (path === "/v1/environments") return json({ data: w.envs });
+      if (path.startsWith("/v1/agents?")) return json({ data: w.agents });
+      if (path === "/v1/lanes") return json({ data: w.lanes });
       if (path === "/v1/claude-credentials")
-        return json({
-          data: [
-            {
-              name: "work",
-              kind: "subscription",
-              limitedUntil: null,
-              outOfCredit: false,
-              runsToday: 1,
-              weight: 1,
-              usage: null,
-            },
-          ],
+        return w.failCreds
+          ? json({ error: { code: "boom", message: "no" } }, 500)
+          : json({ data: credentials(w), exhaustFirst: w.exhaustFirst });
+      if (path === "/v1/claude-credentials/order" && method === "PUT") {
+        const held = w.holdNext;
+        w.holdNext = undefined;
+        await held;
+        if (w.failWrites)
+          return json({ error: { code: "boom", message: "no" } }, 500);
+        const { order } = JSON.parse(String(init?.body)) as { order: string[] };
+        w.order = w.rewriteAfterPut ?? order;
+        return json({ order });
+      }
+      if (path === "/v1/claude-credentials/pool" && method === "PUT") {
+        if (w.failWrites)
+          return json({ error: { code: "boom", message: "no" } }, 500);
+        const { exhaustFirst } = JSON.parse(String(init?.body)) as {
+          exhaustFirst: boolean;
+        };
+        w.exhaustFirst = exhaustFirst;
+        return json({ exhaustFirst });
+      }
+      if (path === "/v1/stream" && w.streamOn) {
+        const enc = new TextEncoder();
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            w.pipes.push({
+              push: (text) => c.enqueue(enc.encode(text)),
+              close: () => c.close(),
+            });
+          },
         });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
       // the stream is down, so the page runs on its list reads
       return new Response("no", { status: 503 });
     },
@@ -108,32 +237,51 @@ afterEach(() => {
   unmount?.();
   unmount = undefined;
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
-async function signIn(fetchFn: typeof fetch) {
-  unmount = mountApp(root, { fetch: fetchFn, baseDelayMs: 5, pollMs: 50 });
-  const input = root.querySelector("input[type=password]") as HTMLInputElement;
-  input.value = KEY;
-  root
-    .querySelector("form")
-    ?.dispatchEvent(new Event("submit", { cancelable: true }));
+const q = (selector: string) => root.querySelector<HTMLElement>(selector);
+const text = () => root.textContent ?? "";
+const key = (k: string) => q(`[data-key="${k}"]`);
+const click = (k: string) => key(k)?.click();
+
+function start(w: World, deps: AppDeps = {}) {
+  const { fn, calls } = fakeFetch(w);
+  unmount = mountApp(root, {
+    fetch: fn,
+    now: () => NOW,
+    baseDelayMs: 5,
+    pollMs: 40,
+    ...deps,
+  });
+  return calls;
 }
+
+function signIn(w: World, deps: AppDeps = {}) {
+  const calls = start(w, deps);
+  (q("input[type=password]") as HTMLInputElement).value = KEY;
+  q("form")?.dispatchEvent(new Event("submit", { cancelable: true }));
+  return calls;
+}
+
+function signedIn(w: World, deps: AppDeps = {}) {
+  sessionStorage.setItem("sky.api-key", KEY);
+  return start(w, deps);
+}
+
+// sign-in and the key ---------------------------------------------------------
 
 test("signing in keeps the key in sessionStorage only, never in localStorage, a cookie, the URL or the log, and sends it as a bearer on every /v1 call", async () => {
   const logs = vi.spyOn(console, "log");
   const warns = vi.spyOn(console, "warn");
   const errors = vi.spyOn(console, "error");
-  const { fn, calls } = fakeFetch();
-  await signIn(fn);
-  await vi.waitFor(() =>
-    expect(root.textContent).toContain("Needs attention (1)"),
-  );
+  const calls = signIn(makeWorld());
+  await vi.waitFor(() => expect(text()).toContain("Idle"));
   expect(sessionStorage.getItem("sky.api-key")).toBe(KEY);
   expect(localStorage.length).toBe(0);
   expect(document.cookie).not.toContain(KEY);
   expect(location.href).not.toContain(KEY);
   expect(location.hash).not.toContain(KEY);
-  expect(calls.length).toBeGreaterThan(0);
   for (const call of calls) {
     expect(call.path).not.toContain(KEY);
     expect(call.path.startsWith("/v1/")).toBe(true);
@@ -141,98 +289,728 @@ test("signing in keeps the key in sessionStorage only, never in localStorage, a 
   }
   // the stream is asked for the same way, with a header an EventSource couldn't send
   expect(calls.some((c) => c.path === "/v1/stream")).toBe(true);
+  expect(text()).not.toContain(KEY);
   for (const spy of [logs, warns, errors])
     expect(JSON.stringify(spy.mock.calls)).not.toContain(KEY);
-  // the open request of the waiting agent was read from its run
-  await vi.waitFor(() =>
-    expect(root.textContent).toContain("sky approve agt_a req_1"),
-  );
 });
 
-test("a key the API refuses is not stored, and says so", async () => {
-  const { fn } = fakeFetch((_p, h) =>
-    h.get("authorization") === `Bearer ${KEY}`
-      ? undefined
-      : json({ error: { code: "unauthorized", message: "no" } }, 401),
+test("a key the API refuses is not stored, and the helper line says so", async () => {
+  start(makeWorld());
+  (q("input[type=password]") as HTMLInputElement).value = "wrong-key";
+  q("form")?.dispatchEvent(new Event("submit", { cancelable: true }));
+  await vi.waitFor(() =>
+    expect(text()).toContain("That key was not accepted."),
   );
-  unmount = mountApp(root, { fetch: fn });
-  (root.querySelector("input[type=password]") as HTMLInputElement).value =
-    "wrong-key";
-  root
-    .querySelector("form")
-    ?.dispatchEvent(new Event("submit", { cancelable: true }));
-  await vi.waitFor(() => expect(root.textContent).toContain("not accepted"));
   expect(sessionStorage.length).toBe(0);
   expect(localStorage.length).toBe(0);
 });
 
-test("sign out clears the key and returns to the sign-in form", async () => {
-  await signIn(fakeFetch().fn);
-  await vi.waitFor(() => expect(root.textContent).toContain("Sign out"));
-  const out = [...root.querySelectorAll("button")].find(
-    (b) => b.textContent === "Sign out",
-  );
-  out?.click();
-  expect(sessionStorage.length).toBe(0);
-  expect(root.querySelector("input[type=password]")).not.toBeNull();
+test("while the key is checked, the input and the button are disabled and the helper line says so", async () => {
+  const w = makeWorld();
+  let open: () => void = () => {};
+  w.gate = new Promise((resolve) => {
+    open = resolve;
+  });
+  signIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Checking the key"));
+  expect(q("input")?.hasAttribute("disabled")).toBe(true);
+  expect(q("button[type=submit]")?.hasAttribute("disabled")).toBe(true);
+  open();
+  await vi.waitFor(() => expect(text()).toContain("Idle"));
 });
 
-test("a section the key can't read says so in place, and the subscriptions panel is hidden for it", async () => {
-  const { fn } = fakeFetch((path, h) =>
-    h.get("authorization") === `Bearer ${KEY}` &&
-    (path === "/v1/claude-credentials" || path === "/v1/environments")
-      ? json({ error: { code: "forbidden", message: "no" } }, 403)
-      : undefined,
-  );
-  await signIn(fn);
+test("sign out clears the key and returns to the sign-in form", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("signout")).not.toBeNull());
+  click("signout");
+  expect(sessionStorage.length).toBe(0);
+  expect(q("input[type=password]")).not.toBeNull();
+});
+
+test("a 401 mid-session returns to sign-in saying the key was refused", async () => {
+  const w = makeWorld();
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Idle"));
+  w.expire = true;
   await vi.waitFor(() =>
-    expect(root.textContent).toContain(
-      "Environments: not allowed for this key",
+    expect(text()).toContain("The key was refused. Sign in again."),
+  );
+  expect(q("input[type=password]")).not.toBeNull();
+  expect(sessionStorage.length).toBe(0);
+});
+
+test("a key without access says so in place of the content, and a key that can't read credentials has no Subscriptions tab", async () => {
+  const w = makeWorld();
+  w.deny = new Set(["/v1/environments", "/v1/claude-credentials"]);
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Not allowed for this key"));
+  expect(key("tab-subscriptions")).toBeNull();
+});
+
+// environments ----------------------------------------------------------------
+
+test("the home screen finds what is blocked, and the Environments tab and the page title carry the count", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() =>
+    expect(key("tab-environments")?.textContent).toContain("2"),
+  );
+  expect(document.title).toBe("(2) Sky");
+  expect(q("h1")?.textContent).toBe(
+    "Two of 3 environments are blocked or not running",
+  );
+  expect(q(".stamp")?.textContent).toBe(`Updated ${clock(NOW)}`);
+  const labels = [...root.querySelectorAll(".gl")].map((e) => e.textContent);
+  expect(labels).toEqual(["Idle1"]);
+  // blocked first: the PM's wait, then the stall
+  expect(
+    [...root.querySelectorAll("[data-env]")].map((r) =>
+      r.getAttribute("data-env"),
+    ),
+  ).toEqual(["env_a", "env_b"]);
+});
+
+test("with nothing to attend to, the finding says so and no blocked rows show", async () => {
+  const w = makeWorld();
+  w.agents = [];
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(q("h1")?.textContent).toBe("Nothing needs attention"),
+  );
+  expect(root.querySelectorAll("[data-env]")).toHaveLength(0);
+  expect(document.title).toBe("Sky");
+});
+
+test("a failed run shows why in plain words and never the code", async () => {
+  const w = makeWorld();
+  w.agents = [
+    {
+      id: "agt_c",
+      envId: "env_c",
+      archivedAt: null,
+      run: {
+        id: "run_c",
+        status: "failed",
+        state: "failed",
+        createdAt: ago(70),
+        lastEventAt: ago(27),
+        endedAt: ago(27),
+        errorCode: "runner_killed",
+      },
+    },
+  ];
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Ran out of memory"));
+  expect(q('[data-env="env_c"] .st b')?.textContent).toBe("Failed");
+  expect(text()).not.toContain("runner_killed");
+});
+
+test("a provisioning failure shows the time the API gives, as a failed mark in the lane", async () => {
+  const w = makeWorld();
+  w.envs = [
+    {
+      id: "env_p",
+      name: "raincheck-ph",
+      status: "failed",
+      owner: null,
+      createdAt: ago(9e5),
+      statusChangedAt: ago(18),
+    },
+  ];
+  w.agents = [];
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Provisioning failed"));
+  expect(q('[data-env="env_p"] .for')?.textContent).toBe("18 min");
+  expect(q('[data-env="env_p"] .b.fail')).not.toBeNull();
+});
+
+test("the lane draws the runs the history lists as hollow bars before the current one", async () => {
+  const w = makeWorld();
+  w.lanes = [
+    {
+      environmentId: "env_a",
+      runs: [
+        {
+          runId: "run_old",
+          agentId: "agt_a",
+          startedAt: ago(220),
+          endedAt: ago(180),
+          outcome: "finished",
+          errorCode: null,
+          waitingSince: null,
+        },
+      ],
+    },
+  ];
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_a"] .b.past')).not.toBeNull(),
+  );
+  const bars = [...root.querySelectorAll('[data-env="env_a"] .b')].map(
+    (b) => b.className,
+  );
+  expect(bars).toEqual(["b past", "b run", "b wait"]);
+});
+
+test("a server without the lanes route still draws each latest run", async () => {
+  const w = makeWorld();
+  w.deny = new Set(["/v1/lanes"]);
+  signedIn(w);
+  await vi.waitFor(() => expect(q('[data-env="env_a"] .b.run')).not.toBeNull());
+  expect(q('[data-env="env_a"] .b.past')).toBeNull();
+});
+
+// copy message ----------------------------------------------------------------
+
+test("Copy message puts the message on the clipboard, reads Copied with a check for about 2 seconds, then returns", async () => {
+  const clipboard = { writeText: vi.fn(async (_: string) => {}) };
+  signedIn(makeWorld(), { clipboard });
+  await vi.waitFor(() => expect(key("copy-env_a")).not.toBeNull());
+  expect(key("copy-env_a")?.textContent).toBe("Copy message");
+  // the 2 seconds are the page's own timer, so it runs on a fake clock from here
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  click("copy-env_a");
+  expect(clipboard.writeText).toHaveBeenCalledWith(MESSAGE);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(key("copy-env_a")?.textContent).toBe("Copied");
+  expect(key("copy-env_a")?.querySelector("svg")).not.toBeNull();
+  expect(key("copy-env_a")?.className).toBe("btn ok");
+  // another item's button is untouched
+  expect(key("copy-env_b")?.textContent).toBe("Copy message");
+  await vi.advanceTimersByTimeAsync(1_900);
+  expect(key("copy-env_a")?.textContent).toBe("Copied");
+  await vi.advanceTimersByTimeAsync(200);
+  expect(key("copy-env_a")?.textContent).toBe("Copy message");
+});
+
+test("without a PM the message has no name", async () => {
+  const clipboard = { writeText: vi.fn(async (_: string) => {}) };
+  signedIn(makeWorld(), { clipboard });
+  await vi.waitFor(() => expect(key("copy-env_b")).not.toBeNull());
+  click("copy-env_b");
+  expect(clipboard.writeText).toHaveBeenCalledWith(
+    "The bg-app environment has made no progress for 51 minutes. Please take a look.",
+  );
+  expect(q('[data-env="env_b"] .pm')?.textContent).toBe("Not set");
+});
+
+test.each([
+  [false, "Press Ctrl+C to copy"],
+  [true, "Press Cmd+C to copy"],
+])(
+  "without clipboard permission the message is shown and selected, and the page says how to copy it (mac: %s)",
+  async (mac, hint) => {
+    const clipboard = {
+      writeText: vi.fn(async (_: string) => {
+        throw new DOMException("denied", "NotAllowedError");
+      }),
+    };
+    signedIn(makeWorld(), { clipboard, mac });
+    await vi.waitFor(() => expect(key("copy-env_a")).not.toBeNull());
+    click("copy-env_a");
+    await vi.waitFor(() => expect(text()).toContain(hint));
+    expect(q('[data-msg="env_a"]')?.textContent).toBe(MESSAGE);
+    expect(window.getSelection()?.toString()).toBe(MESSAGE);
+    expect(key("copy-env_a")?.textContent).toBe("Copy message");
+  },
+);
+
+test("with no clipboard at all, it falls back the same way", async () => {
+  signedIn(makeWorld(), { clipboard: undefined, mac: false });
+  await vi.waitFor(() => expect(key("copy-env_a")).not.toBeNull());
+  click("copy-env_a");
+  await vi.waitFor(() => expect(text()).toContain("Press Ctrl+C to copy"));
+});
+
+// subscriptions ---------------------------------------------------------------
+
+async function onSubscriptions(w: World, deps: AppDeps = {}) {
+  location.hash = "#/subscriptions";
+  const calls = signedIn(w, deps);
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
+  return calls;
+}
+
+const rowNames = () =>
+  [...root.querySelectorAll(".srow")].map((r) => r.getAttribute("data-name"));
+const grip = (name: string) => key(`grip-${name}`) as HTMLElement;
+const press = (name: string, k: string) =>
+  grip(name).dispatchEvent(
+    new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }),
+  );
+const orderPuts = (calls: Call[]) =>
+  calls
+    .filter((c) => c.path === "/v1/claude-credentials/order")
+    .map((c) => JSON.parse(String(c.body)).order);
+
+/** Lifts a row with the keyboard, moves it up by `steps`, and drops it. */
+function moveUp(name: string, steps: number) {
+  grip(name).focus();
+  press(name, " ");
+  for (let i = 0; i < steps; i++) press(name, "ArrowUp");
+  press(name, " ");
+}
+
+test("the Subscriptions tab lists every credential in the order Sky uses them, the API key too, with no weight anywhere", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("tab-subscriptions")).not.toBeNull());
+  click("tab-subscriptions");
+  await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
+  expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
+  expect(q("h1")?.textContent).toBe("Default is used first");
+  expect(q('[data-name="work"]')?.textContent).toContain("Limited until");
+  expect(q('[data-name="api-key"]')?.textContent).toContain("Out of credit");
+  expect(text()).not.toMatch(/Weight|1st|2nd|Save weights|Use first/);
+  expect(grip("proton").getAttribute("aria-label")).toBe(
+    "Move proton, position 2 of 4",
+  );
+});
+
+test("a keyboard drop writes the whole order in one request, shows Saved with Undo, and Undo writes the previous order back", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(orderPuts(calls)).toEqual([
+    ["proton", "default (hi@)", "work", "api-key"],
+  ]);
+  expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]);
+  expect(q("h1")?.textContent).toBe("Proton is used first");
+  expect(q('[data-name="proton"] [data-key="undo"]')?.textContent).toBe("Undo");
+  expect(q('[data-name="proton"] .cf')?.textContent).toContain("Saved");
+  expect(w.order[0]).toBe("proton");
+  click("undo");
+  await vi.waitFor(() => expect(rowNames()[0]).toBe("default (hi@)"));
+  await vi.waitFor(() => expect(key("undo")).toBeNull());
+  expect(orderPuts(calls)).toEqual([
+    ["proton", "default (hi@)", "work", "api-key"],
+    ["default (hi@)", "proton", "work", "api-key"],
+  ]);
+  expect(text()).toContain("Saved");
+  expect(q("h1")?.textContent).toBe("Default is used first");
+});
+
+test("a failed write says Couldn't save, puts the list back, and Try again writes the move once more", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  w.failWrites = true;
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
+  expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
+  expect(q('[data-name="proton"] [data-key="retry-save"]')?.textContent).toBe(
+    "Try again",
+  );
+  expect(q("h1")?.textContent).toBe("Default is used first");
+  w.failWrites = false;
+  click("retry-save");
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(rowNames()[0]).toBe("proton");
+  expect(orderPuts(calls)).toEqual([
+    ["proton", "default (hi@)", "work", "api-key"],
+    ["proton", "default (hi@)", "work", "api-key"],
+  ]);
+});
+
+test("a pointer drop writes the order the same way", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  const ROW = 100;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      const el = this as HTMLElement;
+      const list = q(".slist") as HTMLElement;
+      const rect = (top: number, height = ROW) => ({
+        top,
+        bottom: top + height,
+        height,
+        left: 0,
+        right: 1000,
+        width: 1000,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      });
+      if (el === list) return rect(100, list.children.length * ROW);
+      if (el.classList.contains("lift"))
+        return rect(Number.parseFloat(el.style.top || "0"));
+      const flow = [...list.children].filter(
+        (c) => !c.classList.contains("lift"),
+      );
+      const at = flow.indexOf(el);
+      return at === -1 ? rect(0, 0) : rect(100 + at * ROW);
+    },
+  );
+  const event = (type: string, y: number) => {
+    const e = new MouseEvent(type, {
+      clientX: 500,
+      clientY: y,
+      button: 0,
+      bubbles: true,
+    }) as MouseEvent & { pointerId: number };
+    Object.defineProperty(e, "pointerId", { value: 1 });
+    return e;
+  };
+  grip("work").dispatchEvent(event("pointerdown", 350));
+  document.dispatchEvent(event("pointermove", 300));
+  document.dispatchEvent(event("pointermove", 120));
+  document.dispatchEvent(event("pointerup", 120));
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(orderPuts(calls)).toEqual([
+    ["work", "default (hi@)", "proton", "api-key"],
+  ]);
+  expect(rowNames()[0]).toBe("work");
+});
+
+test("Escape while a row is held writes nothing, and the page doesn't rebuild the list under the held row", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  grip("proton").focus();
+  press("proton", " ");
+  press("proton", "ArrowUp");
+  press("proton", "Escape");
+  expect(orderPuts(calls)).toEqual([]);
+  expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
+});
+
+test("two writes that cross: the page keeps the newer move's answer, and shows what the server holds once both have landed", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  let release: () => void = () => {};
+  w.holdNext = new Promise((resolve) => {
+    release = resolve;
+  });
+  moveUp("proton", 1);
+  // the first write is still waiting; the second is made and lands
+  await vi.waitFor(() => expect(orderPuts(calls)).toHaveLength(1));
+  moveUp("work", 2);
+  await vi.waitFor(() => expect(orderPuts(calls)).toHaveLength(2));
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(rowNames()).toEqual(["work", "proton", "default (hi@)", "api-key"]);
+  // the older write lands last, so the server ends on it; the page follows the next read
+  release();
+  await vi.waitFor(() =>
+    expect(w.order).toEqual(["proton", "default (hi@)", "work", "api-key"]),
+  );
+  await vi.waitFor(() => expect(rowNames()).toEqual(w.order));
+});
+
+test("the switch applies at once: the heading follows it, Saved shows beside it, and the write is one pool request", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+  click("switch");
+  expect(q("h1")?.textContent).toBe("Default is preferred");
+  await vi.waitFor(() =>
+    expect(q('[data-name="default (hi@)"] .cf')?.textContent).toContain(
+      "Saved",
     ),
   );
-  expect(root.querySelector("#subs")).toBeNull();
-});
-
-test("the subscriptions panel shows for a key that can read it", async () => {
-  await signIn(fakeFetch().fn);
-  await vi.waitFor(() => expect(root.querySelector("#subs")).not.toBeNull());
-  expect(root.querySelector("#subs")?.textContent).toContain("work");
-});
-
-test("an agent id from the URL is decoded once and encoded once into every /v1 path", async () => {
-  // the hash holds the id percent-encoded; the id itself is "../../admin"
-  location.hash = "#/agent/..%2F..%2Fadmin/run_x";
-  const encoded = "..%2F..%2Fadmin";
-  const { fn, calls } = fakeFetch((path, h) =>
-    h.get("authorization") === `Bearer ${KEY}` &&
-    path === `/v1/agents/${encoded}/runs`
-      ? json({
-          data: [
-            {
-              id: "run_x",
-              status: "running",
-              summary: null,
-              usage: null,
-              error: null,
-              claudeCredential: null,
-              createdAt: "2026-12-06T09:00:00.000Z",
-              compareUrl: null,
-              rollup: null,
-              pendingRequest: null,
-            },
-          ],
-        })
-      : undefined,
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+  expect(
+    calls
+      .filter((c) => c.path === "/v1/claude-credentials/pool")
+      .map((c) => c.body),
+  ).toEqual([JSON.stringify({ exhaustFirst: false })]);
+  expect(w.exhaustFirst).toBe(false);
+  expect(text()).toContain(
+    "Default is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out",
   );
-  await signIn(fn);
+});
+
+test("a failed switch goes back, says Couldn't save beside it, and Try again writes it once more", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+  expect(q("h1")?.textContent).toBe("Default is used first");
+  w.failWrites = false;
+  click("retry-switch");
   await vi.waitFor(() =>
-    expect(
-      calls.some((c) => c.path === `/v1/agents/${encoded}/runs/run_x/stream`),
-    ).toBe(true),
+    expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false"),
   );
-  const paths = calls.map((c) => c.path);
-  expect(paths).toContain(`/v1/agents/${encoded}/runs`);
-  // never double-encoded, and never a bare "../" segment
-  expect(paths.some((p) => p.includes("%25"))).toBe(false);
-  expect(paths.some((p) => p.includes("/../"))).toBe(false);
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(w.exhaustFirst).toBe(false);
+});
+
+test("the switch stays with the top position when the order changes", async () => {
+  await onSubscriptions(makeWorld());
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(q('[data-name="proton"] [role="switch"]')).not.toBeNull();
+  expect(q('[data-name="default (hi@)"] [role="switch"]')).toBeNull();
+});
+
+test("a key that can't read subscriptions, opened on #/subscriptions, lands on Environments with the hash cleared", async () => {
+  const w = makeWorld();
+  w.deny = new Set(["/v1/claude-credentials"]);
+  location.hash = "#/subscriptions";
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(q("h1")?.textContent).toContain("environments are blocked"),
+  );
+  expect(key("tab-subscriptions")).toBeNull();
+  expect(location.hash).toBe("");
+});
+
+test("signing out clears the hash, so the next key starts on Environments", async () => {
+  location.hash = "#/subscriptions";
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
+  click("signout");
+  expect(location.hash).toBe("");
+  expect(q("input[type=password]")).not.toBeNull();
+});
+
+test("a failed credentials read on a #/subscriptions deep link shows an error with Retry, not Loading for good", async () => {
+  const w = makeWorld();
+  w.failCreds = true;
+  location.hash = "#/subscriptions";
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(text()).toContain("Could not read subscriptions."),
+  );
+  expect(text()).not.toContain("Loading subscriptions");
+  w.failCreds = false;
+  click("retry-read");
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
+});
+
+// the stream and the connection -----------------------------------------------
+
+const sse = (event: object, id = "1") =>
+  `id: ${id}\ndata: ${JSON.stringify(event)}\n\n`;
+
+test("the stream: a frame moves an agent into the blocked rows, and Updated follows the clock while the stream is open", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  let t = NOW;
+  signedIn(w, { now: () => t });
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(q("h1")?.textContent).toContain("Two of 3"));
+  expect(text()).not.toContain("Offline");
+  // bg-app was stalled; its run asks for an approval, so it moves to waiting
+  w.pipes[0]?.push(
+    sse({
+      id: "e1",
+      agentId: "agt_b",
+      environmentId: "env_b",
+      runId: "run_b",
+      ts: new Date(NOW).toISOString(),
+      type: "run.waiting",
+      payload: { request: { kind: "approval" } },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_b"] .st b')?.textContent).toBe(
+      "Waiting on approval",
+    ),
+  );
+  // a minute on, the stream is still open, so the page knew it was current just now
+  t += 60_000;
+  await vi.waitFor(
+    () => expect(q(".stamp")?.textContent).toBe(`Updated ${clock(t)}`),
+    { timeout: 3_000 },
+  );
+});
+
+test("the stream dropping with the API gone shows Offline with a countdown; the time freezes; Retry now recovers", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  let t = NOW;
+  signedIn(w, { now: () => t, baseDelayMs: 20_000 });
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(text()).toContain("Updated"));
+  t += 7 * MIN;
+  w.down = true;
+  w.pipes[0]?.close();
+  await vi.waitFor(() => expect(text()).toContain("Offline"));
+  // frozen at the moment the stream stopped being current
+  expect(text()).toContain(
+    `This page shows what it had at ${clock(NOW + 7 * MIN)}.`,
+  );
+  expect(text()).toContain("Retrying in 20 seconds");
+  expect(q(".stamp")?.textContent).toBe(`Last update ${clock(NOW + 7 * MIN)}`);
+  // what it had is still there, with durations as "since"
+  expect(q('[data-env="env_a"] .for')?.textContent).toBe(
+    `since ${clock(NOW - 42 * MIN)}`,
+  );
+  t += 5_000;
+  await vi.waitFor(() => expect(text()).toContain("Retrying in 15 seconds"), {
+    timeout: 3_000,
+  });
+  w.down = false;
+  click("retry");
+  await vi.waitFor(() => expect(text()).not.toContain("Offline"));
+  await vi.waitFor(() => expect(w.pipes.length).toBe(2));
+});
+
+test("an unreachable API at the start shows the offline banner rather than a blank page", async () => {
+  const w = makeWorld();
+  w.down = true;
+  signedIn(w);
+  await vi.waitFor(() => expect(text()).toContain("Offline"));
+  expect(text()).toContain("Could not reach Sky.");
+});
+
+test("with no environments the page says so and how to make one, with no table", async () => {
+  const w = makeWorld();
+  w.envs = [];
+  w.agents = [];
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(q("h1")?.textContent).toBe("No environments yet"),
+  );
+  expect(text()).toContain("run sky apply");
+  expect(q(".cols")).toBeNull();
+  expect(document.title).toBe("Sky");
+});
+
+const liveText = () => root.querySelector("[aria-live]")?.textContent;
+
+test("a switch change that saved is announced, and one that failed says it went back", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  click("switch");
+  await vi.waitFor(() =>
+    expect(liveText()).toBe("Saved, use up before the others is off"),
+  );
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() =>
+    expect(liveText()).toBe(
+      "Couldn't save the switch, it is back where it was",
+    ),
+  );
+  // back at the stored value, and the list reads the server again
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+});
+
+test("after a failed switch write the switch shows what the server holds, even when that moved meanwhile", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  const reads = () =>
+    calls.filter(
+      (c) => c.path === "/v1/claude-credentials" && c.method === "GET",
+    ).length;
+  const before = reads();
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() =>
+    expect(liveText()).toBe(
+      "Couldn't save the switch, it is back where it was",
+    ),
+  );
+  await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+});
+
+test("after a failed write the list shows what the server holds, even when that moved meanwhile", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  w.failWrites = true;
+  moveUp("proton", 1);
+  const reads = () =>
+    calls.filter(
+      (c) => c.path === "/v1/claude-credentials" && c.method === "GET",
+    ).length;
+  const before = reads();
+  await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
+  w.order = ["work", "default (hi@)", "proton", "api-key"];
+  await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+  await vi.waitFor(() =>
+    expect(rowNames()).toEqual(["work", "default (hi@)", "proton", "api-key"]),
+  );
+});
+
+test("while offline the page is not rebuilt each second: only the countdown changes", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  let t = NOW;
+  signedIn(w, { now: () => t, baseDelayMs: 20_000 });
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(text()).toContain("Updated"));
+  w.down = true;
+  w.pipes[0]?.close();
+  await vi.waitFor(() => expect(text()).toContain("Retrying in 20 seconds"));
+  const heading = q("h1");
+  const banner = q(".lost");
+  t += 3_000;
+  await vi.waitFor(() => expect(text()).toContain("Retrying in 17 seconds"), {
+    timeout: 3_000,
+  });
+  expect(q("h1")).toBe(heading);
+  expect(q(".lost")).toBe(banner);
+});
+
+const active = () =>
+  (document.activeElement as HTMLElement | null)?.dataset?.key;
+
+test("after Undo the keyboard is on the moved row's handle", async () => {
+  await onSubscriptions(makeWorld());
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(key("undo")).not.toBeNull());
+  key("undo")?.focus();
+  click("undo");
+  await vi.waitFor(() => expect(rowNames()[0]).toBe("default (hi@)"));
+  expect(active()).toBe("grip-proton");
+});
+
+test("after Try again on a row the keyboard is on its handle, and after Try again on the switch it is on the switch", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  w.failWrites = true;
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(key("retry-save")).not.toBeNull());
+  key("retry-save")?.focus();
+  w.failWrites = false;
+  click("retry-save");
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(active()).toBe("grip-proton");
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() => expect(key("retry-switch")).not.toBeNull());
+  // the row's and the switch's Try again are different controls
+  expect(key("retry-save")).toBeNull();
+  key("retry-switch")?.focus();
+  w.failWrites = false;
+  click("retry-switch");
+  await vi.waitFor(() =>
+    expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false"),
+  );
+  expect(active()).toBe("switch");
+});
+
+test("after a save the page shows the order the server holds, not its local copy", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  // another admin saved a different order in the gap, so the read after this save sees theirs
+  w.rewriteAfterPut = ["work", "proton", "default (hi@)", "api-key"];
+  moveUp("proton", 1);
+  await vi.waitFor(() =>
+    expect(rowNames()).toEqual(["work", "proton", "default (hi@)", "api-key"]),
+  );
+});
+
+test("the Environments table gives each cell its column name for a screen reader", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(q('[data-env="env_a"]')).not.toBeNull());
+  const table = q('[role="table"]');
+  expect(table?.getAttribute("aria-label")).toBe("Environments");
+  const heads = [
+    ...(table?.querySelectorAll('[role="columnheader"]') ?? []),
+  ].map((c) => c.textContent);
+  expect(heads).toEqual(["Environment", "PM", "State", "For", "Actions"]);
+  const row = q('[data-env="env_a"]');
+  expect(row?.getAttribute("role")).toBe("row");
+  const cells = [...(row?.querySelectorAll('[role="cell"]') ?? [])];
+  // the same five columns as the headers; the lane is a drawing and stays out of the table
+  expect(cells).toHaveLength(5);
+  expect(cells.map((c) => c.textContent).slice(0, 2)).toEqual([
+    "design-system",
+    "Pia",
+  ]);
+  expect(row?.querySelector(".lane")?.getAttribute("aria-hidden")).toBe("true");
+  expect(table?.querySelectorAll('[role="rowgroup"]').length).toBeGreaterThan(
+    0,
+  );
 });

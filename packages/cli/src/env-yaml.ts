@@ -24,12 +24,15 @@ export function envYaml(
       cpus: env.cpus,
     }),
     concurrency: env.concurrency,
+    // only when set: absent is the server's limit
+    ...(env.memoryMb !== null && { memoryMb: env.memoryMb }),
     approvalPolicy: env.approvalPolicy,
     autoApprove: env.autoApprove,
     // `default` is how a file says the default token, and the API stores it as null
     claudeCredential: env.claudeCredential ?? "default",
     claudePool: env.claudePool,
     claudeFallback: env.claudeFallback,
+    ...(env.owner !== null && { owner: env.owner }),
     // the id and the signing secret stay out: the secret is the SKY_WEBHOOK_SECRET secret, listed by name below
     ...(env.webhook && {
       webhook: {

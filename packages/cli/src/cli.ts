@@ -124,19 +124,35 @@ const help = (io: Io) => `Usage:
       the script it started with, and runs launched later get the new one.
       Needs the admin key.
   sky claude-credentials [options]
-      Print "<name> <subscription|api-key>
-      <limited-until=<time>|out-of-credit|-> <runs today> <env ids|->
-      <5h=N%|-> <7d=N%|-> <pool env ids|-> <weight=N|->" per credential: its
-      limit or, for an API key (api-key, or api-key:<name> for a named one),
-      whether it is marked out of credit, its environments, its last-seen
-      usage, the pool environments that may use it and a subscription's
-      weight. Values are never printed. Needs the admin key.
+      Print "exhaust-first=<on|off>", then "<position|unranked> <name>
+      <subscription|api-key> <limited-until=<time>|out-of-credit|->
+      <runs today> <env ids|-> <5h=N%|-> <7d=N%|-> <pool env ids|->
+      <weight=N|->" per credential, in the order Sky uses them: its place
+      (unranked for an API key no order has ranked), its limit or, for an
+      API key (api-key, or api-key:<name> for a named one), whether it is
+      marked out of credit, its environments, its last-seen usage, the pool
+      environments that may use it and its weight. Values are never
+      printed. Needs the admin key.
+  sky claude-credentials order <name>... [options]
+      Rank every credential, top first: each subscription and API key the
+      server holds, once, by the name the list prints. Sets their weights
+      from the order. Needs the admin key.
+  sky claude-credentials exhaust-first <on|off> [options]
+      The dashboard's "Use up before the others". On: a pool uses its
+      top-ranked credential, an API key included where it is ranked, until it
+      is limited before moving down. Off: it scores each subscription by its
+      weight times the room it has left (one never read counts as full room)
+      and uses an API key only once every subscription is out, the top-ranked
+      one in credit first. Needs the admin key.
   sky claude-credentials set-weight <name> <weight> [options]
-      Set a subscription's weight, a whole number from 1 to 100: a pool uses
-      the highest-weight subscription that isn't limited or refused; among
-      equal weights, the one with the most headroom, then pool order. One
-      with no weight counts as 1. Subscriptions only, not API keys. Needs
-      the admin key.
+      Set a subscription's weight, a whole number from 1 to 100. With
+      exhaust-first on a pool uses the highest-ranked credential that isn't
+      limited, refused or out of credit, an API key included where it is
+      ranked; off, each subscription scores its weight times the room it has
+      left, and an API key is used only once every subscription is out. Ties
+      go by weight, then a stored weight before none, then a subscription
+      before an API key, then name. One with no weight counts as 1.
+      Subscriptions only, not API keys. Needs the admin key.
   sky claude-credentials clear-weight <name> [options]
       Take a subscription back to weight 1. Needs the admin key.
   sky claude-credentials clear-credit <name> [options]

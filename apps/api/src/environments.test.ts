@@ -50,6 +50,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   if (db.$client.open) db.$client.close();
 });
 
@@ -193,13 +194,19 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     memoryGb: null,
     cpus: null,
     concurrency: 3,
+    memoryMb: null,
+    memory: { limitMb: 0, source: "server" },
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
     claudeCredential: null,
     claudePool: null,
     claudeFallback: "api-key",
     runtime: null,
+    owner: null,
     webhook: null,
+    statusChangedAt: expect.stringMatching(
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/,
+    ),
     failure: null,
     health: null,
     createdAt: expect.stringMatching(
@@ -321,6 +328,21 @@ test("provisioning sets the memory cap up first, before the installs, the clone 
   expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-sdk.log"));
   expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-clone.log"));
   expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-setup.log"));
+});
+
+test("provisioning caps below the environment's memoryMb when it has one", async () => {
+  const setups = cappedProvisioning({ exitCode: 0 }, []);
+  const { id } = (await (await post({ ...kru, memoryMb: 12288 })).json()) as {
+    id: string;
+  };
+  expect(await settled(id)).toMatchObject({
+    status: "ready",
+    memoryMb: 12288,
+    memory: { limitMb: 12288, source: "environment" },
+  });
+  expect(setups).toHaveLength(1);
+  expect(setups[0]?.[6]).toBe(String((12288 - 768) * 1048576));
+  expect(setups[0]?.[7]).toBe(String((12288 - 256) * 1048576));
 });
 
 test("a sprite that can't take the memory cap is logged and provisioned uncapped: the cap is never a gate", async () => {
@@ -1755,6 +1777,52 @@ test("PATCH is 409 while a run is active, and a finished run doesn't block it", 
   expect((await patch(other, { concurrency: 4 })).status).toBe(200);
 });
 
+test("memoryMb is null and reported as the server's limit until set; PATCH sets and clears it in place with no sprite calls", async () => {
+  const id = await ready();
+  expect((await get(id)).body).toMatchObject({
+    memoryMb: null,
+    memory: { limitMb: 0, source: "server" },
+  });
+  const set = await patch(id, { memoryMb: 16384 });
+  expect(set.status).toBe(200);
+  expect(await set.json()).toMatchObject({
+    memoryMb: 16384,
+    status: "ready",
+    checkpointId: "v1",
+  });
+  const cleared = await patch(id, { memoryMb: null });
+  expect(cleared.status).toBe(200);
+  expect(await cleared.json()).toMatchObject({ memoryMb: null });
+  expect(wire.calls).toEqual([]);
+});
+
+test.each([
+  ["below 1024", 1023],
+  ["zero", 0],
+  ["not an integer", 8192.5],
+  ["a string", "8192"],
+])("a memoryMb that is %s is 400 on POST and on PATCH", async (_, memoryMb) => {
+  const created = await post({ ...kru, memoryMb });
+  expect(created.status).toBe(400);
+  expect(wire.calls).toEqual([]);
+  const id = await ready();
+  expect((await patch(id, { memoryMb })).status).toBe(400);
+  expect((await get(id)).body).toMatchObject({ memoryMb: null });
+});
+
+test("PATCH of memoryMb is applied with no reprovision and no agents_exist while agents exist", async () => {
+  const id = await ready();
+  seedRun(id, "finished");
+  const res = await patch(id, { memoryMb: 16384 });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    memoryMb: 16384,
+    status: "ready",
+    checkpointId: "v1",
+  });
+  expect(wire.calls).toEqual([]);
+});
+
 test("PATCH of repo or setup is 409 agents_exist while an agent is unarchived, and proceeds once all are archived", async () => {
   const id = await ready();
   seedRun(id, "finished");
@@ -1855,6 +1923,147 @@ test("PATCH of refresh alone succeeds while a run is active, with any other fiel
   });
 });
 
+test("POST stores an owner trimmed, which GET and the list return; an env created without one has a null owner", async () => {
+  const id = await ready({ ...kru, owner: "  Ada Lovelace " } as typeof kru);
+  const unowned = await ready({ ...kru, name: "unowned" });
+  expect((await get(id)).body).toMatchObject({ owner: "Ada Lovelace" });
+  const list = await app.request("/v1/environments", { headers: auth });
+  const { data } = (await list.json()) as {
+    data: { id: string; owner: string | null }[];
+  };
+  expect(data.map((e) => [e.id, e.owner])).toEqual([
+    [id, "Ada Lovelace"],
+    [unowned, null],
+  ]);
+});
+
+test("PATCH of owner alone sets, changes and clears it in place with 200 while a run is active, touching no sprite", async () => {
+  const id = await ready();
+  seedRun(id, "running");
+  for (const [sent, stored] of [
+    ["Ada Lovelace", "Ada Lovelace"],
+    ["Grace Hopper", "Grace Hopper"],
+    [null, null],
+    ["Ada Lovelace", "Ada Lovelace"],
+    // an empty or blank owner clears it, like null
+    ["  ", null],
+  ] as const) {
+    const res = await patch(id, { owner: sent });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      owner: stored,
+      status: "ready",
+      checkpointId: "v1",
+    });
+  }
+  expect(wire.calls).toEqual([]);
+  expect((await get(id)).body).toMatchObject({ owner: null });
+  // owner is no pass for another field while a run is active
+  const mixed = await patch(id, { owner: "Ada", concurrency: 2 });
+  expect(mixed.status).toBe(409);
+});
+
+/** Pins the clock `Date` reads, leaving timers real so provisioning still runs; `vi.waitFor` advances it by its polls. */
+function clockAt(iso: string) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(iso));
+}
+
+test("statusChangedAt is the create time, then moves when provisioning ends ready", async () => {
+  clockAt("2026-12-01T10:00:00.000Z");
+  const res = await post(kru);
+  const { id, statusChangedAt } = (await res.json()) as {
+    id: string;
+    statusChangedAt: string;
+  };
+  expect(statusChangedAt).toBe("2026-12-01T10:00:00.000Z");
+  clockAt("2026-12-01T10:05:00.000Z");
+  expect(await settled(id)).toMatchObject({
+    status: "ready",
+    statusChangedAt: expect.stringMatching(/^2026-12-01T10:05:0\d\.\d{3}Z$/),
+  });
+});
+
+test("statusChangedAt moves when provisioning fails and again when the env is retried", async () => {
+  wire.exec = (argv) =>
+    isSetup(argv) ? { exitCode: 1, stderr: "boom\n" } : { exitCode: 0 };
+  clockAt("2026-12-01T10:00:00.000Z");
+  const { id } = (await (await post(kru)).json()) as { id: string };
+  clockAt("2026-12-01T10:05:00.000Z");
+  expect(await settled(id)).toMatchObject({
+    status: "failed",
+    statusChangedAt: expect.stringMatching(/^2026-12-01T10:05:0\d\.\d{3}Z$/),
+  });
+  clockAt("2026-12-01T11:00:00.000Z");
+  const res = await retry(id);
+  expect(await res.json()).toMatchObject({
+    status: "provisioning",
+    statusChangedAt: "2026-12-01T11:00:00.000Z",
+  });
+});
+
+test("a PATCH that leaves the status as it is keeps statusChangedAt", async () => {
+  clockAt("2026-12-01T10:00:00.000Z");
+  const id = await ready();
+  const { statusChangedAt } = (await get(id)).body;
+  expect(statusChangedAt).toMatch(/^2026-12-01T10:00:0\d\.\d{3}Z$/);
+  clockAt("2026-12-02T09:00:00.000Z");
+  for (const body of [{ owner: "Ada Lovelace" }, { concurrency: 2 }]) {
+    const res = await patch(id, body);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      status: "ready",
+      statusChangedAt,
+    });
+  }
+});
+
+test("a PATCH that reprovisions moves statusChangedAt", async () => {
+  clockAt("2026-12-01T10:00:00.000Z");
+  const id = await ready();
+  clockAt("2026-12-02T09:00:00.000Z");
+  const res = await patch(id, { setup: "true" });
+  expect(await res.json()).toMatchObject({
+    status: "provisioning",
+    statusChangedAt: "2026-12-02T09:00:00.000Z",
+  });
+});
+
+test("an owner over 60 characters is 400 on POST and PATCH and changes nothing", async () => {
+  const tooLong = "x".repeat(61);
+  const created = await post({ ...kru, owner: tooLong });
+  expect(created.status).toBe(400);
+  expect(await created.json()).toEqual({
+    error: {
+      code: "invalid_body",
+      message: expect.stringContaining("owner"),
+    },
+  });
+  const listed = async () =>
+    (
+      (await (
+        await app.request("/v1/environments", { headers: auth })
+      ).json()) as { data: unknown[] }
+    ).data;
+  expect(await listed()).toEqual([]);
+  const id = await ready({ ...kru, owner: "Ada" } as typeof kru);
+  expect(await listed()).toHaveLength(1);
+  const res = await patch(id, { owner: tooLong });
+  expect(res.status).toBe(400);
+  expect(await res.json()).toEqual({
+    error: { code: "invalid_body", message: expect.stringContaining("owner") },
+  });
+  expect((await get(id)).body).toMatchObject({ owner: "Ada" });
+  expect((await patch(id, { owner: "x".repeat(60) })).status).toBe(200);
+  expect((await get(id)).body).toMatchObject({ owner: "x".repeat(60) });
+});
+
+test("an owner of exactly 60 characters with surrounding spaces is accepted and stored trimmed", async () => {
+  const owner = "x".repeat(60);
+  const id = await ready({ ...kru, owner: `  ${owner}  ` } as typeof kru);
+  expect((await get(id)).body).toMatchObject({ owner });
+});
+
 test("PATCH of repo or setup is 409 while provisioning; a rename is not", async () => {
   const { id } = (await (await post(kru)).json()) as { id: string };
   const res = await patch(id, { setup: "make" });
@@ -1875,6 +2084,7 @@ test("PATCH to a taken name is 409; an empty PATCH changes nothing", async () =>
   expect(await res.json()).toMatchObject({
     name: "kru",
     concurrency: 3,
+    memoryMb: null,
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
   });
