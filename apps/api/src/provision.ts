@@ -28,6 +28,10 @@ import {
   writeSpriteFile,
 } from "./sprites.js";
 
+export const WORKSPACE_DIR = "/workspace";
+// A Sprites 2 sprite's image has no /workspace, and / belongs to root. Its user has passwordless sudo,
+// so the directory is made and given to that user, once, before anything is put under it.
+export const ENSURE_WORKSPACE = `[ -w ${WORKSPACE_DIR} ] || sudo install -d -o "$(id -u)" -g "$(id -g)" ${WORKSPACE_DIR}`;
 export const REPO_DIR = "/workspace/repo";
 // the runner's worktrees point at the clone, so they move aside with it
 export const WORKTREES_DIR = "/workspace/worktrees";
@@ -678,6 +682,10 @@ export function createProvisioner({
         "/tmp/sky-sdk.log",
       );
       begin("clone");
+      // a v1 sprite's user can already write /workspace
+      if (env.sprites === "v2") {
+        await exec(["sh", "-c", ENSURE_WORKSPACE], "mk-workspace");
+      }
       // <epoch ms, zero-padded so names sort by age>-<8 hex>: unique per run, so a second retry never
       // collides with the first's entry
       const entry = `${Date.now().toString().padStart(15, "0")}-${randomUUID().slice(0, 8)}`;
