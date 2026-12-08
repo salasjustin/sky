@@ -1,12 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
 import { type Db, environments, migrate, openDb, runs } from "@sky/db";
 import type { EnvironmentId, RunId } from "@sky/shared";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
+import { V2_RUNNER_START } from "./launch.js";
 import { createLeases, LEASE_MS, type Leases } from "./leases.js";
 import { KnownSecrets } from "./redact.js";
 import { type SpriteOps, spriteNameFor, spriteNameIn } from "./sprites.js";
@@ -378,4 +380,72 @@ test("a v1 sprite under the floor is refused on the first read, with no second o
   );
   expect(reads()).toBe(1);
   expect(wire.sessions).toHaveLength(0);
+});
+
+test("a v2 runner is started under setsid nohup inside the session, a v1 runner as before", async () => {
+  const v2 = readyEnv("v2");
+  const v1 = readyEnv("v1");
+  await launch(v2.envId);
+  await sessionOpened();
+  await launch(v1.envId);
+  await sessionOpened(2);
+  const [second, first] = [wire.sessions[1], wire.sessions[0]];
+  const v2Session = first?.argv.includes(V2_RUNNER_START) ? first : second;
+  const v1Session = v2Session === first ? second : first;
+  expect(v2Session?.argv.slice(0, 4)).toEqual([
+    "bash",
+    "-c",
+    V2_RUNNER_START,
+    "bash",
+  ]);
+  expect(V2_RUNNER_START).toContain("setsid nohup");
+  expect(v2Session?.argv.at(-1)).toMatch(/^\d+(\.\d+)?$/);
+  expect(v1Session?.argv.join(" ")).not.toContain("setsid");
+});
+
+test("a v2 runner that exits inside the launch window fails the launch with its output", async () => {
+  const { envId } = readyEnv("v2");
+  wire.sessionExit = { output: "node: bad option\r\n", code: 1 };
+  const { run } = await launch(envId);
+  await vi.waitFor(() =>
+    expect(
+      db.$client.prepare("select status from runs where id = ?").get(run.id),
+    ).toEqual({ status: "failed" }),
+  );
+  expect(logs.join("\n")).toMatch(
+    /launching \S+ failed: runner exited 1 at launch: node: bad option/,
+  );
+});
+
+describe("the v2 start script, run by a real shell", () => {
+  const runStart = (runnerCommand: string) =>
+    spawnSync(
+      "bash",
+      [
+        "-c",
+        V2_RUNNER_START.replaceAll("/workspace/runs", dir),
+        "bash",
+        runnerCommand,
+        "0.3",
+      ],
+      {
+        env: { ...process.env, RUN_ID: "run_x" },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+
+  test("a runner still alive after the window ends the session cleanly and keeps running", () => {
+    const result = runStart(`echo $$ >"${dir}/pid"; exec sleep 3`);
+    expect(result.status).toBe(0);
+    const pid = Number(readFileSync(join(dir, "pid"), "utf8"));
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    process.kill(pid, "SIGKILL");
+  });
+
+  test("a runner gone inside the window fails the session with the tail of its output", () => {
+    const result = runStart("echo boom >&2; exit 3");
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("boom");
+  });
 });

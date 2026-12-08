@@ -116,6 +116,7 @@ import {
 import {
   execInSprite,
   keepSpriteAwake,
+  OUTPUT_TAIL,
   type SpriteOps,
   spriteExists,
   spriteVersionOf,
@@ -228,6 +229,36 @@ const isMissingTask = (out: { exitCode: number; stderr: string }) =>
 // then deleted, and the prompt in PROMPT_FILE, which a query param is too short for;
 // the run id in argv is what `runnerPattern` matches; the runner refuses to start unless it equals RUN_ID
 const RUNNER_COMMAND = `${WITH_PACKAGE_MANAGERS} && set -a && . "$ENV_FILE" && set +a && rm -f "$ENV_FILE" && PROMPT="$(cat "$PROMPT_FILE")" && export PROMPT && exec node ${RUNNER} "$RUN_ID"`;
+
+/**
+ * How a v2 sprite starts the runner. Sprites 2 reaps a session's process some 30 s after the API's
+ * socket closes (a non-TTY or a TTY one alike, whatever it asks for after a disconnect), so the runner
+ * is started under `setsid nohup` inside the session, with its output in `<run>.start.log`, and the
+ * session leaves it running. The session stays the launch watch: it checks the runner's pid after
+ * `$2` seconds, and exits nonzero with the log's tail when the runner is gone, so an early failure
+ * still fails the launch with its output. `$1` is `RUNNER_COMMAND`.
+ */
+export const V2_RUNNER_START = `LOG="/workspace/runs/$RUN_ID.start.log"; setsid nohup bash -c "$1" >"$LOG" 2>&1 </dev/null & pid=$!; sleep "$2"; if kill -0 "$pid" 2>/dev/null; then exit 0; fi; tail -c ${OUTPUT_TAIL} "$LOG"; exit 1`;
+
+/**
+ * The argv that starts the runner: the plain command on v1, and on v2 `V2_RUNNER_START`, whose check
+ * falls inside the launch watch (`watchMs`, which the session's own timer ends) so a dead runner is
+ * seen before the session is let go.
+ */
+export const runnerStartArgv = (
+  spriteName: string,
+  watchMs: number,
+): [string, ...string[]] =>
+  spriteVersionOf(spriteName) === "v2"
+    ? [
+        "bash",
+        "-c",
+        V2_RUNNER_START,
+        "bash",
+        RUNNER_COMMAND,
+        String((watchMs * 0.8) / 1000),
+      ]
+    : ["bash", "-c", RUNNER_COMMAND];
 
 /**
  * The env-file entries that hand the runner exactly one Claude credential, under the names it reads
@@ -1217,7 +1248,7 @@ export function createLauncher({
       startDetached(
         sprites,
         launch.spriteName,
-        ["bash", "-c", RUNNER_COMMAND],
+        runnerStartArgv(launch.spriteName, watchMs),
         {
           cwd: REPO_DIR,
           env: {
