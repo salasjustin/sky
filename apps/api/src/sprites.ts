@@ -785,9 +785,40 @@ export function destroySprite(ops: SpriteOps, name: string): Promise<void> {
   ).then(() => {});
 }
 
+// Sprites 2's `fs/write` writes as root and makes missing parents as root, and the beta has no owner
+// option and no chown endpoint. The sprite's user then can't remove the file from the sticky /tmp, or
+// read a 0600 one. So on a v2 sprite the parents are made first as that user, and the file is given to
+// that user after the write. Each runs as `sh -c <script> sh <path>`.
+export const V2_MAKE_PARENTS = `mkdir -p -- "$(dirname -- "$1")"`;
+export const V2_TAKE_FILE = `sudo chown -- "$(id -u):$(id -g)" "$1"`;
+
+async function v2FileStep(
+  ops: SpriteOps,
+  name: string,
+  script: string,
+  path: string,
+  options: CallOptions,
+): Promise<void> {
+  const out = await execInSprite(
+    ops,
+    name,
+    ["sh", "-c", script, "sh", path],
+    options,
+  );
+  if (out.exitCode !== 0) {
+    throw new FilesystemError(
+      `write failed with exit code ${out.exitCode}: ${out.stderr}`,
+      "UNKNOWN",
+      path,
+      "write",
+    );
+  }
+}
+
 /**
  * Writes `data` to an absolute path in the sprite, creating parent directories. The SDK's write
- * takes no signal, so a timeout leaves its request to finish or fail on its own.
+ * takes no signal, so a timeout leaves its request to finish or fail on its own. On a v2 sprite the
+ * file and the parents it needed end up owned by the sprite's user, as on v1.
  */
 export async function writeSpriteFile(
   ops: SpriteOps,
@@ -796,6 +827,8 @@ export async function writeSpriteFile(
   data: string | Buffer,
   { mode, ...options }: CallOptions & { mode?: number },
 ): Promise<void> {
+  const v2 = spriteVersionOf(name) === "v2";
+  if (v2) await v2FileStep(ops, name, V2_MAKE_PARENTS, path, options);
   await tracked(
     ops,
     name,
@@ -807,6 +840,7 @@ export async function writeSpriteFile(
         .writeFile(path, data, { mode }),
     ),
   );
+  if (v2) await v2FileStep(ops, name, V2_TAKE_FILE, path, options);
 }
 
 // past any run: the runner holds the sprite itself and exits on its own; the server default is undocumented
