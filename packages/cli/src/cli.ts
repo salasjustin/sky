@@ -139,13 +139,15 @@ const help = (io: Io) => `Usage:
       from the order. Needs the admin key.
   sky claude-credentials exhaust-first <on|off> [options]
       On: a pool uses its top-ranked credential until it is limited before
-      moving down. Off: it picks by headroom within a weight. Needs the
-      admin key.
+      moving down. Off: it scores each credential by its weight times the
+      room it has left. Needs the admin key.
   sky claude-credentials set-weight <name> <weight> [options]
-      Set a subscription's weight, a whole number from 1 to 100: a pool uses
-      the highest-weight subscription that isn't limited or refused; among
-      equal weights, the one with the most headroom, then pool order. One
-      with no weight counts as 1. Subscriptions only, not API keys. Needs
+      Set a subscription's weight, a whole number from 1 to 100: with
+      exhaust-first on a pool uses the highest-weight subscription that isn't
+      limited or refused; off, each scores its weight times the room it has
+      left. Ties go by weight, then a stored weight before none, then a
+      subscription before an API key, then name. One with no weight counts
+      as 1. Subscriptions only, not API keys. Needs
       the admin key.
   sky claude-credentials clear-weight <name> [options]
       Take a subscription back to weight 1. Needs the admin key.

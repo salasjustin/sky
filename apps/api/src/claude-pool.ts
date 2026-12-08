@@ -97,8 +97,8 @@ export function earliestReset(
 
 /**
  * Why a pool has nothing to run on: every subscription in it is at its usage limit, or `refused`
- * by Anthropic, and the earliest limit lifts at the time named. The API key, when set and allowed,
- * is the caller's.
+ * by Anthropic, and the earliest limit lifts at the time named. API keys are candidates the pick
+ * has already weighed; this is what is left when none can run.
  */
 export function poolExhausted(
   db: Db,

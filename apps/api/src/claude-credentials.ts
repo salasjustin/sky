@@ -68,8 +68,8 @@ const outOfCredit = (config: Config, role: string) =>
   );
 
 /**
- * The API keys this server holds as credentials, in the order they are tried: the plain key first,
- * then the named keys by name.
+ * The API keys this server holds as credentials, in the fixed order used for keys no saved order has
+ * ranked: the plain key first, then the named keys by name.
  */
 export const apiKeyCredentials = (config: Config): string[] => [
   ...(config.anthropicApiKey ? [API_KEY_CREDENTIAL] : []),

@@ -83,7 +83,7 @@ export const ClaudeUsage = z.object({
 });
 export type ClaudeUsage = z.infer<typeof ClaudeUsage>;
 
-/** A subscription's weight: a pool uses up the higher weights first. A subscription with none set counts as 1. */
+/** A subscription's weight: with exhaust-first on a pool uses up the higher weights first; off, a weight scales the room left. A subscription with none set counts as 1. */
 export const ClaudeWeight = z.int().min(1).max(100);
 
 /**
