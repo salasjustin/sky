@@ -129,12 +129,12 @@ function lane(
     if (b >= a && (b > a || mark === "failed"))
       out.push({ mark, from: a, to: b });
   };
-  const capped = (from: number, to: number) => add("failed", to, to);
+  const capped = (at: number) => add("failed", at, at);
   for (const r of pastRuns(history, rows)) {
     const from = Date.parse(r.startedAt);
     const to = r.endedAt ? Date.parse(r.endedAt) : now;
     add("past", from, to);
-    if (r.outcome === "failed") capped(from, to);
+    if (r.outcome === "failed") capped(to);
   }
   for (const row of rows) {
     const r = toRun(row);
@@ -149,7 +149,7 @@ function lane(
     } else if (state === "failed") {
       const end = r.ended ?? r.last;
       add("running", r.created, end);
-      capped(r.created, end);
+      capped(end);
     } else if (OVER.has(state)) {
       add("past", r.created, r.ended ?? r.last);
     } else if (now - r.last >= STALL_MS) {
@@ -159,7 +159,7 @@ function lane(
   }
   if (env.status === "provisioning") add("provisioning", statusAt(env), now);
   if (env.status === "failed") {
-    capped(statusAt(env), statusAt(env));
+    capped(statusAt(env));
   }
   return out;
 }
@@ -395,6 +395,7 @@ export function overview(
 
 function finding(blocked: number, total: number, o: Options) {
   const past = o.offlineAt !== undefined;
+  if (total === 0) return "No environments yet";
   if (blocked === 0)
     return past
       ? "Nothing needed attention at the last update"

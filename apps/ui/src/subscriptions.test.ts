@@ -75,7 +75,7 @@ test("the line under the switch follows the switch", () => {
     "Proton is used until it's limited, then the next",
   );
   expect(switchNote(top, false)).toBe(
-    "Proton is preferred. Only credentials of equal rank are spread by what each has left",
+    "Proton is preferred. Use is spread by what each has left",
   );
 });
 

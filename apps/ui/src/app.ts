@@ -144,6 +144,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let localExhaust: boolean | null = null;
     let seq = 0;
     let switchSeq = 0;
+    // what Try again beside the switch writes
+    let retrySwitch: boolean | null = null;
     let rowFeedback: { name: string; feedback: Feedback } | null = null;
     let switchFeedback: Feedback = { kind: "none" };
     // what Undo and Try again write
@@ -249,7 +251,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                           retry.name,
                           true,
                         ),
-                      onRetrySwitch: () => void toggle(true),
+                      onRetrySwitch: () =>
+                        retrySwitch !== null && void toggle(retrySwitch),
                     }),
         });
       } else {
@@ -301,6 +304,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       if (selected) selectMessage(selected);
     }
     let detachDrag: (() => void) | undefined;
+
+    const countdownText = (s: number) =>
+      `Retrying in ${s} ${s === 1 ? "second" : "seconds"}`;
 
     /** The last moment the page knew it was current: now, while the stream is open and healthy. */
     const currentAt = () => (streamLive ? now() : updatedAt);
@@ -373,7 +379,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         await api.setOrder(order);
       } catch {
         if (mine !== seq) return;
-        localOrder = was;
+        // back to what the server holds, which a read confirms
+        localOrder = null;
+        void readCredentials();
         retry = { order, was, name };
         undo = null;
         rowFeedback = { name, feedback: { kind: "failed" } };
@@ -391,21 +399,22 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       void readCredentials();
     }
 
-    async function toggle(again = false) {
-      const next =
-        again && localExhaust !== null ? localExhaust : !exhaustNow();
-      const was = exhaustNow();
+    /** Switches "use up before the others" to `want` (the opposite of what shows, unless retrying a failed change). */
+    async function toggle(want = !exhaustNow()) {
       const mine = ++switchSeq;
-      localExhaust = again ? !was : next;
-      const want = localExhaust;
+      localExhaust = want;
       switchFeedback = { kind: "none" };
+      retrySwitch = null;
       render();
       try {
         await api.setExhaustFirst(want);
       } catch {
         if (mine !== switchSeq) return;
-        localExhaust = was;
+        // back to what the server holds
+        localExhaust = null;
+        retrySwitch = want;
         switchFeedback = { kind: "failed" };
+        announce("Couldn't save the switch, it is back where it was");
         render();
         return;
       }
@@ -413,6 +422,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       serverExhaust = want;
       localExhaust = null;
       switchFeedback = { kind: "saved", undo: false };
+      announce(`Saved, use up before the others is ${want ? "on" : "off"}`);
       render();
     }
 
@@ -496,7 +506,14 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let ticks = 0;
     const tick = setInterval(() => {
       ticks++;
-      if (offlineAt !== null || ticks % 30 === 0) render();
+      if (offlineAt !== null) {
+        // only the countdown moves; rebuilding the page each second would have a reader announce it again
+        const el = screen.querySelector(".count");
+        if (el && nextAttemptAt !== null)
+          el.textContent = countdownText(
+            Math.max(0, Math.ceil((nextAttemptAt - now()) / 1000)),
+          );
+      } else if (ticks % 30 === 0) render();
       else {
         // the time moves; the rest of the page only when it changes
         const text = stampText();

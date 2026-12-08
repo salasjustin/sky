@@ -12,10 +12,12 @@ import {
   apiKeyCredentials,
   markLimited,
   nextApiKey,
+  resolveClaudeAuth,
 } from "./claude-credentials.js";
 import type { Config } from "./config.js";
 import { KnownSecrets } from "./redact.js";
 import { spriteNameFor } from "./sprites.js";
+import { fiveHourLimit } from "./testing/limits.js";
 import {
   envFileOf,
   type SpritesWire,
@@ -493,4 +495,75 @@ test("no API key value reaches an API response, a stored error or the log", asyn
     expect(api).not.toContain(value);
     expect(logs.join("\n")).not.toContain(value);
   }
+});
+
+// --- keys in the saved order ------------------------------------------------------------------------------
+
+const putOrder = async (order: string[]) =>
+  expect(
+    (await call("PUT", "/v1/claude-credentials/order", { order })).status,
+  ).toBe(200);
+
+/** The run of the `index`th runner session, to fail as `failWith` does. */
+const session = (index: number) =>
+  ({
+    run: { id: String(wire.sessions[index]?.env.RUN_ID) },
+    file: envFileOf(wire, wire.sessions[index]),
+  }) as Awaited<ReturnType<typeof launchedRun>>;
+
+const keyOf = (index: number) => session(index).file.SKY_CLAUDE_API_KEY;
+
+test("a limited subscription's launch falls back on the keys in the saved order, skipping one out of credit; with no order, the fixed one", async () => {
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  const env = { claudeCredential: null, claudeFallback: "api-key" as const };
+  const pick = (out: string[] = []) =>
+    resolveClaudeAuth(db, config, env, new Date(), {
+      outOfCredit: (c) => out.includes(c),
+    }).credential;
+  expect(pick()).toBe("api-key");
+  expect(pick(["api-key"])).toBe("api-key:backup");
+  await putOrder(["default", "api-key:spare", "api-key", "api-key:backup"]);
+  expect(pick()).toBe("api-key:spare");
+  expect(pick(["api-key:spare"])).toBe("api-key");
+});
+
+test("a credit failure retries on the next key in the saved order, skipping one out of credit", async () => {
+  await putOrder(["default", "api-key:spare", "api-key:backup", "api-key"]);
+  // the fixed order would go to api-key
+  const onSpare = await launchedRun(
+    readyEnv({ claudeCredential: "api-key:spare" }),
+  );
+  await failWith(onSpare, CREDIT_LOW);
+  await sessionOpened(2);
+  expect(keyOf(1)).toBe(BACKUP_KEY);
+  // spare is out of credit, so the next after api-key is backup
+  const onPlain = await launchedRun(readyEnv({ claudeCredential: "api-key" }));
+  await failWith(onPlain, CREDIT_LOW);
+  await sessionOpened(4);
+  expect(keyOf(3)).toBe(BACKUP_KEY);
+});
+
+test("a run that hits its limit retries on the keys in the saved order, skipping one out of credit; with no order, the fixed one", async () => {
+  buildApp({ claudeOauthTokens: { work: "work-subscription-opaque-5" } });
+  const first = await launchedRun(readyEnv());
+  await failWith(first, fiveHourLimit().text);
+  await sessionOpened(2);
+  expect(keyOf(1)).toBe(PLAIN_KEY);
+  await putOrder([
+    "default",
+    "work",
+    "api-key:spare",
+    "api-key:backup",
+    "api-key",
+  ]);
+  const onSpare = await launchedRun(
+    readyEnv({ claudeCredential: "api-key:spare" }),
+  );
+  await failWith(onSpare, CREDIT_LOW);
+  await sessionOpened(4);
+  // the fixed order would go to api-key
+  const onWork = await launchedRun(readyEnv({ claudeCredential: "work" }));
+  await failWith(onWork, fiveHourLimit().text);
+  await sessionOpened(6);
+  expect(keyOf(5)).toBe(BACKUP_KEY);
 });

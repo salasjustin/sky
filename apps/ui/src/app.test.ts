@@ -573,9 +573,7 @@ test("a keyboard drop writes the whole order in one request, shows Saved with Un
   expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]);
   expect(q("h1")?.textContent).toBe("Proton is used first");
   expect(q('[data-name="proton"] [data-key="undo"]')?.textContent).toBe("Undo");
-  expect(q('[data-name="proton"] [role="status"]')?.textContent).toContain(
-    "Saved",
-  );
+  expect(q('[data-name="proton"] .cf')?.textContent).toContain("Saved");
   expect(w.order[0]).toBe("proton");
   click("undo");
   await vi.waitFor(() => expect(rowNames()[0]).toBe("default (hi@)"));
@@ -699,9 +697,9 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
   click("switch");
   expect(q("h1")?.textContent).toBe("Default is preferred");
   await vi.waitFor(() =>
-    expect(
-      q('[data-name="default (hi@)"] [role="status"]')?.textContent,
-    ).toContain("Saved"),
+    expect(q('[data-name="default (hi@)"] .cf')?.textContent).toContain(
+      "Saved",
+    ),
   );
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
   expect(
@@ -711,7 +709,7 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
   ).toEqual([JSON.stringify({ exhaustFirst: false })]);
   expect(w.exhaustFirst).toBe(false);
   expect(text()).toContain(
-    "Default is preferred. Only credentials of equal rank are spread by what each has left",
+    "Default is preferred. Use is spread by what each has left",
   );
 });
 
@@ -850,4 +848,75 @@ test("an unreachable API at the start shows the offline banner rather than a bla
   signedIn(w);
   await vi.waitFor(() => expect(text()).toContain("Offline"));
   expect(text()).toContain("Could not reach Sky.");
+});
+
+test("with no environments the page says so and how to make one, with no table", async () => {
+  const w = makeWorld();
+  w.envs = [];
+  w.agents = [];
+  signedIn(w);
+  await vi.waitFor(() =>
+    expect(q("h1")?.textContent).toBe("No environments yet"),
+  );
+  expect(text()).toContain("run sky apply");
+  expect(q(".cols")).toBeNull();
+  expect(document.title).toBe("Sky");
+});
+
+const liveText = () => root.querySelector("[aria-live]")?.textContent;
+
+test("a switch change that saved is announced, and one that failed says it went back", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  click("switch");
+  await vi.waitFor(() =>
+    expect(liveText()).toBe("Saved, use up before the others is off"),
+  );
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() =>
+    expect(liveText()).toBe(
+      "Couldn't save the switch, it is back where it was",
+    ),
+  );
+  // back at the stored value, and the list reads the server again
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+});
+
+test("after a failed write the list shows what the server holds, even when that moved meanwhile", async () => {
+  const w = makeWorld();
+  const calls = await onSubscriptions(w);
+  w.failWrites = true;
+  moveUp("proton", 1);
+  const reads = () =>
+    calls.filter(
+      (c) => c.path === "/v1/claude-credentials" && c.method === "GET",
+    ).length;
+  const before = reads();
+  await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
+  w.order = ["work", "default (hi@)", "proton", "api-key"];
+  await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+  await vi.waitFor(() =>
+    expect(rowNames()).toEqual(["work", "default (hi@)", "proton", "api-key"]),
+  );
+});
+
+test("while offline the page is not rebuilt each second: only the countdown changes", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  let t = NOW;
+  signedIn(w, { now: () => t, baseDelayMs: 20_000 });
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(text()).toContain("Updated"));
+  w.down = true;
+  w.pipes[0]?.close();
+  await vi.waitFor(() => expect(text()).toContain("Retrying in 20 seconds"));
+  const heading = q("h1");
+  const banner = q(".lost");
+  t += 3_000;
+  await vi.waitFor(() => expect(text()).toContain("Retrying in 17 seconds"), {
+    timeout: 3_000,
+  });
+  expect(q("h1")).toBe(heading);
+  expect(q(".lost")).toBe(banner);
 });

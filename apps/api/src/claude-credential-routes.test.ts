@@ -309,7 +309,7 @@ test("after an order, each credential shows its weight, when it was set, and its
   }
 });
 
-test("a weight set on one subscription moves it up the positions; equal weights keep the listed order", async () => {
+test("a weight set on one subscription moves it up the positions; equal weights go by name", async () => {
   await call(admin, "PUT", "/v1/claude-credentials/work/weight", {
     weight: 5,
   });

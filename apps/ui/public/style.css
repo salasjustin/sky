@@ -570,8 +570,14 @@ svg.ic {
   height: 32px;
   padding: 0 12px;
 }
-.swr + .cf {
-  margin: 4px 0 0;
+.swline {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.swline .cf {
+  margin: 0;
 }
 
 .lift {
@@ -659,8 +665,14 @@ svg.ic {
     column-gap: 16px;
   }
   .sgrid {
-    grid-template-columns: 44px 160px 130px 140px 190px 1fr;
+    grid-template-columns: 44px 120px 110px 120px 160px minmax(190px, 1fr);
     column-gap: 16px;
+  }
+  .rs {
+    white-space: normal;
+  }
+  .sx {
+    max-width: none;
   }
   .act .btn {
     min-width: 0;
@@ -923,18 +935,18 @@ svg.ic {
   .cf {
     margin: 6px 0 0;
   }
+  .swline {
+    display: block;
+  }
+  .swline .cf {
+    margin: 0;
+  }
   .cf .btn {
     height: 44px;
     padding: 0 16px;
   }
   .sd {
     font-size: 14px;
-  }
-  .sgrid.srow {
-    display: grid;
-  }
-  .m7.hide-empty:empty {
-    display: none;
   }
   .lift {
     left: -8px;
@@ -956,8 +968,7 @@ svg.ic {
     display: none;
   }
   .lift .m5,
-  .lift .m7,
-  .lift .swc {
+  .lift .m7 {
     display: none;
   }
   .lift.srow {

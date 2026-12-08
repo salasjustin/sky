@@ -360,6 +360,16 @@ function itemRow(item: Item, v: EnvView) {
 
 export function environmentsView(v: EnvView) {
   const { overview } = v;
+  if (overview.total === 0)
+    return h(
+      "main",
+      { class: "envs" },
+      h(
+        "p",
+        { class: "denied" },
+        "Describe an environment in an env.yaml and run sky apply to create it.",
+      ),
+    );
   const group = (title: string, count: number) =>
     h(
       "div",
@@ -508,7 +518,7 @@ function feedbackEl(
   if (fb.kind === "saved")
     return h(
       "div",
-      { class: cls, role: "status" },
+      { class: cls },
       h("span", { class: "sd" }, icon("check"), "Saved"),
       fb.undo
         ? h(
@@ -525,7 +535,7 @@ function feedbackEl(
     );
   return h(
     "div",
-    { class: cls, role: "alert" },
+    { class: cls },
     h("span", { class: "sd f" }, "Couldn't save"),
     h(
       "button",
@@ -577,19 +587,27 @@ function subRow(c: Credential, index: number, v: SubsView) {
             "div",
             { class: "ex" },
             h(
-              "button",
-              {
-                type: "button",
-                class: "swr",
-                role: "switch",
-                "aria-checked": String(v.exhaustFirst),
-                "data-key": "switch",
-                click: v.onToggle,
-              },
-              h("span", { class: "tg" }, h("i", {})),
-              h("span", { class: "swl" }, "Use up before the others"),
+              "div",
+              { class: "swline" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "swr",
+                  role: "switch",
+                  "aria-checked": String(v.exhaustFirst),
+                  "data-key": "switch",
+                  click: v.onToggle,
+                },
+                h("span", { class: "tg" }, h("i", {})),
+                h("span", { class: "swl" }, "Use up before the others"),
+              ),
+              feedbackEl(
+                v.switchFeedback,
+                { retry: v.onRetrySwitch },
+                "cf bare",
+              ),
             ),
-            feedbackEl(v.switchFeedback, { retry: v.onRetrySwitch }, "cf bare"),
             h("p", { class: "sx" }, switchNote(c, v.exhaustFirst)),
           )
         : null,

@@ -296,3 +296,12 @@ test("the handle takes no page scroll, and the text rules keep to the design", (
   // no stripe on the left edge of anything
   expect(css).not.toMatch(/border-left:\s*\d+px solid/);
 });
+
+test("the mid-width layout keeps the switch column from overflowing", () => {
+  const block =
+    /@media \(min-width: 908px\) and \(max-width: 1199px\) \{[\s\S]*?\n\}/.exec(
+      css,
+    )?.[0] ?? "";
+  expect(block).toContain("minmax(190px, 1fr)");
+  expect(block).toContain("white-space: normal");
+});

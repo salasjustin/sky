@@ -91,17 +91,22 @@ export const apiKeyValue = (
 };
 
 /**
- * The first API key, in try order, that has credit and isn't in `skip`; `preferred` goes first when
- * it is held. Undefined when every key is out of credit, tried or not held.
+ * The first API key that has credit and isn't in `skip`, by the saved order (`byRank` over `weights`,
+ * so with none stored, `apiKeyCredentials`' order); `preferred` goes first when it is held. Undefined
+ * when every key is out of credit, tried or not held.
  */
 export function nextApiKey(
   config: Config,
   credit: ApiKeyCredit,
   skip: Iterable<string> = [],
   preferred?: string,
+  weights: ReadonlyMap<string, number> = new Map(),
 ): string | undefined {
   const skipped = new Set(skip);
-  const held = apiKeyCredentials(config);
+  const held = apiKeyCredentials(config)
+    .map((name) => rankOf(name, weights))
+    .sort(byRank)
+    .map(({ name }) => name);
   const order =
     preferred && held.includes(preferred)
       ? [preferred, ...held.filter((c) => c !== preferred)]
@@ -198,6 +203,39 @@ export const effectiveWeight = (
   credential: string,
   stored: number | undefined,
 ): number => stored ?? (isApiKeyCredential(credential) ? 0 : DEFAULT_WEIGHT);
+
+/** What places a credential in the order: see `byRank`. */
+export type Rank = {
+  name: string;
+  weight: number;
+  /** Whether its weight is stored, rather than the default for its kind. */
+  stored: boolean;
+  isKey: boolean;
+};
+
+export const rankOf = (
+  name: string,
+  weights: ReadonlyMap<string, number>,
+): Rank => {
+  const stored = weights.get(name);
+  return {
+    name,
+    weight: effectiveWeight(name, stored),
+    stored: stored !== undefined,
+    isKey: isApiKeyCredential(name),
+  };
+};
+
+/**
+ * The order the credential list's `position` and every pick follow: weight descending, then a stored
+ * weight before none, then a subscription before an API key, then name ascending. So a subscription
+ * added after an order was saved sits below every ranked subscription and above every unranked key.
+ */
+export const byRank = (a: Rank, b: Rank): number =>
+  b.weight - a.weight ||
+  Number(b.stored) - Number(a.stored) ||
+  Number(a.isKey) - Number(b.isKey) ||
+  (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
 /** Sets a subscription's weight, persisted so a restart keeps it; each set moves its `updatedAt`. */
 export function setWeight(db: Db, credential: string, weight: number): void {
@@ -322,8 +360,9 @@ export function resolveClaudeAuth(
   if (name === POOL_CREDENTIAL) {
     throw new Error("a pool assignment goes through resolvePoolAuth");
   }
+  const weights = credentialWeights(db);
   if (isApiKeyCredential(name)) {
-    return apiKeyAuth(config, "the environment", credit, name);
+    return apiKeyAuth(config, "the environment", credit, name, weights);
   }
   const token = tokenOf(config, name);
   if (!token) {
@@ -345,12 +384,13 @@ export function resolveClaudeAuth(
       `${limited}; this server has no SKY_ANTHROPIC_API_KEY to fall back on, so launch again after the reset`,
     );
   }
-  if (!nextApiKey(config, credit)) {
+  const key = nextApiKey(config, credit, [], undefined, weights);
+  if (!key) {
     throw new ClaudeCredentialError(
       `${limited}; the API keys it falls back on are out of credit, so launch again after the reset`,
     );
   }
-  return apiKeyAuth(config, "the fallback", credit);
+  return apiKeyAuth(config, "the fallback", credit, key);
 }
 
 /** A subscription as a credential, by name; throws when this server holds no token for it. */
@@ -366,21 +406,22 @@ export function subscriptionAuth(config: Config, name: string): ClaudeAuth {
 
 /**
  * An API key as a credential, for an env assigned one or a launch that fell back to them. Starts at
- * `preferred` (default: the first key) and moves on to the next key with credit; throws when every
- * key is out of credit, or when this server holds none.
+ * `preferred` (default: the first key) and moves on to the next key with credit in the saved order
+ * (see `nextApiKey`); throws when every key is out of credit, or when this server holds none.
  */
 export function apiKeyAuth(
   config: Config,
   role: string,
   credit: ApiKeyCredit = CREDITED,
   preferred?: string,
+  weights?: ReadonlyMap<string, number>,
 ): ClaudeAuth {
   if (apiKeyCredentials(config).length === 0) {
     throw new ClaudeCredentialError(
       `claude_credential_missing: ${role} is the Anthropic API key, but this server has no SKY_ANTHROPIC_API_KEY`,
     );
   }
-  const credential = nextApiKey(config, credit, [], preferred);
+  const credential = nextApiKey(config, credit, [], preferred, weights);
   const key = credential && apiKeyValue(config, credential);
   if (!credential || !key) throw outOfCredit(config, role);
   return { kind: "api-key", credential, key };

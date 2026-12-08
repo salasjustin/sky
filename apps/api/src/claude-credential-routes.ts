@@ -17,12 +17,13 @@ import type { Context } from "hono";
 import { adminOnly } from "./auth.js";
 import {
   apiKeyCredentials,
+  byRank,
   clearWeight,
   credentialNameOf,
   DEFAULT_WEIGHT,
-  effectiveWeight,
   limitedUntil,
   orderProblem,
+  rankOf,
   setOrder,
   setWeight,
   storedWeights,
@@ -172,12 +173,13 @@ export function claudeCredentialRoutes(launcher: Launcher) {
           kind: "api-key" as const,
         })),
       ];
-      const weightOf = (name: string) =>
-        effectiveWeight(name, weights.get(name)?.weight);
-      // a stable sort, so equal weights keep the listed order
+      const weightByName = new Map(
+        [...weights].map(([name, { weight }]) => [name, weight]),
+      );
       const ranked = listed
-        .map(({ name }) => name)
-        .sort((a, b) => weightOf(b) - weightOf(a));
+        .map(({ name }) => rankOf(name, weightByName))
+        .sort(byRank)
+        .map(({ name }) => name);
       const summary = (
         name: string,
         kind: ClaudeCredentialSummary["kind"],

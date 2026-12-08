@@ -43,6 +43,7 @@ import {
   type ClaudeAuth,
   ClaudeCredentialError,
   credentialNameOf,
+  credentialWeights,
   creditRecovery,
   isCloudflareChallenge,
   isCreditExhausted,
@@ -824,12 +825,12 @@ export function createLauncher({
     const forced = launch.forceCredential;
     if (forced && launch.keepCredential) {
       return isApiKeyCredential(forced)
-        ? apiKeyAuth(config, "the retry", credit, forced)
+        ? apiKeyAuth(config, "the retry", credit, forced, credentialWeights(db))
         : subscriptionAuth(config, forced);
     }
     if (forced && stillAllowed(forced, currentAssignment(launch.envId))) {
       return isApiKeyCredential(forced)
-        ? apiKeyAuth(config, "the retry", credit, forced)
+        ? apiKeyAuth(config, "the retry", credit, forced, credentialWeights(db))
         : subscriptionAuth(config, forced);
     }
     // a pool's pick waits on usage probes: an admin change meanwhile sends it round again. Each round
@@ -1392,7 +1393,13 @@ export function createLauncher({
     if (env?.status !== "ready") {
       return { skip: "not retried: its environment is not ready" };
     }
-    const key = nextApiKey(config, credit, credentialsTried(db, failedId));
+    const key = nextApiKey(
+      config,
+      credit,
+      credentialsTried(db, failedId),
+      undefined,
+      credentialWeights(db),
+    );
     const noKey =
       env.claudeFallback === "none"
         ? "this environment's API key fallback is off"
@@ -1508,7 +1515,13 @@ export function createLauncher({
     envId: EnvironmentId,
   ): RetryTarget | { skip: string; unavailable: string } {
     const tried = credentialsTried(db, failedId);
-    const next = nextApiKey(config, credit, tried);
+    const next = nextApiKey(
+      config,
+      credit,
+      tried,
+      undefined,
+      credentialWeights(db),
+    );
     if (next) {
       return stillAssigned(next, envId)
         ? { target: next }
