@@ -1507,7 +1507,8 @@ export function createLauncher({
 
   /**
    * Where a run in `envId` whose API key ran out of credit goes next, if anywhere: the next key with
-   * credit that its chain of retries hasn't tried. With none left, `unavailable` is the
+   * credit that its chain of retries hasn't tried or, in a pool, whatever `nextInPool` ranks next
+   * (a subscription, with Exhaust first on and the key ranked above it). With none left, `unavailable` is the
    * `claude_unavailable` error that says every key is out.
    */
   function creditTarget(
@@ -1515,13 +1516,15 @@ export function createLauncher({
     envId: EnvironmentId,
   ): RetryTarget | { skip: string; unavailable: string } {
     const tried = credentialsTried(db, failedId);
-    const next = nextApiKey(
-      config,
-      credit,
-      tried,
-      undefined,
-      credentialWeights(db),
-    );
+    // in a pool the order runs on past the key: the next credential down may be a subscription
+    const env = assignmentOf(envId);
+    const inPool =
+      env?.status === "ready" && env.claudeCredential === POOL_CREDENTIAL
+        ? nextInPool({ db, config, usage, credit }, env, tried)
+        : undefined;
+    const next =
+      inPool ??
+      nextApiKey(config, credit, tried, undefined, credentialWeights(db));
     if (next) {
       return stillAssigned(next, envId)
         ? { target: next }

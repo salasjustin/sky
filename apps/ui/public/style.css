@@ -807,6 +807,9 @@ svg.ic {
   .row > .pm {
     grid-area: pm;
     text-align: right;
+    /* break-word leaves the track's min-content at the whole word, so a long unbroken name would
+       outgrow its 55% and squeeze the environment name; anywhere lets the track hold at 55% */
+    overflow-wrap: anywhere;
   }
   .row > .st {
     grid-area: st;
