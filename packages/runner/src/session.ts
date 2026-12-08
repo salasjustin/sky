@@ -1264,7 +1264,7 @@ export async function runSession(
   ): {
     outcome: ReturnType<typeof policyOutcome>;
     note?: AutoApproved;
-    /** Set for the agent's own `publish` or `sync` call, which the runner gives a one-time token. */
+    /** Set for the agent's own `publish`, `sync` or `fetch` call, which the runner gives a one-time token. */
     brokerOp?: BrokerOp;
   } => {
     const outcome = policyOutcome(
