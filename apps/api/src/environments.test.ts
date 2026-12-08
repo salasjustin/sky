@@ -191,6 +191,8 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     spriteName: spriteNameFor(created.id),
     checkpointId: null,
     concurrency: 3,
+    memoryMb: null,
+    memory: { limitMb: 0, source: "server" },
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
     claudeCredential: null,
@@ -323,6 +325,21 @@ test("provisioning sets the memory cap up first, before the installs, the clone 
   expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-sdk.log"));
   expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-clone.log"));
   expect(index(" sudo -n bash -c ")).toBeLessThan(index("/tmp/sky-setup.log"));
+});
+
+test("provisioning caps below the environment's memoryMb when it has one", async () => {
+  const setups = cappedProvisioning({ exitCode: 0 }, []);
+  const { id } = (await (await post({ ...kru, memoryMb: 12288 })).json()) as {
+    id: string;
+  };
+  expect(await settled(id)).toMatchObject({
+    status: "ready",
+    memoryMb: 12288,
+    memory: { limitMb: 12288, source: "environment" },
+  });
+  expect(setups).toHaveLength(1);
+  expect(setups[0]?.[6]).toBe(String((12288 - 768) * 1048576));
+  expect(setups[0]?.[7]).toBe(String((12288 - 256) * 1048576));
 });
 
 test("a sprite that can't take the memory cap is logged and provisioned uncapped: the cap is never a gate", async () => {
@@ -1757,6 +1774,52 @@ test("PATCH is 409 while a run is active, and a finished run doesn't block it", 
   expect((await patch(other, { concurrency: 4 })).status).toBe(200);
 });
 
+test("memoryMb is null and reported as the server's limit until set; PATCH sets and clears it in place with no sprite calls", async () => {
+  const id = await ready();
+  expect((await get(id)).body).toMatchObject({
+    memoryMb: null,
+    memory: { limitMb: 0, source: "server" },
+  });
+  const set = await patch(id, { memoryMb: 16384 });
+  expect(set.status).toBe(200);
+  expect(await set.json()).toMatchObject({
+    memoryMb: 16384,
+    status: "ready",
+    checkpointId: "v1",
+  });
+  const cleared = await patch(id, { memoryMb: null });
+  expect(cleared.status).toBe(200);
+  expect(await cleared.json()).toMatchObject({ memoryMb: null });
+  expect(wire.calls).toEqual([]);
+});
+
+test.each([
+  ["below 1024", 1023],
+  ["zero", 0],
+  ["not an integer", 8192.5],
+  ["a string", "8192"],
+])("a memoryMb that is %s is 400 on POST and on PATCH", async (_, memoryMb) => {
+  const created = await post({ ...kru, memoryMb });
+  expect(created.status).toBe(400);
+  expect(wire.calls).toEqual([]);
+  const id = await ready();
+  expect((await patch(id, { memoryMb })).status).toBe(400);
+  expect((await get(id)).body).toMatchObject({ memoryMb: null });
+});
+
+test("PATCH of memoryMb is applied with no reprovision and no agents_exist while agents exist", async () => {
+  const id = await ready();
+  seedRun(id, "finished");
+  const res = await patch(id, { memoryMb: 16384 });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    memoryMb: 16384,
+    status: "ready",
+    checkpointId: "v1",
+  });
+  expect(wire.calls).toEqual([]);
+});
+
 test("PATCH of repo or setup is 409 agents_exist while an agent is unarchived, and proceeds once all are archived", async () => {
   const id = await ready();
   seedRun(id, "finished");
@@ -2018,6 +2081,7 @@ test("PATCH to a taken name is 409; an empty PATCH changes nothing", async () =>
   expect(await res.json()).toMatchObject({
     name: "kru",
     concurrency: 3,
+    memoryMb: null,
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
   });

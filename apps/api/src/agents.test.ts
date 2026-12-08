@@ -5161,6 +5161,61 @@ test("a read that fails for another reason is not tried again, and the sprite is
   ]);
 });
 
+test("a memoryMb above the guest's total still caps below the guest's own total", async () => {
+  const big = readyEnv({ memoryMb: 16384 });
+  const setups = cappedSprite({ memTotalKb: 16379764 });
+  await launched(big);
+  await sessionOpened();
+  // 16384 is above the guest's 15996 MB, so the guest's own total is the smaller
+  const total = Math.floor(16379764 / 1024);
+  expect(setups[0]?.[6]).toBe(String((total - 768) * MB));
+  expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe(String(total - 768));
+});
+
+test("a launch on a 16384 environment computes the 16384-based caps", async () => {
+  const envId = readyEnv({ memoryMb: 16384 });
+  const setups = cappedSprite({ memTotalKb: 32 * 1024 * 1024 });
+  await launched(envId);
+  await sessionOpened();
+  expect(setups[0]?.[6]).toBe(String((16384 - 768) * MB));
+  expect(setups[0]?.[7]).toBe(String((16384 - 256) * MB));
+  expect(wire.sessions[0]?.env.SKY_MEMORY_CAP_MB).toBe(String(16384 - 768));
+});
+
+test("an environment without memoryMb is capped at the server's limit on the same guest", async () => {
+  const envId = readyEnv();
+  const setups = cappedSprite({ memTotalKb: 32 * 1024 * 1024 });
+  await launched(envId);
+  await sessionOpened();
+  expect(setups[0]?.[6]).toBe(String(7424 * MB));
+  expect(setups[0]?.[7]).toBe(String(7936 * MB));
+});
+
+test("a server limit of 0 still turns the cap off for an environment that names memoryMb", async () => {
+  const envId = readyEnv({ memoryMb: 16384 });
+  const setups = cappedSprite({
+    memTotalKb: 32 * 1024 * 1024,
+    overrides: { spriteMemoryLimitMb: 0 },
+  });
+  await launched(envId);
+  await sessionOpened();
+  expect(setups.map((argv) => argv[4])).toEqual([CGROUP_RESET]);
+  expect(wire.sessions[0]?.env).not.toHaveProperty("SKY_MEMORY_CAP_MB");
+});
+
+test("the floor on a 16384 environment counts what is left under the 16384-based cap", async () => {
+  const envId = readyEnv({ memoryMb: 16384 });
+  freeAnswers(20_000);
+  // 7000 MB used would leave 424 MB under the server's cap; under 16384 less the reserve it leaves 8616
+  cappedSprite({
+    memTotalKb: 32 * 1024 * 1024,
+    usage: { currentMb: 7000, fileMb: 0 },
+  });
+  await launched(envId);
+  await sessionOpened();
+  expect(wire.sessions).toHaveLength(1);
+});
+
 test("with the cgroup in place the floor counts against what is left under the cap, not the memory the guest reports", async () => {
   const envId = readyEnv();
   // `free -m` would pass the floor; the cap leaves 7424 - 7000 = 424 MB, below 1024

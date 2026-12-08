@@ -131,7 +131,9 @@ async function readMeminfo(sprites: SpriteOps, spriteName: string) {
 
 /**
  * Makes sure the sprite's Sky cgroup exists with the memory cap the config asks for (see
- * `CGROUP_SETUP`), before a runner starts and when an environment is provisioned. Never
+ * `CGROUP_SETUP`), before a runner starts and when an environment is provisioned. The limit it
+ * caps below is the environment's `memoryMb` when it has one, else the server's; a server limit of 0
+ * still turns the cap off. Never
  * throws: the cap is a guard, not a gate, so a step that fails is returned as a `warning` and the work
  * goes ahead uncapped. With the cap off it lifts any cap left from before (see `CGROUP_RESET`) and
  * returns nothing; a reset that fails is only logged.
@@ -140,6 +142,7 @@ export async function ensureMemoryCap(
   sprites: SpriteOps,
   spriteName: string,
   config: Pick<Config, "spriteMemoryLimitMb" | "spriteMemoryReserveMb">,
+  envMemoryMb: number | null = null,
 ): Promise<CapSetup> {
   if (config.spriteMemoryLimitMb <= 0) {
     await liftMemoryCap(sprites, spriteName);
@@ -159,7 +162,7 @@ export async function ensureMemoryCap(
     }
     const cap = memoryCap({
       memTotalMb,
-      limitMb: config.spriteMemoryLimitMb,
+      limitMb: envMemoryMb ?? config.spriteMemoryLimitMb,
       reserveMb: config.spriteMemoryReserveMb,
     });
     if (!cap) return {};

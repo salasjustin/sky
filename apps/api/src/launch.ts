@@ -893,13 +893,14 @@ export function createLauncher({
       .where(eq(environments.id, envId))
       .get();
 
-  /** The name, stored runtime and refresh script of the launch's environment. */
+  /** The name, stored runtime, refresh script and memory limit of the launch's environment. */
   function envOf(envId: EnvironmentId) {
     const row = db
       .select({
         name: environments.name,
         runtime: environments.runtime,
         refresh: environments.refresh,
+        memoryMb: environments.memoryMb,
       })
       .from(environments)
       .where(eq(environments.id, envId))
@@ -1032,7 +1033,7 @@ export function createLauncher({
     // the cgroup first, so the check below counts against its cap; a sprite that can't take it is
     // launched on uncapped, with one warning on the run
     const { cap, warning } = await step(launch, "memory cap", () =>
-      ensureMemoryCap(sprites, launch.spriteName, config),
+      ensureMemoryCap(sprites, launch.spriteName, config, env.memoryMb),
     );
     if (warning) {
       log(`launching ${launch.runId}: ${warning}`);

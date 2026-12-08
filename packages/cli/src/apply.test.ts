@@ -14,6 +14,7 @@ const spec = {
   setup: "pnpm install",
   base: null,
   concurrency: 3,
+  memoryMb: null,
   approvalPolicy: [],
   autoApprove: { defaults: true, commands: [] },
 };
@@ -103,6 +104,34 @@ test("creates an absent env, waits for ready and writes the lock", async () => {
     specHash: specHash(spec),
   });
   noKeyLeak(r);
+});
+
+test("a memoryMb in the file patches the env alone, and dropping it from the file sends null", async () => {
+  writeFileSync(lockFile, JSON.stringify({ envId: "env_1" }));
+  writeFileSync(file, `${yaml}memoryMb: 16384\n`);
+  server.use(
+    http.get(`${apiUrl}/v1/environments/env_1`, () => HttpResponse.json(env())),
+    http.patch(
+      `${apiUrl}/v1/environments/:id`,
+      recordWrite(200, env({ memoryMb: 16384 })),
+    ),
+  );
+  const raised = await runCli(["apply", file]);
+  expect(raised.code).toBe(0);
+  expect(writes).toEqual([{ method: "PATCH", body: { memoryMb: 16384 } }]);
+  expect(raised.sleeps).toEqual([]);
+
+  writes.length = 0;
+  writeFileSync(file, yaml);
+  server.use(
+    http.get(`${apiUrl}/v1/environments/env_1`, () =>
+      HttpResponse.json(env({ memoryMb: 16384 })),
+    ),
+    http.patch(`${apiUrl}/v1/environments/:id`, recordWrite(200, env())),
+  );
+  const dropped = await runCli(["apply", file]);
+  expect(dropped.code).toBe(0);
+  expect(writes).toEqual([{ method: "PATCH", body: { memoryMb: null } }]);
 });
 
 test("a new env created from a spec with a padded owner posts it trimmed", async () => {

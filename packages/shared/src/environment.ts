@@ -72,6 +72,16 @@ export type EnvironmentWebhookSpec = z.infer<typeof EnvironmentWebhookSpec>;
 /** The env secret an environment's webhook is signed with. */
 export const WEBHOOK_SECRET_NAME = "SKY_WEBHOOK_SECRET";
 
+/** The least `memoryMb` an environment may name. */
+export const MEMORY_MB_MIN = 1024;
+
+/** The memory limit an environment's work is capped below, as the API reports it; `limitMb` 0 is the cap off. */
+export const EnvironmentMemory = z.object({
+  limitMb: z.int().min(0),
+  source: z.enum(["environment", "server"]),
+});
+export type EnvironmentMemory = z.infer<typeof EnvironmentMemory>;
+
 export const Environment = z.object({
   id: EnvironmentId,
   name: z.string().trim().min(1).max(100),
@@ -100,6 +110,12 @@ export const Environment = z.object({
   checkpointId: z.string().min(1).nullable(),
   /** Max agents running at once in this environment's sprite. */
   concurrency: z.int().positive().default(3),
+  /**
+   * The sprite's real host memory limit in MB, as the operator knows it; null uses the server's
+   * `SPRITE_MEMORY_LIMIT_MB`. Sky never sets it on Sprites: it only caps its work below it, so a value
+   * above the sprite's real limit lets the host kill the sprite.
+   */
+  memoryMb: z.int().min(MEMORY_MB_MIN).nullable().default(null),
   /** Tool-name patterns whose calls wait for an approval decision. */
   approvalPolicy: z.array(z.string().min(1)).default(() => []),
   /** Read-only Bash commands that skip `approvalPolicy`; anything unlisted keeps asking. */

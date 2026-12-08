@@ -14,6 +14,7 @@ test("parses a spec and fills the schema defaults", () => {
       setup: "pnpm install\n",
       base: null,
       concurrency: 3,
+      memoryMb: null,
       approvalPolicy: [],
       autoApprove: { defaults: true, commands: [] },
     },
@@ -121,6 +122,7 @@ test("a spec's hash changes with its base", () => {
     setup: "x",
     refresh: "",
     concurrency: 3,
+    memoryMb: null,
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
   };
@@ -178,4 +180,23 @@ test("an owner is trimmed, a blank one reads as null, and one past 60 characters
   );
   const long = parseSpec(`${head}owner: ${"a".repeat(61)}\n`, "env.yaml");
   expect(long.ok ? [] : long.errors[0]).toMatch(/^env\.yaml:4: owner: /);
+});
+
+test("memoryMb is none when absent, and a file may set one of at least 1024", () => {
+  const head = "name: web\nrepo: acme/web\nsetup: x\n";
+  expect(parseSpec(head, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { memoryMb: null },
+  });
+  expect(parseSpec(`${head}memoryMb: 16384\n`, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { memoryMb: 16384 },
+  });
+  for (const bad of ["512", "1023", "8192.5", "lots"]) {
+    const result = parseSpec(`${head}memoryMb: ${bad}\n`, "env.yaml");
+    expect(result.ok).toBe(false);
+    expect(result.ok ? [] : result.errors[0]).toContain(
+      "env.yaml:4: memoryMb:",
+    );
+  }
 });

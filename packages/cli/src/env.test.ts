@@ -1,6 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
+import { parseSpec } from "./spec.js";
 import { apiUrl, runCli } from "./testing.js";
 
 const envJson = (over: Record<string, unknown> = {}) => ({
@@ -73,6 +74,54 @@ test("env show by id prints the environment", async () => {
   expect(r.stdout).toBe(
     "env_1 ready acme/web web\nruntime: default (the SKY_RUNTIME secret, else claude-code)\n",
   );
+});
+
+const showing = (over: Record<string, unknown>) =>
+  server.use(
+    http.get(`${apiUrl}/v1/environments`, () =>
+      HttpResponse.json({ data: [envJson(over)] }),
+    ),
+    http.get(`${apiUrl}/v1/environments/env_1`, () =>
+      HttpResponse.json(envJson(over)),
+    ),
+    http.get(`${apiUrl}/v1/environments/env_1/secrets`, () =>
+      HttpResponse.json({ data: [] }),
+    ),
+  );
+
+test("env show prints the memory limit in use and whose it is", async () => {
+  showing({
+    memoryMb: 16384,
+    memory: { limitMb: 16384, source: "environment" },
+  });
+  const own = await runCli(["env", "show", "env_1"]);
+  expect(own.stdout).toContain("\nmemory: 16384 MB (environment)\n");
+
+  showing({ memoryMb: null, memory: { limitMb: 8192, source: "server" } });
+  const server_ = await runCli(["env", "show", "env_1"]);
+  expect(server_.stdout).toContain("\nmemory: 8192 MB (server default)\n");
+
+  showing({ memoryMb: null, memory: { limitMb: 0, source: "server" } });
+  const off = await runCli(["env", "show", "env_1"]);
+  expect(off.stdout).toContain("\nmemory: no cap (server default)\n");
+});
+
+test("env show --yaml exports memoryMb only when set, and the export parses back to it", async () => {
+  showing({ memoryMb: 16384 });
+  const set = await runCli(["env", "show", "env_1", "--yaml"]);
+  expect(set.stdout).toMatch(/^memoryMb: 16384$/m);
+  expect(parseSpec(set.stdout, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { memoryMb: 16384 },
+  });
+
+  showing({ memoryMb: null });
+  const unset = await runCli(["env", "show", "env_1", "--yaml"]);
+  expect(unset.stdout).not.toContain("memoryMb");
+  expect(parseSpec(unset.stdout, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { memoryMb: null },
+  });
 });
 
 test("env show says a refresh script is set, without printing it", async () => {
