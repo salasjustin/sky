@@ -42,7 +42,7 @@ export type SpriteOps = {
   secrets: KnownSecrets;
   /** The bound on a call that should answer promptly: a file write, a check, a short command. */
   timeoutMs: number;
-  /** The bound on clone, installs, the setup script, the store steps and checkpoint. */
+  /** The bound on clone, installs, the setup script, the store steps, checkpoint and a Sprites 2 create. */
   longTimeoutMs: number;
   /**
    * Called with the sprite's name when an exec on it exits 137 (SIGKILL): something on the sprite is

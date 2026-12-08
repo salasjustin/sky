@@ -415,8 +415,8 @@ type Target = {
 /**
  * Runs provisioning as in-process background jobs. A failure lands in `failure_step` and
  * `failure_stderr`: the failed command's output tail (stdout and stderr together), or the Sprites
- * error for create/checkpoint, a timeout's included. Clone, installs, setup and checkpoint are bounded
- * by `sprites.longTimeoutMs`, every other call by `sprites.timeoutMs`.
+ * error for create/checkpoint, a timeout's included. Clone, installs, setup, checkpoint and a Sprites 2
+ * create are bounded by `sprites.longTimeoutMs`, every other call by `sprites.timeoutMs`.
  */
 export function createProvisioner({
   db,
