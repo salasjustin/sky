@@ -3955,34 +3955,49 @@ test("fetch refuses the default branch, and takes no branch or no connector as a
 });
 
 test.each([
-  ["a name that starts with a dash", "--evil"],
-  ["HEAD", "HEAD"],
-  ["a refs/ name", "refs/heads/sync/upstream"],
-  ["a name git can't use for a ref", "sync..upstream"],
-])("fetch of %s exits 2 with the usage line and writes nothing", async (_what, name) => {
-  const { cwd } = await flavor();
-  const before = written();
+  [
+    "a name that starts with a dash",
+    "--evil",
+    "--evil is not a branch name (it starts with a dash); pass the branch's own name: fetch <branch>",
+  ],
+  [
+    "HEAD",
+    "HEAD",
+    "HEAD is not a branch on GitHub; name the branch to bring in: fetch <branch>",
+  ],
+  [
+    "a name git can't use for a ref",
+    "sync..upstream",
+    "sync..upstream is not a valid branch name; pass the name GitHub shows for the branch (see `git check-ref-format` for what a name may hold)",
+  ],
+])(
+  "fetch of %s exits 2 with the usage line and writes nothing",
+  async (_what, name, message) => {
+    const { cwd } = await flavor();
+    const before = written();
 
-  const result = await fetchRun(cwd, [name]);
+    const result = await fetchRun(cwd, [name]);
 
-  expect(result).toEqual({
-    code: 2,
-    out: "",
-    err: `sky fetch: ${name} is not a valid branch name; see \`git check-ref-format\`\nusage: fetch <branch>\n`,
-  });
-  expect(written()).toEqual(before);
-});
+    expect(result).toEqual({
+      code: 2,
+      out: "",
+      err: `sky fetch: ${message}\nusage: fetch <branch>\n`,
+    });
+    expect(written()).toEqual(before);
+  },
+);
 
 test.each([
   "origin/sync/upstream",
   "refs/remotes/origin/sync/upstream",
+  "refs/heads/sync/upstream",
 ])("fetch of %s exits 2 and suggests the name GitHub uses", async (name) => {
   const { cwd } = await flavor();
 
   expect(await fetchRun(cwd, [name])).toEqual({
     code: 2,
     out: "",
-    err: `sky fetch: ${name} is not a branch name; name the branch as GitHub does: fetch sync/upstream\nusage: fetch <branch>\n`,
+    err: `sky fetch: ${name} is not a branch name; name the branch as GitHub does, without its prefix: fetch sync/upstream\nusage: fetch <branch>\n`,
   });
 });
 
@@ -4268,13 +4283,12 @@ test("fetch stops the default branch's walk at the commits listed below the merg
 });
 
 test("fetch that fails part-way moves no ref and records no base, though the branch's commits are already here", async () => {
-  const { upstream, ahead, cwd } = await flavor();
+  const { merged, upstream, ahead, cwd } = await flavor();
   const before = written();
   // the default side's commit below the tip: the branch's side has been written by then
   server.use(
-    http.get(
-      `${REPO}/git/trees/${bare("rev-parse", `${ahead}^{tree}`)}`,
-      () => notFound(),
+    http.get(`${REPO}/git/trees/${bare("rev-parse", `${ahead}^{tree}`)}`, () =>
+      notFound(),
     ),
   );
 
@@ -4282,6 +4296,28 @@ test("fetch that fails part-way moves no ref and records no base, though the bra
 
   expect(result.code).toBe(1);
   expect(result.out).toBe("");
-  expect(written()).toEqual(before);
+  // no ref moved and no base was recorded; the only write a ref doesn't show is the merge base the
+  // branch's side fetched alone, which `shallow` lists as the root it is
+  const after = written();
+  expect(after.refs).toBe(before.refs);
+  expect(after.shallow.trim().split("\n").sort()).toEqual(
+    [...before.shallow.trim().split("\n"), merged].sort(),
+  );
   expect(() => git(repoDir, "cat-file", "-e", upstream)).not.toThrow();
+});
+
+test("fetch refuses when the clone has no origin default branch to join to, and writes nothing", async () => {
+  const { upstream, cwd } = await flavor();
+  git(repoDir, "update-ref", "-d", "refs/remotes/origin/trunk");
+  const before = written();
+
+  const result = await fetchRun(cwd, ["sync/upstream"]);
+
+  expect(result).toEqual({
+    code: 1,
+    out: "",
+    err: "sky fetch: this clone has no origin/trunk to join sync/upstream to. Nothing was fetched\n",
+  });
+  expect(written()).toEqual(before);
+  expect(() => git(repoDir, "cat-file", "-e", upstream)).toThrow();
 });

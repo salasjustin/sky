@@ -1421,11 +1421,18 @@ export async function fetchOtherBranch(options: {
       () => false,
     ));
   if (!valid) {
-    const bare = branch.replace(/^(refs\/remotes\/)?origin\//, "");
+    const bare = branch.replace(
+      /^(refs\/(remotes\/origin|heads)|origin)\//,
+      "",
+    );
     throw new BranchNameError(
       bare !== branch && bare !== ""
-        ? `${branch} is not a branch name; name the branch as GitHub does: fetch ${bare}`
-        : `${branch} is not a valid branch name; see \`git check-ref-format\``,
+        ? `${branch} is not a branch name; name the branch as GitHub does, without its prefix: fetch ${bare}`
+        : branch === "HEAD"
+          ? "HEAD is not a branch on GitHub; name the branch to bring in: fetch <branch>"
+          : branch.startsWith("-")
+            ? `${branch} is not a branch name (it starts with a dash); pass the branch's own name: fetch <branch>`
+            : `${branch} is not a valid branch name; pass the name GitHub shows for the branch (see \`git check-ref-format\` for what a name may hold)`,
     );
   }
   if (branch === defaultBranch) {

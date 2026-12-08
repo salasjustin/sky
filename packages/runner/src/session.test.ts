@@ -3972,7 +3972,10 @@ test("the agent's plain fetch call asks nothing and gets a token of its own, bec
   );
   expect(waitingSummaries(sent)).toEqual([`${FETCH_CALL} && echo done`]);
   const pre = preToolUse(sent);
-  expect(pre.map((p) => p.autoApproved?.verdict)).toEqual(["broker", undefined]);
+  expect(pre.map((p) => p.autoApproved?.verdict)).toEqual([
+    "broker",
+    undefined,
+  ]);
   expect(pre[0]?.autoApproved?.reason).toContain("so it asks no approval");
   expect(tokens[0]).toMatch(/^[0-9a-f]{32}$/);
   expect(tokens[1]).toBeUndefined();
