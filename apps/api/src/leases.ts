@@ -125,10 +125,9 @@ export function createLeases({
       });
     } catch (err) {
       log(
-        redact(
-          `ending the keep-awake lease of ${spriteName} failed: ${err}`,
-          [...ops.secrets.values()],
-        ),
+        redact(`ending the keep-awake lease of ${spriteName} failed: ${err}`, [
+          ...ops.secrets.values(),
+        ]),
       );
     }
   }
