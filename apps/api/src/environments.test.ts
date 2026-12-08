@@ -151,11 +151,18 @@ const baseApplyCalls = (sprite: string) => [
 /**
  * Runs the setup in a real local shell, as a sprite would: HOME is `home`, and node's bin holds
  * `corepack` (a script standing in for it) but no pnpm. Git, rm and the runner SDK's install stay stubbed.
+ * With `corepack` null, node's bin holds an `npm` that installs the stand-in instead, as on a node that
+ * ships no corepack.
  */
-function runSetupLocally(home: string, corepack: string) {
+function runSetupLocally(home: string, corepack: string | null) {
   const nodeBin = join(home, "node-bin");
   mkdirSync(nodeBin);
-  writeFileSync(join(nodeBin, "corepack"), corepack, { mode: 0o755 });
+  if (corepack === null) {
+    writeFileSync(join(home, "corepack.pkg"), COREPACK_STAND_IN);
+    writeFileSync(join(nodeBin, "npm"), NPM_STAND_IN, { mode: 0o755 });
+  } else {
+    writeFileSync(join(nodeBin, "corepack"), corepack, { mode: 0o755 });
+  }
   wire.exec = (argv) => {
     if (!isSetup(argv)) return { exitCode: 0 };
     const out = spawnSync(argv[0] ?? "", argv.slice(1), {
@@ -176,6 +183,12 @@ function runSetupLocally(home: string, corepack: string) {
 const COREPACK_STAND_IN = `#!/bin/sh
 [ "$1 $2" = "enable --install-directory" ] || exit 1
 for pm in pnpm yarn; do printf '#!/bin/sh\\necho "$0 $*" >>"$HOME/shim-runs"\\n' >"$3/$pm"; chmod +x "$3/$pm"; done
+`;
+
+// logs its argv, and puts the corepack stand-in beside itself, as `npm install -g corepack` does
+const NPM_STAND_IN = `#!/bin/sh
+echo "$*" >>"$HOME/npm-runs"
+cp "$HOME/corepack.pkg" "$(dirname "$0")/corepack" && chmod +x "$(dirname "$0")/corepack"
 `;
 
 test("POST returns 202 provisioning, then the sprite is created, cloned, set up and checkpointed", async () => {
@@ -457,6 +470,28 @@ test("the setup script finds pnpm though the sprite ships only node, and a rerun
       (await patch(id, { setup: "pnpm install --frozen-lockfile" })).status,
     ).toBe(202);
     expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+    expect(readFileSync(join(home, "shim-runs"), "utf8")).toBe(
+      `${home}/.local/bin/pnpm install\n${home}/.local/bin/pnpm install --frozen-lockfile\n`,
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a node that ships no corepack, as a Sprites 2 sprite's, gets it from npm once, and the setup finds pnpm", async () => {
+  const home = mkdtempSync(join(tmpdir(), "sky-home-"));
+  runSetupLocally(home, null);
+  try {
+    const { id } = (await (await post(kru)).json()) as { id: string };
+    expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+    expect(
+      (await patch(id, { setup: "pnpm install --frozen-lockfile" })).status,
+    ).toBe(202);
+    expect(await settled(id)).toMatchObject({ status: "ready", failure: null });
+    // the rerun finds the corepack the first run installed
+    expect(readFileSync(join(home, "npm-runs"), "utf8")).toBe(
+      "install -g --no-audit --no-fund corepack\n",
+    );
     expect(readFileSync(join(home, "shim-runs"), "utf8")).toBe(
       `${home}/.local/bin/pnpm install\n${home}/.local/bin/pnpm install --frozen-lockfile\n`,
     );

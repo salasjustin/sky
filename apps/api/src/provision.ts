@@ -362,9 +362,12 @@ const PULL_STORE = `. "$1" && exec node ${RUNNER} store-sync pull`;
 // script starts: the script is repo code, and gets neither the env's secrets nor the GitHub
 // connector, in its environment or on disk
 export const RUN_STORE_SETUP = `home=$(. "$1" || exit 1; printf %s "$HOME/\${SKY_STORE_HOME:-.sky-store}") || exit 1; rm -f "$1" || exit 1; if [ -f "$home/setup.sh" ]; then bash "$home/setup.sh"; fi`;
-// the sprite's node ships corepack but no pnpm or yarn; corepack's shims go under $HOME, so need no
+// a v1 sprite's node ships corepack but no pnpm or yarn; corepack's shims go under $HOME, so need no
 // root, and resolve the repo's `packageManager` version when run
 const PACKAGE_MANAGERS_DIR = "$HOME/.local/bin";
+// a Sprites 2 sprite's node (v26) ships no corepack, so a sprite without one gets it from npm, into
+// node's global prefix, which that sprite's user owns and has on PATH
+const ENSURE_COREPACK = `{ command -v corepack >/dev/null || npm install -g --no-audit --no-fund corepack; }`;
 /**
  * Puts the shims first on PATH for a non-login shell, which reads no profile. Turns corepack's
  * download prompt off, since with a TTY it can stop to ask before fetching a package manager.
@@ -373,9 +376,10 @@ export const WITH_PACKAGE_MANAGERS = `export PATH="${PACKAGE_MANAGERS_DIR}:$PATH
 /**
  * Points `SKY_CLAUDE` at the SDK's bundled `claude`, so a setup can add a marketplace the plugin step
  * then installs from; the first one that runs, since a glob can also match the other libc's build.
- * Then enables the shims and execs its argv (the setup); enabling again on a rerun is harmless.
+ * Then gets corepack if node lacks it, enables the shims and execs its argv (the setup); enabling
+ * again on a rerun is harmless.
  */
-const PREPARE_SETUP = `for c in ${RUNNER_DIR}/node_modules/@anthropic-ai/claude-agent-sdk-*/claude; do "$c" --version >/dev/null 2>&1 && export SKY_CLAUDE="$c" && break; done; mkdir -p "${PACKAGE_MANAGERS_DIR}" && corepack enable --install-directory "${PACKAGE_MANAGERS_DIR}" && ${WITH_PACKAGE_MANAGERS} && exec "$@"`;
+const PREPARE_SETUP = `for c in ${RUNNER_DIR}/node_modules/@anthropic-ai/claude-agent-sdk-*/claude; do "$c" --version >/dev/null 2>&1 && export SKY_CLAUDE="$c" && break; done; mkdir -p "${PACKAGE_MANAGERS_DIR}" && ${ENSURE_COREPACK} && corepack enable --install-directory "${PACKAGE_MANAGERS_DIR}" && ${WITH_PACKAGE_MANAGERS} && exec "$@"`;
 // env values the runner reads as switches, not secrets: redacting a "0" or "1" shreds every digit
 const SWITCHES = new Set(["SKY_ANON_GIT"]);
 const secretValues = (vars: ReadonlyMap<string, string>) =>
