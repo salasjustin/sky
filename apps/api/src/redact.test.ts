@@ -147,6 +147,12 @@ describe("JSON escape forms from other encoders", () => {
     expect(redact(printed, [value])).toBe(`{"v":"[redacted]"}`);
   });
 
+  test("scrubs a value with / and a non-ASCII character as PHP writes it", () => {
+    const value = "https://host/p\u00e4th/secret-db";
+    const printed = `{"v":"https:${slash}${slash}host${slash}p${u("00e4")}th${slash}secret-db"}`;
+    expect(redact(printed, [value])).toBe(`{"v":"[redacted]"}`);
+  });
+
   test("scrubs a value in JSON tool output nested in an event object", () => {
     const toolOutput = `{"env":{"DB":"${goUrl}","MODE":"prod"}}`;
     const event = { type: "claude.PostToolUse", data: { output: toolOutput } };
