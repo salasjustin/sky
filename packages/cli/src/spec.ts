@@ -16,6 +16,9 @@ const {
   setup,
   refresh,
   base,
+  sprites,
+  memoryGb,
+  cpus,
   concurrency,
   approvalPolicy,
   autoApprove,
@@ -34,6 +37,10 @@ const optionalClaude = {
   claudeCredential: claudeCredential.unwrap().optional(),
   claudePool: claudePool.unwrap().optional(),
   claudeFallback: claudeFallback.unwrap().optional(),
+  // fixed at create, so a file that names a different one than the environment has is refused by the API
+  sprites: sprites.unwrap().optional(),
+  memoryGb: memoryGb.unwrap().optional(),
+  cpus: cpus.unwrap().optional(),
 };
 
 /** What `env.yaml` holds; the API's create body, so the API URL and key can't be smuggled in. */

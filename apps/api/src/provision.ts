@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { type Db, type environmentFailureSteps, environments } from "@sky/db";
-import type { BaseProfile, EnvironmentId } from "@sky/shared";
+import {
+  type BaseProfile,
+  type EnvironmentId,
+  type SpritesVersion,
+  V2_DEFAULT_CPUS,
+  V2_DEFAULT_MEMORY_GB,
+} from "@sky/shared";
 import { eq, sql } from "drizzle-orm";
 import { storeEnv } from "./base-profile.js";
 import { ensureMemoryCap } from "./cgroup.js";
@@ -17,7 +23,7 @@ import {
   execInSprite,
   execLogged,
   type SpriteOps,
-  spriteNameFor,
+  spriteNameIn,
   writeSpriteFile,
 } from "./sprites.js";
 
@@ -400,6 +406,10 @@ type Target = {
   repo: string;
   setup: string;
   base: string | null;
+  sprites: SpritesVersion;
+  /** A v2 sprite's size; null on v1. */
+  memoryGb: number | null;
+  cpus: number | null;
 };
 
 /**
@@ -422,7 +432,7 @@ export function createProvisioner({
   // the connector's GitHub quota is one hourly budget shared by every environment provisioning
   const withConnectorSlot = createSemaphore(connectorConcurrency);
   async function run(env: Target): Promise<void> {
-    const name = spriteNameFor(env.id);
+    const name = spriteNameIn(env.sprites, env.id);
     const profile = env.base === null ? undefined : baseProfiles[env.base];
     // env secret values a step handed to the sprite, which its output may echo into the stored failure
     const stepSecrets: string[] = [];
@@ -633,12 +643,23 @@ export function createProvisioner({
         );
       }
       begin("create");
-      await ensureSprite(sprites, name, baseSpriteLabels(env.id, env.repo));
+      await ensureSprite(
+        sprites,
+        name,
+        baseSpriteLabels(env.id, env.repo),
+        env.sprites === "v2"
+          ? {
+              memoryGb: env.memoryGb ?? V2_DEFAULT_MEMORY_GB,
+              cpus: env.cpus ?? V2_DEFAULT_CPUS,
+            }
+          : undefined,
+      );
       // before anything that fills the page cache (the installs, the clone, the setup script): the kernel
       // leaves memory charged to the group that first used it, and cache charged outside `capped` isn't
       // reclaimed when `capped` fills. Never a gate: a sprite that can't take the cap is provisioned uncapped
       // (with the cap off there is nothing to set up, and a launch lifts an old one)
-      if (memory.spriteMemoryLimitMb > 0) {
+      // a v2 sprite's own limit is the size it was created with, so the server-wide cap, sized for Sprites 1, doesn't apply
+      if (memory.spriteMemoryLimitMb > 0 && env.sprites === "v1") {
         const { warning } = await ensureMemoryCap(sprites, name, memory);
         if (warning) log(`provisioning ${env.id}: ${warning}`);
       }

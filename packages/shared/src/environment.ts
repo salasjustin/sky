@@ -69,6 +69,17 @@ export type EnvironmentWebhookSpec = z.infer<typeof EnvironmentWebhookSpec>;
 /** The env secret an environment's webhook is signed with. */
 export const WEBHOOK_SECRET_NAME = "SKY_WEBHOOK_SECRET";
 
+/** Which Sprites generation hosts an environment's sandbox: `v2` is Fly's beta. Fixed when the environment is created. */
+export const SpritesVersion = z.enum(["v1", "v2"]);
+export type SpritesVersion = z.infer<typeof SpritesVersion>;
+
+/** What a v2 sprite is created with when the environment names no size. */
+export const V2_DEFAULT_MEMORY_GB = 16;
+export const V2_DEFAULT_CPUS = 8;
+/** The most a v2 sprite takes: `max_ram_gb` up to 32, `max_cpus` 1 to 16. */
+export const V2_MAX_MEMORY_GB = 32;
+export const V2_MAX_CPUS = 16;
+
 export const Environment = z.object({
   id: EnvironmentId,
   name: z.string().trim().min(1).max(100),
@@ -93,6 +104,12 @@ export const Environment = z.object({
   spriteName: z.string().min(1),
   /** Null until the post-setup checkpoint exists. */
   checkpointId: z.string().min(1).nullable(),
+  /** The Sprites generation of the sandbox; `v1` unless the environment was created on the beta. */
+  sprites: SpritesVersion.default("v1"),
+  /** A v2 sprite's memory in GB (1 to 32); null on v1, and on v2 until create fills in the default. Fixed at create. */
+  memoryGb: z.int().min(1).max(V2_MAX_MEMORY_GB).nullable().default(null),
+  /** A v2 sprite's vCPUs (1 to 16); null on v1, and on v2 until create fills in the default. Fixed at create. */
+  cpus: z.int().min(1).max(V2_MAX_CPUS).nullable().default(null),
   /** Max agents running at once in this environment's sprite. */
   concurrency: z.int().positive().default(3),
   /** Tool-name patterns whose calls wait for an approval decision. */

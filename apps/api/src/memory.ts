@@ -1,6 +1,11 @@
 import type { RunId } from "@sky/shared";
 import { redact } from "./redact.js";
-import { execInSprite, type SpriteOps, spriteCall } from "./sprites.js";
+import {
+  execInSprite,
+  readSpriteText,
+  type SpriteOps,
+  spriteCall,
+} from "./sprites.js";
 
 /** What `free -m` reports of a sprite, in MB. `availableMb` is what a new process can claim without swapping. */
 export type Memory = {
@@ -222,7 +227,7 @@ export async function collectDiagnostics(
     let raw: string;
     try {
       raw = await spriteCall(ops, spriteName, { op: "read-diagnostics" }, () =>
-        ops.client.sprite(spriteName).filesystem("/").readFile(path, "utf8"),
+        readSpriteText(ops, spriteName, path),
       );
     } finally {
       // best effort: a file left in /tmp holds nothing the sprite's own `ps` doesn't

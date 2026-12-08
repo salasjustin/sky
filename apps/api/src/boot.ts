@@ -102,8 +102,12 @@ export function boot(
   // the app redacts with it; the sweep drops each envVar it purges
   const secrets = KnownSecrets.fromConfig(config);
   const sprites = new SpritesClient(config.spritesToken);
+  const spritesBeta = config.spritesTokenBeta
+    ? new SpritesClient(config.spritesTokenBeta)
+    : undefined;
   const spriteOps: SpriteOps = {
     client: sprites,
+    betaClient: spritesBeta,
     log,
     secrets,
     timeoutMs: SPRITES_TIMEOUT_MS,
@@ -177,6 +181,7 @@ export function boot(
       db,
       config,
       sprites,
+      spritesBeta,
       log,
       nudgeDeliveries: dispatcher.nudge,
       onExecKilled: spriteOps.onExecKilled,

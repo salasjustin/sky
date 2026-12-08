@@ -83,6 +83,13 @@ export const environments = sqliteTable(
     spriteName: text("sprite_name").notNull(),
     checkpointId: text("checkpoint_id"),
     concurrency: integer().notNull().default(3),
+    // the Sprites generation hosting the sandbox, fixed at create; no CHECK, for the same reason as claude_fallback
+    sprites: text({ enum: ["v1", "v2"] })
+      .notNull()
+      .default("v1"),
+    // a v2 sprite's size, fixed at create; null on v1. No CHECK, so the API's limits can move with Fly's
+    memoryGb: integer("memory_gb"),
+    cpus: integer(),
     approvalPolicy: text("approval_policy", { mode: "json" })
       .$type<string[]>()
       .notNull()

@@ -23,6 +23,8 @@ import {
   POOL_CREDENTIAL,
   RebuildInput,
   Runtime,
+  V2_DEFAULT_CPUS,
+  V2_DEFAULT_MEMORY_GB,
 } from "@sky/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -39,7 +41,12 @@ import { redact } from "./redact.js";
 import { activeRunStatuses, type Tx } from "./runs.js";
 import { runtimeName } from "./runtime.js";
 import { hasSecret } from "./secrets.js";
-import { destroySprite, type SpriteOps, spriteNameFor } from "./sprites.js";
+import {
+  destroySprite,
+  NO_BETA_TOKEN,
+  type SpriteOps,
+  spriteNameIn,
+} from "./sprites.js";
 import { findUnpublishedWork, type UnpublishedWork } from "./unpublished.js";
 import { body, jsonBody } from "./validation.js";
 
@@ -49,6 +56,9 @@ const {
   setup,
   refresh,
   base,
+  sprites: spritesVersion,
+  memoryGb,
+  cpus,
   concurrency,
   approvalPolicy,
   autoApprove,
@@ -64,6 +74,9 @@ const EnvironmentInput = z.strictObject({
   setup,
   refresh,
   base,
+  sprites: spritesVersion,
+  memoryGb,
+  cpus,
   concurrency,
   approvalPolicy,
   autoApprove,
@@ -81,6 +94,10 @@ const EnvironmentPatch = z.strictObject({
   setup: setup.optional(),
   refresh: refresh.unwrap().optional(),
   base: base.unwrap().optional(),
+  // accepted only to refuse a change in a sentence that says why; see `FIXED_AT_CREATE`
+  sprites: spritesVersion.unwrap().optional(),
+  memoryGb: memoryGb.unwrap().optional(),
+  cpus: cpus.unwrap().optional(),
   concurrency: concurrency.unwrap().optional(),
   approvalPolicy: approvalPolicy.unwrap().optional(),
   autoApprove: z
@@ -98,6 +115,21 @@ const EnvironmentPatch = z.strictObject({
 
 /** What a request changes by itself without reprovisioning, so one may land while a run is active: a run reads `refresh` as it launches, and the webhook as each event is delivered. */
 const liveFields = new Set(["refresh", "webhook"]);
+
+const FIXED_AT_CREATE = ["sprites", "memoryGb", "cpus"] as const;
+
+/** Whether a body names a Sprites generation or size that differs from what the environment has, for a refusal. */
+const fixedFieldChange = (
+  patch: Partial<Record<(typeof FIXED_AT_CREATE)[number], unknown>>,
+  env: EnvRow,
+) =>
+  FIXED_AT_CREATE.find(
+    (key) => patch[key] !== undefined && patch[key] !== env[key],
+  );
+
+/** The refusal for `sprites`, `memoryGb` and `cpus` on a request that isn't a create: they pick the sandbox itself. */
+const fixedAtCreate = (field: string) =>
+  `${field} is fixed when an environment is created: the sprite's generation and size can't change after, so create a new environment instead`;
 
 /** `null` returns the environment to following its `SKY_RUNTIME` secret. */
 const RuntimeInput = z.strictObject({ runtime: Runtime.nullable() });
@@ -133,6 +165,9 @@ const present = (db: Db | Tx, row: EnvRow) => ({
     status: row.status,
     spriteName: row.spriteName,
     checkpointId: row.checkpointId,
+    sprites: row.sprites,
+    memoryGb: row.memoryGb,
+    cpus: row.cpus,
     concurrency: row.concurrency,
     approvalPolicy: row.approvalPolicy,
     autoApprove: row.autoApprove,
@@ -331,6 +366,20 @@ export function environmentRoutes(
             unknownBase(input.base, profiles),
           );
         }
+        if (input.sprites === "v2" && !sprites.betaClient) {
+          return apiError(c, 400, "sprites_v2_unavailable", NO_BETA_TOKEN);
+        }
+        if (
+          input.sprites === "v1" &&
+          (input.memoryGb !== null || input.cpus !== null)
+        ) {
+          return apiError(
+            c,
+            400,
+            "invalid_size",
+            "memoryGb and cpus size a Sprites 2 sandbox; set sprites: v2 to use them",
+          );
+        }
         const id = mintId("env");
         const row = nameTakenOnConflict(() =>
           c.var.db.transaction(
@@ -340,9 +389,16 @@ export function environmentRoutes(
                 .insert(environments)
                 .values({
                   ...input,
+                  // a v2 sprite's size is stored as created, so a later change of the defaults moves no environment
+                  ...(input.sprites === "v2"
+                    ? {
+                        memoryGb: input.memoryGb ?? V2_DEFAULT_MEMORY_GB,
+                        cpus: input.cpus ?? V2_DEFAULT_CPUS,
+                      }
+                    : {}),
                   id,
                   status: "provisioning",
-                  spriteName: spriteNameFor(id),
+                  spriteName: spriteNameIn(input.sprites, id),
                   checkpointId: null,
                 })
                 .returning()
@@ -397,6 +453,8 @@ export function environmentRoutes(
             (tx) => {
               const env = findEnv(tx, id);
               if (!env) return { kind: "not_found" } as const;
+              const fixed = fixedFieldChange(patch, env);
+              if (fixed) return { kind: "fixed", field: fixed } as const;
               // a run takes `refresh` into its env file at launch, so one already going keeps the script it
               // started with: a body carrying only `refresh` may land mid-run, and later launches take the new one.
               // The webhook is read as each event is delivered, so it is as safe to change.
@@ -492,6 +550,13 @@ export function environmentRoutes(
         switch (outcome.kind) {
           case "not_found":
             return apiError(c, 404, "not_found", notFound);
+          case "fixed":
+            return apiError(
+              c,
+              400,
+              "field_fixed",
+              fixedAtCreate(outcome.field),
+            );
           case "run_active":
             return apiError(c, 409, "run_active", runActive);
           case "provisioning":

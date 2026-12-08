@@ -112,8 +112,10 @@ import {
 } from "./secrets.js";
 import {
   execInSprite,
+  keepSpriteAwake,
   type SpriteOps,
   spriteExists,
+  spriteVersionOf,
   startDetached,
   writeSpriteFile,
 } from "./sprites.js";
@@ -125,6 +127,7 @@ import {
 // own start; a hold that outlasts it is given up on, and the sprite is left to the runner's hold, if any
 const SPRITE_API_SOCKET = "/.sprite/api.sock";
 const HOLD_EXPIRE = "2m";
+const HOLD_EXPIRE_MS = 120_000;
 const CURL_MAX_TIME_S = 5;
 const HOLD_TIMEOUT_MS = 10_000;
 
@@ -157,6 +160,52 @@ export const holdArgv = (runId: RunId) =>
 
 /** The exec that deletes the run's keep-awake task. */
 export const releaseArgv = (runId: RunId) => taskArgv(runId, "DELETE", []);
+
+/**
+ * Takes the hold that keeps the run's sprite awake for `HOLD_EXPIRE`. On Sprites 1 it is the run's
+ * keep-awake task, taken by a curl on the sprite's own socket. A v2 sprite is held by the API's
+ * keep-awake lease instead, the same two minutes, which needs no exec and so no awake sprite to
+ * ask; the runner's own refreshes then carry the hold on, as they do on v1. Throws when the hold fails.
+ */
+async function takeHold(
+  sprites: SpriteOps,
+  spriteName: string,
+  runId: RunId,
+): Promise<void> {
+  if (spriteVersionOf(spriteName) === "v2") {
+    await keepSpriteAwake(sprites, spriteName, HOLD_EXPIRE_MS, {
+      op: "hold",
+      timeoutMs: HOLD_TIMEOUT_MS,
+    });
+    return;
+  }
+  const out = await execInSprite(sprites, spriteName, holdArgv(runId), {
+    op: "hold",
+    timeoutMs: HOLD_TIMEOUT_MS,
+  });
+  if (out.exitCode !== 0) {
+    throw new Error(`curl exit ${out.exitCode}: ${out.stderr.trim()}`);
+  }
+}
+
+/**
+ * Lets the run's sprite pause on its next idle window. A v1 hold is a task, deleted here; a v2 lease
+ * can't be taken back and lapses within `HOLD_EXPIRE` by itself, so there is nothing to send.
+ */
+async function dropHold(
+  sprites: SpriteOps,
+  spriteName: string,
+  runId: RunId,
+): Promise<void> {
+  if (spriteVersionOf(spriteName) === "v2") return;
+  const out = await execInSprite(sprites, spriteName, releaseArgv(runId), {
+    op: "release",
+    timeoutMs: HOLD_TIMEOUT_MS,
+  });
+  if (out.exitCode !== 0 && !isMissingTask(out)) {
+    throw new Error(`curl exit ${out.exitCode}: ${out.stderr.trim()}`);
+  }
+}
 
 /**
  * Whether a task curl failed on a 404, the Tasks API's answer for a task that doesn't exist. `-f`
@@ -289,13 +338,7 @@ export async function wakeDecidedRun(
     return "unknown";
   }
   try {
-    const out = await execInSprite(sprites, spriteName, holdArgv(runId), {
-      op: "hold",
-      timeoutMs: HOLD_TIMEOUT_MS,
-    });
-    if (out.exitCode !== 0) {
-      throw new Error(`curl exit ${out.exitCode}: ${out.stderr.trim()}`);
-    }
+    await takeHold(sprites, spriteName, runId);
   } catch (err) {
     // the runner holds the sprite itself once it reads the decision
     log(`holding ${spriteName} for ${runId} after its decision failed: ${err}`);
@@ -730,15 +773,7 @@ export function createLauncher({
   async function holdSprite(launch: Launch, onFail: string): Promise<void> {
     try {
       await step(launch, "hold sprite", async () => {
-        const out = await execInSprite(
-          sprites,
-          launch.spriteName,
-          holdArgv(launch.runId),
-          { op: "hold", timeoutMs: HOLD_TIMEOUT_MS },
-        );
-        if (out.exitCode !== 0) {
-          throw new Error(`curl exit ${out.exitCode}: ${out.stderr.trim()}`);
-        }
+        await takeHold(sprites, launch.spriteName, launch.runId);
       });
     } catch (err) {
       log(`launching ${launch.runId}: hold sprite failed, ${onFail}: ${err}`);
@@ -752,15 +787,7 @@ export function createLauncher({
    */
   async function releaseSprite(launch: Launch): Promise<void> {
     try {
-      const out = await execInSprite(
-        sprites,
-        launch.spriteName,
-        releaseArgv(launch.runId),
-        { op: "release", timeoutMs: HOLD_TIMEOUT_MS },
-      );
-      if (out.exitCode !== 0 && !isMissingTask(out)) {
-        throw new Error(`curl exit ${out.exitCode}: ${out.stderr.trim()}`);
-      }
+      await dropHold(sprites, launch.spriteName, launch.runId);
     } catch (err) {
       log(
         `launching ${launch.runId}: releasing the sprite hold failed: ${err}`,
@@ -1030,7 +1057,14 @@ export function createLauncher({
     // the cgroup first, so the check below counts against its cap; a sprite that can't take it is
     // launched on uncapped, with one warning on the run
     const { cap, warning } = await step(launch, "memory cap", () =>
-      ensureMemoryCap(sprites, launch.spriteName, config),
+      // a v2 sprite is limited by the size it was created with; the server-wide cap, sized for Sprites 1, is lifted there
+      ensureMemoryCap(
+        sprites,
+        launch.spriteName,
+        spriteVersionOf(launch.spriteName) === "v2"
+          ? { ...config, spriteMemoryLimitMb: 0 }
+          : config,
+      ),
     );
     if (warning) {
       log(`launching ${launch.runId}: ${warning}`);

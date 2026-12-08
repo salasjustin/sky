@@ -211,6 +211,13 @@
       "when": 1796479222314,
       "tag": "0029_lean_nomad",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1796703421502,
+      "tag": "0030_redundant_yellow_claw",
+      "breakpoints": true
     }
   ]
 }

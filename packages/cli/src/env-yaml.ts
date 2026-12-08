@@ -17,6 +17,12 @@ export function envYaml(
     setup: env.setup,
     refresh: env.refresh,
     base: env.base,
+    // generation and size only mean something on v2, so an exported v1 file is as it was
+    ...(env.sprites === "v2" && {
+      sprites: env.sprites,
+      memoryGb: env.memoryGb,
+      cpus: env.cpus,
+    }),
     concurrency: env.concurrency,
     approvalPolicy: env.approvalPolicy,
     autoApprove: env.autoApprove,

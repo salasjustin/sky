@@ -32,6 +32,8 @@ const configSchema = z
       .min(32)
       .regex(/^[A-Za-z0-9._~+/-]+=*$/),
     SPRITES_TOKEN: z.string().min(1),
+    /** The Sprites 2 beta org's key; without it the server starts and refuses to create a v2 environment. */
+    SPRITES_TOKEN_BETA: z.string().min(1).optional(),
     DATA_DIR: z.string().min(1),
     PORT: z.coerce.number().int().min(1).max(65535).default(8080),
     CLAUDE_CODE_OAUTH_TOKEN: z.string().min(1),
@@ -97,6 +99,8 @@ const configSchema = z
 export type Config = {
   apiKey: string;
   spritesToken: string;
+  /** The Sprites 2 beta key; undefined when the server has none. */
+  spritesTokenBeta?: string;
   dataDir: string;
   port: number;
   /** The default credential, `CLAUDE_CODE_OAUTH_TOKEN`. */
@@ -194,6 +198,7 @@ export function loadConfig(
       config: {
         apiKey: e.SKY_API_KEY,
         spritesToken: e.SPRITES_TOKEN,
+        spritesTokenBeta: e.SPRITES_TOKEN_BETA,
         dataDir: e.DATA_DIR,
         port: e.PORT,
         claudeOauthToken: e.CLAUDE_CODE_OAUTH_TOKEN,

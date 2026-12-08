@@ -163,3 +163,25 @@ test("the Claude fields stay absent when the file omits them, and are read when 
     },
   });
 });
+
+test("a file may name its Sprites generation and v2 size, which are no default when left out", () => {
+  const given = parseSpec(
+    "name: web\nrepo: acme/web\nsetup: x\nsprites: v2\nmemoryGb: 24\ncpus: 4\n",
+    "env.yaml",
+  );
+  expect(given.ok && given.spec).toMatchObject({
+    sprites: "v2",
+    memoryGb: 24,
+    cpus: 4,
+  });
+  const omitted = parseSpec(
+    "name: web\nrepo: acme/web\nsetup: x\n",
+    "env.yaml",
+  );
+  expect(omitted.ok && "sprites" in omitted.spec).toBe(false);
+  const bad = parseSpec(
+    "name: web\nrepo: acme/web\nsetup: x\nsprites: v3\ncpus: 64\n",
+    "env.yaml",
+  );
+  expect(bad.ok).toBe(false);
+});

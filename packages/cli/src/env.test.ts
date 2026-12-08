@@ -75,6 +75,27 @@ test("env show by id prints the environment", async () => {
   );
 });
 
+test("env show names a v2 environment's generation and size, and says nothing extra of a v1 one", async () => {
+  const v2 = envJson({ sprites: "v2", memoryGb: 24, cpus: 4 });
+  server.use(
+    http.get(`${apiUrl}/v1/environments`, () =>
+      HttpResponse.json({ data: [v2] }),
+    ),
+    http.get(`${apiUrl}/v1/environments/env_1`, () => HttpResponse.json(v2)),
+  );
+  const r = await runCli(["env", "show", "env_1"]);
+  expect(r.stdout).toBe(
+    "env_1 ready acme/web web\nruntime: default (the SKY_RUNTIME secret, else claude-code)\nsprites: v2 (Fly's beta), 24 GB memory, 4 CPUs\n",
+  );
+  server.use(
+    http.get(`${apiUrl}/v1/environments/env_1/secrets`, () =>
+      HttpResponse.json({ data: [] }),
+    ),
+  );
+  const yaml = await runCli(["env", "show", "env_1", "--yaml"]);
+  expect(yaml.stdout).toMatch(/^sprites: v2\nmemoryGb: 24\ncpus: 4$/m);
+});
+
 test("env show says a refresh script is set, without printing it", async () => {
   const script = "git -C ~/k pull --ff-only\nmake build";
   server.use(

@@ -36,13 +36,19 @@ export class KnownSecrets {
       Partial<
         Pick<
           Config,
-          "claudeOauthTokens" | "anthropicApiKey" | "anthropicApiKeys"
+          | "claudeOauthTokens"
+          | "anthropicApiKey"
+          | "anthropicApiKeys"
+          | "spritesTokenBeta"
         >
       >,
   ): KnownSecrets {
     const secrets = new KnownSecrets();
     secrets.add("SKY_API_KEY", config.apiKey);
     secrets.add("SPRITES_TOKEN", config.spritesToken);
+    if (config.spritesTokenBeta) {
+      secrets.add("SPRITES_TOKEN_BETA", config.spritesTokenBeta);
+    }
     secrets.add("CLAUDE_CODE_OAUTH_TOKEN", config.claudeOauthToken);
     for (const [name, token] of Object.entries(
       config.claudeOauthTokens ?? {},
