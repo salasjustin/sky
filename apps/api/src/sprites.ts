@@ -171,8 +171,7 @@ export const baseSpriteLabels = (envId: string, repo: string) => [
  * digits, `_` and `:` passed in that create, so a v2 label keeps those and puts `_` for any other
  * character: `repo:owner/name` goes out as `repo:owner_name`.
  */
-export const v2Label = (label: string) =>
-  label.replace(/[^A-Za-z0-9_:]/g, "_");
+export const v2Label = (label: string) => label.replace(/[^A-Za-z0-9_:]/g, "_");
 
 /**
  * Creates the sprite unless it exists, so a rerun after any interruption starts from one, then
