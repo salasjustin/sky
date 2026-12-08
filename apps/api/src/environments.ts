@@ -194,13 +194,16 @@ const present = (db: Db | Tx, row: EnvRow, serverMemoryLimitMb: number) => ({
     owner: row.owner ?? null,
     webhook: webhookOf(db, row),
   } satisfies Environment),
-  // the limit Sky caps this environment's work below, and whose it is; 0 is the cap off for the whole server
-  memory: (serverMemoryLimitMb <= 0 || row.memoryMb == null
-    ? { limitMb: serverMemoryLimitMb, source: "server" }
-    : {
-        limitMb: row.memoryMb,
-        source: "environment",
-      }) satisfies EnvironmentMemory,
+  // the limit Sky caps this environment's work below, and whose it is; 0 is the cap off, for the whole server
+  // or for a v2 sprite, where neither the server's limit nor `memoryMb` is applied (its limit is `memoryGb`)
+  memory: (row.sprites === "v2"
+    ? { limitMb: 0, source: "server" }
+    : serverMemoryLimitMb <= 0 || row.memoryMb == null
+      ? { limitMb: serverMemoryLimitMb, source: "server" }
+      : {
+          limitMb: row.memoryMb,
+          source: "environment",
+        }) satisfies EnvironmentMemory,
   // set while the env's sprite isn't answering; `status` stays what provisioning left it
   health:
     row.health === null

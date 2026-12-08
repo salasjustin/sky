@@ -125,6 +125,21 @@ test("a v2 environment with no size gets 16 GB and 8 CPUs, stored as created", a
   expect(await shown.json()).toMatchObject({ memoryGb: 16, cpus: 8 });
 });
 
+test("a v2 environment reports no memory cap, even with a memoryMb, which is stored but not applied", async () => {
+  const app = appWith(true);
+  const res = await post(app, { ...base, sprites: "v2", memoryMb: 12288 });
+  expect(res.status).toBe(202);
+  const created = (await res.json()) as { id: string };
+  const shown = await app.request(`/v1/environments/${created.id}`, {
+    headers: auth,
+  });
+  expect(await shown.json()).toMatchObject({
+    memoryMb: 12288,
+    memory: { limitMb: 0, source: "server" },
+  });
+  await settled(app, created.id);
+});
+
 test("a size past v2's limits, or a size on a v1 environment, is a 400 and creates nothing", async () => {
   const app = appWith(true);
   for (const body of [
