@@ -153,6 +153,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let retry: { order: string[]; was: string[]; name: string } | null = null;
     let dragging = false;
     let renderDeferred = false;
+    // the control to put keyboard focus on after the next render, when the one pressed is gone
+    let pendingFocus: string | null = null;
 
     const tabFromHash = (): Tab =>
       location.hash === "#/subscriptions" ? "subscriptions" : "environments";
@@ -240,19 +242,26 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                       rowFeedback,
                       switchFeedback,
                       onToggle: () => void toggle(),
-                      onUndo: () =>
-                        undo &&
-                        void writeOrder(undo.order, undo.was, undo.name, false),
-                      onRetry: () =>
-                        retry &&
+                      onUndo: () => {
+                        if (!undo) return;
+                        pendingFocus = `grip-${undo.name}`;
+                        void writeOrder(undo.order, undo.was, undo.name, false);
+                      },
+                      onRetry: () => {
+                        if (!retry) return;
+                        pendingFocus = `grip-${retry.name}`;
                         void writeOrder(
                           retry.order,
                           retry.was,
                           retry.name,
                           true,
-                        ),
-                      onRetrySwitch: () =>
-                        retrySwitch !== null && void toggle(retrySwitch),
+                        );
+                      },
+                      onRetrySwitch: () => {
+                        if (retrySwitch === null) return;
+                        pendingFocus = "switch";
+                        void toggle(retrySwitch);
+                      },
                     }),
         });
       } else {
@@ -295,10 +304,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
               void writeOrder(order, orderedNames(), moved, true),
           })
         : undefined;
-      if (focusKey)
+      const wanted = pendingFocus ?? focusKey;
+      if (wanted)
         for (const el of screen.querySelectorAll<HTMLElement>("[data-key]"))
-          if (el.dataset.key === focusKey && !el.hasAttribute("disabled")) {
+          if (el.dataset.key === wanted && !el.hasAttribute("disabled")) {
             el.focus();
+            if (wanted === pendingFocus) pendingFocus = null;
             break;
           }
       if (selected) selectMessage(selected);
@@ -396,7 +407,17 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         `Saved the new order, ${name} is at position ${order.indexOf(name) + 1} of ${order.length}`,
       );
       render();
-      void readCredentials();
+      // what the server holds now, which another admin's save in the gap may have changed: it replaces the local copy
+      try {
+        const list = await api.credentials();
+        if (mine !== seq) return;
+        creds = list.data;
+        serverExhaust = list.exhaustFirst ?? false;
+        localOrder = null;
+        render();
+      } catch {
+        // the next read tries again
+      }
     }
 
     /** Switches "use up before the others" to `want` (the opposite of what shows, unless retrying a failed change). */

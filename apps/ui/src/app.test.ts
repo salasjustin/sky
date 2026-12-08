@@ -26,6 +26,8 @@ type World = {
   failWrites: boolean;
   /** When set, the next order write waits for this promise before it lands. */
   holdNext: Promise<void> | undefined;
+  /** After an order write lands, the server holds this order instead, as if another admin saved in the gap. */
+  rewriteAfterPut: string[] | undefined;
   down: boolean;
   deny: Set<string>;
   expire: boolean;
@@ -68,6 +70,7 @@ function makeWorld(): World {
     exhaustFirst: true,
     failWrites: false,
     holdNext: undefined,
+    rewriteAfterPut: undefined,
     down: false,
     deny: new Set(),
     expire: false,
@@ -187,7 +190,7 @@ function fakeFetch(w: World) {
         if (w.failWrites)
           return json({ error: { code: "boom", message: "no" } }, 500);
         const { order } = JSON.parse(String(init?.body)) as { order: string[] };
-        w.order = order;
+        w.order = w.rewriteAfterPut ?? order;
         return json({ order });
       }
       if (path === "/v1/claude-credentials/pool" && method === "PUT") {
@@ -709,7 +712,7 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
   ).toEqual([JSON.stringify({ exhaustFirst: false })]);
   expect(w.exhaustFirst).toBe(false);
   expect(text()).toContain(
-    "Default is preferred. Use is spread by what each has left",
+    "Default is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out",
   );
 });
 
@@ -722,7 +725,7 @@ test("a failed switch goes back, says Couldn't save beside it, and Try again wri
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
   expect(q("h1")?.textContent).toBe("Default is used first");
   w.failWrites = false;
-  click("retry-save");
+  click("retry-switch");
   await vi.waitFor(() =>
     expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false"),
   );
@@ -937,4 +940,77 @@ test("while offline the page is not rebuilt each second: only the countdown chan
   });
   expect(q("h1")).toBe(heading);
   expect(q(".lost")).toBe(banner);
+});
+
+const active = () =>
+  (document.activeElement as HTMLElement | null)?.dataset?.key;
+
+test("after Undo the keyboard is on the moved row's handle", async () => {
+  await onSubscriptions(makeWorld());
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(key("undo")).not.toBeNull());
+  key("undo")?.focus();
+  click("undo");
+  await vi.waitFor(() => expect(rowNames()[0]).toBe("default (hi@)"));
+  expect(active()).toBe("grip-proton");
+});
+
+test("after Try again on a row the keyboard is on its handle, and after Try again on the switch it is on the switch", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  w.failWrites = true;
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(key("retry-save")).not.toBeNull());
+  key("retry-save")?.focus();
+  w.failWrites = false;
+  click("retry-save");
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+  expect(active()).toBe("grip-proton");
+  w.failWrites = true;
+  click("switch");
+  await vi.waitFor(() => expect(key("retry-switch")).not.toBeNull());
+  // the row's and the switch's Try again are different controls
+  expect(key("retry-save")).toBeNull();
+  key("retry-switch")?.focus();
+  w.failWrites = false;
+  click("retry-switch");
+  await vi.waitFor(() =>
+    expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false"),
+  );
+  expect(active()).toBe("switch");
+});
+
+test("after a save the page shows the order the server holds, not its local copy", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  // another admin saved a different order in the gap, so the read after this save sees theirs
+  w.rewriteAfterPut = ["work", "proton", "default (hi@)", "api-key"];
+  moveUp("proton", 1);
+  await vi.waitFor(() =>
+    expect(rowNames()).toEqual(["work", "proton", "default (hi@)", "api-key"]),
+  );
+});
+
+test("the Environments table gives each cell its column name for a screen reader", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(q('[data-env="env_a"]')).not.toBeNull());
+  const table = q('[role="table"]');
+  expect(table?.getAttribute("aria-label")).toBe("Environments");
+  const heads = [
+    ...(table?.querySelectorAll('[role="columnheader"]') ?? []),
+  ].map((c) => c.textContent);
+  expect(heads).toEqual(["Environment", "PM", "State", "For", "Actions"]);
+  const row = q('[data-env="env_a"]');
+  expect(row?.getAttribute("role")).toBe("row");
+  const cells = [...(row?.querySelectorAll('[role="cell"]') ?? [])];
+  // the same five columns as the headers; the lane is a drawing and stays out of the table
+  expect(cells).toHaveLength(5);
+  expect(cells.map((c) => c.textContent).slice(0, 2)).toEqual([
+    "design-system",
+    "Pia",
+  ]);
+  expect(row?.querySelector(".lane")?.getAttribute("aria-hidden")).toBe("true");
+  expect(table?.querySelectorAll('[role="rowgroup"]').length).toBeGreaterThan(
+    0,
+  );
 });

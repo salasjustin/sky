@@ -138,14 +138,16 @@ const help = (io: Io) => `Usage:
       server holds, once, by the name the list prints. Sets their weights
       from the order. Needs the admin key.
   sky claude-credentials exhaust-first <on|off> [options]
-      On: a pool uses its top-ranked credential until it is limited before
-      moving down. Off: it scores each credential by its weight times the
-      room it has left. Needs the admin key.
+      On: a pool uses its top-ranked credential, an API key included where it
+      is ranked, until it is limited before moving down. Off: it scores each
+      subscription by its weight times the room it has left (one never read
+      counts as full room) and uses an API key only once every subscription
+      is out, the top-ranked one in credit first. Needs the admin key.
   sky claude-credentials set-weight <name> <weight> [options]
       Set a subscription's weight, a whole number from 1 to 100: with
       exhaust-first on a pool uses the highest-weight subscription that isn't
       limited or refused; off, each scores its weight times the room it has
-      left. Ties go by weight, then a stored weight before none, then a
+      left, and an API key is used only once every subscription is out. Ties go by weight, then a stored weight before none, then a
       subscription before an API key, then name. One with no weight counts
       as 1. Subscriptions only, not API keys. Needs
       the admin key.

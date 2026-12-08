@@ -74,13 +74,18 @@ export function heading(order: Credential[], exhaustFirst: boolean) {
   const top = order[0];
   if (!top) return "No credentials";
   const name = spoken(top);
-  return exhaustFirst ? `${name} is used first` : `${name} is preferred`;
+  if (exhaustFirst) return `${name} is used first`;
+  // with the switch off an API key is the last resort, wherever it is ranked
+  return top.kind === "api-key"
+    ? "Subscriptions are preferred"
+    : `${name} is preferred`;
 }
 
 /** The line under the switch. */
 export function switchNote(top: Credential, exhaustFirst: boolean) {
   const name = spoken(top);
-  return exhaustFirst
-    ? `${name} is used until it's limited, then the next`
-    : `${name} is preferred. Use is spread by what each has left`;
+  if (exhaustFirst) return `${name} is used until it's limited, then the next`;
+  return top.kind === "api-key"
+    ? "Subscriptions come first, spread by what each has left. API keys are used only once every subscription is out"
+    : `${name} is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out`;
 }

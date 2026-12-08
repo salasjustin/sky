@@ -65,7 +65,11 @@ test("the heading names the top row: used first with the switch on, preferred wi
   expect(heading(rows, true)).toBe("Default is used first");
   expect(heading(rows, false)).toBe("Default is preferred");
   expect(heading([cred("proton"), ...rows], true)).toBe("Proton is used first");
-  expect(heading([key("api-key")], false)).toBe("API key is preferred");
+  // with the switch off an API key is the last resort, so it is never named the preferred one
+  expect(heading([key("api-key")], false)).toBe("Subscriptions are preferred");
+  expect(switchNote(key("api-key"), false)).toContain(
+    "only once every subscription is out",
+  );
   expect(heading([], true)).toBe("No credentials");
 });
 
@@ -75,7 +79,7 @@ test("the line under the switch follows the switch", () => {
     "Proton is used until it's limited, then the next",
   );
   expect(switchNote(top, false)).toBe(
-    "Proton is preferred. Use is spread by what each has left",
+    "Proton is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out",
   );
 });
 

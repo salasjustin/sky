@@ -324,12 +324,17 @@ function itemRow(item: Item, v: EnvView) {
     {
       class: item.blocked ? "row grid" : "row sm grid",
       "data-env": item.env.id,
+      role: "row",
     },
-    h("div", { class: "env" }, item.env.name),
-    h("div", { class: owner ? "pm" : "pm none" }, owner ?? "Not set"),
+    h("div", { class: "env", role: "cell" }, item.env.name),
     h(
       "div",
-      { class: `st ${item.tone}` },
+      { class: owner ? "pm" : "pm none", role: "cell" },
+      owner ?? "Not set",
+    ),
+    h(
+      "div",
+      { class: `st ${item.tone}`, role: "cell" },
       icon(item.icon),
       h(
         "div",
@@ -345,11 +350,11 @@ function itemRow(item: Item, v: EnvView) {
           : null,
       ),
     ),
-    h("div", { class: "for fig" }, item.forText),
+    h("div", { class: "for fig", role: "cell" }, item.forText),
     lane(item.segments, v.now, v.offline),
     h(
       "div",
-      { class: "act" },
+      { class: "act", role: "cell" },
       button,
       item.blocked && state === "select"
         ? h("span", { class: "hint" }, v.hint)
@@ -377,39 +382,58 @@ export function environmentsView(v: EnvView) {
       title,
       h("span", { class: "fig" }, String(count)),
     );
+  // a table for a screen reader: the column names are read with each cell, the groups are row groups,
+  // and the lane (a drawing) stays out of it, its header too
+  const head = (text: string, cls = "") =>
+    h("div", { class: cls, role: "columnheader" }, text);
   return h(
     "main",
     { class: "envs" },
+    axis(v.now, v.offline, "axis axis-m"),
     h(
       "div",
-      { class: "grid cols", "aria-hidden": "true" },
-      h("div", {}, "Environment"),
-      h("div", {}, "PM"),
-      h("div", {}, "State"),
-      h("div", { class: "r" }, "For"),
-      axis(v.now, v.offline, "axis"),
-      h("div", {}),
-    ),
-    axis(v.now, v.offline, "axis axis-m"),
-    overview.blocked.length > 0
-      ? h(
-          "ul",
-          { class: "rows" },
-          ...overview.blocked.map((i) => itemRow(i, v)),
-        )
-      : null,
-    overview.running.length > 0
-      ? h(
-          "section",
-          {},
-          group("Running", overview.running.length),
-          h(
+      { role: "table", "aria-label": "Environments" },
+      h(
+        "div",
+        { class: "grid cols", role: "row" },
+        head("Environment"),
+        head("PM"),
+        head("State"),
+        head("For", "r"),
+        h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
+        head("Actions", "sr"),
+      ),
+      overview.blocked.length > 0
+        ? h(
             "ul",
-            { class: "rows" },
-            ...overview.running.map((i) => itemRow(i, v)),
-          ),
-        )
-      : null,
+            {
+              class: "rows",
+              role: "rowgroup",
+              "aria-label": "Blocked or not running",
+            },
+            ...overview.blocked.map((i) => itemRow(i, v)),
+          )
+        : null,
+      overview.running.length > 0
+        ? h(
+            "section",
+            {
+              role: "rowgroup",
+              "aria-label": `Running, ${overview.running.length}`,
+            },
+            h(
+              "div",
+              { "aria-hidden": "true" },
+              group("Running", overview.running.length),
+            ),
+            h(
+              "ul",
+              { class: "rows", role: "presentation" },
+              ...overview.running.map((i) => itemRow(i, v)),
+            ),
+          )
+        : null,
+    ),
     overview.idle.length > 0
       ? h(
           "div",
@@ -513,6 +537,7 @@ function feedbackEl(
   fb: Feedback,
   actions: { undo?: () => void; retry: () => void },
   cls = "cf",
+  retryKey = "retry-save",
 ) {
   if (fb.kind === "none") return null;
   if (fb.kind === "saved")
@@ -542,7 +567,7 @@ function feedbackEl(
       {
         type: "button",
         class: "btn",
-        "data-key": "retry-save",
+        "data-key": retryKey,
         click: actions.retry,
       },
       "Try again",
@@ -606,6 +631,7 @@ function subRow(c: Credential, index: number, v: SubsView) {
                 v.switchFeedback,
                 { retry: v.onRetrySwitch },
                 "cf bare",
+                "retry-switch",
               ),
             ),
             h("p", { class: "sx" }, switchNote(c, v.exhaustFirst)),
