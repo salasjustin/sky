@@ -1,7 +1,7 @@
 import { agents, type Db, environments, runs } from "@sky/db";
 import type { RunId } from "@sky/shared";
 import { eq, inArray } from "drizzle-orm";
-import { eventText } from "./redact.js";
+import { eventText, redact } from "./redact.js";
 import { recordEvent } from "./runs.js";
 import {
   endKeepAwake,
@@ -95,7 +95,12 @@ export function createLeases({
     } catch (err) {
       held.set(spriteName, state);
       const detail = err instanceof Error ? err.message : String(err);
-      log(`renewing the keep-awake lease of ${spriteName} failed: ${detail}`);
+      log(
+        redact(
+          `renewing the keep-awake lease of ${spriteName} failed: ${detail}`,
+          [...ops.secrets.values()],
+        ),
+      );
       state.failing = true;
       const fresh = runIds.filter((id) => !state.warned.has(id));
       if (fresh.length === 0) return;
@@ -119,7 +124,12 @@ export function createLeases({
         timeoutMs: LEASE_CALL_TIMEOUT_MS,
       });
     } catch (err) {
-      log(`ending the keep-awake lease of ${spriteName} failed: ${err}`);
+      log(
+        redact(
+          `ending the keep-awake lease of ${spriteName} failed: ${err}`,
+          [...ops.secrets.values()],
+        ),
+      );
     }
   }
 

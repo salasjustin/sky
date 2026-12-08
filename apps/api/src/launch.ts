@@ -81,7 +81,7 @@ import {
   WITH_PACKAGE_MANAGERS,
   WORKTREES_DIR,
 } from "./provision.js";
-import { eventText, type KnownSecrets } from "./redact.js";
+import { eventText, type KnownSecrets, REDACTION_MARGIN } from "./redact.js";
 import type { BundleInstaller } from "./runner-bundle.js";
 import {
   activeRunOf,
@@ -236,9 +236,10 @@ const RUNNER_COMMAND = `${WITH_PACKAGE_MANAGERS} && set -a && . "$ENV_FILE" && s
  * is started under `setsid nohup` inside the session, with its output in `<run>.start.log`, and the
  * session leaves it running. The session stays the launch watch: it checks the runner's pid after
  * `$2` seconds, and exits nonzero with the log's tail when the runner is gone, so an early failure
- * still fails the launch with its output. `$1` is `RUNNER_COMMAND`.
+ * still fails the launch with its output. The tail is longer than the one the error keeps, by the
+ * margin the watch redacts across, so a secret the cut falls inside is whole to the redaction. `$1` is `RUNNER_COMMAND`.
  */
-export const V2_RUNNER_START = `LOG="/workspace/runs/$RUN_ID.start.log"; setsid nohup bash -c "$1" >"$LOG" 2>&1 </dev/null & pid=$!; sleep "$2"; if kill -0 "$pid" 2>/dev/null; then exit 0; fi; tail -c ${OUTPUT_TAIL} "$LOG"; exit 1`;
+export const V2_RUNNER_START = `LOG="/workspace/runs/$RUN_ID.start.log"; setsid nohup bash -c "$1" >"$LOG" 2>&1 </dev/null & pid=$!; sleep "$2"; if kill -0 "$pid" 2>/dev/null; then exit 0; fi; tail -c ${OUTPUT_TAIL + REDACTION_MARGIN} "$LOG"; exit 1`;
 
 /**
  * The argv that starts the runner: the plain command on v1, and on v2 `V2_RUNNER_START`, whose check
