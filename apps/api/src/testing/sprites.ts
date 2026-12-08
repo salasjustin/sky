@@ -140,8 +140,6 @@ export function stubSprites() {
     createBodies: new Map<string, { config?: Record<string, unknown> }>(),
     /** Each `POST …/keep-awake` lease on a v2 sprite. */
     keepAwake: [] as { sprite: string; durationMs: number }[],
-    /** The ids of each `POST …/restore` on a v2 sprite, by name. */
-    restores: [] as { sprite: string; id: string }[],
     /** WebSocket exec connections the client has not closed. */
     openSockets: 0,
     // answers `sha256sum <path>` and `mv -f <from> <to>` from `files`, as coreutils would
@@ -353,6 +351,8 @@ export function stubSprites() {
         return new HttpResponse(null, { status: 401 });
       wire.createBodies.set(name, body);
       wire.calls.push(`create ${name}`);
+      // a create that takes as long as the test holds it, as a v2 create does while its sprite boots
+      await wire.gate(`create ${name}`);
       if (!VALID_NAME.test(name)) return invalidName();
       if (wire.createStatus !== 201) {
         return HttpResponse.json(
@@ -567,21 +567,6 @@ export function stubSprites() {
       wire.keepAwake.push({ sprite: name, durationMs: duration_ms });
       return HttpResponse.json({ until_ms: Date.now() + duration_ms });
     }),
-    http.post(`${SPRITES}/:name/restore`, async ({ request, params }) => {
-      const name = String(params.name);
-      if (!authorized(request, name))
-        return new HttpResponse(null, { status: 401 });
-      wire.calls.push(`restore ${name}`);
-      if (spriteVersionOf(name) !== "v2" || !wire.sprites.has(name)) {
-        return HttpResponse.json({ error: "not found" }, { status: 404 });
-      }
-      const { id } = (await request.json()) as { id: string };
-      wire.restores.push({ sprite: name, id });
-      return new HttpResponse(
-        `${JSON.stringify({ type: "complete", data: `Restored ${id}` })}\n`,
-        { headers: { "content-type": "application/x-ndjson" } },
-      );
-    }),
     // the WebSocket upgrade's headers are out of MSW's reach, so this one can't check the bearer
     execLink.addEventListener("connection", ({ client, params }) => {
       const name = String(params.name);
@@ -633,10 +618,22 @@ export function stubSprites() {
       wire.calls.push(`checkpoint ${name}`);
       checkpoints += 1;
       const time = "2026-10-29T00:00:00Z";
-      const lines = wire.checkpointLines ?? [
-        { type: "info", data: "Creating checkpoint...", time },
-        { type: "complete", data: `Checkpoint v${checkpoints} created`, time },
-      ];
+      // Sprites 2 closes the stream with an `info` line naming the id; Sprites 1 says it in `complete`
+      const lines =
+        wire.checkpointLines ??
+        (spriteVersionOf(name) === "v2"
+          ? [
+              { type: "info", data: "Creating checkpoint...", time },
+              { type: "info", data: `  ID: v${checkpoints}`, time },
+            ]
+          : [
+              { type: "info", data: "Creating checkpoint...", time },
+              {
+                type: "complete",
+                data: `Checkpoint v${checkpoints} created`,
+                time,
+              },
+            ]);
       return new HttpResponse(
         `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`,
         { headers: { "content-type": "application/x-ndjson" } },

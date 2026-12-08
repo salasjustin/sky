@@ -1,5 +1,6 @@
 import { SpritesClient } from "@fly/sprites";
-import { type Db, migrate, openDb } from "@sky/db";
+import { agents, type Db, environments, migrate, openDb } from "@sky/db";
+import type { AgentId, EnvironmentId } from "@sky/shared";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
@@ -8,13 +9,12 @@ import { KnownSecrets, redact } from "./redact.js";
 import {
   checkpointSprite,
   clientFor,
+  ensureSprite,
   execCapped,
   keepSpriteAwake,
-  listSpriteDir,
   NO_BETA_TOKEN,
   readSpriteText,
   removeSpritePath,
-  restoreSprite,
   type SpriteOps,
   spriteNameFor,
   spriteNameIn,
@@ -89,7 +89,7 @@ test("a v2 environment provisions with its memory and CPU in config, on the beta
   expect(res.status).toBe(202);
   const created = (await res.json()) as { id: string; spriteName: string };
   expect(created.spriteName).toBe(spriteNameIn("v2", created.id));
-  expect(created.spriteName).toMatch(/^sky2-[0-9a-f]{24}$/);
+  expect(created.spriteName).toMatch(/^sky-v2-[0-9a-f]{24}$/);
   const done = await settled(app, created.id);
   expect(done).toMatchObject({
     status: "ready",
@@ -100,6 +100,7 @@ test("a v2 environment provisions with its memory and CPU in config, on the beta
   expect(wire.createBodies.get(created.spriteName)?.config).toEqual({
     max_ram_gb: 24,
     max_cpus: 4,
+    // over 16 GB a sprite can't suspend
     auto_idle: "warm",
   });
   // the stub answers 401 to a v2 sprite's call that carries the main key, so a ready env used the beta one
@@ -221,7 +222,7 @@ test("a sprite's name says which generation hosts it, and picks the client", () 
   );
 });
 
-test("file reads, lists and deletes on a v2 sprite go through exec, never the filesystem endpoints", async () => {
+test("file reads and deletes on a v2 sprite go through exec, never the filesystem endpoints", async () => {
   wire.sprites.add(v2);
   wire.files.set("/tmp/d/a.txt", new TextEncoder().encode("hello"));
   wire.files.set("/tmp/d/b/c.txt", new TextEncoder().encode("deep"));
@@ -231,10 +232,6 @@ test("file reads, lists and deletes on a v2 sprite go through exec, never the fi
   await expect(readSpriteText(ops, v2, "/tmp/d/none")).rejects.toMatchObject({
     code: "ENOENT",
   });
-  expect(await listSpriteDir(ops, v2, "/tmp/d", { op: "list" })).toEqual([
-    "a.txt",
-    "b",
-  ]);
   await removeSpritePath(ops, v2, "/tmp/d", { op: "rm" });
   expect(wire.files.has("/tmp/d/a.txt")).toBe(false);
   expect(wire.files.has("/tmp/d/b/c.txt")).toBe(false);
@@ -242,7 +239,7 @@ test("file reads, lists and deletes on a v2 sprite go through exec, never the fi
   await removeSpritePath(ops, v2, "/tmp/d", { op: "rm" });
 
   expect(wire.calls.filter((c) => /^(read|rm|list) /.test(c))).toEqual([]);
-  expect(wire.calls.filter((c) => c.startsWith(`exec ${v2} `))).toHaveLength(5);
+  expect(wire.calls.filter((c) => c.startsWith(`exec ${v2} `))).toHaveLength(4);
 });
 
 test("a v2 read past its bound stops at it, as the filesystem read does", async () => {
@@ -276,12 +273,10 @@ test("a write on a v2 sprite keeps PUT fs/write, with the beta key", async () =>
   expect(new TextDecoder().decode(wire.files.get("/tmp/w"))).toBe("data");
 });
 
-test("a keep-awake lease and a restore reach a v2 sprite on its own paths", async () => {
+test("a keep-awake lease reaches a v2 sprite on its own path", async () => {
   wire.sprites.add(v2);
   await keepSpriteAwake(opsFor(), v2, 120_000, { op: "hold" });
   expect(wire.keepAwake).toEqual([{ sprite: v2, durationMs: 120_000 }]);
-  await restoreSprite(opsFor(), v2, "v3");
-  expect(wire.restores).toEqual([{ sprite: v2, id: "v3" }]);
 });
 
 test("a v2 checkpoint is named by the stream's closing `ID:` info line, and a v1 one by its complete message", async () => {
@@ -345,4 +340,97 @@ test("SPRITES_TOKEN_BETA is optional: the server starts without it, and takes it
   expect(without.ok && without.config.spritesTokenBeta).toBeUndefined();
   const withIt = loadConfig({ ...env, SPRITES_TOKEN_BETA: spritesBetaToken });
   expect(withIt.ok && withIt.config.spritesTokenBeta).toBe(spritesBetaToken);
+});
+
+test("a v2 sprite suspends when idle up to 16 GB, and warm-stops above, which can't suspend", async () => {
+  const app = appWith(true);
+  const configs = new Map<number, unknown>();
+  for (const memoryGb of [4, 16, 17, 32]) {
+    const res = await post(app, {
+      ...base,
+      name: `env-${memoryGb}`,
+      sprites: "v2",
+      memoryGb,
+    });
+    const created = (await res.json()) as { id: string; spriteName: string };
+    await settled(app, created.id);
+    configs.set(memoryGb, wire.createBodies.get(created.spriteName)?.config);
+  }
+  expect(
+    [...configs].map(([gb, c]) => [gb, (c as { auto_idle: string }).auto_idle]),
+  ).toEqual([
+    [4, "suspend"],
+    [16, "suspend"],
+    [17, "warm"],
+    [32, "warm"],
+  ]);
+});
+
+test("a v2 sprite is named sky-v2- and the hash, inside the connector's sky- prefix, and v1 names never read as it", () => {
+  for (const id of ["env_a", "env_Zq9", "x"]) {
+    expect(spriteNameIn("v2", id)).toBe(
+      `sky-v2-${spriteNameFor(id).slice("sky-".length)}`,
+    );
+    expect(spriteNameIn("v2", id).startsWith("sky-")).toBe(true);
+    expect(spriteVersionOf(spriteNameIn("v2", id))).toBe("v2");
+    expect(spriteVersionOf(spriteNameFor(id))).toBe("v1");
+  }
+});
+
+test("a v2 create is bounded by the long timeout, which a v1 create's short one would cut", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  wire.gate = (call) => (call.startsWith("create ") ? held : undefined);
+  const ops = { ...opsFor(), timeoutMs: 40, longTimeoutMs: 5_000 };
+  const slow = ensureSprite(ops, v2, ["sky"], { memoryGb: 8, cpus: 2 });
+  await new Promise((r) => setTimeout(r, 150));
+  release();
+  await slow;
+  expect(wire.sprites.has(v2)).toBe(true);
+
+  const v1 = spriteNameFor("env_a");
+  const held1 = new Promise<void>(() => {});
+  wire.gate = (call) => (call.startsWith("create ") ? held1 : undefined);
+  await expect(ensureSprite(ops, v1, ["sky"])).rejects.toThrow(
+    /create timed out after 40 ms/,
+  );
+});
+
+test("a preview on a v2 environment is a 400 before any Sprites call", async () => {
+  const app = appWith(true);
+  const envId = "env_v2preview" as EnvironmentId;
+  db.insert(environments)
+    .values({
+      id: envId,
+      name: "v2",
+      repo: "acme/web",
+      setup: "",
+      status: "ready",
+      spriteName: spriteNameIn("v2", envId),
+      checkpointId: "v1",
+      sprites: "v2",
+      memoryGb: 16,
+      cpus: 8,
+    })
+    .run();
+  db.insert(agents)
+    .values({
+      id: "agt_v2" as AgentId,
+      envId,
+      branch: "claude/agt_v2",
+      status: "idle",
+    })
+    .run();
+  const res = await app.request("/v1/agents/agt_v2/preview", {
+    method: "POST",
+    headers: json,
+    body: JSON.stringify({ build: "none", start: "pnpm start", port: 5173 }),
+  });
+  expect(res.status).toBe(400);
+  expect(await res.json()).toMatchObject({
+    error: { code: "preview_unsupported_on_sprites_v2" },
+  });
+  expect(wire.calls).toEqual([]);
 });

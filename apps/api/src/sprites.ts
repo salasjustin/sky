@@ -21,7 +21,9 @@ export const spriteNameIn = (version: SpritesVersion, envId: string) =>
 
 // a Sprites 2 sprite carries its generation in its name, so every call that holds only a name
 // (a probe, a sweep, a signal) reaches the right API without a database lookup
-const V2_NAME_PREFIX = "sky2-";
+// `sky-v2-`, not `sky2-`: the org's GitHub connector policy matches the `sky-` prefix, and a v1 name is
+// `sky-` and 24 hex digits, which a `v` never starts, so the two are never mistaken
+const V2_NAME_PREFIX = "sky-v2-";
 
 /** Which Sprites generation hosts the sprite called `name`. */
 export const spriteVersionOf = (name: string): SpritesVersion =>
@@ -176,7 +178,10 @@ export async function ensureSprite(
   size?: V2Size,
 ): Promise<void> {
   if (!(await spriteExists(ops, name))) {
-    await spriteCall(ops, name, { op: "create" }, async (signal) => {
+    // a v2 create returns once the sprite is running, which the API says can take minutes
+    const timeoutMs =
+      spriteVersionOf(name) === "v2" ? ops.longTimeoutMs : undefined;
+    await spriteCall(ops, name, { op: "create", timeoutMs }, async (signal) => {
       if (spriteVersionOf(name) === "v2") {
         await createV2Sprite(clientFor(ops, name), name, labels, size, signal);
       } else {
@@ -193,16 +198,20 @@ export async function ensureSprite(
 /** A v2 sprite's size, set in `config` at create and fixed after. */
 export type V2Size = { memoryGb: number; cpus: number };
 
+/** The most memory a sprite can have and still suspend; past it Sprites 2 warm-stops instead. */
+export const V2_SUSPEND_MAX_GB = 16;
+
 /**
- * The `config` a v2 sprite is created with. Memory and CPU are limits of the sprite; `auto_idle` is
- * `warm`, which warm-stops an idle sprite: its processes stop, so a runner still waiting on a person
- * when the sprite idles is gone when it wakes, and `wakeDecidedRun` reports the run as `runner_lost`.
- * `suspend` would keep them, but a sprite over 16 GiB can't suspend.
+ * The `config` a v2 sprite is created with. Memory and CPU are limits of the sprite. `auto_idle` is
+ * `suspend` up to `V2_SUSPEND_MAX_GB`, which keeps an idle sprite's processes and memory, so a runner
+ * waiting on a person is still there when it wakes. Above that a sprite can't save its memory, and a
+ * suspend falls back to a warm stop; `warm` is sent instead, which stops its processes, so a runner
+ * still waiting when the sprite idles is gone and `wakeDecidedRun` reports `runner_lost`.
  */
 export const v2ConfigFor = ({ memoryGb, cpus }: V2Size) => ({
   max_ram_gb: memoryGb,
   max_cpus: cpus,
-  auto_idle: "warm",
+  auto_idle: memoryGb <= V2_SUSPEND_MAX_GB ? "suspend" : "warm",
 });
 
 async function v2Request(
@@ -598,34 +607,6 @@ export async function readSpriteText(
 }
 
 /**
- * The paths' directory listing, as names, for a sprite with no list endpoint: `ls -A` over exec. A
- * missing directory throws `FilesystemError` `ENOENT`. Nothing in Sky lists a directory today; this is
- * the v2 form of the call, for the code that first does.
- */
-export async function listSpriteDir(
-  ops: SpriteOps,
-  name: string,
-  path: string,
-  options: CallOptions,
-): Promise<string[]> {
-  if (spriteVersionOf(name) === "v1") {
-    return spriteCall(ops, name, options, () =>
-      ops.client.sprite(name).filesystem("/").readdir(path),
-    );
-  }
-  const out = await execInSprite(ops, name, ["ls", "-A", "--", path], options);
-  if (out.exitCode !== 0) {
-    throw new FilesystemError(
-      `list failed with exit code ${out.exitCode}`,
-      /No such file/.test(out.stderr) ? "ENOENT" : "UNKNOWN",
-      path,
-      "readdir",
-    );
-  }
-  return out.stdout.split("\n").filter(Boolean);
-}
-
-/**
  * Removes `path` and what is under it, and counts one already gone as removed: the filesystem
  * delete on v1, `rm -rf` over exec on v2, which has no delete endpoint.
  */
@@ -734,7 +715,7 @@ export async function execCapped(
 }
 
 // Sprites 1 names the new checkpoint only in the `complete` message's text; Sprites 2 ends the stream
-// with an `info` line, `  ID: vN`
+// with an `info` line, `  ID: vN`, and no `complete`
 const CREATED = /^Checkpoint (\S+) created/;
 const ID_LINE = /^\s*ID:\s*(\S+)\s*$/;
 
@@ -764,46 +745,13 @@ export function checkpointSprite(
           id = CREATED.exec(message.data ?? "")?.[1] ?? id;
         } else if (message.type === "info") {
           id = ID_LINE.exec(message.data ?? "")?.[1] ?? id;
+          // the last line a v2 create sends: it has no `complete` after it, which the SDK's stream
+          // reads as a dropped connection once it runs out of lines, so it is left here
+          if (id) break;
         }
       }
       if (!id) throw new Error("checkpoint completed without naming its id");
       return id;
-    },
-  );
-}
-
-/**
- * Rolls the sprite back to checkpoint `id`: the v2 `POST /restore`, or the SDK's restore on v1.
- * A checkpoint holds the filesystem and services, not memory, so processes start fresh. Sky takes
- * one checkpoint per environment today and never restores it; this is the call for the code that does.
- */
-export function restoreSprite(
-  ops: SpriteOps,
-  name: string,
-  id: string,
-): Promise<void> {
-  return spriteCall(
-    ops,
-    name,
-    { op: "restore", timeoutMs: ops.longTimeoutMs },
-    async (signal) => {
-      if (spriteVersionOf(name) === "v1") {
-        const stream = await ops.client.sprite(name).restoreCheckpoint(id);
-        signal.addEventListener("abort", () => stream.close(), { once: true });
-        for await (const message of stream) {
-          if (message.type === "error") {
-            throw new Error(message.error ?? "restore failed");
-          }
-        }
-        return;
-      }
-      const res = await v2Request(clientFor(ops, name), name, {
-        path: "/restore",
-        body: { id },
-        signal,
-      });
-      // NDJSON progress: drained so the restore has finished when this returns
-      await res.text();
     },
   );
 }

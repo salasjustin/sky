@@ -42,6 +42,7 @@ import {
   type SpriteOps,
   SpriteTimeoutError,
   spriteCall,
+  spriteVersionOf,
   writeSpriteFile,
 } from "./sprites.js";
 
@@ -220,6 +221,8 @@ export type StartResult =
   | { kind: "archived" }
   | { kind: "not_ready" }
   | { kind: "no_worktree" }
+  /** The environment's sandbox is on Sprites 2, whose service API a preview isn't ported to. */
+  | { kind: "v2_unsupported" }
   /** The worktree holds no lockfile to choose commands from, and a command wasn't given. */
   | { kind: "commands_needed"; missing: ("build" | "start")[] }
   | { kind: "port_busy"; port: number }
@@ -690,6 +693,10 @@ export function createPreviews({
       if (found.agent.archivedAt) return { kind: "archived" };
       if (found.envStatus !== "ready") return { kind: "not_ready" };
       const { agent, spriteName } = found;
+      // before any Sprites call: a v2 service takes `process` and `endpoint`, not the body a preview sends
+      if (spriteVersionOf(spriteName) === "v2") {
+        return { kind: "v2_unsupported" };
+      }
       return serialized(agent.envId, async (): Promise<StartResult> => {
         const current = runningOf(db)
           .where(eq(previews.envId, agent.envId))
