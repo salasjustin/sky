@@ -230,16 +230,93 @@ const isMissingTask = (out: { exitCode: number; stderr: string }) =>
 // the run id in argv is what `runnerPattern` matches; the runner refuses to start unless it equals RUN_ID
 const RUNNER_COMMAND = `${WITH_PACKAGE_MANAGERS} && set -a && . "$ENV_FILE" && set +a && rm -f "$ENV_FILE" && PROMPT="$(cat "$PROMPT_FILE")" && export PROMPT && exec node ${RUNNER} "$RUN_ID"`;
 
+const SUDO = "/usr/bin/sudo";
+const SETPRIV = "/usr/bin/setpriv";
+
+/**
+ * The capabilities a Sprites 1 sprite's user and its `sudo` hold, and so the set the v2 runner and
+ * everything it starts are held to: no CAP_SYS_PTRACE and no CAP_DAC_READ_SEARCH, which a Sprites 2
+ * `sudo` would otherwise have, and CAP_SETUID, which the runner needs to step its effective user.
+ */
+const RUNNER_CAPABILITIES = [
+  "chown",
+  "dac_override",
+  "fowner",
+  "fsetid",
+  "kill",
+  "setgid",
+  "setuid",
+  "setpcap",
+  "net_bind_service",
+  "net_admin",
+  "net_raw",
+  "sys_chroot",
+  "sys_admin",
+  "mknod",
+  "audit_write",
+  "setfcap",
+];
+
+/**
+ * The variables the v2 start hands the runner across `sudo`, which resets the environment: the ones the
+ * launch passes, and the login ones the runner takes from its sprite. None is a secret (those ride in
+ * ENV_FILE), since they go in argv. One that is unset is left unset.
+ */
+export const RUNNER_ENV_NAMES = [
+  "AGENT_ID",
+  "RUN_ID",
+  "API_BASE_URL",
+  "ENV_FILE",
+  "PROMPT_FILE",
+  "REPO_DIR",
+  "WORKTREES_DIR",
+  "APPROVAL_POLICY",
+  "AUTO_APPROVE",
+  "APPROVAL_WAIT_MINUTES",
+  "PUBLISH_WAIT_MINUTES",
+  "SKY_SPRITES_VERSION",
+  "SKY_MEMORY_CAP_MB",
+  "LAUNCH_DEADLINE_MINUTES",
+  "SESSION_ID",
+  "START_BRANCH",
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "TZ",
+];
+
 /**
  * How a v2 sprite starts the runner. Sprites 2 reaps a session's process some 30 s after the API's
  * socket closes (a non-TTY or a TTY one alike, whatever it asks for after a disconnect), so the runner
  * is started under `setsid nohup` inside the session, with its output in `<run>.start.log`, and the
- * session leaves it running. The session stays the launch watch: it checks the runner's pid after
- * `$2` seconds, and exits nonzero with the log's tail when the runner is gone, so an early failure
- * still fails the launch with its output. The tail is longer than the one the error keeps, by the
- * margin the watch redacts across, so a secret the cut falls inside is whole to the redaction. `$1` is `RUNNER_COMMAND`.
+ * session leaves it running. A Sprites 2 user holds no capabilities and its `sudo` holds all of them,
+ * CAP_SYS_PTRACE included, so the runner can neither step its effective user nor keep a repo's `sudo`
+ * from reading its env: it starts through `sudo -n setpriv`, as the sandbox user and its groups, with
+ * the inheritable, ambient and bounding sets all `RUNNER_CAPABILITIES`. `sudo` resets the environment,
+ * so `env -i` hands the runner `RUNNER_ENV_NAMES`, as they stand in the session, and nothing else.
+ * Without `sudo` or `setpriv`, or with `sudo -n` refused, the start exits nonzero and says so, rather
+ * than start a runner without the capabilities. The session stays the launch watch: after `$2` seconds
+ * it checks that the start's job (`sudo`, which stays as the runner's parent and ends with it) is still
+ * running, not its pid, since a root process can't be signalled, and exits nonzero with the log's tail
+ * when it is gone, so an early failure still fails the launch with its output. The tail is longer than
+ * the one the error keeps, by the margin the watch redacts across, so a secret the cut falls inside is
+ * whole to the redaction. `$1` is `RUNNER_COMMAND`, which `exec`s node, so the runner's argv carries
+ * the run id for `runnerPattern`.
  */
-export const V2_RUNNER_START = `LOG="/workspace/runs/$RUN_ID.start.log"; setsid nohup bash -c "$1" >"$LOG" 2>&1 </dev/null & pid=$!; sleep "$2"; if kill -0 "$pid" 2>/dev/null; then exit 0; fi; tail -c ${OUTPUT_TAIL + REDACTION_MARGIN} "$LOG"; exit 1`;
+export const V2_RUNNER_START = [
+  `LOG="/workspace/runs/$RUN_ID.start.log"; SUDO=${SUDO}; SETPRIV=${SETPRIV}`,
+  `for t in "$SUDO" "$SETPRIV"; do [ -x "$t" ] || { echo "sky: $t is missing, so the runner can't start with the capabilities a Sprites 1 runner has; the run did not start"; exit 1; }; done`,
+  `err="$("$SUDO" -n "$SETPRIV" --version 2>&1 >/dev/null)" || { echo "sky: sudo -n $SETPRIV was refused, so the runner can't start with the capabilities a Sprites 1 runner has; the run did not start: $err"; exit 1; }`,
+  `C=${["-all", ...RUNNER_CAPABILITIES.map((c) => `+${c}`)].join(",")}`,
+  `fwd=(); for n in ${RUNNER_ENV_NAMES.join(" ")}; do [ -n "\${!n+x}" ] && fwd+=("$n=\${!n}"); done`,
+  `setsid nohup "$SUDO" -n "$SETPRIV" --reuid="$(id -u)" --regid="$(id -g)" --init-groups --inh-caps="$C" --ambient-caps="$C" --bounding-set="$C" -- /usr/bin/env -i "\${fwd[@]}" "$BASH" -c "$1" >"$LOG" 2>&1 </dev/null &`,
+  `sleep "$2"; if [ -n "$(jobs -r)" ]; then exit 0; fi; tail -c ${OUTPUT_TAIL + REDACTION_MARGIN} "$LOG"; exit 1`,
+].join("\n");
 
 /**
  * The argv that starts the runner: the plain command on v1, and on v2 `V2_RUNNER_START`, whose check
