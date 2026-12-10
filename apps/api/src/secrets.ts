@@ -1,6 +1,6 @@
 import { zValidator } from "@hono/zod-validator";
 import { type Db, environments, runEnvVars, runs, secrets } from "@sky/db";
-import { EnvironmentId, type RunId } from "@sky/shared";
+import { EnvironmentId, FX_GOOGLE_AUTH_SECRET, type RunId } from "@sky/shared";
 import { and, asc, eq, isNotNull, lte, notInArray } from "drizzle-orm";
 import type { Context } from "hono";
 import { z } from "zod";
@@ -209,6 +209,57 @@ export function postponeRunEnvVars(tx: Tx, runId: RunId, byMs: number): void {
   }
 }
 
+// the members of fx's google-auth.json that are credentials on their own
+const GOOGLE_AUTH_SECRETS = new Set([
+  "access_token",
+  "refresh_token",
+  "dpop_private_key",
+]);
+
+const secretLeaves = (value: unknown, out: string[]): void => {
+  if (typeof value === "string") out.push(value);
+  else if (value !== null && typeof value === "object") {
+    out.push(JSON.stringify(value));
+    for (const inner of Object.values(value)) secretLeaves(inner, out);
+  }
+};
+
+/**
+ * Values inside an `FX_GOOGLE_AUTH_JSON` that are secrets on their own: a token or the DPoP key, which
+ * a log or a command's output can show without the whole document. Empty for any other secret, or for
+ * a value that isn't JSON.
+ */
+export function secretParts(name: string, value: string): string[] {
+  if (name !== FX_GOOGLE_AUTH_SECRET) return [];
+  const out: string[] = [];
+  const walk = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    for (const [key, inner] of Object.entries(node)) {
+      if (GOOGLE_AUTH_SECRETS.has(key)) secretLeaves(inner, out);
+      else walk(inner);
+    }
+  };
+  try {
+    walk(JSON.parse(value));
+  } catch {
+    return [];
+  }
+  return out;
+}
+
+/** Registers `value` under `key`, and the secrets inside it (`secretParts`) under keys that start with it. */
+function addWithParts(
+  known: KnownSecrets,
+  key: string,
+  name: string,
+  value: string,
+): void {
+  known.add(key, value);
+  secretParts(name, value).forEach((part, i) => {
+    known.add(`${key}#part${i}`, part);
+  });
+}
+
 /**
  * The redaction key of a connector secret's connection id. The gateway serves a request on the id
  * alone, so it is scrubbed from events and requests like any other secret value. Like a value's
@@ -226,7 +277,7 @@ export function registerRunEnvVars(
   envVars: Record<string, string>,
 ): void {
   for (const [name, value] of Object.entries(envVars)) {
-    known.add(runEnvVarAad(runId, name), value);
+    addWithParts(known, runEnvVarAad(runId, name), name, value);
   }
 }
 
@@ -255,7 +306,10 @@ export function purgeExpiredEnvVars(
     )
     .returning({ runId: runEnvVars.runId, name: runEnvVars.name })
     .all();
-  for (const { runId, name } of purged) known.remove(runEnvVarAad(runId, name));
+  for (const { runId, name } of purged) {
+    known.remove(runEnvVarAad(runId, name));
+    known.removePrefix(`${runEnvVarAad(runId, name)}#part`);
+  }
 }
 
 /** Registers every stored env value secret, connector secret's id and held run envVar with redaction. */
@@ -271,8 +325,10 @@ export function registerStoredValues(
     .all();
   for (const row of values) {
     const sealed = sealedOf(row);
-    known.add(
+    addWithParts(
+      known,
       envSecretKey(row.envId, row.name, sealed.nonce),
+      row.name,
       open(key, sealed, envSecretAad(row.envId, row.name)),
     );
   }
@@ -290,7 +346,7 @@ export function registerStoredValues(
   }
   for (const row of db.select().from(runEnvVars).all()) {
     const aad = runEnvVarAad(row.runId, row.name);
-    known.add(aad, open(key, row, aad));
+    addWithParts(known, aad, row.name, open(key, row, aad));
   }
 }
 
@@ -370,7 +426,12 @@ export function secretRoutes() {
         .returning()
         .get();
       if (sealed && "value" in input) {
-        c.var.secrets.add(envSecretKey(id, name, sealed.nonce), input.value);
+        addWithParts(
+          c.var.secrets,
+          envSecretKey(id, name, sealed.nonce),
+          name,
+          input.value,
+        );
       }
       if ("connector" in input) {
         c.var.secrets.add(

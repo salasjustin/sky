@@ -78,6 +78,13 @@ export class KnownSecrets {
     this.#values.delete(name);
   }
 
+  /** Drops every value registered under a name that starts with `prefix`. */
+  removePrefix(prefix: string): void {
+    for (const name of this.#values.keys()) {
+      if (name.startsWith(prefix)) this.#values.delete(name);
+    }
+  }
+
   values(): string[] {
     return [...this.#values.values()];
   }

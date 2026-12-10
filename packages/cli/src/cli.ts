@@ -107,8 +107,9 @@ const help = (io: Io) => `Usage:
   sky env set-runtime <env> <claude-code|codex|fx|default> [options]
       Switch the environment's runs between Claude Code, Codex and fx; default
       stores no runtime, so the environment follows its SKY_RUNTIME secret
-      again (Claude Code without one). Codex and fx
-      need the environment's AI_GATEWAY_API_KEY secret, else the switch is
+      again (Claude Code without one). Codex needs the environment's
+      AI_GATEWAY_API_KEY secret, and fx any of FX_GOOGLE_AUTH_JSON (Google AI
+      Ultra), GEMINI_API_KEY or AI_GATEWAY_API_KEY, else the switch is
       refused with gateway_key_missing. Codex or fx is installed on the
       sandbox if it lacks it, so the first switch to either can take a few
       minutes; if the install fails the switch is refused with

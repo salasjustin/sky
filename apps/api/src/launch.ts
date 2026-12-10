@@ -7,6 +7,9 @@ import {
   CODEX_GATEWAY_SECRET,
   type DrainStatus,
   EnvironmentId,
+  FX_CREDENTIAL_SECRETS,
+  FX_GOOGLE_AUTH_SECRET,
+  GEMINI_API_SECRET,
   isApiKeyCredential,
   type MemoryCap,
   POOL_CREDENTIAL,
@@ -1161,13 +1164,15 @@ export function createLauncher({
     let auth: ClaudeAuth | undefined;
     if (runtime === "codex" || runtime === "fx") {
       const name = runtimeName(runtime);
-      if (
-        !envVars.has(CODEX_GATEWAY_SECRET) &&
-        !envSecrets.has(CODEX_GATEWAY_SECRET)
-      ) {
+      // fx runs on Google AI Ultra, a Gemini key or the gateway key; Codex only on the gateway key
+      const credentials: readonly string[] =
+        runtime === "fx" ? FX_CREDENTIAL_SECRETS : [CODEX_GATEWAY_SECRET];
+      if (!credentials.some((n) => envVars.has(n) || envSecrets.has(n))) {
         throw new CodexLaunchError(
           withSwitch(
-            `${runtime}_unavailable: this environment runs on ${name} but has no ${CODEX_GATEWAY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_GATEWAY_SECRET}`,
+            runtime === "fx"
+              ? `fx_unavailable: this environment runs on fx but has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${CODEX_GATEWAY_SECRET}; set one with sky secret set ${env.name} <name>`
+              : `${runtime}_unavailable: this environment runs on ${name} but has no ${CODEX_GATEWAY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_GATEWAY_SECRET}`,
             env.name,
             "claude-code",
           ),

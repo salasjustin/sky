@@ -21,6 +21,9 @@ import {
   EnvironmentId,
   type EnvironmentMemory,
   EnvironmentWebhookSpec,
+  FX_CREDENTIAL_SECRETS,
+  FX_GOOGLE_AUTH_SECRET,
+  GEMINI_API_SECRET,
   POOL_CREDENTIAL,
   RebuildInput,
   Runtime,
@@ -649,7 +652,16 @@ export function environmentRoutes(
           if (!env) return apiError(c, 404, "not_found", notFound);
           if (runtime === "codex" || runtime === "fx") {
             const label = runtimeName(runtime);
-            if (!hasSecret(db, id, CODEX_GATEWAY_SECRET)) {
+            if (runtime === "fx") {
+              if (!FX_CREDENTIAL_SECRETS.some((n) => hasSecret(db, id, n))) {
+                return apiError(
+                  c,
+                  409,
+                  "gateway_key_missing",
+                  `this environment has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${CODEX_GATEWAY_SECRET}, which fx runs need one of; set one with sky secret set ${env.name} <name>, then switch again`,
+                );
+              }
+            } else if (!hasSecret(db, id, CODEX_GATEWAY_SECRET)) {
               return apiError(
                 c,
                 409,

@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { EnvRefresh } from "@sky/shared";
+import { type EnvRefresh, FX_CREDENTIAL_SECRETS } from "@sky/shared";
 import { CREDENTIAL_VARIABLES } from "./claude-auth.js";
 import { CODEX_KEY_ENV } from "./config.js";
 import { withoutConnector } from "./connector.js";
@@ -72,6 +72,7 @@ export function refreshEnv(
   for (const name of [
     ...CREDENTIAL_VARIABLES,
     CODEX_KEY_ENV,
+    ...FX_CREDENTIAL_SECRETS,
     "AGENT_TOKEN",
     "SKY_CODEX_HOME",
     "SKY_REFRESH",

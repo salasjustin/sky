@@ -6,6 +6,7 @@ import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
 import { runEnvVarAad, seal } from "./crypto.js";
 import { KnownSecrets, redact } from "./redact.js";
+import { secretParts } from "./secrets.js";
 import { spriteNameFor } from "./sprites.js";
 import { spritesToken, stubSprites, testConfig } from "./testing/sprites.js";
 
@@ -388,4 +389,22 @@ test("a run envVar's ciphertext copied onto another run or name refuses to open 
   );
 
   expect(() => newApp()).toThrow();
+});
+
+test("FX_GOOGLE_AUTH_JSON's tokens and DPoP key are scrubbed on their own, a key object whole and by its members", () => {
+  const auth = JSON.stringify({
+    access_token: "ya29.access-token-value",
+    nested: { refresh_token: "1//refresh-token-value" },
+    dpop_private_key: { kty: "EC", d: "private-scalar-value" },
+    note: "harmless text",
+  });
+  expect(secretParts("FX_GOOGLE_AUTH_JSON", auth)).toEqual([
+    "ya29.access-token-value",
+    "1//refresh-token-value",
+    JSON.stringify({ kty: "EC", d: "private-scalar-value" }),
+    "EC",
+    "private-scalar-value",
+  ]);
+  expect(secretParts("OTHER", auth)).toEqual([]);
+  expect(secretParts("FX_GOOGLE_AUTH_JSON", "not json")).toEqual([]);
 });

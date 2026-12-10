@@ -94,7 +94,7 @@ export async function ensureCodex(
 /** The Codex install ran on the sprite and failed; any other failure of `ensureCodex` is the exec's own. */
 export class CodexInstallError extends Error {}
 // = FX_VERSION in packages/runner/src/fx.ts: the fx release an fx run drives
-export const FX_VERSION = "0.0.18";
+export const FX_VERSION = "0.0.20";
 export const FX_BIN = `${RUNNER_DIR}/bin/fx`;
 const FX_ASSET = "fx-linux-x86_64.tar.gz";
 const FX_URL = `https://github.com/vercel-labs/fx/releases/download/v${FX_VERSION}/${FX_ASSET}`;
