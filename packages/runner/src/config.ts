@@ -3,6 +3,8 @@ import {
   type AutoApprove,
   AutoApproveConfig,
   BaseProfileMcpServer,
+  CODEX_GATEWAY_SECRET,
+  FX_CREDENTIAL_SECRETS,
   isPublishRequest,
   RunId,
 } from "@sky/shared";
@@ -41,11 +43,16 @@ const Env = z.object({
     .string()
     .optional()
     .transform((s) => s || undefined),
-  // the fx session's model, as the AI Gateway names it; `DEFAULT_FX_MODEL` when unset
+  // the fx session's model, as its provider names it; the provider's default when unset
   SKY_FX_MODEL: z
     .string()
     .optional()
     .transform((s) => s || undefined),
+  // the fx provider: `google` (Google AI Ultra or a Gemini key) or `gateway`; inferred from the credentials when unset
+  SKY_FX_PROVIDER: z
+    .enum(["google", "gateway"])
+    .optional()
+    .or(z.literal("").transform(() => undefined)),
   // the Codex plugins a run turns on, as `<plugin>@<marketplace>` separated by commas; the environment's
   // setup installs them under the run's Codex home. Their hooks run without Codex's per-hook trust
   SKY_CODEX_PLUGINS: z
@@ -116,17 +123,20 @@ const Env = z.object({
 
 /**
  * The variable holding the credential the run's session can't start without: for Claude Code, the one
- * `SKY_CLAUDE_AUTH` names; for Codex, the AI Gateway key, which only the run's gateway proxy reads; for fx, the same key, which only the fx process gets.
+ * `SKY_CLAUDE_AUTH` names; for Codex, the AI Gateway key, which only the run's gateway proxy reads; for
+ * fx, the first of its three credentials the env holds (`fx.ts` picks among them), else the gateway key.
  */
 const credentialVariable = (env: NodeJS.ProcessEnv) =>
-  env.SKY_RUNTIME === "codex" || env.SKY_RUNTIME === "fx"
-    ? CODEX_KEY_ENV
-    : env.SKY_CLAUDE_AUTH === "api-key"
-      ? "SKY_CLAUDE_API_KEY"
-      : "CLAUDE_CODE_OAUTH_TOKEN";
+  env.SKY_RUNTIME === "fx"
+    ? (FX_CREDENTIAL_SECRETS.find((name) => env[name]) ?? CODEX_KEY_ENV)
+    : env.SKY_RUNTIME === "codex"
+      ? CODEX_KEY_ENV
+      : env.SKY_CLAUDE_AUTH === "api-key"
+        ? "SKY_CLAUDE_API_KEY"
+        : "CLAUDE_CODE_OAUTH_TOKEN";
 
 /** The AI Gateway key a Codex run's model calls carry; `main` takes it out of the env for the run's gateway proxy alone. */
-export const CODEX_KEY_ENV = "AI_GATEWAY_API_KEY";
+export const CODEX_KEY_ENV = CODEX_GATEWAY_SECRET;
 
 export type Config = {
   /**
@@ -136,6 +146,8 @@ export type Config = {
   runtime?: "codex" | "fx";
   /** The fx session's model, from `SKY_FX_MODEL`; set only on an fx run that names one. */
   fxModel?: string;
+  /** The fx provider, from `SKY_FX_PROVIDER`; set only on an fx run that names one. */
+  fxProvider?: "google" | "gateway";
   /** The Codex session's model, from `SKY_CODEX_MODEL`; set only on a Codex run that names one. */
   codexModel?: string;
   /** The Codex plugins the run turns on, from `SKY_CODEX_PLUGINS`; set only on a Codex run that names some. */
@@ -203,6 +215,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     ...(e.SKY_RUNTIME === "fx" && {
       runtime: e.SKY_RUNTIME,
       ...(e.SKY_FX_MODEL && { fxModel: e.SKY_FX_MODEL }),
+      ...(e.SKY_FX_PROVIDER && { fxProvider: e.SKY_FX_PROVIDER }),
     }),
     ...(e.SKY_RUNTIME === "codex" && {
       runtime: e.SKY_RUNTIME,

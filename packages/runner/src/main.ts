@@ -25,7 +25,7 @@ import { type Config, ConfigError, loadConfig } from "./config.js";
 import { takeConnector } from "./connector.js";
 import { removeSkyLogin } from "./credentials.js";
 import { createPoster, warningReporter } from "./events.js";
-import { runFxSession } from "./fx.js";
+import { fxHomeOf, runFxSession, withdrawFxCredentials } from "./fx.js";
 import { holdSprite, onSpritesV2, spriteApiFrom } from "./keepalive.js";
 import { enterMemoryCap, watchJoined } from "./memory-cap.js";
 import {
@@ -109,12 +109,15 @@ async function main(): Promise<void> {
   // `claude` commands inherit, and the runner is put out of its commands' reach, so the repo's hooks and
   // config, which those run, find nothing; only the session's Claude process gets the credential back
   const credentialEnv = withdrawCredential(process.env);
-  // a Codex or fx run's AI Gateway key leaves the env the same way: for Codex's gateway proxy alone, and
-  // for fx the one process that talks to the gateway
+  // a Codex run's AI Gateway key leaves the env the same way, for the gateway proxy alone; so do an fx
+  // run's model credentials (the gateway key, a Gemini key, Google AI Ultra's auth JSON), which
+  // `runFxSession` hands out as narrowly as the provider allows
   const codexEnv =
-    config.runtime === "codex" || config.runtime === "fx"
-      ? withdrawCodexKey(process.env)
-      : {};
+    config.runtime === "fx"
+      ? withdrawFxCredentials(process.env)
+      : config.runtime === "codex"
+        ? withdrawCodexKey(process.env)
+        : {};
   // sealed copies of the agent's binaries are kept between runs (`seal.ts`), in a directory of this user's
   const seal = createSeal(process.platform, {
     cache: join(tmpdir(), `sky-sealed-${process.getuid?.() ?? 0}`),
@@ -263,6 +266,10 @@ async function main(): Promise<void> {
                 ...process.env,
                 ...config.sessionEnv,
               }),
+            }),
+            // likewise an fx run's home, where the script can install what fx loads
+            ...(fx && {
+              FX_HOME: fxHomeOf({ ...process.env, ...config.sessionEnv }),
             }),
           };
           // one place for every run, not the agent's worktree: a run that waited on another's run of

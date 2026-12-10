@@ -5,8 +5,10 @@
  * server, this drives `fx acp` (Vercel Labs' coding agent) as a child process over stdio, in the Agent
  * Client Protocol: newline-delimited JSON-RPC 2.0, one message per line. It maps what fx reports onto
  * the same run events and the same approve/deny requests, so the API, CLI, MCP and webhooks see one
- * shape. fx reaches its model through the Vercel AI Gateway with the environment's `AI_GATEWAY_API_KEY`;
- * no Claude credential is used.
+ * shape. fx reaches its model one of two ways, and no Claude credential is used: the `google` provider
+ * (Gemini 4 by default) with the environment's `FX_GOOGLE_AUTH_JSON` (a Google AI Ultra sign-in) or
+ * `GEMINI_API_KEY`, or the `gateway` provider (the Vercel AI Gateway) with its `AI_GATEWAY_API_KEY`;
+ * see `fxProviderOf`.
  *
  * The session is `initialize` (protocol 1), `session/new` with the worktree as `cwd` (or
  * `session/resume` for a follow-up, which replays nothing), then one `session/prompt`. Its
@@ -24,20 +26,35 @@
  * broker's own approval of a `publish` or `sync` is the person's, and a `fetch` needs none, so the
  * Bash call itself asks nothing.
  *
- * Not carried over: the gateway key leaves the runner's env but is handed to fx, whose shell tool
- * inherits it, so the agent's commands can read it (Codex's proxy keeps it away from them; doing the
- * same here is still open); and a person's
- * reason for denying a call isn't passed to fx, which has no way to take one mid-turn.
+ * What the agent's commands can reach: fx's shell tool inherits fx's env whole. On the `gateway`
+ * provider fx is given a loopback proxy's URL (`FX_GATEWAY_BASE_URL`) and a token made for the run in
+ * `AI_GATEWAY_API_KEY`'s place, so the real key stays in the runner, as Codex's does. Google AI
+ * Ultra's auth JSON goes to fx as `google-auth.json` in `FX_HOME` (`$HOME/.sky/fx`), never in its env. A
+ * `GEMINI_API_KEY` is the exception: fx reads it from its env and Sky doesn't know a Gemini endpoint it
+ * could proxy it to, so on that credential the agent's commands can read it.
+ *
+ * Not carried over: a person's reason for denying a call isn't passed to fx, which has no way to take
+ * one mid-turn.
  */
 import { type ChildProcess, spawn as spawnChild } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
   type AutoApproved,
   type Decision,
   type EnvRefresh,
+  FX_CREDENTIAL_SECRETS,
+  FX_GOOGLE_AUTH_SECRET,
+  GEMINI_API_SECRET,
   memoryBudget,
   type PendingRequest,
   type RequestId,
@@ -59,6 +76,7 @@ import {
   brokerSocketIn,
   startBroker,
 } from "./broker.js";
+import { startGatewayProxy } from "./codex-proxy.js";
 import { CODEX_KEY_ENV, type Config, waitMsFor } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
 import { type PostEvent, RunEndedError } from "./events.js";
@@ -77,11 +95,15 @@ import { prepareWorktree, type Refreshed } from "./sync.js";
 import { commitAll, diffRollup, headSha } from "./worktree.js";
 
 /** The fx release Sky installs on every sprite that runs it (`provision.ts`) and was tested against. */
-export const FX_VERSION = "0.0.18";
+export const FX_VERSION = "0.0.20";
 /** Where `provision.ts` installs fx; `SKY_FX_BIN` overrides it. */
 export const FX_BIN = "/opt/sky/bin/fx";
-/** The model an fx run uses when `SKY_FX_MODEL` names none, as the AI Gateway names it. */
+/** The model an fx run on the `gateway` provider uses when `SKY_FX_MODEL` names none, as the AI Gateway names it. */
 export const DEFAULT_FX_MODEL = "anthropic/claude-sonnet-5.5";
+/** The model a run on the `google` provider uses when `SKY_FX_MODEL` names none: fx 0.0.20's default for Google AI Ultra. */
+export const DEFAULT_FX_GOOGLE_MODEL = "gemini-4-hydrogen";
+/** The AI Gateway's origin, which fx appends its own paths to; the run's proxy forwards there. */
+export const FX_GATEWAY_URL = "https://ai-gateway.vercel.sh";
 /** The ACP protocol version Sky speaks. */
 export const ACP_PROTOCOL_VERSION = 1;
 /** The code an fx run fails with when it can't reach its model; the API appends how to switch the environment's runtime. */
@@ -97,6 +119,53 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const textOf = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
+
+/** fx's home for the run: `$HOME/.sky/fx`, mode 0700, kept between runs; `FX_HOME` for fx and the environment's refresh script. */
+export const fxHomeOf = (env: NodeJS.ProcessEnv): string =>
+  join(env.HOME || homedir(), ".sky", "fx");
+
+/** How an fx run reaches its model: Google (AI Ultra's sign-in or a Gemini key) or the Vercel AI Gateway. */
+export type FxProvider = "google" | "gateway";
+
+/** Takes fx's model credentials out of `env`, as `withdrawCodexKey` does the gateway key; `runFxSession` hands them out as narrowly as it can. */
+export function withdrawFxCredentials(
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const held: NodeJS.ProcessEnv = {};
+  for (const name of FX_CREDENTIAL_SECRETS) {
+    const value = env[name];
+    if (value === undefined) continue;
+    held[name] = value;
+    delete env[name];
+  }
+  return held;
+}
+
+/**
+ * The provider a run uses: the one `SKY_FX_PROVIDER` names, which fails with `fx_unavailable:` when its
+ * credential isn't held, else `google` when `FX_GOOGLE_AUTH_JSON` or `GEMINI_API_KEY` is, else `gateway`
+ * when `AI_GATEWAY_API_KEY` is.
+ */
+export function fxProviderOf(
+  held: NodeJS.ProcessEnv,
+  requested?: FxProvider,
+): FxProvider {
+  const google = Boolean(
+    held[FX_GOOGLE_AUTH_SECRET] || held[GEMINI_API_SECRET],
+  );
+  const gateway = Boolean(held[CODEX_KEY_ENV]);
+  const provider = requested ?? (google ? "google" : "gateway");
+  if (provider === "google" ? google : gateway) return provider;
+  const needs =
+    provider === "google"
+      ? `${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra) or ${GEMINI_API_SECRET}`
+      : CODEX_KEY_ENV;
+  throw new Error(
+    requested
+      ? `${FX_UNAVAILABLE} SKY_FX_PROVIDER is ${requested} but this environment has no ${needs} secret`
+      : `${FX_UNAVAILABLE} this environment has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra), ${GEMINI_API_SECRET} or ${CODEX_KEY_ENV}`,
+  );
+}
 
 /** A JSON-RPC error reply, from fx to a request of the runner's, or the runner's to one of fx's. */
 export class AcpError extends Error {
@@ -325,13 +394,38 @@ const shellCommandOf = (call: FxToolCall): string | undefined => {
   return command?.trim() ? command : undefined;
 };
 
+/** The tool name of an fx shell call on a running session (`shell interact`, `shell stop`): held for a person, never `Bash`. */
+export const SHELL_SESSION = "ShellSession";
+
+// whether rawInput has a `command` key at all, blank or not: that is a shell run Sky couldn't read, not a session call
+const hasCommand = (raw: Record<string, unknown>) => "command" in raw;
+
+const firstText = (raw: Record<string, unknown>, keys: string[]) => {
+  for (const key of keys) {
+    const value = raw[key];
+    if (typeof value === "string" && value !== "") return value;
+    if (typeof value === "number") return String(value);
+  }
+  return undefined;
+};
+
+/** The session a shell-session call is on, and what it sends to it; either is undefined when fx's input names none. */
+export const shellSessionOf = (input: Record<string, unknown>) => ({
+  session: firstText(input, ["session_id", "sessionId", "session", "id"]),
+  sent: firstText(input, ["input", "text", "stdin", "data", "keys"]),
+  stop: /\b(stop|kill|close|terminate)\b/i.test(
+    firstText(input, ["action"]) ?? textOf(input.title) ?? "",
+  ),
+});
+
 /**
  * The Claude-shaped tool name and input Sky's approval policy and approval requests are written in.
  * fx's `shell` is `Bash` with the `command` it was asked to run, or, when it names no readable one, the
  * call's title, so the person sees something: `answerPermission` never lets that title auto-approve the
- * call or open a publish. Its `write_file` is `Write`, and any other file-changing tool (edit, delete,
- * move) is `Edit`, each with the file's absolute path as `file_path`. Any other tool keeps fx's name and
- * its raw input.
+ * call or open a publish. A `shell` call on a running session, which has no `command` at all, is
+ * `ShellSession` with fx's own input. fx's `write_file` is `Write`, and any other file-changing tool
+ * (edit, delete, move) is `Edit`, each with the file's absolute path as `file_path`. Any other tool keeps
+ * fx's name and its raw input.
  */
 export function fxToolCallOf(
   call: FxToolCall,
@@ -340,6 +434,19 @@ export function fxToolCallOf(
   const raw = isRecord(call.rawInput) ? call.rawInput : {};
   const name = call.name ?? call.title ?? call.kind ?? "tool";
   const command = shellCommandOf(call);
+  // `shell interact` and `shell stop` act on a session an earlier call left running and carry no
+  // command: they are never a Bash call, whose title would stand in for what they do
+  if (
+    name === "shell" &&
+    isRecord(call.rawInput) &&
+    command === undefined &&
+    !hasCommand(raw)
+  )
+    return {
+      toolName: SHELL_SESSION,
+      input: { ...(call.title && { title: call.title }), ...raw },
+      files: [],
+    };
   if (
     name === "shell" ||
     (call.kind === "execute" && textOf(raw.command) !== undefined)
@@ -382,14 +489,45 @@ const outside = (root: string, path: string) => {
 
 /** What an approval shows for a call; never blank, which the API refuses. */
 const summaryOf = (toolName: string, input: Record<string, unknown>) => {
+  if (toolName === SHELL_SESSION) {
+    const { session, sent, stop } = shellSessionOf(input);
+    return [
+      textOf(input.title) ?? (stop ? "shell stop" : "shell interact"),
+      session && `session ${session}`,
+      sent && `input ${JSON.stringify(sent.slice(0, 500))}`,
+    ]
+      .filter(Boolean)
+      .join(", ");
+  }
   const summary = String(input.command ?? input.file_path ?? toolName);
   return summary.trim() === "" ? toolName : summary;
 };
 
-/** The text of a `tool_call_update`'s `content`: its text blocks, and the path of a diff. */
-export function updateText(content: unknown): string {
-  if (!Array.isArray(content)) return "";
-  return content
+// how much of a structured result stands in for a `tool_call_update` that carries no text
+const STRUCTURED_MAX = 2_000;
+
+/**
+ * The text of a `tool_call_update`'s `content`: its text blocks, and the path of a diff. With none,
+ * `structured` (the update's raw output or command result: a session id, an exit code) as capped JSON,
+ * so the step isn't recorded as empty.
+ */
+export function updateText(content: unknown, structured?: unknown): string {
+  const text = Array.isArray(content) ? textOfContent(content) : "";
+  if (text || structured === undefined || structured === null) return text;
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(structured);
+  } catch {
+    return "";
+  }
+  if (json === undefined || json === "{}" || json === "[]") return "";
+  return json.length > STRUCTURED_MAX
+    ? `${json.slice(0, STRUCTURED_MAX)}…`
+    : json;
+}
+
+const textOfContent = (content: unknown[]): string =>
+  content
     .map((block) => {
       if (!isRecord(block)) return "";
       if (block.type === "diff")
@@ -399,18 +537,18 @@ export function updateText(content: unknown): string {
     })
     .filter(Boolean)
     .join("\n");
-}
 
-/** Why an fx run couldn't reach its model through the AI Gateway, as the run's error names it. */
+/** Why an fx run couldn't reach its model through the AI Gateway or Google, as the run's error names it. */
 export type GatewayUnavailable = "credit" | "rate" | "key";
 
 const CREDIT_TEXT =
-  /insufficient_quota|insufficient[_ ]funds|credit[_ ]balance|out of credits?|insufficient credits?|payment required|\b402\b/i;
-const RATE_TEXT = /too many requests|rate.?limit|\b429\b/i;
+  /insufficient_quota|insufficient[_ ]funds|credit[_ ]balance|out of credits?|insufficient credits?|payment required|quota exceeded|\b402\b/i;
+const RATE_TEXT = /too many requests|rate.?limit|resource_exhausted|\b429\b/i;
+// also Google's wording: an expired sign-in, a rejected key or a denied call
 const KEY_TEXT =
-  /invalid api key|invalid[_ ]token|incorrect api key|unauthori[sz]ed|authentication (?:failed|error)|forbidden|\b40[13]\b|AI_GATEWAY_API_KEY/i;
+  /invalid api key|invalid[_ ]token|incorrect api key|unauthori[sz]ed|authentication (?:failed|error)|forbidden|\b40[13]\b|AI_GATEWAY_API_KEY|api key not valid|invalid_grant|unauthenticated|permission_denied/i;
 
-/** Whether what fx said means the gateway refused the run's key, credit or rate; out of credit wins. */
+/** Whether what fx said means its provider, the gateway or Google, refused the run's credential, credit or rate; out of credit wins. */
 export function gatewayUnavailable(
   said: string,
 ): GatewayUnavailable | undefined {
@@ -426,9 +564,19 @@ const UNAVAILABLE_CAUSE: Record<GatewayUnavailable, string> = {
   key: "the AI Gateway refused this environment's AI_GATEWAY_API_KEY",
 };
 
-/** The run's error for a turn the gateway refused; the API appends how to switch the environment's runtime. */
-export const fxUnavailable = (cause: GatewayUnavailable, said: string) =>
-  `${FX_UNAVAILABLE} ${UNAVAILABLE_CAUSE[cause]} (fx said: ${said.trim().slice(0, 300)})`;
+const GOOGLE_UNAVAILABLE_CAUSE: Record<GatewayUnavailable, string> = {
+  credit: "Google is out of quota for this environment's Gemini credential",
+  rate: "Google rate-limited this run",
+  key: "Google refused this environment's FX_GOOGLE_AUTH_JSON or GEMINI_API_KEY",
+};
+
+/** The run's error for a turn the model's provider refused; the API appends how to switch the environment's runtime. */
+export const fxUnavailable = (
+  cause: GatewayUnavailable,
+  said: string,
+  provider: FxProvider = "gateway",
+) =>
+  `${FX_UNAVAILABLE} ${(provider === "google" ? GOOGLE_UNAVAILABLE_CAUSE : UNAVAILABLE_CAUSE)[cause]} (fx said: ${said.trim().slice(0, 300)})`;
 
 /** What the agent is told at the head of every fx run's prompt: approvals, how GitHub is reached, the checks and the start-of-run notes. */
 export function fxInstructions(options: {
@@ -446,8 +594,12 @@ export function fxInstructions(options: {
   ];
   if (options.memoryCapMb !== undefined)
     parts.push(memoryBudget(options.memoryCapMb));
-  if (options.broker)
+  if (options.broker) {
     parts.push(publishInstructions(options.refreshed, options.holdMs));
+    parts.push(
+      "fx's shell tool can hand back a session id before a command has ended: a `publish` or `sync` waiting on the person's approval is still running then, and its output, branch, commits, PR URL or refusal, and exit code arrive only when you read the session. Wait for it with the shell tool's interact action on that session, sending no input, until the command exits; never stop the session, which cancels the call.",
+    );
+  }
   if (options.checks.length > 0)
     parts.push(
       [
@@ -476,8 +628,12 @@ export type FxDeps = {
   awaitDecision: AwaitDecision;
   signal: AbortSignal;
   warn?: (line: string) => void;
-  /** The AI Gateway key `main` took out of the runner's env; only the fx process is given it. */
+  /** fx's model credentials `main` took out of the runner's env (`withdrawFxCredentials`); see `fxProviderOf` for which is used. */
   gatewayEnv: NodeJS.ProcessEnv;
+  /** Starts the run's gateway proxy; `startGatewayProxy` when absent. */
+  startProxy?: typeof startGatewayProxy;
+  /** The gateway origin the proxy forwards to; `FX_GATEWAY_URL` when absent. */
+  gatewayUrl?: string;
   /** The GitHub connector variables `main` took out; publish and sync reach GitHub only through the broker. */
   connector?: NodeJS.ProcessEnv;
   /** What the environment's refresh script did before the run; none when the env has none. */
@@ -715,6 +871,9 @@ export async function runFxSession(
   const scratch = scratchDirOf(runId);
   const tokenFile = join(scratch, "broker-token");
   let broker: Broker | undefined;
+  let proxy: Awaited<ReturnType<typeof startGatewayProxy>> | undefined;
+  let provider: FxProvider | undefined;
+  let googleAuthFile: string | undefined;
   let usage: Usage | undefined;
   let lastText = "";
   const sessionEnv = { ...env, ...config.sessionEnv };
@@ -750,28 +909,65 @@ export async function runFxSession(
       warning(
         `publish and sync are unavailable in this run: the environment has no ${CONNECTOR_ENV} secret, so nothing can be published or synced from it. Set one with sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>.`,
       );
-    const key = deps.gatewayEnv[CODEX_KEY_ENV];
-    if (!key) throw new Error(`${CODEX_KEY_ENV} is not set for this run`);
-    const model = config.fxModel ?? DEFAULT_FX_MODEL;
-    // fx's env, which the agent's shell commands get whole: never the event token or the connector
+    const held = deps.gatewayEnv;
+    provider = fxProviderOf(held, config.fxProvider);
+    const model =
+      config.fxModel ??
+      (provider === "google" ? DEFAULT_FX_GOOGLE_MODEL : DEFAULT_FX_MODEL);
+    // fx's env, which the agent's shell commands get whole: never the event token, the connector or a
+    // model credential, but the Gemini key, which fx reads from here (see the head of this file)
     const childEnv: NodeJS.ProcessEnv = { ...withSessionGitConfig(sessionEnv) };
-    for (const name of ["AGENT_TOKEN", ...CONNECTOR_VARS])
+    for (const name of [
+      "AGENT_TOKEN",
+      ...CONNECTOR_VARS,
+      ...FX_CREDENTIAL_SECRETS,
+    ])
       delete childEnv[name];
+    // fx's home, which the environment's refresh script sees too and may fill with what fx loads
+    // (skills, agents). It can be neither the user's home nor `/`. The run adds `google-auth.json` to it
+    // and removes that file alone when it ends
+    const fxHome = fxHomeOf(sessionEnv);
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    chmodSync(fxHome, 0o700);
+    childEnv.FX_HOME = fxHome;
     Object.assign(childEnv, {
-      [CODEX_KEY_ENV]: key,
       ...(broker && {
         [BROKER_SOCKET_ENV]: brokerSocketIn(scratch),
         [BROKER_TOKEN_FILE_ENV]: tokenFile,
       }),
     });
+    if (provider === "gateway") {
+      // fx sends its gateway calls to the proxy with a token made for this run in the key's place, so
+      // the key stays here; fx takes a loopback http `FX_GATEWAY_BASE_URL` and appends its own paths
+      proxy = await step("gateway-proxy", () =>
+        (deps.startProxy ?? startGatewayProxy)({
+          upstream: deps.gatewayUrl ?? FX_GATEWAY_URL,
+          key: held[CODEX_KEY_ENV] as string,
+          warn: warning,
+        }),
+      );
+      childEnv.FX_GATEWAY_BASE_URL = proxy.baseUrl;
+      childEnv[CODEX_KEY_ENV] = proxy.token;
+    } else if (held[FX_GOOGLE_AUTH_SECRET]) {
+      // written to a 0600 file of its own and renamed over any `google-auth.json` already there, so a
+      // file left by a killed run (of any mode) or a link planted at that path is replaced, not written through
+      googleAuthFile = join(fxHome, "google-auth.json");
+      const pending = join(fxHome, `google-auth.json.${process.pid}.tmp`);
+      writeFileSync(pending, held[FX_GOOGLE_AUTH_SECRET], {
+        mode: 0o600,
+        flag: "w",
+      });
+      renameSync(pending, googleAuthFile);
+    } else childEnv[GEMINI_API_SECRET] = held[GEMINI_API_SECRET];
     const bin = deps.bin ?? env.SKY_FX_BIN ?? FX_BIN;
     const child = await step("spawn", () =>
       (deps.spawn ?? spawnChild)(
         ...childArgv(bin, [
           "acp",
           "--ask",
+          // fx 0.0.20 refuses `initialize` for a provider named without a model
           "--provider",
-          "gateway",
+          provider as FxProvider,
           "--model",
           model,
         ]),
@@ -862,6 +1058,7 @@ export async function runFxSession(
       timer?: NodeJS.Timeout;
     };
     const calls = new Map<string, Call>();
+    const brokeredSessions = new Set<string>();
     const names = new Map<string, FxToolCall>();
     let modelCalls = 0;
 
@@ -995,25 +1192,37 @@ export async function runFxSession(
           const status = textOf(update.status);
           if (status !== "completed" && status !== "failed") return;
           if (!calls.has(callId)) return;
-          const text = updateText(update.content);
           const result = isRecord(update.command_result)
             ? update.command_result
             : undefined;
+          const plain = updateText(update.content);
+          // a result with no text, such as a command fx moved to a session, is its structured result
+          const text =
+            plain || updateText(undefined, update.rawOutput ?? result);
           const exit = result?.exit_code;
+          // a brokered call fx ended before the command did (a publish waiting on the person) is still
+          // running in the session its result names: the agent reads its output there
+          if (callId === tokenHolder && !plain) {
+            const session = shellSessionOf({
+              ...(isRecord(update.rawOutput) ? update.rawOutput : {}),
+              ...result,
+            }).session;
+            if (session) brokeredSessions.add(session);
+          }
           if (status === "completed")
             settle(callId, {
               output:
-                typeof exit === "number" && exit !== 0
-                  ? `${text}\n[exit code ${exit}]`
+                plain && typeof exit === "number" && exit !== 0
+                  ? `${plain}\n[exit code ${exit}]`
                   : text,
             });
           else
             settle(callId, {
               error:
-                text ||
+                plain ||
                 (result?.signal != null
                   ? `the command ended on signal ${String(result.signal)}`
-                  : `${calls.get(callId)?.name ?? "tool"} failed`),
+                  : text || `${calls.get(callId)?.name ?? "tool"} failed`),
             });
           return;
         }
@@ -1058,6 +1267,15 @@ export async function runFxSession(
       // a shell call with no readable command is shown under its title, which is fx's label and not the
       // command: it is held rather than auto-approved, and never taken for a publish or sync
       const unread = toolName === "Bash" && !shellCommandOf(merged);
+      // a poll (no input, no stop) of the session a brokered publish or sync runs in only reads its
+      // output, which the agent has no other way to get; any other call on a session is the person's
+      const session = shellSessionOf(input);
+      const polling =
+        toolName === SHELL_SESSION &&
+        session.session !== undefined &&
+        brokeredSessions.has(session.session) &&
+        session.sent === undefined &&
+        !session.stop;
       track(callId, fxCall);
       const tracked = calls.get(callId);
       if (tracked) {
@@ -1115,7 +1333,8 @@ export async function runFxSession(
       const outcome =
         outsideWorktree ||
         outcomes.includes("hold") ||
-        (unread && outcomes.includes("auto-approved"))
+        (unread && outcomes.includes("auto-approved")) ||
+        (toolName === SHELL_SESSION && !polling)
           ? "hold"
           : outcomes.includes("auto-approved")
             ? "auto-approved"
@@ -1237,6 +1456,8 @@ export async function runFxSession(
     heartbeat?.stop();
     await broker?.close().catch(() => {});
     await acp?.close();
+    await proxy?.close().catch(() => {});
+    if (googleAuthFile) rmSync(googleAuthFile, { force: true });
     rmSync(scratch, { recursive: true, force: true });
   }
 
@@ -1249,9 +1470,12 @@ export async function runFxSession(
   const rollup = ended ? undefined : await rollupOf(cwd, runStart);
   let failure = stopReason ?? streamError;
   // only a failure of fx's own: a stop, or Sky's own setup failing, is never the gateway's
-  if (streamError && !stopReason) {
-    const cause = gatewayUnavailable(streamError);
-    if (cause) failure = fxUnavailable(cause, streamError);
+  if (streamError && !stopReason && !streamError.startsWith(FX_UNAVAILABLE)) {
+    const limited = proxy?.limitStatus?.();
+    const cause =
+      gatewayUnavailable(streamError) ??
+      (limited === 402 ? "credit" : limited === 429 ? "rate" : undefined);
+    if (cause) failure = fxUnavailable(cause, streamError, provider);
   }
   if (failure) return fail(failure, usage, rollup);
   if (commitError) return fail(commitError, usage, rollup);

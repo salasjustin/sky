@@ -17,6 +17,8 @@ const tokenPatterns = [
   token("gh[pousr]_[0-9A-Za-z]{20,}"),
   token("github_pat_[0-9A-Za-z_]{20,}"),
   token("sky_[0-9A-Za-z_-]{20,}"),
+  // a Google OAuth access token, which fx refreshes during a run
+  token("ya29\\.[0-9A-Za-z_-]{20,}"),
   token(String.raw`eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+`),
 ];
 
@@ -76,6 +78,13 @@ export class KnownSecrets {
 
   remove(name: string): void {
     this.#values.delete(name);
+  }
+
+  /** Drops every value registered under a name that starts with `prefix`. */
+  removePrefix(prefix: string): void {
+    for (const name of this.#values.keys()) {
+      if (name.startsWith(prefix)) this.#values.delete(name);
+    }
   }
 
   values(): string[] {

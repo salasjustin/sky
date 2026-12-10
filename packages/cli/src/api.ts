@@ -489,7 +489,7 @@ export function createApi(config: Config) {
       );
       return env(status, json);
     },
-    /** Sets the runtime the env's runs use, or null to follow its `SKY_RUNTIME` secret again; 409 `gateway_key_missing` for Codex or fx without the env's AI_GATEWAY_API_KEY, 502 `codex_install_failed` or `fx_install_failed` when it can't be installed. */
+    /** Sets the runtime the env's runs use, or null to follow its `SKY_RUNTIME` secret again; 409 `gateway_key_missing` for Codex without the env's AI_GATEWAY_API_KEY, or fx with none of FX_GOOGLE_AUTH_JSON, GEMINI_API_KEY and AI_GATEWAY_API_KEY, 502 `codex_install_failed` or `fx_install_failed` when it can't be installed. */
     async setEnvironmentRuntime(id: string, runtime: Runtime | null) {
       const { status, json } = await request(
         "PUT",

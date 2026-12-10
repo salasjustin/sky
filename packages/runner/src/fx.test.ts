@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -20,14 +21,17 @@ import {
 } from "@sky/shared";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { BrokerDeps } from "./broker.js";
+import { startGatewayProxy } from "./codex-proxy.js";
 import { type Config, loadConfig } from "./config.js";
 import { CONNECTOR_ENV } from "./connector.js";
 import type { PostEvent } from "./events.js";
 import {
   AcpConnection,
   AcpError,
+  DEFAULT_FX_GOOGLE_MODEL,
   DEFAULT_FX_MODEL,
   fxInstructions,
+  fxProviderOf,
   fxToolCallOf,
   fxUnavailable,
   gatewayUnavailable,
@@ -35,7 +39,9 @@ import {
   type PermissionOption,
   permissionReply,
   runFxSession,
+  SHELL_SESSION,
   updateText,
+  withdrawFxCredentials,
 } from "./fx.js";
 import { policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
@@ -66,6 +72,32 @@ describe("SKY_RUNTIME=fx", () => {
     });
     expect(config.runtime).toBe("fx");
     expect(config.fxModel).toBeUndefined();
+  });
+
+  test("any of FX_GOOGLE_AUTH_JSON, GEMINI_API_KEY or AI_GATEWAY_API_KEY will do, and SKY_FX_PROVIDER names the provider", () => {
+    for (const name of [
+      "FX_GOOGLE_AUTH_JSON",
+      "GEMINI_API_KEY",
+      "AI_GATEWAY_API_KEY",
+    ])
+      expect(
+        loadConfig({ ...base, SKY_RUNTIME: "fx", [name]: "v" }).runtime,
+      ).toBe("fx");
+    const fx = { ...base, SKY_RUNTIME: "fx", GEMINI_API_KEY: "k" };
+    expect(loadConfig(fx).fxProvider).toBeUndefined();
+    expect(loadConfig({ ...fx, SKY_FX_PROVIDER: "google" }).fxProvider).toBe(
+      "google",
+    );
+    expect(
+      loadConfig({ ...fx, SKY_FX_PROVIDER: "" }).fxProvider,
+    ).toBeUndefined();
+    expect(() => loadConfig({ ...fx, SKY_FX_PROVIDER: "other" })).toThrow(
+      /SKY_FX_PROVIDER/,
+    );
+    // Codex stays on the gateway key alone
+    expect(() =>
+      loadConfig({ ...base, SKY_RUNTIME: "codex", GEMINI_API_KEY: "k" }),
+    ).toThrow(/AI_GATEWAY_API_KEY/);
   });
 
   test("SKY_FX_MODEL names the model, for an fx run only", () => {
@@ -137,14 +169,34 @@ describe("fxToolCallOf", () => {
     });
   });
 
-  test("a shell call with no command is Bash with an empty one, which no pattern names", () => {
+  test("a shell call on a session has no command and is ShellSession, never Bash", () => {
     expect(
-      fxToolCallOf({ name: "shell", rawInput: { action: "poll" } }, cwd),
-    ).toMatchObject({ toolName: "Bash", input: { command: "" } });
+      fxToolCallOf(
+        {
+          name: "shell",
+          title: "shell interact",
+          rawInput: { action: "interact", session_id: "s1", input: "ls\n" },
+        },
+        cwd,
+      ),
+    ).toEqual({
+      toolName: SHELL_SESSION,
+      input: {
+        title: "shell interact",
+        action: "interact",
+        session_id: "s1",
+        input: "ls\n",
+      },
+      files: [],
+    });
+    expect(
+      fxToolCallOf({ name: "shell", title: "shell stop", rawInput: {} }, cwd)
+        .toolName,
+    ).toBe(SHELL_SESSION);
   });
 
   test("a shell call with no readable command is Bash under its title", () => {
-    for (const rawInput of [{ action: "poll" }, { command: "  " }, undefined])
+    for (const rawInput of [{ command: "  " }, undefined])
       expect(
         fxToolCallOf(
           { name: "shell", title: "git push origin main", rawInput },
@@ -249,6 +301,66 @@ describe("updateText, modelOf, gatewayUnavailable, fxInstructions", () => {
       ]),
     ).toBe("a\ndiff x.ts");
     expect(updateText(undefined)).toBe("");
+  });
+
+  test("updateText falls back to the structured result, capped, when there is no text", () => {
+    expect(updateText([], { session_id: "sh_1", exit_code: 0 })).toBe(
+      '{"session_id":"sh_1","exit_code":0}',
+    );
+    expect(updateText(undefined, { session_id: "sh_1" })).toBe(
+      '{"session_id":"sh_1"}',
+    );
+    // text wins over a structured result
+    expect(
+      updateText([{ type: "content", content: { type: "text", text: "hi" } }], {
+        exit_code: 0,
+      }),
+    ).toBe("hi");
+    expect(updateText([], {})).toBe("");
+    expect(updateText([], undefined)).toBe("");
+    const long = updateText([], { out: "x".repeat(5_000) });
+    expect(long.length).toBeLessThanOrEqual(2_001);
+    expect(long.endsWith("…")).toBe(true);
+  });
+
+  test("fxProviderOf infers google from Google AI Ultra or a Gemini key, else gateway, and SKY_FX_PROVIDER wins or fails", () => {
+    expect(fxProviderOf({ FX_GOOGLE_AUTH_JSON: "{}" })).toBe("google");
+    expect(fxProviderOf({ GEMINI_API_KEY: "k" })).toBe("google");
+    expect(fxProviderOf({ AI_GATEWAY_API_KEY: "k" })).toBe("gateway");
+    expect(fxProviderOf({ GEMINI_API_KEY: "k", AI_GATEWAY_API_KEY: "k" })).toBe(
+      "google",
+    );
+    expect(
+      fxProviderOf({ GEMINI_API_KEY: "k", AI_GATEWAY_API_KEY: "k" }, "gateway"),
+    ).toBe("gateway");
+    expect(() => fxProviderOf({ AI_GATEWAY_API_KEY: "k" }, "google")).toThrow(
+      /^fx_unavailable:/,
+    );
+    expect(() => fxProviderOf({ GEMINI_API_KEY: "k" }, "gateway")).toThrow(
+      /^fx_unavailable: .*AI_GATEWAY_API_KEY/,
+    );
+    expect(() => fxProviderOf({})).toThrow(/^fx_unavailable:/);
+  });
+
+  test("withdrawFxCredentials takes all three credentials out of the env", () => {
+    const env: NodeJS.ProcessEnv = {
+      FX_GOOGLE_AUTH_JSON: "a",
+      GEMINI_API_KEY: "b",
+      AI_GATEWAY_API_KEY: "c",
+      PATH: "/bin",
+    };
+    expect(withdrawFxCredentials(env)).toEqual({
+      FX_GOOGLE_AUTH_JSON: "a",
+      GEMINI_API_KEY: "b",
+      AI_GATEWAY_API_KEY: "c",
+    });
+    expect(env).toEqual({ PATH: "/bin" });
+  });
+
+  test("a Google refusal is worded for Google, not the gateway", () => {
+    expect(fxUnavailable("key", "401", "google")).toMatch(
+      /^fx_unavailable: Google refused this environment's FX_GOOGLE_AUTH_JSON or GEMINI_API_KEY/,
+    );
   });
 
   test("modelOf reads the session's model option", () => {
@@ -422,7 +534,7 @@ describe("AcpConnection framing", () => {
   });
 });
 
-// an `fx acp` that speaks ACP over stdio the way the real one was observed to (fx 0.0.18): the frames
+// an `fx acp` that speaks ACP over stdio the way the real one was observed to (fx 0.0.20): the frames
 // are the ones `fx acp --ask` sent, and FAKE_FX_SCENARIO picks what the turn does
 const FAKE_FX = `#!/usr/bin/env node
 const { createInterface } = require("node:readline");
@@ -436,6 +548,13 @@ log({ argv, cwd: process.cwd(), env: {
   connector: process.env.GITHUB_CONNECTOR ?? null,
   brokerSocket: process.env.SKY_BROKER_SOCKET ?? null,
   tokenFile: process.env.SKY_BROKER_TOKEN_FILE ?? null,
+  gatewayBase: process.env.FX_GATEWAY_BASE_URL ?? null,
+  google: process.env.FX_GOOGLE_AUTH_JSON ?? null,
+  gemini: process.env.GEMINI_API_KEY ?? null,
+  fxHome: process.env.FX_HOME ?? null,
+  authFile: process.env.FX_HOME && fs.existsSync(process.env.FX_HOME + "/google-auth.json")
+    ? { content: fs.readFileSync(process.env.FX_HOME + "/google-auth.json", "utf8"), mode: fs.statSync(process.env.FX_HOME + "/google-auth.json").mode & 0o777, dirMode: fs.statSync(process.env.FX_HOME).mode & 0o777 }
+    : null,
 } });
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
 const SID = "fx_sess_1";
@@ -558,6 +677,40 @@ const scenarios = {
     } else failed("call_1", "rejected");
     await new Promise((r) => setTimeout(r, 100));
     log({ tokenFileAfter: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
+    finish("end_turn");
+  },
+  // the agent's own publish, which fx hands back as a session id while it waits for approval; the output
+  // is read by polling that session
+  async sessionPublish() {
+    const command = process.env.FAKE_FX_COMMAND;
+    call("call_1", "shell", "execute", { action: "run", command });
+    const allowed = await permission("call_1", "shell", "execute", { action: "run", command });
+    if (!allowed) { failed("call_1", "rejected"); return finish("end_turn"); }
+    const token = fs.readFileSync(process.env.SKY_BROKER_TOKEN_FILE, "utf8").trim();
+    const ending = new Promise((resolve) => {
+      let buf = "";
+      const socket = net.createConnection(process.env.SKY_BROKER_SOCKET);
+      socket.on("connect", () => socket.write(JSON.stringify({ op: "publish", title: "T", token }) + "\\n"));
+      socket.on("data", (d) => { buf += d; });
+      socket.on("close", () => resolve(buf.trim().split("\\n").map((l) => JSON.parse(l))));
+    });
+    // the command has read its token and is waiting on the person when fx gives the call back
+    await new Promise((r) => setTimeout(r, 100));
+    note({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed", content: [], rawOutput: { session_id: "sh_1", status: "running" } });
+    const lines = await ending;
+    const poll = process.env.FAKE_FX_POLL ? JSON.parse(process.env.FAKE_FX_POLL) : { action: "interact", session_id: process.env.FAKE_FX_POLL_SESSION ?? "sh_1" };
+    call("call_2", "shell", "execute", poll);
+    if (await permission("call_2", "shell", "execute", poll))
+      completed("call_2", lines.map((l) => l.s ?? "[exit " + l.code + "]").join(""));
+    else failed("call_2", "rejected");
+    finish("end_turn");
+  },
+  // a tool call with no text, only a structured result
+  async structured() {
+    const rawInput = { action: "run", command: "sleep 1" };
+    call("call_1", "shell", "execute", rawInput);
+    await permission("call_1", "shell", "execute", rawInput);
+    note({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed", content: [], rawOutput: { session_id: "sh_9", exit_code: 0 } });
     finish("end_turn");
   },
   // the agent's own publish, in flight until the run is stopped
@@ -715,6 +868,7 @@ describe("runFxSession", () => {
       signal?: AbortSignal;
       connector?: NodeJS.ProcessEnv;
       brokerRuns?: Pick<BrokerDeps, "publishRun" | "syncRun">;
+      held?: NodeJS.ProcessEnv;
     } = {},
   ) => {
     if (scenario) config.sessionEnv.FAKE_FX_SCENARIO = scenario;
@@ -723,7 +877,7 @@ describe("runFxSession", () => {
       awaitDecision,
       signal: options.signal ?? new AbortController().signal,
       warn: (line) => warnings.push(line),
-      gatewayEnv: { AI_GATEWAY_API_KEY: "gw-key" },
+      gatewayEnv: options.held ?? { AI_GATEWAY_API_KEY: "gw-key" },
       bin,
       stopGraceMs: 2_000,
       ...(options.connector && { connector: options.connector }),
@@ -772,13 +926,20 @@ describe("runFxSession", () => {
     ]);
     expect(log[0].cwd).toMatch(/worktrees\/agt_1$/);
     // the key goes to fx alone; the runner's event token and the connector stay out
+    // fx gets the run's proxy and a token made for it, never the key itself
     expect(log[0].env).toEqual({
-      key: "gw-key",
+      key: expect.stringMatching(/^[0-9a-f]{64}$/),
       token: null,
       connector: null,
       brokerSocket: null,
       tokenFile: null,
+      gatewayBase: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/),
+      google: null,
+      gemini: null,
+      fxHome: join(root, "home", ".sky", "fx"),
+      authFile: null,
     });
+    expect(log[0].env.key).not.toBe("gw-key");
     const init = log.find((m) => m.method === "initialize");
     expect(init).toMatchObject({
       jsonrpc: "2.0",
@@ -1052,7 +1213,7 @@ describe("runFxSession", () => {
       JSON.stringify({
         name: "shell",
         kind: "execute",
-        rawInput: { action: "poll" },
+        rawInput: { command: "" },
         ...(title !== undefined && { title }),
       });
 
@@ -1143,7 +1304,7 @@ describe("runFxSession", () => {
       name: "shell",
       kind: "execute",
       title: "git status",
-      rawInput: { action: "poll" },
+      rawInput: { command: "" },
     });
     expect(await run("custom")).toBe(0);
     expect(ofType("run.waiting").map((e) => e.payload.request)).toMatchObject([
@@ -1267,8 +1428,8 @@ describe("runFxSession", () => {
         bin,
       }),
     ).toBe(1);
-    expect(ofType("run.failed")[0]?.payload.error).toContain(
-      "AI_GATEWAY_API_KEY is not set",
+    expect(ofType("run.failed")[0]?.payload.error).toMatch(
+      /^fx_unavailable: this environment has none of FX_GOOGLE_AUTH_JSON \(Google AI Ultra\), GEMINI_API_KEY or AI_GATEWAY_API_KEY/,
     );
     expect(existsSync(logFile)).toBe(false);
   });
@@ -1277,6 +1438,210 @@ describe("runFxSession", () => {
     expect(await run("parallel")).toBe(0);
     // the first call's wait had nothing else running; the second's has the first
     expect(waitBusy).toEqual([false, true]);
+  });
+
+  describe("model credentials", () => {
+    const AUTH = JSON.stringify({
+      access_token: "ya29.access-token-value",
+      refresh_token: "1//refresh-token-value",
+      dpop_private_key: "dpop-private-key-value",
+    });
+
+    test("the gateway key never reaches fx: it gets the run's proxy and a token made for it", async () => {
+      let reached: { baseUrl: string; token: string } | undefined;
+      expect(
+        await runFxSession(config, {
+          post,
+          awaitDecision,
+          signal: new AbortController().signal,
+          warn: () => {},
+          gatewayEnv: { AI_GATEWAY_API_KEY: "gw-key-secret" },
+          startProxy: async (options) => {
+            // the key goes to the proxy alone, which forwards to the gateway's origin
+            expect(options).toMatchObject({
+              upstream: "https://ai-gateway.vercel.sh",
+              key: "gw-key-secret",
+            });
+            const proxy = await startGatewayProxy(options);
+            reached = proxy;
+            return proxy;
+          },
+          bin,
+          stopGraceMs: 2_000,
+        }),
+      ).toBe(0);
+      const log = sent();
+      expect(JSON.stringify(log)).not.toContain("gw-key-secret");
+      expect(log[0].env.key).toBe(reached?.token);
+      expect(log[0].env.gatewayBase).toBe(reached?.baseUrl);
+      expect(log[0].argv.slice(2, 6)).toEqual([
+        "--provider",
+        "gateway",
+        "--model",
+        DEFAULT_FX_MODEL,
+      ]);
+    });
+
+    test("the commands fx runs never hold a model credential: none of the three is in fx's env on the gateway path", async () => {
+      expect(
+        await run("shell", {
+          held: { AI_GATEWAY_API_KEY: "gw-key-secret" },
+        }),
+      ).toBe(0);
+      const { env } = sent()[0];
+      expect(env.key).not.toBe("gw-key-secret");
+      expect(env.google).toBeNull();
+      expect(env.gemini).toBeNull();
+    });
+
+    test("Google AI Ultra's auth goes to fx as a 0600 file in FX_HOME, not in its env, and only that file is removed after the run", async () => {
+      const home = join(root, "home", ".sky", "fx");
+      mkdirSync(join(home, "skills", "kru"), { recursive: true });
+      writeFileSync(join(home, "skills", "kru", "SKILL.md"), "skill");
+      writeFileSync(join(home, "AGENTS.md"), "rules");
+      config.sessionEnv.FX_GOOGLE_AUTH_JSON = "leaked-from-session";
+      expect(await run("shell", { held: { FX_GOOGLE_AUTH_JSON: AUTH } })).toBe(
+        0,
+      );
+      const log = sent();
+      expect(log[0].argv).toEqual([
+        "acp",
+        "--ask",
+        "--provider",
+        "google",
+        "--model",
+        DEFAULT_FX_GOOGLE_MODEL,
+      ]);
+      expect(DEFAULT_FX_GOOGLE_MODEL).toBe("gemini-4-hydrogen");
+      expect(log[0].env.google).toBeNull();
+      expect(log[0].env.gemini).toBeNull();
+      expect(log[0].env.key).toBeNull();
+      expect(log[0].env.fxHome).toBe(home);
+      expect(log[0].env.authFile).toEqual({
+        content: AUTH,
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+      // the credential file is gone; what else is in FX_HOME stays
+      expect(existsSync(join(home, "google-auth.json"))).toBe(false);
+      expect(
+        readFileSync(join(home, "skills", "kru", "SKILL.md"), "utf8"),
+      ).toBe("skill");
+      expect(readFileSync(join(home, "AGENTS.md"), "utf8")).toBe("rules");
+      expect(statSync(home).mode & 0o777).toBe(0o700);
+    });
+
+    test("a google-auth.json left by an earlier run is replaced by a 0600 file, and a run that fails still removes it", async () => {
+      const home = join(root, "home", ".sky", "fx");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, "google-auth.json"), "stale", { mode: 0o644 });
+      writeFileSync(join(home, "settings.json"), "{}");
+      // fx exits mid-turn, so the run fails
+      expect(await run("exits", { held: { FX_GOOGLE_AUTH_JSON: AUTH } })).toBe(
+        1,
+      );
+      expect(sent()[0].env.authFile).toEqual({
+        content: AUTH,
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+      expect(existsSync(join(home, "google-auth.json"))).toBe(false);
+      expect(readFileSync(join(home, "settings.json"), "utf8")).toBe("{}");
+      expect(readdirSync(home)).toEqual(["settings.json"]);
+    });
+
+    test("Google's refusals read as fx_unavailable for Google", () => {
+      expect(
+        gatewayUnavailable("API key not valid. Please pass a valid API key"),
+      ).toBe("key");
+      expect(gatewayUnavailable("invalid_grant: Token has been expired")).toBe(
+        "key",
+      );
+      expect(gatewayUnavailable("UNAUTHENTICATED")).toBe("key");
+      expect(gatewayUnavailable("Quota exceeded for metric")).toBe("credit");
+      expect(gatewayUnavailable("RESOURCE_EXHAUSTED")).toBe("rate");
+    });
+
+    test("a Gemini key is handed to fx in its env, the one credential Sky can't proxy", async () => {
+      expect(
+        await run("shell", { held: { GEMINI_API_KEY: "gem-key-value" } }),
+      ).toBe(0);
+      const { env, argv } = sent()[0];
+      expect(env.gemini).toBe("gem-key-value");
+      expect(env.authFile).toBeNull();
+      expect(argv.slice(2, 4)).toEqual(["--provider", "google"]);
+    });
+
+    test("SKY_FX_MODEL overrides the Google default", async () => {
+      config.fxModel = "gemini-4-neon";
+      expect(await run("shell", { held: { FX_GOOGLE_AUTH_JSON: AUTH } })).toBe(
+        0,
+      );
+      expect(sent()[0].argv.slice(-2)).toEqual(["--model", "gemini-4-neon"]);
+    });
+
+    test("SKY_FX_PROVIDER=google with only the gateway key fails as fx_unavailable before fx starts", async () => {
+      config.fxProvider = "google";
+      expect(await run("shell")).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^fx_unavailable: SKY_FX_PROVIDER is google but this environment has no FX_GOOGLE_AUTH_JSON \(Google AI Ultra\) or GEMINI_API_KEY secret$/,
+      );
+      expect(existsSync(logFile)).toBe(false);
+    });
+  });
+
+  describe("shell sessions and structured results", () => {
+    const sessionCall = (rawInput: object) =>
+      JSON.stringify({
+        name: "shell",
+        kind: "execute",
+        title: "shell interact",
+        rawInput,
+      });
+
+    test("a shell interact call is held as ShellSession with its session id and input, never Bash, even under a bare Bash rule", async () => {
+      config.approvalPolicy = ["Bash"];
+      config.sessionEnv.FAKE_FX_CALL = sessionCall({
+        action: "interact",
+        session_id: "sh_7",
+        input: "rm -rf build\n",
+      });
+      expect(await run("custom")).toBe(0);
+      const [request] = ofType("run.waiting").map((e) => e.payload.request);
+      expect(request).toMatchObject({
+        kind: "approval",
+        toolName: SHELL_SESSION,
+        toolSummary: 'shell interact, session sh_7, input "rm -rf build\\n"',
+      });
+      expect(ofType("claude.PreToolUse")[0]?.payload).toMatchObject({
+        toolName: SHELL_SESSION,
+      });
+      expect(ofType("claude.PreToolUse")[0]?.payload).not.toHaveProperty(
+        "autoApproved",
+      );
+    });
+
+    test("a denied shell stop answers reject_once", async () => {
+      config.sessionEnv.FAKE_FX_CALL = JSON.stringify({
+        name: "shell",
+        kind: "execute",
+        title: "shell stop",
+        rawInput: { action: "stop", session_id: "sh_7" },
+      });
+      decide = () => "deny";
+      expect(await run("custom")).toBe(0);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject_once" } },
+      ]);
+    });
+
+    test("a tool update with no text is recorded as its capped structured result", async () => {
+      expect(await run("structured")).toBe(0);
+      expect(ofType("claude.PostToolUse")[0]?.payload).toMatchObject({
+        toolName: "Bash",
+        output: JSON.stringify({ session_id: "sh_9", exit_code: 0 }),
+      });
+    });
   });
 
   describe("publish through the broker", () => {
@@ -1425,6 +1790,52 @@ describe("runFxSession", () => {
       expect(ofType("run.failed")[0]?.payload.error).toBe(
         "interrupted by SIGTERM",
       );
+    });
+
+    test("a publish fx hands back as a session while it waits for approval returns its full output when the session is polled, and the poll asks nothing", async () => {
+      expect(await publishing("sessionPublish")).toBe(0);
+      // the person was asked once, for the publish; neither the early result nor the poll asked
+      expect(approvals()).toEqual(["Publish"]);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+      ]);
+      const posts = ofType("claude.PostToolUse").map((e) => e.payload);
+      // the early result names the session the agent reads the output from
+      expect(posts[0]).toMatchObject({
+        toolUseId: "call_1",
+        output: JSON.stringify({ session_id: "sh_1", status: "running" }),
+      });
+      expect(posts[1]).toMatchObject({
+        toolName: SHELL_SESSION,
+        toolUseId: "call_2",
+        output: expect.stringContaining("https://github.com/o/r/pull/9"),
+      });
+      expect(posts[1]?.output).toContain("[exit 0]");
+      expect(publishRun).toHaveBeenCalledOnce();
+      // the prompt tells the agent to wait on the session
+      expect(promptText()).toContain("interact action on that session");
+    });
+
+    test("a stop, or input sent, on the brokered session is held for the person, not run as a poll", async () => {
+      for (const poll of [
+        { action: "stop", session_id: "sh_1" },
+        { action: "interact", session_id: "sh_1", input: "x\n" },
+      ]) {
+        events.length = 0;
+        config.sessionEnv.FAKE_FX_POLL = JSON.stringify(poll);
+        expect(await publishing("sessionPublish")).toBe(0);
+        const held = ofType("run.waiting").map((e) =>
+          "toolName" in e.payload.request ? e.payload.request.toolName : "",
+        );
+        expect(held).toEqual(["Publish", SHELL_SESSION]);
+      }
+    });
+
+    test("a poll of a session no brokered call started is held for the person", async () => {
+      config.sessionEnv.FAKE_FX_POLL_SESSION = "sh_other";
+      expect(await publishing("sessionPublish")).toBe(0);
+      expect(approvals()).toEqual(["Publish", SHELL_SESSION]);
     });
 
     test("a broker request with no token is refused, and nothing is published", async () => {

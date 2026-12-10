@@ -584,7 +584,7 @@ test("an fx launch installs the pinned release before the runner starts and hand
   };
   const r = await launched(envId);
   expect(ensures).toHaveLength(1);
-  expect(ensures[0]).toContain("v0.0.18");
+  expect(ensures[0]).toContain("v0.0.20");
   expect(r.file.SKY_RUNTIME).toBe("fx");
   expect(r.file.AI_GATEWAY_API_KEY).toBe(GATEWAY_KEY);
   expect(r.file.SKY_CLAUDE_AUTH).toBeUndefined();
@@ -596,7 +596,7 @@ test("an fx launch whose install fails fails the run fx_unavailable, naming the 
   const base = wire.exec;
   wire.exec = (argv, sprite) =>
     argv[0] === "sh" && argv[2]?.includes("fx-linux-x86_64")
-      ? { exitCode: 1, stderr: "fx 0.0.18 checksum mismatch\n" }
+      ? { exitCode: 1, stderr: "fx 0.0.20 checksum mismatch\n" }
       : base(argv, sprite);
   const error = await refused(envId);
   expect(error).toMatch(/^fx_unavailable: /);
@@ -702,17 +702,82 @@ test("switching to fx is refused without the gateway key, installs the pinned re
   const made = wire.calls.slice(before);
   expect(made).toHaveLength(1);
   expect(made[0]).toContain(
-    "vercel-labs/fx/releases/download/v0.0.18/fx-linux-x86_64.tar.gz",
+    "vercel-labs/fx/releases/download/v0.0.20/fx-linux-x86_64.tar.gz",
   );
   expect(made[0]).toContain(".sha256");
   expect(made[0]).toContain("/opt/sky/bin/fx");
   expect(made[0]).not.toContain("npm install");
 });
 
+const setSecret = async (envId: string, name: string, value: string) =>
+  expect(
+    (await call("PUT", `/v1/environments/${envId}/secrets/${name}`, { value }))
+      .status,
+  ).toBe(200);
+
+test("an fx launch with no credential names Google AI Ultra and the gateway key", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  const error = await refused(envId);
+  expect(error).toMatch(/^fx_unavailable: /);
+  expect(error).toContain("FX_GOOGLE_AUTH_JSON (Google AI Ultra");
+  expect(error).toContain("GEMINI_API_KEY");
+  expect(error).toContain("AI_GATEWAY_API_KEY");
+});
+
+test.each([
+  [
+    "google",
+    "AI_GATEWAY_API_KEY",
+    /SKY_FX_PROVIDER is google but .*FX_GOOGLE_AUTH_JSON or GEMINI_API_KEY/,
+  ],
+  [
+    "gateway",
+    "FX_GOOGLE_AUTH_JSON",
+    /SKY_FX_PROVIDER is gateway but .*AI_GATEWAY_API_KEY/,
+  ],
+  ["Google", "GEMINI_API_KEY", /SKY_FX_PROVIDER is not google or gateway/],
+])(
+  "an fx launch with SKY_FX_PROVIDER=%s and only %s fails at once, before any sandbox work",
+  async (provider, name, message) => {
+    const envId = readyEnv({ runtime: "fx" });
+    await setSecret(envId, name, "some-credential-value");
+    await setSecret(envId, "SKY_FX_PROVIDER", provider);
+    expect(await refused(envId)).toMatch(message);
+    expect(wire.calls).toEqual([]);
+  },
+);
+
+test.each(["FX_GOOGLE_AUTH_JSON", "GEMINI_API_KEY"])(
+  "an fx launch and a switch to fx take %s in place of the gateway key",
+  async (name) => {
+    const envId = readyEnv();
+    const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
+      runtime: "fx",
+    });
+    expect(res.status).toBe(409);
+    expect(
+      ((await res.json()) as { error: { message: string } }).error.message,
+    ).toContain("FX_GOOGLE_AUTH_JSON (Google AI Ultra");
+    const value = name === "GEMINI_API_KEY" ? "gem-key-value" : '{"a":"b"}';
+    await setSecret(envId, name, value);
+    expect(
+      (
+        await call("PUT", `/v1/environments/${envId}/runtime`, {
+          runtime: "fx",
+        })
+      ).status,
+    ).toBe(200);
+    const r = await launched(envId);
+    expect(r.file.SKY_RUNTIME).toBe("fx");
+    expect(r.file[name]).toBe(value);
+    expect(r.file.AI_GATEWAY_API_KEY).toBeUndefined();
+  },
+);
+
 test("a switch that can't install fx is refused fx_install_failed and leaves the runtime as it was", async () => {
   const envId = readyEnv();
   await setGatewayKey(envId);
-  wire.exec = () => ({ exitCode: 1, stderr: "fx 0.0.18 checksum mismatch\n" });
+  wire.exec = () => ({ exitCode: 1, stderr: "fx 0.0.20 checksum mismatch\n" });
   const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
     runtime: "fx",
   });
