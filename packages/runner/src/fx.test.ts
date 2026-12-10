@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -697,7 +698,7 @@ const scenarios = {
     await new Promise((r) => setTimeout(r, 100));
     note({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed", content: [], rawOutput: { session_id: "sh_1", status: "running" } });
     const lines = await ending;
-    const poll = { action: "interact", session_id: process.env.FAKE_FX_POLL_SESSION ?? "sh_1" };
+    const poll = process.env.FAKE_FX_POLL ? JSON.parse(process.env.FAKE_FX_POLL) : { action: "interact", session_id: process.env.FAKE_FX_POLL_SESSION ?? "sh_1" };
     call("call_2", "shell", "execute", poll);
     if (await permission("call_2", "shell", "execute", poll))
       completed("call_2", lines.map((l) => l.s ?? "[exit " + l.code + "]").join(""));
@@ -1530,6 +1531,37 @@ describe("runFxSession", () => {
       expect(statSync(home).mode & 0o777).toBe(0o700);
     });
 
+    test("a google-auth.json left by an earlier run is replaced by a 0600 file, and a run that fails still removes it", async () => {
+      const home = join(root, "home", ".sky", "fx");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, "google-auth.json"), "stale", { mode: 0o644 });
+      writeFileSync(join(home, "settings.json"), "{}");
+      // fx exits mid-turn, so the run fails
+      expect(await run("exits", { held: { FX_GOOGLE_AUTH_JSON: AUTH } })).toBe(
+        1,
+      );
+      expect(sent()[0].env.authFile).toEqual({
+        content: AUTH,
+        mode: 0o600,
+        dirMode: 0o700,
+      });
+      expect(existsSync(join(home, "google-auth.json"))).toBe(false);
+      expect(readFileSync(join(home, "settings.json"), "utf8")).toBe("{}");
+      expect(readdirSync(home)).toEqual(["settings.json"]);
+    });
+
+    test("Google's refusals read as fx_unavailable for Google", () => {
+      expect(
+        gatewayUnavailable("API key not valid. Please pass a valid API key"),
+      ).toBe("key");
+      expect(gatewayUnavailable("invalid_grant: Token has been expired")).toBe(
+        "key",
+      );
+      expect(gatewayUnavailable("UNAUTHENTICATED")).toBe("key");
+      expect(gatewayUnavailable("Quota exceeded for metric")).toBe("credit");
+      expect(gatewayUnavailable("RESOURCE_EXHAUSTED")).toBe("rate");
+    });
+
     test("a Gemini key is handed to fx in its env, the one credential Sky can't proxy", async () => {
       expect(
         await run("shell", { held: { GEMINI_API_KEY: "gem-key-value" } }),
@@ -1783,6 +1815,21 @@ describe("runFxSession", () => {
       expect(publishRun).toHaveBeenCalledOnce();
       // the prompt tells the agent to wait on the session
       expect(promptText()).toContain("interact action on that session");
+    });
+
+    test("a stop, or input sent, on the brokered session is held for the person, not run as a poll", async () => {
+      for (const poll of [
+        { action: "stop", session_id: "sh_1" },
+        { action: "interact", session_id: "sh_1", input: "x\n" },
+      ]) {
+        events.length = 0;
+        config.sessionEnv.FAKE_FX_POLL = JSON.stringify(poll);
+        expect(await publishing("sessionPublish")).toBe(0);
+        const held = ofType("run.waiting").map((e) =>
+          "toolName" in e.payload.request ? e.payload.request.toolName : "",
+        );
+        expect(held).toEqual(["Publish", SHELL_SESSION]);
+      }
     });
 
     test("a poll of a session no brokered call started is held for the person", async () => {

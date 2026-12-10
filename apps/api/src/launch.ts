@@ -1165,14 +1165,39 @@ export function createLauncher({
     if (runtime === "codex" || runtime === "fx") {
       const name = runtimeName(runtime);
       // fx runs on Google AI Ultra, a Gemini key or the gateway key; Codex only on the gateway key
-      const credentials: readonly string[] =
+      let credentials: readonly string[] =
         runtime === "fx" ? FX_CREDENTIAL_SECRETS : [CODEX_GATEWAY_SECRET];
+      // a provider the run asks for needs its own credential, which the runner would otherwise only
+      // find missing after the sandbox work; a value it would refuse is refused here too
+      const provider =
+        runtime === "fx"
+          ? (envVars.get("SKY_FX_PROVIDER") ??
+            envSecrets.get("SKY_FX_PROVIDER") ??
+            "")
+          : "";
+      if (provider !== "") {
+        if (provider !== "google" && provider !== "gateway") {
+          throw new CodexLaunchError(
+            withSwitch(
+              "fx_unavailable: SKY_FX_PROVIDER is not google or gateway",
+              env.name,
+              "claude-code",
+            ),
+          );
+        }
+        credentials =
+          provider === "google"
+            ? [FX_GOOGLE_AUTH_SECRET, GEMINI_API_SECRET]
+            : [CODEX_GATEWAY_SECRET];
+      }
       if (!credentials.some((n) => envVars.has(n) || envSecrets.has(n))) {
         throw new CodexLaunchError(
           withSwitch(
-            runtime === "fx"
-              ? `fx_unavailable: this environment runs on fx but has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${CODEX_GATEWAY_SECRET}; set one with sky secret set ${env.name} <name>`
-              : `${runtime}_unavailable: this environment runs on ${name} but has no ${CODEX_GATEWAY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_GATEWAY_SECRET}`,
+            provider !== ""
+              ? `fx_unavailable: SKY_FX_PROVIDER is ${provider} but this environment has none of ${credentials.join(" or ")}; set one with sky secret set ${env.name} <name>`
+              : runtime === "fx"
+                ? `fx_unavailable: this environment runs on fx but has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${CODEX_GATEWAY_SECRET}; set one with sky secret set ${env.name} <name>`
+                : `${runtime}_unavailable: this environment runs on ${name} but has no ${CODEX_GATEWAY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_GATEWAY_SECRET}`,
             env.name,
             "claude-code",
           ),

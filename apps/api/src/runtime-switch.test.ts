@@ -724,6 +724,29 @@ test("an fx launch with no credential names Google AI Ultra and the gateway key"
   expect(error).toContain("AI_GATEWAY_API_KEY");
 });
 
+test.each([
+  [
+    "google",
+    "AI_GATEWAY_API_KEY",
+    /SKY_FX_PROVIDER is google but .*FX_GOOGLE_AUTH_JSON or GEMINI_API_KEY/,
+  ],
+  [
+    "gateway",
+    "FX_GOOGLE_AUTH_JSON",
+    /SKY_FX_PROVIDER is gateway but .*AI_GATEWAY_API_KEY/,
+  ],
+  ["Google", "GEMINI_API_KEY", /SKY_FX_PROVIDER is not google or gateway/],
+])(
+  "an fx launch with SKY_FX_PROVIDER=%s and only %s fails at once, before any sandbox work",
+  async (provider, name, message) => {
+    const envId = readyEnv({ runtime: "fx" });
+    await setSecret(envId, name, "some-credential-value");
+    await setSecret(envId, "SKY_FX_PROVIDER", provider);
+    expect(await refused(envId)).toMatch(message);
+    expect(wire.calls).toEqual([]);
+  },
+);
+
 test.each(["FX_GOOGLE_AUTH_JSON", "GEMINI_API_KEY"])(
   "an fx launch and a switch to fx take %s in place of the gateway key",
   async (name) => {

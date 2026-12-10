@@ -109,8 +109,8 @@ async function main(): Promise<void> {
   // `claude` commands inherit, and the runner is put out of its commands' reach, so the repo's hooks and
   // config, which those run, find nothing; only the session's Claude process gets the credential back
   const credentialEnv = withdrawCredential(process.env);
-  // a Codex or fx run's AI Gateway key leaves the env the same way: for Codex's gateway proxy alone, and
-  // for fx its model credentials (the gateway key, a Gemini key, Google AI Ultra's auth JSON), which
+  // a Codex run's AI Gateway key leaves the env the same way, for the gateway proxy alone; so do an fx
+  // run's model credentials (the gateway key, a Gemini key, Google AI Ultra's auth JSON), which
   // `runFxSession` hands out as narrowly as the provider allows
   const codexEnv =
     config.runtime === "fx"

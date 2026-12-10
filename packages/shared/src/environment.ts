@@ -17,7 +17,7 @@ export type EnvironmentStatus = z.infer<typeof EnvironmentStatus>;
 export const Runtime = z.enum(["claude-code", "codex", "fx"]);
 export type Runtime = z.infer<typeof Runtime>;
 
-/** The env secret a Codex or fx run's model calls carry; switching an environment to either needs it. */
+/** The env secret a Codex run's model calls carry, and one of the three an fx run can use; switching to Codex needs it. */
 export const CODEX_GATEWAY_SECRET = "AI_GATEWAY_API_KEY";
 
 /** The env secret holding fx's `google-auth.json` (from `fx login google`, a Google AI Ultra sign-in). */

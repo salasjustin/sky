@@ -17,6 +17,8 @@ const tokenPatterns = [
   token("gh[pousr]_[0-9A-Za-z]{20,}"),
   token("github_pat_[0-9A-Za-z_]{20,}"),
   token("sky_[0-9A-Za-z_-]{20,}"),
+  // a Google OAuth access token, which fx refreshes during a run
+  token("ya29\\.[0-9A-Za-z_-]{20,}"),
   token(String.raw`eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+`),
 ];
 

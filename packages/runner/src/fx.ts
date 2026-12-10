@@ -38,7 +38,13 @@
  */
 import { type ChildProcess, spawn as spawnChild } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -536,10 +542,11 @@ const textOfContent = (content: unknown[]): string =>
 export type GatewayUnavailable = "credit" | "rate" | "key";
 
 const CREDIT_TEXT =
-  /insufficient_quota|insufficient[_ ]funds|credit[_ ]balance|out of credits?|insufficient credits?|payment required|\b402\b/i;
-const RATE_TEXT = /too many requests|rate.?limit|\b429\b/i;
+  /insufficient_quota|insufficient[_ ]funds|credit[_ ]balance|out of credits?|insufficient credits?|payment required|quota exceeded|\b402\b/i;
+const RATE_TEXT = /too many requests|rate.?limit|resource_exhausted|\b429\b/i;
+// the last line's wording is Google's: an expired sign-in, a rejected key or a denied call
 const KEY_TEXT =
-  /invalid api key|invalid[_ ]token|incorrect api key|unauthori[sz]ed|authentication (?:failed|error)|forbidden|\b40[13]\b|AI_GATEWAY_API_KEY/i;
+  /invalid api key|invalid[_ ]token|incorrect api key|unauthori[sz]ed|authentication (?:failed|error)|forbidden|\b40[13]\b|AI_GATEWAY_API_KEY|api key not valid|invalid_grant|unauthenticated|permission_denied/i;
 
 /** Whether what fx said means the gateway refused the run's key, credit or rate; out of credit wins. */
 export function gatewayUnavailable(
@@ -942,10 +949,15 @@ export async function runFxSession(
       childEnv.FX_GATEWAY_BASE_URL = proxy.baseUrl;
       childEnv[CODEX_KEY_ENV] = proxy.token;
     } else if (held[FX_GOOGLE_AUTH_SECRET]) {
+      // written to a 0600 file of its own and renamed over any `google-auth.json` already there, so a
+      // file left by a killed run (of any mode) or a link planted at that path is replaced, not written through
       googleAuthFile = join(fxHome, "google-auth.json");
-      writeFileSync(googleAuthFile, held[FX_GOOGLE_AUTH_SECRET], {
+      const pending = join(fxHome, `google-auth.json.${process.pid}.tmp`);
+      writeFileSync(pending, held[FX_GOOGLE_AUTH_SECRET], {
         mode: 0o600,
+        flag: "w",
       });
+      renameSync(pending, googleAuthFile);
     } else childEnv[GEMINI_API_SECRET] = held[GEMINI_API_SECRET];
     const bin = deps.bin ?? env.SKY_FX_BIN ?? FX_BIN;
     const child = await step("spawn", () =>

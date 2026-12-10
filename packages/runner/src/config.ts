@@ -3,6 +3,7 @@ import {
   type AutoApprove,
   AutoApproveConfig,
   BaseProfileMcpServer,
+  CODEX_GATEWAY_SECRET,
   FX_CREDENTIAL_SECRETS,
   isPublishRequest,
   RunId,
@@ -135,7 +136,7 @@ const credentialVariable = (env: NodeJS.ProcessEnv) =>
         : "CLAUDE_CODE_OAUTH_TOKEN";
 
 /** The AI Gateway key a Codex run's model calls carry; `main` takes it out of the env for the run's gateway proxy alone. */
-export const CODEX_KEY_ENV = "AI_GATEWAY_API_KEY";
+export const CODEX_KEY_ENV = CODEX_GATEWAY_SECRET;
 
 export type Config = {
   /**

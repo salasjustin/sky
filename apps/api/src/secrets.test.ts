@@ -6,7 +6,7 @@ import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
 import { runEnvVarAad, seal } from "./crypto.js";
 import { KnownSecrets, redact } from "./redact.js";
-import { secretParts } from "./secrets.js";
+import { registerRunEnvVars, secretParts } from "./secrets.js";
 import { spriteNameFor } from "./sprites.js";
 import { spritesToken, stubSprites, testConfig } from "./testing/sprites.js";
 
@@ -389,6 +389,31 @@ test("a run envVar's ciphertext copied onto another run or name refuses to open 
   );
 
   expect(() => newApp()).toThrow();
+});
+
+test("a run envVar FX_GOOGLE_AUTH_JSON is scrubbed whole and by its tokens, and all of it is dropped when the envVar is", () => {
+  const known = new KnownSecrets();
+  const runId = "run_authparts" as RunId;
+  registerRunEnvVars(known, runId, {
+    FX_GOOGLE_AUTH_JSON: JSON.stringify({
+      access_token: "ya29.access-token-value",
+      refresh_token: "1//refresh-token-value",
+      dpop_private_key: { kty: "EC", d: "private-scalar-value" },
+    }),
+  });
+  const shown =
+    "a ya29.access-token-value b 1//refresh-token-value c private-scalar-value d";
+  expect(redact(shown, known.values())).toBe(
+    "a [redacted] b [redacted] c [redacted] d",
+  );
+  known.removePrefix(`${runEnvVarAad(runId, "FX_GOOGLE_AUTH_JSON")}`);
+  expect(known.values()).toEqual([]);
+});
+
+test("a Google access token is scrubbed by its shape, though no one registered it", () => {
+  expect(redact("token ya29.a0AfH6SMBx_refreshed-value-123 end", [])).toBe(
+    "token [redacted] end",
+  );
 });
 
 test("FX_GOOGLE_AUTH_JSON's tokens and DPoP key are scrubbed on their own, a key object whole and by its members", () => {
