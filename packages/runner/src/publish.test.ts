@@ -2730,6 +2730,54 @@ test.each(
   },
 );
 
+const spriteIdentity404 = () =>
+  HttpResponse.json(
+    { error: "could not verify sprite identity" },
+    { status: 404 },
+  );
+
+test.each([
+  ["GET", ""],
+  ["POST", "/git/blobs"],
+] as const)(
+  "a sprite-identity 404 on %s %s is retried and the publish succeeds",
+  async (method, path) => {
+    const gh = fakeGitHub();
+    writeFileSync(join(work, "a.txt"), "first\n");
+    commit("Add a");
+    server.use(
+      (method === "GET" ? http.get : http.post)(
+        `${REPO}${path}`,
+        () => spriteIdentity404(),
+        { once: true },
+      ),
+    );
+
+    const { result, sleeps, lines } = retryRun();
+
+    expect((await result).created).toBe(true);
+    expect(sleeps).toEqual([1000]);
+    expect(lines).toEqual([
+      `GitHub gateway: ${method} /repos/acme/widgets${path} could not verify sprite identity; retrying in 1 s (retry 1/3)`,
+    ]);
+    expect(gh.refWrites).toHaveLength(1);
+  },
+);
+
+test("a sprite-identity 404 that persists fails as a gateway error after retries, never as a missing repo", async () => {
+  fakeGitHub();
+  writeFileSync(join(work, "a.txt"), "first\n");
+  commit("Add a");
+  server.use(http.get(`${REPO}`, () => spriteIdentity404()));
+
+  const { result, sleeps } = retryRun();
+
+  await expect(result).rejects.toThrow(
+    'GitHub gateway: GET /repos/acme/widgets returned 404: {"error":"could not verify sprite identity"} (after 3 retries)',
+  );
+  expect(sleeps).toEqual([1000, 3000, 9000]);
+});
+
 const refused = () =>
   HttpResponse.json({ message: "Bad credentials" }, { status: 401 });
 

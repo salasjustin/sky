@@ -322,6 +322,12 @@ const RETRIES = 3;
 // the matching TRANSIENT_BACKOFF_MS pause
 const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
 const TRANSIENT_BACKOFF_MS = [1000, 3000, 9000];
+// Sprites' GitHub gateway can reject a call before proxying to GitHub with 404
+// `{"error":"could not verify sprite identity"}`. That is a transient gateway failure, never a
+// GitHub 404 Not Found.
+const SPRITE_IDENTITY_ERROR = /could not verify sprite identity/i;
+const isSpriteIdentityError = (status: number, detail: string) =>
+  status === 404 && SPRITE_IDENTITY_ERROR.test(detail);
 // the remedy for a connector whose 401 outlasted the one retry of a read, worded as the other
 // connector messages are: the connection id lives in the environment's GITHUB_CONNECTOR secret
 const UNAUTHORIZED_REMEDY = `the connection's GitHub grant may be gone, or ${CONNECTOR_ENV} may name the wrong connection: re-authorize the connector in the Sprites org if its grant is gone, then point the environment at the right connection with \`sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>\``;
@@ -638,11 +644,13 @@ export function gateway(options: {
         (response.headers.has("retry-after") ||
           numberHeader(response.headers, "x-ratelimit-remaining") === 0 ||
           /rate limit/i.test(detail)));
+    const spriteIdentityError = isSpriteIdentityError(response.status, detail);
     throw new GatewayError(
       `GitHub gateway: ${where} returned ${response.status}: ${detail}`,
-      response.status,
+      // leave status unset on a sprite-identity 404 so callers never mistake it for GitHub 404
+      spriteIdentityError ? undefined : response.status,
       rateLimited,
-      TRANSIENT_STATUSES.has(response.status),
+      TRANSIENT_STATUSES.has(response.status) || spriteIdentityError,
     );
   }
   /**
@@ -664,8 +672,13 @@ export function gateway(options: {
             true,
           );
         }
+        const reason = error.status
+          ? `answered ${error.status}`
+          : SPRITE_IDENTITY_ERROR.test(error.message)
+            ? "could not verify sprite identity"
+            : "lost the connection";
         options.progress?.(
-          `GitHub gateway: ${where} ${error.status ? `answered ${error.status}` : "lost the connection"}; retrying in ${wait / 1000} s (retry ${retry + 1}/${TRANSIENT_BACKOFF_MS.length})`,
+          `GitHub gateway: ${where} ${reason}; retrying in ${wait / 1000} s (retry ${retry + 1}/${TRANSIENT_BACKOFF_MS.length})`,
         );
         await policy.sleep(wait);
       }
