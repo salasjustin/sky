@@ -423,9 +423,9 @@ export const shellSessionOf = (input: Record<string, unknown>) => ({
  * fx's `shell` is `Bash` with the `command` it was asked to run, or, when it names no readable one, the
  * call's title, so the person sees something: `answerPermission` never lets that title auto-approve the
  * call or open a publish. A `shell` call on a running session, which has no `command` at all, is
- * `ShellSession` with fx's own input. Its `write_file` is `Write`, and any other file-changing tool (edit, delete,
- * move) is `Edit`, each with the file's absolute path as `file_path`. Any other tool keeps fx's name and
- * its raw input.
+ * `ShellSession` with fx's own input. fx's `write_file` is `Write`, and any other file-changing tool
+ * (edit, delete, move) is `Edit`, each with the file's absolute path as `file_path`. Any other tool keeps
+ * fx's name and its raw input.
  */
 export function fxToolCallOf(
   call: FxToolCall,
@@ -538,17 +538,17 @@ const textOfContent = (content: unknown[]): string =>
     .filter(Boolean)
     .join("\n");
 
-/** Why an fx run couldn't reach its model through the AI Gateway, as the run's error names it. */
+/** Why an fx run couldn't reach its model through the AI Gateway or Google, as the run's error names it. */
 export type GatewayUnavailable = "credit" | "rate" | "key";
 
 const CREDIT_TEXT =
   /insufficient_quota|insufficient[_ ]funds|credit[_ ]balance|out of credits?|insufficient credits?|payment required|quota exceeded|\b402\b/i;
 const RATE_TEXT = /too many requests|rate.?limit|resource_exhausted|\b429\b/i;
-// the last line's wording is Google's: an expired sign-in, a rejected key or a denied call
+// also Google's wording: an expired sign-in, a rejected key or a denied call
 const KEY_TEXT =
   /invalid api key|invalid[_ ]token|incorrect api key|unauthori[sz]ed|authentication (?:failed|error)|forbidden|\b40[13]\b|AI_GATEWAY_API_KEY|api key not valid|invalid_grant|unauthenticated|permission_denied/i;
 
-/** Whether what fx said means the gateway refused the run's key, credit or rate; out of credit wins. */
+/** Whether what fx said means its provider, the gateway or Google, refused the run's credential, credit or rate; out of credit wins. */
 export function gatewayUnavailable(
   said: string,
 ): GatewayUnavailable | undefined {
