@@ -25,7 +25,7 @@ import { type Config, ConfigError, loadConfig } from "./config.js";
 import { takeConnector } from "./connector.js";
 import { removeSkyLogin } from "./credentials.js";
 import { createPoster, warningReporter } from "./events.js";
-import { runFxSession, withdrawFxCredentials } from "./fx.js";
+import { fxHomeOf, runFxSession, withdrawFxCredentials } from "./fx.js";
 import { holdSprite, onSpritesV2, spriteApiFrom } from "./keepalive.js";
 import { enterMemoryCap, watchJoined } from "./memory-cap.js";
 import {
@@ -266,6 +266,10 @@ async function main(): Promise<void> {
                 ...process.env,
                 ...config.sessionEnv,
               }),
+            }),
+            // likewise an fx run's home, where the script can install what fx loads
+            ...(fx && {
+              FX_HOME: fxHomeOf({ ...process.env, ...config.sessionEnv }),
             }),
           };
           // one place for every run, not the agent's worktree: a run that waited on another's run of

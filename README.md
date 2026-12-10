@@ -331,7 +331,7 @@ A run on fx runs Vercel Labs' [fx](https://github.com/vercel-labs/fx) (pinned at
 
 The environment needs one of three credentials, as secrets:
 
-- `FX_GOOGLE_AUTH_JSON`: the contents of fx's `google-auth.json`, from `fx login google` (a Google AI Ultra sign-in, OAuth with DPoP). The runner writes it to `google-auth.json` (mode 0600) in a private `fx-home` folder (0700) of the run's own scratch directory, outside the worktree, and points `FX_HOME` at it; it never goes in fx's env, and the file is removed when the run ends. Its tokens and DPoP key are redacted from events and logs on their own as well as the whole value.
+- `FX_GOOGLE_AUTH_JSON`: the contents of fx's `google-auth.json`, from `fx login google` (a Google AI Ultra sign-in, OAuth with DPoP). Every fx run's `FX_HOME` is `$HOME/.sky/fx` (mode 0700, kept between runs), which the environment's refresh script sees as well, so it can install what fx loads there, such as skills and agents. The runner writes only `$FX_HOME/google-auth.json` (mode 0600) into it, and removes only that file when the run ends, never what else is in the folder; the JSON never goes in fx's env. Its tokens and DPoP key are redacted from events and logs on their own as well as the whole value.
 - `GEMINI_API_KEY`: a Gemini API key.
 - `AI_GATEWAY_API_KEY`: a Vercel AI Gateway key.
 

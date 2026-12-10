@@ -29,7 +29,7 @@
  * What the agent's commands can reach: fx's shell tool inherits fx's env whole. On the `gateway`
  * provider fx is given a loopback proxy's URL (`FX_GATEWAY_BASE_URL`) and a token made for the run in
  * `AI_GATEWAY_API_KEY`'s place, so the real key stays in the runner, as Codex's does. Google AI
- * Ultra's auth JSON goes to fx as a file in a private per-run `FX_HOME`, never in its env. A
+ * Ultra's auth JSON goes to fx as `google-auth.json` in `FX_HOME` (`$HOME/.sky/fx`), never in its env. A
  * `GEMINI_API_KEY` is the exception: fx reads it from its env and Sky doesn't know a Gemini endpoint it
  * could proxy it to, so on that credential the agent's commands can read it.
  *
@@ -38,7 +38,8 @@
  */
 import { type ChildProcess, spawn as spawnChild } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -112,6 +113,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const textOf = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
+
+/** fx's home for the run: `$HOME/.sky/fx`, mode 0700, kept between runs; `FX_HOME` for fx and the environment's refresh script. */
+export const fxHomeOf = (env: NodeJS.ProcessEnv): string =>
+  join(env.HOME || homedir(), ".sky", "fx");
 
 /** How an fx run reaches its model: Google (AI Ultra's sign-in or a Gemini key) or the Vercel AI Gateway. */
 export type FxProvider = "google" | "gateway";
@@ -911,6 +916,13 @@ export async function runFxSession(
       ...FX_CREDENTIAL_SECRETS,
     ])
       delete childEnv[name];
+    // fx's home, which the environment's refresh script sees too and may fill with what fx loads
+    // (skills, agents). It can be neither the user's home nor `/`. The run adds `google-auth.json` to it
+    // and removes that file alone when it ends
+    const fxHome = fxHomeOf(sessionEnv);
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    chmodSync(fxHome, 0o700);
+    childEnv.FX_HOME = fxHome;
     Object.assign(childEnv, {
       ...(broker && {
         [BROKER_SOCKET_ENV]: brokerSocketIn(scratch),
@@ -930,15 +942,10 @@ export async function runFxSession(
       childEnv.FX_GATEWAY_BASE_URL = proxy.baseUrl;
       childEnv[CODEX_KEY_ENV] = proxy.token;
     } else if (held[FX_GOOGLE_AUTH_SECRET]) {
-      // fx reads `google-auth.json` from its home, which can be neither the user's home nor `/`: a
-      // folder of the run's own, 0700 inside the run's 0700 scratch directory, and removed with it
-      const fxHome = join(scratch, "fx-home");
-      mkdirSync(fxHome, { recursive: true, mode: 0o700 });
       googleAuthFile = join(fxHome, "google-auth.json");
       writeFileSync(googleAuthFile, held[FX_GOOGLE_AUTH_SECRET], {
         mode: 0o600,
       });
-      childEnv.FX_HOME = fxHome;
     } else childEnv[GEMINI_API_SECRET] = held[GEMINI_API_SECRET];
     const bin = deps.bin ?? env.SKY_FX_BIN ?? FX_BIN;
     const child = await step("spawn", () =>

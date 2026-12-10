@@ -935,7 +935,7 @@ describe("runFxSession", () => {
       gatewayBase: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/),
       google: null,
       gemini: null,
-      fxHome: null,
+      fxHome: join(root, "home", ".sky", "fx"),
       authFile: null,
     });
     expect(log[0].env.key).not.toBe("gw-key");
@@ -1493,7 +1493,11 @@ describe("runFxSession", () => {
       expect(env.gemini).toBeNull();
     });
 
-    test("Google AI Ultra's auth goes to fx as a 0600 file in a private FX_HOME of the run's own, not in its env, and is gone after the run", async () => {
+    test("Google AI Ultra's auth goes to fx as a 0600 file in FX_HOME, not in its env, and only that file is removed after the run", async () => {
+      const home = join(root, "home", ".sky", "fx");
+      mkdirSync(join(home, "skills", "kru"), { recursive: true });
+      writeFileSync(join(home, "skills", "kru", "SKILL.md"), "skill");
+      writeFileSync(join(home, "AGENTS.md"), "rules");
       config.sessionEnv.FX_GOOGLE_AUTH_JSON = "leaked-from-session";
       expect(await run("shell", { held: { FX_GOOGLE_AUTH_JSON: AUTH } })).toBe(
         0,
@@ -1511,17 +1515,19 @@ describe("runFxSession", () => {
       expect(log[0].env.google).toBeNull();
       expect(log[0].env.gemini).toBeNull();
       expect(log[0].env.key).toBeNull();
+      expect(log[0].env.fxHome).toBe(home);
       expect(log[0].env.authFile).toEqual({
         content: AUTH,
         mode: 0o600,
         dirMode: 0o700,
       });
-      const home = log[0].env.fxHome as string;
-      expect(home).toMatch(/fx-home$/);
-      expect(home).not.toBe(process.env.HOME);
-      expect(home.startsWith(join(root, "worktrees"))).toBe(false);
+      // the credential file is gone; what else is in FX_HOME stays
       expect(existsSync(join(home, "google-auth.json"))).toBe(false);
-      expect(existsSync(home)).toBe(false);
+      expect(
+        readFileSync(join(home, "skills", "kru", "SKILL.md"), "utf8"),
+      ).toBe("skill");
+      expect(readFileSync(join(home, "AGENTS.md"), "utf8")).toBe("rules");
+      expect(statSync(home).mode & 0o777).toBe(0o700);
     });
 
     test("a Gemini key is handed to fx in its env, the one credential Sky can't proxy", async () => {
@@ -1530,7 +1536,7 @@ describe("runFxSession", () => {
       ).toBe(0);
       const { env, argv } = sent()[0];
       expect(env.gemini).toBe("gem-key-value");
-      expect(env.fxHome).toBeNull();
+      expect(env.authFile).toBeNull();
       expect(argv.slice(2, 4)).toEqual(["--provider", "google"]);
     });
 
