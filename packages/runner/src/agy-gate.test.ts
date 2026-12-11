@@ -106,6 +106,20 @@ describe("AGY_HOOK_MATCHER", () => {
 });
 
 describe("the read-only tools", () => {
+  // the set is answered `allow` with nobody asked, so a name added to it is a name the policy can't hold
+  test("are these eight, named as agy names them", () => {
+    expect([...AGY_READ_ONLY_TOOLS].sort()).toEqual([
+      "code_search",
+      "command_status",
+      "find_by_name",
+      "grep_search",
+      "list_dir",
+      "view_code_item",
+      "view_file",
+      "view_file_outline",
+    ]);
+  });
+
   test("are none of the tools that run a command or change a file", () => {
     for (const tool of AGY_READ_ONLY_TOOLS)
       expect(AGY_GATED_TOOLS as readonly string[]).not.toContain(tool);
@@ -122,13 +136,17 @@ describe("the read-only tools", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-gate-ro-"));
     const socketPath = join(dir, "g.sock");
     const judged: string[] = [];
+    // a read that reaches the judge is answered `judged`, so a regression reads as a wrong answer, not a timeout
     const gate = await startAgyGate({
       socketPath,
       judge: ({ toolName }) => {
         judged.push(toolName);
-        return new Promise(() => {});
+        if (toolName === "run_command") return new Promise(() => {});
+        return Promise.resolve({ allow: false as const, reason: "judged" });
       },
     });
+    // a held call waits on the judge, and never answers
+    const held = net.createConnection(socketPath);
     const ask = (toolName: string) =>
       new Promise<string>((resolve) => {
         const socket = net.createConnection(socketPath);
@@ -142,8 +160,6 @@ describe("the read-only tools", () => {
         socket.on("close", () => resolve(got.trim()));
       });
     try {
-      // a held call waits on the judge, and never answers
-      const held = net.createConnection(socketPath);
       await new Promise((r) => held.on("connect", r));
       held.write(
         `${JSON.stringify({ toolName: "run_command", toolInput: {} })}\n`,
@@ -151,8 +167,8 @@ describe("the read-only tools", () => {
       for (const tool of AGY_READ_ONLY_TOOLS)
         expect(JSON.parse(await ask(tool))).toEqual({ decision: "allow" });
       expect(judged).toEqual(["run_command"]);
-      held.destroy();
     } finally {
+      held.destroy();
       await gate.close();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -303,6 +319,155 @@ describe("startAgyGate", () => {
       await gate.close();
     }
   });
+
+  // answers `judged` to whatever reaches it, so a name wrongly fast-allowed reads `allow` here instead
+  const judgedGate = async (judged: string[]) =>
+    startAgyGate({
+      socketPath: join(dir, "g.sock"),
+      judge: async ({ toolName }) => {
+        judged.push(toolName);
+        return { allow: false, reason: "judged" };
+      },
+    });
+
+  test("a name that only resembles a read-only tool reaches the judge, and is not allowed", async () => {
+    const judged: string[] = [];
+    const gate = await judgedGate(judged);
+    const socketPath = join(dir, "g.sock");
+    const nearMisses = [
+      "View_File",
+      " view_file",
+      "view_file ",
+      "view_file\n",
+      "view_file2",
+      "xview_file",
+      "mcp__s__view_file",
+      "__proto__",
+      "constructor",
+    ];
+    try {
+      // the read is live: the exact name is allowed here, and never reaches the judge
+      expect(
+        JSON.parse(
+          await ask(
+            socketPath,
+            JSON.stringify({ toolName: "view_file", toolInput: {} }),
+          ),
+        ),
+      ).toEqual({ decision: "allow" });
+      expect(judged).toEqual([]);
+      for (const toolName of nearMisses)
+        expect(
+          JSON.parse(
+            await ask(socketPath, JSON.stringify({ toolName, toolInput: {} })),
+          ),
+        ).toEqual({ decision: "deny", reason: "judged" });
+      expect(judged).toEqual(nearMisses);
+    } finally {
+      await gate.close();
+    }
+  });
+
+  test.each([
+    ["no toolName", {}],
+    ["a numeric toolName", { toolName: 7 }],
+    ["a null toolName", { toolName: null }],
+  ])(
+    "a request with %s is denied as unreadable and never judged",
+    async (_name, request) => {
+      const judged: string[] = [];
+      const gate = await judgedGate(judged);
+      try {
+        expect(
+          JSON.parse(await ask(join(dir, "g.sock"), JSON.stringify(request))),
+        ).toEqual({
+          decision: "deny",
+          reason: "Sky's runner couldn't read the request",
+        });
+        expect(judged).toEqual([]);
+      } finally {
+        await gate.close();
+      }
+    },
+  );
+
+  // a read-only tool is allowed on its name alone: nothing is read of its input
+  test.each([
+    ["a string", { toolName: "view_file", toolInput: "a.txt" }],
+    ["a number", { toolName: "view_file", toolInput: 7 }],
+    ["null", { toolName: "view_file", toolInput: null }],
+    ["missing", { toolName: "view_file" }],
+  ])(
+    "a read-only tool whose input is %s is allowed without the judge",
+    async (_name, request) => {
+      const judged: string[] = [];
+      const gate = await judgedGate(judged);
+      try {
+        expect(
+          JSON.parse(await ask(join(dir, "g.sock"), JSON.stringify(request))),
+        ).toEqual({ decision: "allow" });
+        expect(judged).toEqual([]);
+      } finally {
+        await gate.close();
+      }
+    },
+  );
+
+  test("a request past the size cap is dropped with no answer and never judged", async () => {
+    const judged: string[] = [];
+    const gate = await judgedGate(judged);
+    const socketPath = join(dir, "g.sock");
+    try {
+      // 8 MiB is the cap; this line is past it and ends in a newline, so with no cap it would be parsed and denied
+      const line = `${"x".repeat(8 * 1024 * 1024 + 1)}\n`;
+      const got = await new Promise<string>((resolve) => {
+        const socket = net.createConnection(socketPath);
+        let received = "";
+        socket.on("connect", () => socket.write(line));
+        socket.on("data", (d) => {
+          received += d;
+        });
+        // the gate drops the socket mid-write, which the client sees as an error before the close
+        socket.on("error", () => {});
+        socket.on("close", () => resolve(received));
+      });
+      expect(got).toBe("");
+      expect(judged).toEqual([]);
+    } finally {
+      await gate.close();
+    }
+  });
+
+  test("after close, a connect fails and nothing is allowed", async () => {
+    const socketPath = join(dir, "g.sock");
+    const gate = await startAgyGate({
+      socketPath,
+      judge: async () => ({ allow: true }),
+    });
+    await gate.close();
+    const outcome = await new Promise<{ code?: string; got: string }>(
+      (resolve) => {
+        const socket = net.createConnection(socketPath);
+        let got = "";
+        socket.on("connect", () =>
+          socket.write(
+            `${JSON.stringify({ toolName: "view_file", toolInput: {} })}\n`,
+          ),
+        );
+        socket.on("data", (d) => {
+          got += d;
+        });
+        socket.on("error", (error: NodeJS.ErrnoException) =>
+          resolve({ code: error.code, got }),
+        );
+        socket.on("close", () => resolve({ got }));
+      },
+    );
+    expect(outcome).toEqual({
+      code: expect.stringMatching(/^(ENOENT|ECONNREFUSED)$/),
+      got: "",
+    });
+  });
 });
 
 describe("hookScriptOf", () => {
@@ -363,6 +528,8 @@ describe("installAgyHook", () => {
     expect(text).not.toContain("deadline");
     expect(hooks().hooks.PreToolUse).toEqual([
       expect.objectContaining({
+        // literal: the matcher is what holds every tool, so a narrower one fails here, not at agy
+        matcher: ".*",
         hooks: [
           {
             type: "command",

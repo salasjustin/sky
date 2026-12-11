@@ -182,10 +182,9 @@ describe("agyHookMain", () => {
       seen = line;
       socket.end(`${JSON.stringify({ decision: "allow" })}\n`);
     });
-    expect(await hook(payload())).toMatchObject({
-      code: 0,
-      out: { decision: "allow" },
-    });
+    const { code, out } = await hook(payload());
+    expect(code).toBe(0);
+    expect(out).toEqual({ decision: "allow" });
     expect(JSON.parse(seen)).toEqual({
       toolName: "run_command",
       toolInput: { CommandLine: "ls" },
@@ -196,10 +195,9 @@ describe("agyHookMain", () => {
     await listen((_line, socket) =>
       socket.end(`${JSON.stringify({ decision: "deny", reason: "no" })}\n`),
     );
-    expect(await hook(payload())).toMatchObject({
-      code: 0,
-      out: { decision: "deny", reason: "no" },
-    });
+    const { code, out } = await hook(payload());
+    expect(code).toBe(0);
+    expect(out).toEqual({ decision: "deny", reason: "no" });
   });
 
   test("anything but an allow is a denial: an unknown decision, an unreadable answer, a closed socket", async () => {

@@ -246,6 +246,12 @@ const scenarios = {
     if (await gate("call_1", tool, input)) fs.writeFileSync("made.txt", "");
     finish("end_turn");
   },
+  // several calls in a row, as agy sends them to its hook: FAKE_AGY_TOOLS, a JSON list of [name, input]
+  async rawcalls() {
+    const calls = JSON.parse(process.env.FAKE_AGY_TOOLS);
+    for (const [i, [tool, input]] of calls.entries()) await gate("call_" + (i + 1), tool, input);
+    finish("end_turn");
+  },
   // a future agy that does ask for permission over ACP, before it runs the tool
   async asks() {
     const command = process.env.FAKE_AGY_COMMAND;
@@ -556,7 +562,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
         hooks: {
           PreToolUse: [
             {
-              matcher: AGY_HOOK_MATCHER,
+              matcher: ".*",
               // 60 s approval wait + 60 s the hook's own answer is allowed past it + 60 s before agy gives up
               hooks: [{ type: "command", command: script(), timeout: 180 }],
             },
@@ -750,6 +756,47 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
         expect(unknownWarnings()).toEqual([
           expect.stringContaining('"invoke_subagent"'),
         ]);
+      });
+
+      test("each unknown name is said once however often it is called, and a gated or read-only name never is", async () => {
+        config.approvalPolicy = [];
+        config.sessionEnv.FAKE_AGY_TOOLS = JSON.stringify([
+          ["invoke_subagent", {}],
+          ["invoke_subagent", {}],
+          ["schedule", {}],
+          ["run_command", { CommandLine: "touch made.txt" }],
+          ["view_file", {}],
+        ]);
+        expect(await run("rawcalls")).toBe(0);
+        // every call reached the hook and ran, so the warnings below are of five calls, not of one
+        expect(hookDecisions()).toEqual(Array(5).fill({ decision: "allow" }));
+        expect(unknownWarnings()).toEqual([
+          expect.stringContaining('"invoke_subagent"'),
+          expect.stringContaining('"schedule"'),
+        ]);
+      });
+
+      test("an unknown tool the policy names runs when the person approves it", async () => {
+        expect(
+          await tool("call_mcp_tool", ["call_mcp_tool"], { server: "s" }),
+        ).toBe(0);
+        expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+          expect.objectContaining({ toolName: "call_mcp_tool" }),
+        ]);
+        expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+        expect(made()).toBe(true);
+      });
+
+      test("an unknown tool the policy names is denied, and the run fails, when no one answers in time", async () => {
+        decide = () => "nobody";
+        expect(
+          await tool("call_mcp_tool", ["call_mcp_tool"], { server: "s" }),
+        ).toBe(1);
+        expect(hookDecisions()).toEqual([
+          { decision: "deny", reason: "no one answered in time" },
+        ]);
+        expect(made()).toBe(false);
+        expect(ofType("run.failed")[0]?.payload.error).toBe("waiting_timeout");
       });
     });
 
