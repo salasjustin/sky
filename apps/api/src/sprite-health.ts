@@ -1,6 +1,7 @@
 import { APIError } from "@fly/sprites";
 import { type Db, environments } from "@sky/db";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
+import { liveEvents } from "./live-events.js";
 import { type KnownSecrets, redact } from "./redact.js";
 
 // failures in a row, with no call getting through between, before an environment is marked: one
@@ -85,8 +86,10 @@ export function createSpriteHealth({
             isNotNull(environments.health),
           ),
         )
-        .run();
-      if (cleared.changes > 0) log(`sprite ${spriteName} answers again`);
+        .returning({ id: environments.id })
+        .all();
+      if (cleared.length > 0) log(`sprite ${spriteName} answers again`);
+      for (const { id } of cleared) liveEvents.environmentChanged(id);
       clean.add(spriteName);
     } catch (err) {
       log(`clearing the health of ${spriteName} failed: ${err}`);
@@ -102,6 +105,17 @@ export function createSpriteHealth({
       const detail = redact(err instanceof Error ? err.message : String(err), [
         ...secrets.values(),
       ]).slice(0, ERROR_MAX);
+      // a mark refreshed on a sprite still not answering is no change a stream needs
+      const newlyMarked = db
+        .select({ id: environments.id })
+        .from(environments)
+        .where(
+          and(
+            eq(environments.spriteName, spriteName),
+            isNull(environments.health),
+          ),
+        )
+        .all();
       const marked = db
         .update(environments)
         .set({
@@ -110,8 +124,10 @@ export function createSpriteHealth({
           healthAt: now().toISOString(),
         })
         .where(eq(environments.spriteName, spriteName))
-        .run();
-      if (marked.changes > 0) {
+        .returning({ id: environments.id })
+        .all();
+      for (const { id } of newlyMarked) liveEvents.environmentChanged(id);
+      if (marked.length > 0) {
         clean.delete(spriteName);
         if (count === markAfter) {
           log(`sprite ${spriteName} stopped answering: ${detail}`);

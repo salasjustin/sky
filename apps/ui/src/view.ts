@@ -1,13 +1,14 @@
 import type { Item, Mark, Overview, Segment } from "./overview.js";
 import { WINDOW_MS } from "./overview.js";
+import { listen } from "./patch.js";
 import {
+  accountName,
   type Credential,
-  displayName,
-  heading,
+  grouped,
   statusOf,
   switchNote,
 } from "./subscriptions.js";
-import { clock, when } from "./time.js";
+import { clock, timeLeft, when } from "./time.js";
 
 type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | boolean | EventListener | undefined>;
@@ -17,7 +18,7 @@ export function h(tag: string, attrs: Attrs = {}, ...children: Child[]) {
   const el = document.createElement(tag);
   for (const [name, value] of Object.entries(attrs)) {
     if (value === undefined || value === false) continue;
-    if (typeof value === "function") el.addEventListener(name, value);
+    if (typeof value === "function") listen(el, name, value);
     else if (value === true) el.setAttribute(name, "");
     else el.setAttribute(name, value);
   }
@@ -75,8 +76,9 @@ export type Shell = {
   showSubscriptions: boolean;
   /** The blocked count on the Environments tab. */
   blocked: number | null;
-  title: string;
-  stamp: string | null;
+  /** Whether the stream is open: Live, else Reconnecting; null before it first answers. */
+  live: boolean | null;
+  heading: Node;
   banner: Node | null;
   body: Node;
   onTab: (tab: Tab) => void;
@@ -98,7 +100,7 @@ export function shell(s: Shell) {
     );
   return h(
     "div",
-    { class: s.tab === "subscriptions" ? "page subs" : "page" },
+    { class: "page" },
     h(
       "header",
       { class: "top" },
@@ -110,23 +112,31 @@ export function shell(s: Shell) {
         s.showSubscriptions ? tab("subscriptions", "Subscriptions") : null,
       ),
       h(
-        "button",
-        {
-          type: "button",
-          class: "out",
-          "data-key": "signout",
-          click: s.onSignOut,
-        },
-        "Sign out",
+        "div",
+        { class: "rt" },
+        h(
+          "span",
+          {
+            class: s.live === null ? "live wait" : s.live ? "live" : "live off",
+            "aria-hidden": s.live === null ? "true" : undefined,
+          },
+          h("i", { class: "dot", "aria-hidden": "true" }),
+          s.live === false ? "Reconnecting" : "Live",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "out",
+            "data-key": "signout",
+            click: s.onSignOut,
+          },
+          "Sign out",
+        ),
       ),
     ),
     s.banner,
-    h(
-      "div",
-      { class: "head" },
-      h("h1", {}, s.title),
-      s.stamp ? h("span", { class: "stamp fig" }, s.stamp) : null,
-    ),
+    s.heading,
     s.body,
   );
 }
@@ -202,29 +212,34 @@ export function offlineBanner(o: {
   secondsLeft: number | null;
   onRetry: () => void;
 }) {
+  // the wrapper's one grid row is what opens and closes the banner's height
   return h(
     "div",
-    { class: "lost" },
-    h("b", {}, "Offline"),
+    { class: "lostwrap", "data-key": "banner" },
     h(
-      "span",
-      { class: "why" },
-      o.lastAt === null
-        ? "Could not reach Sky."
-        : `Lost the connection to Sky. This page shows what it had at ${o.lastAt}.`,
-    ),
-    h("span", { class: "sp" }),
-    o.secondsLeft === null
-      ? null
-      : h(
-          "span",
-          { class: "count fig" },
-          `Retrying in ${o.secondsLeft} ${o.secondsLeft === 1 ? "second" : "seconds"}`,
-        ),
-    h(
-      "button",
-      { type: "button", class: "btn", "data-key": "retry", click: o.onRetry },
-      "Retry now",
+      "div",
+      { class: "lost" },
+      h("b", {}, "Offline"),
+      h(
+        "span",
+        { class: "why" },
+        o.lastAt === null
+          ? "Could not reach Sky."
+          : `Lost the connection to Sky. This page shows what it had at ${o.lastAt}.`,
+      ),
+      h("span", { class: "sp" }),
+      o.secondsLeft === null
+        ? null
+        : h(
+            "span",
+            { class: "count fig" },
+            `Retrying in ${o.secondsLeft} ${o.secondsLeft === 1 ? "second" : "seconds"}`,
+          ),
+      h(
+        "button",
+        { type: "button", class: "btn", "data-key": "retry", click: o.onRetry },
+        "Retry now",
+      ),
     ),
   );
 }
@@ -240,15 +255,18 @@ const BAR: Record<Mark, string> = {
   provisioning: "b prov",
 };
 
-/** The whole hours inside the window, as a share of its width; none near either edge, where its label would crowd the edge or "Now". */
-function hours(now: number) {
+/**
+ * The whole hours inside the window, as a share of its width; none near either edge, where its label
+ * would crowd the edge or "Now". `clearMs` is how far before now an hour must be to keep its label.
+ */
+function hours(now: number, clearMs = 20 * 60_000) {
   const start = now - WINDOW_MS;
   const d = new Date(start);
   d.setMinutes(0, 0, 0);
   const out: { left: number; label: string }[] = [];
   for (let i = 0; i < 6; i++) {
     const at = d.getTime();
-    if (at > start + 0.06 * WINDOW_MS && at < now - 20 * 60_000)
+    if (at > start + 0.06 * WINDOW_MS && at < now - clearMs)
       out.push({ left: ((at - start) / WINDOW_MS) * 100, label: clock(at) });
     d.setHours(d.getHours() + 1);
   }
@@ -259,12 +277,14 @@ const pct = (value: number) => `${value.toFixed(2)}%`;
 
 function lane(segments: Segment[], now: number, offline: boolean) {
   const start = now - WINDOW_MS;
-  const track = h("div", { class: "lane", "aria-hidden": "true" });
+  // hours and bars in separate runs, so an hour arriving never shifts which bar is which
+  const ticks = h("span", { class: "ticks" });
   for (const tick of hours(now)) {
     const line = h("i", { class: "tick" });
     line.style.left = pct(tick.left);
-    track.append(line);
+    ticks.append(line);
   }
+  const bars = h("span", { class: "bars" });
   for (const seg of segments) {
     const bar = h("i", { class: BAR[seg.mark] });
     bar.style.left = pct(((seg.from - start) / WINDOW_MS) * 100);
@@ -274,15 +294,20 @@ function lane(segments: Segment[], now: number, offline: boolean) {
     } else {
       bar.style.width = pct(((seg.to - seg.from) / WINDOW_MS) * 100);
     }
-    track.append(bar);
+    bars.append(bar);
   }
-  track.append(h("i", { class: offline ? "now off" : "now" }));
-  return track;
+  return h(
+    "div",
+    { class: "lane", "aria-hidden": "true" },
+    ticks,
+    bars,
+    h("i", { class: offline ? "now off" : "now" }),
+  );
 }
 
-function axis(now: number, offline: boolean, cls: string) {
+function axis(now: number, offline: boolean, cls: string, clearMs?: number) {
   const ax = h("div", { class: cls, "aria-hidden": "true" });
-  for (const tick of hours(now)) {
+  for (const tick of hours(now, clearMs)) {
     const label = h("i", {}, tick.label);
     label.style.left = pct(tick.left);
     ax.append(label);
@@ -293,6 +318,9 @@ function axis(now: number, offline: boolean, cls: string) {
 
 export type CopyState = "idle" | "copied" | "select";
 
+/** A pill of the strip: the one group the page shows alone while it is pressed. */
+export type Filter = "blocked" | "running" | "idle";
+
 export type EnvView = {
   overview: Overview;
   now: number;
@@ -300,7 +328,41 @@ export type EnvView = {
   copy: (envId: string) => CopyState;
   hint: string;
   onCopy: (item: Item) => void;
+  filter: Filter | null;
+  onFilter: (filter: Filter) => void;
 };
+
+function strip(v: EnvView) {
+  const counts: Record<Filter, number> = {
+    blocked: v.overview.blocked.length,
+    running: v.overview.running.length,
+    idle: v.overview.idle.length,
+  };
+  const pill = (id: Filter, label: string) => {
+    const pressed = v.filter === id;
+    return h(
+      "button",
+      {
+        type: "button",
+        class: id === "blocked" && counts.blocked > 0 ? "pill hot" : "pill",
+        "aria-pressed": String(pressed),
+        // an empty group has nothing to show alone; a pressed one stays pressable, to clear it
+        disabled: counts[id] === 0 && !pressed,
+        "data-key": `pill-${id}`,
+        click: () => v.onFilter(id),
+      },
+      label,
+      h("b", { class: "fig" }, String(counts[id])),
+    );
+  };
+  return h(
+    "div",
+    { class: "strip", role: "group", "aria-label": "Show" },
+    pill("blocked", "Blocked"),
+    pill("running", "Running"),
+    pill("idle", "Idle"),
+  );
+}
 
 function itemRow(item: Item, v: EnvView) {
   const owner = item.owner;
@@ -316,7 +378,7 @@ function itemRow(item: Item, v: EnvView) {
           click: () => v.onCopy(item),
         },
         icon(copied ? "check" : "copy"),
-        copied ? "Copied" : "Copy message",
+        h("span", { class: "lb" }, copied ? "Copied" : "Copy message"),
       )
     : null;
   return h(
@@ -375,70 +437,71 @@ export function environmentsView(v: EnvView) {
         "Describe an environment in an env.yaml and run sky apply to create it.",
       ),
     );
-  const group = (title: string, count: number) =>
-    h(
-      "div",
-      { class: "gl" },
-      title,
-      h("span", { class: "fig" }, String(count)),
-    );
+  const shows = (group: Filter) => v.filter === null || v.filter === group;
+  const showBlocked = shows("blocked") && overview.blocked.length > 0;
+  const showRunning = shows("running") && overview.running.length > 0;
+  const group = (title: string) => h("div", { class: "gl" }, title);
   // a table for a screen reader: the column names are read with each cell, the groups are row groups,
   // and the lane (a drawing) stays out of it, its header too
   const head = (text: string, cls = "") =>
     h("div", { class: cls, role: "columnheader" }, text);
+  const table =
+    showBlocked || showRunning
+      ? h(
+          "div",
+          { role: "table", "aria-label": "Environments", "data-key": "table" },
+          h(
+            "div",
+            { class: "grid cols", role: "row" },
+            head("Environment"),
+            head("PM"),
+            head("State"),
+            head("For", "r"),
+            h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
+            head("Actions", "sr"),
+          ),
+          showBlocked
+            ? h(
+                "ul",
+                {
+                  class: "rows",
+                  role: "rowgroup",
+                  "aria-label": "Blocked or not running",
+                  "data-key": "blocked",
+                },
+                ...overview.blocked.map((i) => itemRow(i, v)),
+              )
+            : null,
+          showRunning
+            ? h(
+                "section",
+                {
+                  role: "rowgroup",
+                  "aria-label": `Running, ${overview.running.length}`,
+                  "data-key": "running",
+                },
+                h("div", { "aria-hidden": "true" }, group("Running")),
+                h(
+                  "ul",
+                  { class: "rows", role: "presentation" },
+                  ...overview.running.map((i) => itemRow(i, v)),
+                ),
+              )
+            : null,
+        )
+      : null;
   return h(
     "main",
     { class: "envs" },
-    axis(v.now, v.offline, "axis axis-m"),
-    h(
-      "div",
-      { role: "table", "aria-label": "Environments" },
-      h(
-        "div",
-        { class: "grid cols", role: "row" },
-        head("Environment"),
-        head("PM"),
-        head("State"),
-        head("For", "r"),
-        h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
-        head("Actions", "sr"),
-      ),
-      overview.blocked.length > 0
-        ? h(
-            "ul",
-            {
-              class: "rows",
-              role: "rowgroup",
-              "aria-label": "Blocked or not running",
-            },
-            ...overview.blocked.map((i) => itemRow(i, v)),
-          )
-        : null,
-      overview.running.length > 0
-        ? h(
-            "section",
-            {
-              role: "rowgroup",
-              "aria-label": `Running, ${overview.running.length}`,
-            },
-            h(
-              "div",
-              { "aria-hidden": "true" },
-              group("Running", overview.running.length),
-            ),
-            h(
-              "ul",
-              { class: "rows", role: "presentation" },
-              ...overview.running.map((i) => itemRow(i, v)),
-            ),
-          )
-        : null,
-    ),
-    overview.idle.length > 0
+    strip(v),
+    // the phone's axis is a third as wide, so an hour needs more room before Now
+    table ? axis(v.now, v.offline, "axis axis-m", 45 * 60_000) : null,
+    table,
+    shows("idle") && overview.idle.length > 0
       ? h(
           "div",
-          { class: "idle" },
-          group("Idle", overview.idle.length),
+          { class: "idle", "data-key": "idle" },
+          group("Idle"),
           h(
             "div",
             { class: "names" },
@@ -478,29 +541,33 @@ function meter(
   cls: string,
   window: { utilization: number; resetsAt: string | null } | null,
   now: number,
-  show: boolean,
 ) {
-  if (!show) return h("div", { class: `use ${cls}` });
   const reset = window?.resetsAt ? Date.parse(window.resetsAt) : null;
   const over = reset !== null && reset <= now;
   const value = !window ? null : over ? 0 : percent(window.utilization);
   const fill = h("i", {});
-  fill.style.width = `${Math.min(100, value ?? 0)}%`;
+  // one ink fill across the whole track, clipped back to the share used
+  fill.style.setProperty(
+    "clip-path",
+    `inset(0 ${100 - Math.min(100, value ?? 0)}% 0 0 round 4px)`,
+  );
+  const running = reset !== null && !over;
   return h(
     "div",
     { class: `use ${cls}` },
     h("span", { class: "lab" }, label),
+    h("span", { class: "left fig" }, running ? timeLeft(reset - now) : ""),
     h(
       "span",
       { class: "pc fig" },
-      value === null ? "No reading yet" : `${value}%`,
+      value === null ? "No reading yet" : `${value}% used`,
     ),
     h(
       "div",
       {
         class: "meter",
         role: "meter",
-        "aria-label": label,
+        "aria-label": `${label} use`,
         "aria-valuemin": "0",
         "aria-valuemax": "100",
         "aria-valuenow": value === null ? undefined : String(value),
@@ -508,7 +575,7 @@ function meter(
       },
       fill,
     ),
-    window && reset !== null && !over
+    running
       ? h("span", { class: "rs fig" }, `Resets ${when(reset, now)}`)
       : null,
   );
@@ -521,16 +588,26 @@ function statusEl(c: Credential, now: number, cls = "") {
       "div",
       { class: `stt wait ${cls}` },
       icon("clock"),
-      h("b", {}, `Limited until ${s.until}`),
+      h(
+        "div",
+        { class: "sw" },
+        h("b", {}, "Limited"),
+        h("span", { class: "rem fig" }, timeLeft(s.until - now)),
+        h("small", { class: "fig" }, `Back at ${when(s.until, now)}`),
+      ),
     );
   if (s.kind === "no-credit")
     return h(
       "div",
       { class: `stt fail ${cls}` },
       icon("circle-x"),
-      h("b", {}, "Out of credit"),
+      h("div", { class: "sw" }, h("b", {}, "Out of credit")),
     );
-  return h("div", { class: `stt ok ${cls}` }, h("b", {}, "Available"));
+  return h(
+    "div",
+    { class: `stt ok ${cls}` },
+    h("div", { class: "sw" }, h("b", {}, "Available")),
+  );
 }
 
 function feedbackEl(
@@ -575,34 +652,63 @@ function feedbackEl(
   );
 }
 
-function subRow(c: Credential, index: number, v: SubsView) {
-  const top = index === 0;
-  const total = v.rows.length;
-  const name = displayName(c);
-  const hasUse = c.kind === "subscription";
+/** How a handle names its row: an API key says so, since its email may also name a subscription. */
+const moveName = (c: Credential) =>
+  c.kind === "api-key" && c.email ? `API key ${c.email}` : accountName(c);
+
+/** The name on a row: an API key with no email shows its own name ("Default" for the plain key), since the tag beside it already says "API key". */
+const rowName = (c: Credential) =>
+  c.kind === "api-key" && !c.email
+    ? (/^api-key:(.+)$/.exec(c.name)?.[1] ?? "Default")
+    : accountName(c);
+
+function subRow(
+  c: Credential,
+  index: number,
+  group: Credential[],
+  top: boolean,
+  v: SubsView,
+) {
+  const isKey = c.kind === "api-key";
   const fb = v.rowFeedback?.name === c.name ? v.rowFeedback.feedback : null;
   return h(
     "li",
-    { class: "srow sgrid", "data-name": c.name },
+    {
+      class: `srow sgrid${isKey ? " k" : ""}`,
+      "data-name": c.name,
+      "data-label": moveName(c),
+    },
     h(
       "button",
       {
         type: "button",
         class: "grip",
         "data-key": `grip-${c.name}`,
-        "aria-label": `Move ${name}, position ${index + 1} of ${total}`,
+        "aria-label": `Move ${moveName(c)}, position ${index + 1} of ${group.length}`,
       },
       icon("grip"),
     ),
     h(
       "div",
       { class: "nmc" },
-      h("div", { class: "nm" }, name),
+      h(
+        "div",
+        { class: "nm" },
+        rowName(c),
+        isKey ? h("span", { class: "tag" }, "API key") : null,
+      ),
       statusEl(c, v.now, "in-name"),
-      fb ? feedbackEl(fb, { undo: v.onUndo, retry: v.onRetry }) : null,
+      // the wrapper's one grid row is what opens Saved and Undo under the name
+      fb && fb.kind !== "none"
+        ? h(
+            "div",
+            { class: "cfw" },
+            feedbackEl(fb, { undo: v.onUndo, retry: v.onRetry }),
+          )
+        : null,
     ),
-    meter("5-hour use", "m5", c.usage?.fiveHour ?? null, v.now, hasUse),
-    meter("7-day use", "m7", c.usage?.sevenDay ?? null, v.now, hasUse),
+    isKey ? null : meter("5-hour", "m5", c.usage?.fiveHour ?? null, v.now),
+    isKey ? null : meter("7-day", "m7", c.usage?.sevenDay ?? null, v.now),
     statusEl(c, v.now),
     h(
       "div",
@@ -642,6 +748,14 @@ function subRow(c: Credential, index: number, v: SubsView) {
 }
 
 export function subscriptionsView(v: SubsView) {
+  const { subscriptions, apiKeys } = grouped(v.rows);
+  const first = v.rows[0];
+  const list = (key: string, rows: Credential[]) =>
+    h(
+      "ul",
+      { class: "slist", "data-key": key },
+      ...rows.map((c, i) => subRow(c, i, rows, c === first, v)),
+    );
   return h(
     "main",
     { class: "subsmain" },
@@ -649,14 +763,21 @@ export function subscriptionsView(v: SubsView) {
       "div",
       { class: "sgrid scols", "aria-hidden": "true" },
       h("div", {}),
-      h("div", {}, "Subscription"),
+      h("div", {}, "Account"),
       h("div", {}, "5-hour use"),
       h("div", {}, "7-day use"),
       h("div", {}, "Status"),
       h("div", {}),
     ),
-    h("ul", { class: "slist" }, ...v.rows.map((c, i) => subRow(c, i, v))),
+    subscriptions.length > 0 ? list("subscriptions", subscriptions) : null,
+    apiKeys.length > 0
+      ? h(
+          "h2",
+          { class: "grp" },
+          "API keys",
+          h("span", {}, "Used only when every subscription is out"),
+        )
+      : null,
+    apiKeys.length > 0 ? list("api-keys", apiKeys) : null,
   );
 }
-
-export { heading };

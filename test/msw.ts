@@ -26,7 +26,19 @@ const refuseTraversal = http.all(/\/gateway\/github\//, ({ request }) => {
   );
 });
 
-export const server = setupServer(refuseTraversal);
+// `GET /v1/claude-credentials` looks up each subscription's account email behind its answer, so any
+// test that lists credentials sends one; by default it is a token without the `user:profile` scope,
+// and a test that wants an email answers it itself
+const profileWithoutScope = http.get(
+  "https://api.anthropic.com/api/oauth/profile",
+  () =>
+    HttpResponse.json(
+      { type: "error", error: { type: "permission_error" } },
+      { status: 403 },
+    ),
+);
+
+export const server = setupServer(refuseTraversal, profileWithoutScope);
 const addHandlers = server.use.bind(server);
 server.use = (...handlers) => addHandlers(refuseTraversal, ...handlers);
 

@@ -181,3 +181,12 @@ test.each([0, 1.5])("a position of %s is rejected", (position) => {
     ClaudeCredentialList.safeParse({ data: [{ ...apiKey, position }] }).success,
   ).toBe(false);
 });
+
+test("a credential's account email is null when a server predating it omits it", () => {
+  const list = ClaudeCredentialList.parse({ data: [apiKey] });
+  expect(list.data[0]?.email).toBeNull();
+  const withEmail = ClaudeCredentialList.parse({
+    data: [{ ...apiKey, email: "billing@example.com" }],
+  });
+  expect(withEmail.data[0]?.email).toBe("billing@example.com");
+});

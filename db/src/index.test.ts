@@ -109,6 +109,7 @@ test("openDb caps the WAL file a checkpoint leaves behind at 64 MB", () => {
 const TABLES = [
   "agents",
   "api_keys",
+  "claude_account_emails",
   "claude_limits",
   "claude_pool",
   "claude_usage",
@@ -268,6 +269,7 @@ test("migrating a populated 0000 file keeps every row, cascade children included
       t !== "run_requests" &&
       t !== "run_env_vars" &&
       t !== "api_keys" &&
+      t !== "claude_account_emails" &&
       t !== "claude_limits" &&
       t !== "claude_pool" &&
       t !== "claude_usage" &&
@@ -378,7 +380,7 @@ test("migrating existing deliveries backfills each one's last attempt and flags 
   ]);
 });
 
-test("the claude_limits and claude_usage timestamps reject any form but UTC ISO-8601", () => {
+test("the claude_limits, claude_usage and claude_account_emails timestamps reject any form but UTC ISO-8601", () => {
   migrate(db);
   const iso = "2026-11-12T10:20:00.000Z";
   expect(() =>
@@ -393,6 +395,12 @@ test("the claude_limits and claude_usage timestamps reject any form but UTC ISO-
       iso,
     ),
   ).not.toThrow();
+  expect(() =>
+    run(
+      "insert into claude_account_emails (credential, email, checked_at) values ('personal', null, ?)",
+      iso,
+    ),
+  ).not.toThrow();
   for (const bad of ["2026-11-12 10:20:00", "tomorrow"]) {
     expect(() =>
       run("update claude_limits set limited_until = ?", bad),
@@ -403,6 +411,9 @@ test("the claude_limits and claude_usage timestamps reject any form but UTC ISO-
     expect(() => run("update claude_usage set probed_at = ?", bad)).toThrow(
       /CHECK constraint failed/,
     );
+    expect(() =>
+      run("update claude_account_emails set checked_at = ?", bad),
+    ).toThrow(/CHECK constraint failed/);
   }
 });
 
@@ -1731,7 +1742,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 

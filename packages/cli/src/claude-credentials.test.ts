@@ -100,7 +100,11 @@ test("claude-credentials prints exhaust-first=off, and off when an older API sen
 test("--json passes the list through with the pool's exhaustFirst", async () => {
   server.use(listed);
   const r = await runCli(["claude-credentials", "--json"]);
-  expect(JSON.parse(r.stdout)).toEqual({ data, exhaustFirst: true });
+  // the shared schema fills in the account email an older server omits
+  expect(JSON.parse(r.stdout)).toEqual({
+    data: data.map((c) => ({ ...c, email: null })),
+    exhaustFirst: true,
+  });
 });
 
 test("a runs key's 403 is the CLI's failure", async () => {

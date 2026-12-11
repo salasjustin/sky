@@ -553,6 +553,18 @@ export const claudeUsage = sqliteTable(
   (t) => [check("claude_usage_probed_at", isoUtc(t.probedAt))],
 );
 
+// the account email behind a subscription's token, cached so the API doesn't ask Anthropic per request
+export const claudeAccountEmails = sqliteTable(
+  "claude_account_emails",
+  {
+    credential: text().primaryKey(),
+    // null when the token has no profile scope or the lookup failed, so the API retries by checked_at rather than per request
+    email: text(),
+    checkedAt: text("checked_at").notNull(),
+  },
+  (t) => [check("claude_account_emails_checked_at", isoUtc(t.checkedAt))],
+);
+
 // a subscription's weight: a pool uses the higher-weight subscriptions up first; no row counts as 1
 export const claudeWeights = sqliteTable(
   "claude_weights",

@@ -1,4 +1,4 @@
-import { environments, runs } from "@sky/db";
+import { type Db, environments, runs } from "@sky/db";
 import {
   type ClaudeCredentialList,
   type ClaudeCredentialSummary,
@@ -16,6 +16,7 @@ import { asc, gte, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { adminOnly } from "./auth.js";
 import {
+  type ApiKeyCredit,
   apiKeyCredentials,
   byRank,
   clearWeight,
@@ -29,11 +30,14 @@ import {
   storedWeights,
   subscriptionNames,
 } from "./claude-credentials.js";
+import type { AccountEmails } from "./claude-email.js";
 import { exhaustsFirst, poolMembers, setExhaustFirst } from "./claude-pool.js";
 import { storedUsage } from "./claude-usage.js";
+import type { Config } from "./config.js";
 import { apiError } from "./errors.js";
 import { type AppEnv, factory } from "./factory.js";
 import type { Launcher } from "./launch.js";
+import { liveEvents } from "./live-events.js";
 import { body, jsonBody } from "./validation.js";
 
 /** The refusal for a weight on a name that isn't a subscription this server holds (an API key's included). */
@@ -60,6 +64,94 @@ const ranksEveryCredential = factory.createMiddleware(async (c, next) => {
   await next();
 });
 
+/** What `GET /v1/claude-credentials` answers, which a `claude_credentials.changed` frame carries too. */
+export function credentialList(
+  db: Db,
+  config: Config,
+  credit: ApiKeyCredit,
+  emails: AccountEmails,
+): ClaudeCredentialList {
+  const now = new Date();
+  const midnight = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+  ).toISOString();
+  const assigned = db
+    .select({
+      id: environments.id,
+      name: environments.name,
+      credential: environments.claudeCredential,
+      pool: environments.claudePool,
+    })
+    .from(environments)
+    .orderBy(asc(environments.createdAt), asc(sql`rowid`))
+    .all();
+  const todays = new Map(
+    db
+      .select({
+        credential: runs.claudeCredential,
+        n: sql<number>`count(*)`,
+      })
+      .from(runs)
+      .where(gte(runs.createdAt, midnight))
+      .groupBy(runs.claudeCredential)
+      .all()
+      .map((r) => [r.credential, Number(r.n)]),
+  );
+  const weights = storedWeights(db);
+  const listed = [
+    ...subscriptionNames(config).map((name) => ({
+      name,
+      kind: "subscription" as const,
+    })),
+    ...apiKeyCredentials(config).map((name) => ({
+      name,
+      kind: "api-key" as const,
+    })),
+  ];
+  const weightByName = new Map(
+    [...weights].map(([name, { weight }]) => [name, weight]),
+  );
+  const ranked = listed
+    .map(({ name }) => rankOf(name, weightByName))
+    .sort(byRank)
+    .map(({ name }) => name);
+  const summary = (
+    name: string,
+    kind: ClaudeCredentialSummary["kind"],
+  ): ClaudeCredentialSummary => ({
+    name,
+    kind,
+    email: emails.emailOf(name),
+    environments: assigned
+      .filter((e) => credentialNameOf(e.credential) === name)
+      .map(({ id, name }) => ({ id, name })),
+    outOfCredit: kind === "api-key" && credit.outOfCredit(name),
+    limitedUntil:
+      kind === "subscription"
+        ? (limitedUntil(db, name, now)?.toISOString() ?? null)
+        : null,
+    runsToday: todays.get(name) ?? 0,
+    usage: kind === "subscription" ? (storedUsage(db, name) ?? null) : null,
+    weight:
+      weights.get(name)?.weight ??
+      (kind === "subscription" ? DEFAULT_WEIGHT : null),
+    position: ranked.indexOf(name) + 1,
+    weightChangedAt: weights.get(name)?.updatedAt ?? null,
+    poolEnvironments:
+      kind === "subscription"
+        ? assigned
+            .filter(
+              (e) =>
+                e.credential === POOL_CREDENTIAL &&
+                poolMembers(config, e.pool).includes(name),
+            )
+            .map(({ id, name }) => ({ id, name }))
+        : [],
+  });
+  const data = listed.map(({ name, kind }) => summary(name, kind));
+  return { data, exhaustFirst: exhaustsFirst(db) };
+}
+
 /**
  * `GET /v1/claude-credentials`: every credential this server holds, who uses it, whether it is
  * limited or out of credit, its weight and its position in the order, and the pool's `exhaustFirst`;
@@ -69,7 +161,10 @@ const ranksEveryCredential = factory.createMiddleware(async (c, next) => {
  * `/v1/claude-credentials/:name/weight` set a subscription's weight (1 to 100) and take it back to 1.
  * Admin only.
  */
-export function claudeCredentialRoutes(launcher: Launcher) {
+export function claudeCredentialRoutes(
+  launcher: Launcher,
+  emails: AccountEmails,
+) {
   return factory
     .createApp()
     .post("/:name/clear-credit", adminOnly, (c) => {
@@ -100,12 +195,14 @@ export function claudeCredentialRoutes(launcher: Launcher) {
       (c) => {
         const { order } = c.req.valid("json");
         setOrder(c.var.db, order);
+        liveEvents.credentialsChanged("order");
         return c.json({ order } satisfies ClaudeOrderSet, 200);
       },
     )
     .put("/pool", adminOnly, jsonBody, body(ClaudePoolInput), (c) => {
       const { exhaustFirst } = c.req.valid("json");
       setExhaustFirst(c.var.db, exhaustFirst);
+      liveEvents.credentialsChanged("pool");
       return c.json({ exhaustFirst } satisfies ClaudePoolSet, 200);
     })
     .put("/:name/weight", adminOnly, jsonBody, body(ClaudeWeightInput), (c) => {
@@ -115,6 +212,8 @@ export function claudeCredentialRoutes(launcher: Launcher) {
       }
       const { weight } = c.req.valid("json");
       setWeight(c.var.db, name, weight);
+      // a weight moves the subscription in the order
+      liveEvents.credentialsChanged("order");
       return c.json(
         { name, weight, wasSet: true } satisfies ClaudeWeightSet,
         200,
@@ -129,96 +228,13 @@ export function claudeCredentialRoutes(launcher: Launcher) {
       if (!wasSet && !subscriptionNames(c.var.config).includes(name)) {
         return noSubscription(c, name);
       }
+      if (wasSet) liveEvents.credentialsChanged("order");
       return c.json(
         { name, weight: DEFAULT_WEIGHT, wasSet } satisfies ClaudeWeightSet,
         200,
       );
     })
-    .get("/", adminOnly, (c) => {
-      const { db, config } = c.var;
-      const now = new Date();
-      const midnight = new Date(
-        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
-      ).toISOString();
-      const assigned = db
-        .select({
-          id: environments.id,
-          name: environments.name,
-          credential: environments.claudeCredential,
-          pool: environments.claudePool,
-        })
-        .from(environments)
-        .orderBy(asc(environments.createdAt), asc(sql`rowid`))
-        .all();
-      const todays = new Map(
-        db
-          .select({
-            credential: runs.claudeCredential,
-            n: sql<number>`count(*)`,
-          })
-          .from(runs)
-          .where(gte(runs.createdAt, midnight))
-          .groupBy(runs.claudeCredential)
-          .all()
-          .map((r) => [r.credential, Number(r.n)]),
-      );
-      const weights = storedWeights(db);
-      const listed = [
-        ...subscriptionNames(config).map((name) => ({
-          name,
-          kind: "subscription" as const,
-        })),
-        ...apiKeyCredentials(config).map((name) => ({
-          name,
-          kind: "api-key" as const,
-        })),
-      ];
-      const weightByName = new Map(
-        [...weights].map(([name, { weight }]) => [name, weight]),
-      );
-      const ranked = listed
-        .map(({ name }) => rankOf(name, weightByName))
-        .sort(byRank)
-        .map(({ name }) => name);
-      const summary = (
-        name: string,
-        kind: ClaudeCredentialSummary["kind"],
-      ): ClaudeCredentialSummary => ({
-        name,
-        kind,
-        environments: assigned
-          .filter((e) => credentialNameOf(e.credential) === name)
-          .map(({ id, name }) => ({ id, name })),
-        outOfCredit: kind === "api-key" && launcher.outOfCredit(name),
-        limitedUntil:
-          kind === "subscription"
-            ? (limitedUntil(db, name, now)?.toISOString() ?? null)
-            : null,
-        runsToday: todays.get(name) ?? 0,
-        usage: kind === "subscription" ? (storedUsage(db, name) ?? null) : null,
-        weight:
-          weights.get(name)?.weight ??
-          (kind === "subscription" ? DEFAULT_WEIGHT : null),
-        position: ranked.indexOf(name) + 1,
-        weightChangedAt: weights.get(name)?.updatedAt ?? null,
-        poolEnvironments:
-          kind === "subscription"
-            ? assigned
-                .filter(
-                  (e) =>
-                    e.credential === POOL_CREDENTIAL &&
-                    poolMembers(config, e.pool).includes(name),
-                )
-                .map(({ id, name }) => ({ id, name }))
-            : [],
-      });
-      const data = listed.map(({ name, kind }) => summary(name, kind));
-      return c.json(
-        {
-          data,
-          exhaustFirst: exhaustsFirst(db),
-        } satisfies ClaudeCredentialList,
-        200,
-      );
-    });
+    .get("/", adminOnly, (c) =>
+      c.json(credentialList(c.var.db, c.var.config, launcher, emails), 200),
+    );
 }

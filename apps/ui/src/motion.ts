@@ -1,0 +1,204 @@
+import type { Hooks } from "./patch.js";
+
+/**
+ * The page's motion: what an update marks for the stylesheet to animate. A mark is a `data-fx-<name>`
+ * attribute whose `@keyframes fx-<name>` (or `fx-<name>--<kind>`) runs once; `endFx` takes it off
+ * when that animation ends.
+ * Which update caused a render decides what moves: motion is for changes the person didn't make.
+ */
+
+/**
+ * Why the page is rendering: a person's action, new data, the connection lost or back (which rewrites
+ * every duration without changing a row), the minute, or a recompute nobody sees.
+ */
+export type Cause = "user" | "data" | "link" | "tick" | "silent";
+
+/** A node on its way out is removed after this, should its exit animation never end. */
+const LEAVE_MS = 1_000;
+
+export const reducedMotion = () =>
+  typeof matchMedia === "function" &&
+  matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** Sets `data-fx-<name>`, restarting its animation when it is already running. */
+export function mark(el: Element, name: string) {
+  const attr = `data-fx-${name}`;
+  if (el.hasAttribute(attr)) {
+    el.removeAttribute(attr);
+    // a style read between the two writes is what makes the browser start the animation again
+    void (el as HTMLElement).offsetWidth;
+  }
+  el.setAttribute(attr, "");
+}
+
+/**
+ * Marks `node` as leaving: patching leaves it alone, and it goes when its exit ends. It can't be
+ * reached meanwhile, and none of its controls answer to their key. Where no exit animation runs
+ * (reduced to nothing, or no animation support) it goes at once.
+ */
+function leave(node: Element) {
+  node.setAttribute("data-fx-leave", "");
+  node.setAttribute("inert", "");
+  node.setAttribute("aria-hidden", "true");
+  for (const keyed of node.querySelectorAll("[data-key]"))
+    keyed.removeAttribute("data-key");
+  if (!(node.getAnimations?.().length ?? 0)) {
+    node.remove();
+    return;
+  }
+  setTimeout(() => node.remove(), LEAVE_MS);
+}
+
+/** An `animationend`: a leaving node goes; `fx-<mark>` or a variant `fx-<mark>--<kind>` takes its mark off. */
+export function endFx(event: AnimationEvent, target = event.target) {
+  if (!(target instanceof Element)) return;
+  if (target.hasAttribute("data-fx-leave")) target.remove();
+  else if (event.animationName.startsWith("fx-"))
+    target.removeAttribute(`data-${event.animationName.split("--")[0]}`);
+}
+
+/** A copy of `node` laid over where it stood, fading out, so the page can move on underneath it. */
+function ghost(node: Element, into: Element, extra?: (g: HTMLElement) => void) {
+  const box = node.getBoundingClientRect();
+  if (box.width === 0 && box.height === 0) return;
+  const g = node.cloneNode(true) as HTMLElement;
+  for (const attr of ["data-env", "data-key", "data-name", "id"])
+    g.removeAttribute(attr);
+  g.classList.add("fx-ghost");
+  g.setAttribute("aria-hidden", "true");
+  g.style.left = `${box.left}px`;
+  g.style.top = `${box.top}px`;
+  g.style.width = `${box.width}px`;
+  extra?.(g);
+  into.append(g);
+  leave(g);
+}
+
+const ROW = "[data-env]";
+const GROUP = '[data-key="blocked"], [data-key="running"]';
+
+export function motionHooks(
+  cause: Cause,
+  o: {
+    /** Whether Saved and Undo reveal: after a pointer drop, not a keyboard one. */
+    reveal: boolean;
+    /** Where exit copies go: outside what the patch owns. */
+    ghosts: Element;
+  },
+): Hooks {
+  const marked = new Map<Element, Set<string>>();
+  // once per element and name in one update, however many of its parts changed
+  const once = (el: Element | null, name: string) => {
+    if (!el) return;
+    const names = marked.get(el) ?? new Set<string>();
+    if (names.has(name)) return;
+    names.add(name);
+    marked.set(el, names);
+    mark(el, name);
+  };
+  const quiet = cause === "silent";
+  return {
+    changed(el, before) {
+      if (quiet) return;
+      const live = el.closest(".live");
+      if (live) return once(live, "fade");
+      if (el.matches(".pill b")) {
+        if (before === null) return;
+        const rose = Number(el.textContent) > Number(before);
+        el.removeAttribute(`data-fx-count-${rose ? "down" : "up"}`);
+        once(el, rose ? "count-up" : "count-down");
+        ghost(el, o.ghosts, (g) => {
+          const style = getComputedStyle(el);
+          g.style.font = style.font;
+          g.style.color = style.color;
+          g.textContent = before;
+          g.setAttribute("data-fx-count-out", rose ? "up" : "down");
+        });
+        return;
+      }
+      if (el.matches(".lb") && el.closest(".act")) {
+        once(el, "fade");
+        once(el.parentElement?.querySelector("svg") ?? null, "icon");
+        return;
+      }
+      if (el.matches(".pc")) return once(el, "fade");
+      if (el.matches(".left, .rem") && (cause === "tick" || cause === "data"))
+        return once(el, "tick");
+      const status = el.closest(".srow .stt");
+      if (status && (cause === "data" || cause === "tick")) {
+        once(status, "fade");
+        once(status.closest(".srow"), "flash");
+        return;
+      }
+      // what the clock moves (how long, where the lane's bars and hours sit) is no change to the row
+      if (cause === "data" && !el.closest(".for, .lane")) {
+        const row = el.closest(ROW);
+        if (!row) return;
+        once(row, "flash");
+        if (before !== null && el !== row) once(el, "fade");
+      }
+    },
+    inserted(node, parent) {
+      if (quiet || !(node instanceof Element)) return;
+      // a new run's bar in a lane is a change to its row; an hour's tick arriving is the clock's
+      if (cause === "data" && node.matches(".b") && parent instanceof Element) {
+        once(parent.closest(ROW), "flash");
+        return;
+      }
+      if (node.matches(".lostwrap")) mark(node, "enter");
+      else if (node.matches(".cfw")) {
+        if (o.reveal) mark(node, "enter");
+      } else if (cause === "data" && node.matches(`${ROW}, ${GROUP}`))
+        mark(node, "enter");
+    },
+    removing(node) {
+      if (!(node instanceof Element)) return false;
+      if (node.matches(".lostwrap, .cfw")) {
+        if (quiet) return false;
+        leave(node);
+        return true;
+      }
+      if (cause === "data" && node.matches(`${ROW}, ${GROUP}`))
+        ghost(node, o.ghosts);
+      return false;
+    },
+  };
+}
+
+/** Where each keyed row stands now, to slide it from there after an update moves it. */
+export function measure(scope: Element) {
+  const at = new Map<string, number>();
+  for (const row of scope.querySelectorAll<HTMLElement>(ROW))
+    at.set(row.dataset.env ?? "", row.getBoundingClientRect().top);
+  return at;
+}
+
+/** Slides each row that an update moved from where `before` saw it to its new slot. */
+export function flip(scope: Element, before: Map<string, number>) {
+  if (reducedMotion()) return;
+  for (const row of scope.querySelectorAll<HTMLElement>(ROW)) {
+    const top = before.get(row.dataset.env ?? "");
+    if (top === undefined || typeof row.animate !== "function") continue;
+    const dy = top - row.getBoundingClientRect().top;
+    if (Math.abs(dy) < 0.5) continue;
+    row.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], {
+      duration: 240,
+      easing: "cubic-bezier(0.77, 0, 0.175, 1)",
+    });
+  }
+}
+
+/** A dropped row travels from where it was let go to its slot, then its highlight fades. */
+export function settle(row: HTMLElement, from: DOMRect) {
+  mark(row, "settle");
+  if (reducedMotion() || typeof row.animate !== "function") return;
+  const box = row.getBoundingClientRect();
+  const dx = from.left - box.left;
+  const dy = from.top - box.top;
+  if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+  // the spring's CSS fallback: ease-out over 260ms
+  row.animate(
+    [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }],
+    { duration: 260, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+  );
+}

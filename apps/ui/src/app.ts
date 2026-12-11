@@ -1,6 +1,7 @@
+import type { LiveEvent } from "@sky/shared";
 import { type Api, ApiError, createApi } from "./api.js";
 import { keyStore } from "./auth.js";
-import { attachDrag } from "./drag.js";
+import { attachDrag, type Drop } from "./drag.js";
 import {
   type AgentRow,
   applyEvent,
@@ -9,10 +10,20 @@ import {
   mergeList,
   type StreamEvent,
 } from "./model.js";
+import {
+  type Cause,
+  endFx,
+  flip,
+  measure,
+  motionHooks,
+  settle,
+} from "./motion.js";
 import { type Item, overview } from "./overview.js";
+import { patch } from "./patch.js";
 import { followStream } from "./sse.js";
 import {
   type Credential,
+  grouped,
   heading,
   inOrder,
   sameOrder,
@@ -24,6 +35,7 @@ import {
   environmentsView,
   errorView,
   type Feedback,
+  type Filter,
   h,
   loginView,
   offlineBanner,
@@ -45,6 +57,13 @@ export type AppDeps = {
 };
 
 const COPIED_MS = 2_000;
+const MINUTE_MS = 60_000;
+
+/** The names in the order the page shows them: subscriptions, then API keys, each in Sky's order. */
+const shownOrder = (list: Credential[]) => {
+  const { subscriptions, apiKeys } = grouped(inOrder(list));
+  return [...subscriptions, ...apiKeys].map((c) => c.name);
+};
 const SELECT_MS = 10_000;
 
 /** Mounts the dashboard in `root`; returns a function that tears it down. */
@@ -68,6 +87,14 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
   };
   const screen = h("div", { class: "screen" });
   root.replaceChildren(screen, live);
+  // the page's marks come off as their animations end, exit copies included, which sit outside the screen
+  const onAnimationEnd = (event: AnimationEvent) => endFx(event);
+  root.addEventListener("animationend", onAnimationEnd);
+  // a hidden tab pauses the Live ring, and its updates recompute without moving anything
+  const onVisibility = () =>
+    root.toggleAttribute("data-hidden", document.hidden);
+  document.addEventListener("visibilitychange", onVisibility);
+  onVisibility();
 
   function signOut(message?: string) {
     stopAll();
@@ -132,8 +159,11 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let updatedAt: number | null = null;
     let offlineAt: number | null = null;
     let nextAttemptAt: number | null = null;
-    // whether the stream is open and healthy, which counts as knowing the page is current
-    let streamLive = false;
+    // whether the stream is open and healthy, which counts as knowing the page is current; null before it first answers
+    let streamLive: boolean | null = null;
+    let filter: Filter | null = null;
+    // the first render replaces whatever the screen held; every later one patches it in place
+    let painted = false;
 
     const copies = new Map<string, CopyState>();
     const copyTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -152,7 +182,13 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let undo: { order: string[]; was: string[]; name: string } | null = null;
     let retry: { order: string[]; was: string[]; name: string } | null = null;
     let dragging = false;
-    let renderDeferred = false;
+    // what a render held back by a drag was for, played once the row is let go
+    let deferred: Cause | null = null;
+    let wasOffline = false;
+    // the last pointer drop, for the row's travel to its slot
+    let drop: (Drop & { name: string }) | null = null;
+    // Saved and Undo reveal, except after a keyboard drop, where they appear at once
+    let reveal = true;
     // the control to put keyboard focus on after the next render, when the one pressed is gone
     let pendingFocus: string | null = null;
 
@@ -162,7 +198,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let stopped = false;
 
     const orderedNames = () => {
-      const server = inOrder(creds).map((c) => c.name);
+      const server = shownOrder(creds);
       if (!localOrder) return server;
       // a credential the server has since added or dropped joins or leaves the local order
       const known = localOrder.filter((n) => server.includes(n));
@@ -170,13 +206,15 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     };
     const exhaustNow = () => localExhaust ?? serverExhaust;
 
-    function render() {
+    function render(why: Cause = "user") {
       if (stopped) return;
+      // a hidden tab catches up without moving anything; it is seen on its return
+      let cause: Cause = document.hidden ? "silent" : why;
       if (dragging) {
-        renderDeferred = true;
+        deferred = deferred === null || deferred === "user" ? cause : deferred;
         return;
       }
-      renderDeferred = false;
+      deferred = null;
       const t = now();
       const clockNow = offlineAt ?? t;
       let tab = tabFromHash();
@@ -193,6 +231,11 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       const blocked = denied || !loaded ? null : view.blocked.length;
       document.title = blocked ? `(${blocked}) Sky` : "Sky";
       const offline = offlineAt !== null;
+      // going offline or coming back turns every duration to "since" and back: no row changed
+      if (cause === "data" && offline !== wasOffline) cause = "link";
+      wasOffline = offline;
+      // a pressed pill whose group has emptied shows nothing; the page goes back to every group
+      if (filter && view[filter].length === 0) filter = null;
       const banner = offline
         ? offlineBanner({
             lastAt: updatedAt === null ? null : clock(updatedAt),
@@ -207,6 +250,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         tab,
         showSubscriptions: credsState === "ok",
         blocked,
+        // the ring stops while offline, as it does while reconnecting
+        live: offline ? false : streamLive,
         banner,
         onTab: (next: Tab) => {
           location.hash = next === "subscriptions" ? "#/subscriptions" : "#/";
@@ -216,15 +261,22 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         },
         onSignOut: () => signOut(),
       };
-      let page: Node;
+      let page: HTMLElement;
       if (tab === "subscriptions") {
         const byName = new Map(creds.map((c) => [c.name, c]));
         const rows = orderedNames().flatMap((n) => byName.get(n) ?? []);
+        const title = heading(rows, exhaustNow());
         page = shell({
           ...base,
-          title:
-            credsState === "ok" ? heading(rows, exhaustNow()) : "Subscriptions",
-          stamp: null,
+          heading:
+            credsState === "ok"
+              ? h(
+                  "h1",
+                  {},
+                  title.name ? h("span", {}, title.name) : null,
+                  title.rest,
+                )
+              : h("h1", {}, "Subscriptions"),
           body:
             credsState === "denied"
               ? deniedView()
@@ -244,11 +296,13 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                       onToggle: () => void toggle(),
                       onUndo: () => {
                         if (!undo) return;
+                        reveal = true;
                         pendingFocus = `grip-${undo.name}`;
                         void writeOrder(undo.order, undo.was, undo.name, false);
                       },
                       onRetry: () => {
                         if (!retry) return;
+                        reveal = true;
                         pendingFocus = `grip-${retry.name}`;
                         void writeOrder(
                           retry.order,
@@ -267,8 +321,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       } else {
         page = shell({
           ...base,
-          title: denied || !loaded ? "Environments" : view.finding,
-          stamp: loaded && !denied ? stampText() : null,
+          heading: h("h1", { class: "sr" }, "Environments"),
           body: denied
             ? deniedView()
             : !loaded
@@ -280,17 +333,43 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                   copy: (id) => copies.get(id) ?? "idle",
                   hint: `Press ${(deps.mac ?? isMac()) ? "Cmd" : "Ctrl"}+C to copy`,
                   onCopy: (item) => void copy(item),
+                  filter,
+                  onFilter: (next) => {
+                    filter = filter === next ? null : next;
+                    render();
+                  },
                 }),
         });
       }
-      // a re-render keeps the keyboard where it was
+      // patching keeps focus where it was; a control the update replaced, or one an action names, gets it by its key
       const active = document.activeElement as HTMLElement | null;
       const focusKey = active?.dataset?.key;
       detachDrag?.();
-      screen.replaceChildren(page);
-      const list = screen.querySelector<HTMLElement>(".slist");
-      detachDrag = list
-        ? attachDrag({
+      const before = cause === "data" ? measure(screen) : null;
+      const settling = drop;
+      drop = null;
+      if (painted)
+        patch(
+          screen,
+          h("div", { class: "screen" }, page),
+          motionHooks(cause, {
+            reveal,
+            ghosts: root,
+          }),
+        );
+      else screen.replaceChildren(page);
+      painted = true;
+      if (before) flip(screen, before);
+      if (settling?.via === "pointer") {
+        const row = [...screen.querySelectorAll<HTMLElement>(".srow")].find(
+          (r) => r.dataset.name === settling.name,
+        );
+        if (row) settle(row, settling.from);
+      }
+      placeChip();
+      const drags = [...screen.querySelectorAll<HTMLElement>(".slist")].map(
+        (list) =>
+          attachDrag({
             list,
             announce,
             onActive: (on) => {
@@ -298,36 +377,63 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
               if (on) {
                 rowFeedback = null;
                 switchFeedback = { kind: "none" };
-              } else if (renderDeferred) render();
+              } else if (deferred) render(deferred);
             },
-            onDrop: (order, moved) =>
-              void writeOrder(order, orderedNames(), moved, true),
-          })
-        : undefined;
+            // a move stays within its group: the other group keeps its place in the whole order
+            onDrop: (groupOrder, moved, how) => {
+              drop = { ...how, name: moved };
+              reveal = how.via === "pointer";
+              const was = orderedNames();
+              const keys = new Set(
+                creds.filter((c) => c.kind === "api-key").map((c) => c.name),
+              );
+              const order =
+                list.dataset.key === "api-keys"
+                  ? [...was.filter((n) => !keys.has(n)), ...groupOrder]
+                  : [...groupOrder, ...was.filter((n) => keys.has(n))];
+              void writeOrder(order, was, moved, true);
+            },
+          }),
+      );
+      detachDrag = () => {
+        for (const detach of drags) detach();
+      };
       const wanted = pendingFocus ?? focusKey;
-      if (wanted)
-        for (const el of screen.querySelectorAll<HTMLElement>("[data-key]"))
-          if (el.dataset.key === wanted && !el.hasAttribute("disabled")) {
-            el.focus();
-            if (wanted === pendingFocus) pendingFocus = null;
-            break;
-          }
+      const target = wanted
+        ? [...screen.querySelectorAll<HTMLElement>("[data-key]")].find(
+            (el) => el.dataset.key === wanted && !el.hasAttribute("disabled"),
+          )
+        : undefined;
+      if (target) {
+        if (document.activeElement !== target) target.focus();
+        if (wanted === pendingFocus) pendingFocus = null;
+      }
       if (selected) selectMessage(selected);
     }
     let detachDrag: (() => void) | undefined;
+
+    /**
+     * Puts the tab chip under the current tab; it slides there when the tab changes. Its place lives
+     * on the mount root, which no patch rewrites, and it only slides once it has first been placed.
+     */
+    function placeChip() {
+      const nav = screen.querySelector<HTMLElement>(".nav");
+      const tab = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!nav || !tab) return;
+      root.style.setProperty("--chip-l", `${tab.offsetLeft}px`);
+      root.style.setProperty(
+        "--chip-r",
+        `${nav.clientWidth - tab.offsetLeft - tab.offsetWidth}px`,
+      );
+      if (!root.hasAttribute("data-chip"))
+        requestAnimationFrame(() => root.setAttribute("data-chip", ""));
+    }
 
     const countdownText = (s: number) =>
       `Retrying in ${s} ${s === 1 ? "second" : "seconds"}`;
 
     /** The last moment the page knew it was current: now, while the stream is open and healthy. */
     const currentAt = () => (streamLive ? now() : updatedAt);
-
-    function stampText() {
-      const at = currentAt();
-      return at === null
-        ? null
-        : `${offlineAt !== null ? "Last update" : "Updated"} ${clock(at)}`;
-    }
 
     function selectMessage(envId: string) {
       for (const el of screen.querySelectorAll("[data-msg]"))
@@ -414,7 +520,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         creds = list.data;
         serverExhaust = list.exhaustFirst ?? false;
         localOrder = null;
-        render();
+        render("data");
       } catch {
         // the next read tries again
       }
@@ -453,7 +559,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       try {
         const list = await api.credentials();
         applyCredentials(list.data, list.exhaustFirst ?? false);
-        render();
+        render("data");
       } catch {
         // the next read tries again
       }
@@ -463,13 +569,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       creds = data;
       serverExhaust = exhaustFirst;
       // the server holds the truth once no write is waiting on an answer
-      if (
-        localOrder &&
-        sameOrder(
-          localOrder,
-          inOrder(data).map((c) => c.name),
-        )
-      )
+      if (localOrder && sameOrder(localOrder, shownOrder(data)))
         localOrder = null;
     }
 
@@ -511,7 +611,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         offlineAt = null;
         nextAttemptAt = null;
       }
-      render();
+      render("data");
     }
 
     function retryNow() {
@@ -525,27 +625,39 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       refreshTimer = setTimeout(() => void refresh(), 400);
     };
 
-    // durations move a minute at a time; the offline countdown moves each second
-    let ticks = 0;
+    // durations, time left and the lanes move on each wall-clock minute; the offline countdown each second
+    let minute = Math.floor(now() / MINUTE_MS);
     const tick = setInterval(() => {
-      ticks++;
       if (offlineAt !== null) {
-        // only the countdown moves; rebuilding the page each second would have a reader announce it again
         const el = screen.querySelector(".count");
         if (el && nextAttemptAt !== null)
           el.textContent = countdownText(
             Math.max(0, Math.ceil((nextAttemptAt - now()) / 1000)),
           );
-      } else if (ticks % 30 === 0) render();
-      else {
-        // the time moves; the rest of the page only when it changes
-        const text = stampText();
-        const el = screen.querySelector(".stamp");
-        if (el && text) el.textContent = text;
+      }
+      const at = Math.floor(now() / MINUTE_MS);
+      if (at !== minute) {
+        minute = at;
+        render("tick");
       }
     }, 1_000);
     const onHash = () => render();
     window.addEventListener("hashchange", onHash);
+    window.addEventListener("resize", placeChip);
+    // back in view, the page catches up at once and without motion
+    const onShow = () => {
+      if (!document.hidden) render("silent");
+    };
+    document.addEventListener("visibilitychange", onShow);
+
+    /** A frame arrived: the page is current, and a lost connection is back. */
+    function current() {
+      updatedAt = now();
+      if (offlineAt !== null) {
+        offlineAt = null;
+        nextAttemptAt = null;
+      }
+    }
 
     let wasDown = false;
     const feed = followStream({
@@ -558,7 +670,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       onUnauthorized: () => signOut("The key was refused. Sign in again."),
       onWait: (ms) => {
         nextAttemptAt = now() + ms;
-        if (offlineAt !== null) render();
+        if (offlineAt !== null) render("data");
       },
       onStatus: (s) => {
         if (s === "live") {
@@ -567,37 +679,55 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
           if (wasDown) scheduleRefresh();
           nextAttemptAt = null;
           wasDown = false;
+          render("data");
         } else {
           // the page was current while the stream was open; from here it only knows what it had
           if (streamLive) updatedAt = now();
           streamLive = false;
           wasDown = true;
+          render("data");
           // the stream may only have dropped: a read tells that from a lost connection
           void refresh();
         }
       },
       onFrame: (frame) => {
-        let event: StreamEvent;
+        let event: StreamEvent | LiveEvent;
         try {
-          event = JSON.parse(frame.data) as StreamEvent;
+          event = JSON.parse(frame.data) as StreamEvent | LiveEvent;
         } catch {
           return;
         }
-        if (!event.agentId) return;
-        const next = applyEvent(agents, event);
-        agents = next.rows;
-        updatedAt = now();
-        if (offlineAt !== null) {
-          offlineAt = null;
-          nextAttemptAt = null;
+        if ("agentId" in event && event.agentId) {
+          const next = applyEvent(agents, event);
+          agents = next.rows;
+          current();
+          render("data");
+          // a run beginning or ending changes the lanes' history, which the stream doesn't carry
+          if (
+            next.refetch ||
+            /^run\.(started|finished|failed|stopped)$/.test(event.type)
+          )
+            scheduleRefresh();
+          return undefined;
         }
-        render();
-        // a run beginning or ending changes the lanes' history, which the stream doesn't carry
-        if (
-          next.refetch ||
-          /^run\.(started|finished|failed|stopped)$/.test(event.type)
-        )
-          scheduleRefresh();
+        const live = event as LiveEvent;
+        if (live.type === "claude_credentials.changed") {
+          applyCredentials(live.data.data, live.data.exhaustFirst);
+          credsState = "ok";
+        } else if (live.type === "environment.deleted")
+          envs = envs.filter((e) => e.id !== live.environmentId);
+        else if (
+          live.type === "environment.created" ||
+          live.type === "environment.updated"
+        ) {
+          const at = envs.findIndex((e) => e.id === live.environmentId);
+          envs =
+            at === -1
+              ? [...envs, live.environment]
+              : envs.map((e, i) => (i === at ? live.environment : e));
+        } else return undefined;
+        current();
+        render("data");
         return undefined;
       },
     });
@@ -611,13 +741,19 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       clearTimeout(refreshTimer);
       for (const timer of copyTimers.values()) clearTimeout(timer);
       window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("resize", placeChip);
+      document.removeEventListener("visibilitychange", onShow);
     };
   }
 
   const existing = store.load();
   if (existing) showDashboard(existing);
   else showLogin();
-  return stopAll;
+  return () => {
+    stopAll();
+    root.removeEventListener("animationend", onAnimationEnd);
+    document.removeEventListener("visibilitychange", onVisibility);
+  };
 }
 
 function isMac() {

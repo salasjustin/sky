@@ -9,7 +9,11 @@ import { adminRoutes } from "./admin.js";
 import { agentRoutes } from "./agents.js";
 import { apiKeyGuard } from "./auth.js";
 import { createBranchChecker } from "./branch-check.js";
-import { claudeCredentialRoutes } from "./claude-credential-routes.js";
+import {
+  claudeCredentialRoutes,
+  credentialList,
+} from "./claude-credential-routes.js";
+import { createAccountEmails } from "./claude-email.js";
 import { createUsageProbe } from "./claude-usage.js";
 import type { Config } from "./config.js";
 import { environmentRoutes } from "./environments.js";
@@ -127,6 +131,7 @@ export function createApp({
     log,
   });
   const usage = createUsageProbe({ db, config, log });
+  const emails = createAccountEmails({ db, config, log });
   const launcher = createLauncher({
     db,
     config,
@@ -195,8 +200,13 @@ export function createApp({
     .route("/admin", adminRoutes(launcher))
     .route("/webhooks", webhookRoutes())
     .route("/keys", keyRoutes())
-    .route("/claude-credentials", claudeCredentialRoutes(launcher))
-    .route("/", accountEventRoutes(heartbeatMs, log));
+    .route("/claude-credentials", claudeCredentialRoutes(launcher, emails))
+    .route(
+      "/",
+      accountEventRoutes(heartbeatMs, log, () =>
+        credentialList(db, config, launcher, emails),
+      ),
+    );
 
   const app = factory
     .createApp()

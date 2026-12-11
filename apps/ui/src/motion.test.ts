@@ -1,0 +1,266 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { type Cause, endFx, motionHooks } from "./motion.js";
+import { patch } from "./patch.js";
+import { h } from "./view.js";
+
+let root: HTMLElement;
+beforeEach(() => {
+  root = h("div");
+  document.body.replaceChildren(root);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+const envRow = (forText: string, state = "Running") =>
+  h(
+    "ul",
+    { class: "rows", "data-key": "running" },
+    h(
+      "li",
+      { class: "row", "data-env": "env_a" },
+      h("div", { class: "st" }, h("b", {}, state)),
+      h("div", { class: "for" }, forText),
+    ),
+  );
+
+/** Patches the root's children to `next`. */
+function update(next: Node | Node[], cause: Cause, reveal = false) {
+  const kids = Array.isArray(next) ? next : [next];
+  patch(
+    root,
+    h("div", {}, ...kids),
+    motionHooks(cause, { reveal, ghosts: root }),
+  );
+}
+
+const has = (selector: string, name: string) =>
+  root.querySelector(selector)?.hasAttribute(`data-fx-${name}`) ?? false;
+
+test("a stream update flashes the row it changed and cross-fades the text that changed", () => {
+  root.append(envRow("42 min"));
+  update(envRow("42 min", "Waiting on approval"), "data");
+  expect(has('[data-env="env_a"]', "flash")).toBe(true);
+  expect(has(".st b", "fade")).toBe(true);
+  expect(has(".for", "fade")).toBe(false);
+});
+
+test("the person's own action and a silent recompute mark nothing", () => {
+  for (const cause of ["user", "silent"] as const) {
+    root.replaceChildren(envRow("42 min"));
+    update(envRow("43 min", "Waiting on approval"), cause);
+    expect(root.querySelector("[data-fx-flash], [data-fx-fade]")).toBeNull();
+  }
+});
+
+test("the minute tick slides in a new time left, flashes no row, and a limit that ends cross-fades the status and flashes its row", () => {
+  const sub = (left: string, status: string) =>
+    h(
+      "li",
+      { class: "srow", "data-name": "a" },
+      h("span", { class: "left" }, left),
+      h("div", { class: "stt" }, h("b", {}, status)),
+    );
+  root.append(envRow("42 min"), sub("42m left", "Limited"));
+  update([envRow("43 min"), sub("41m left", "Limited")], "tick");
+  expect(has(".left", "tick")).toBe(true);
+  expect(has('[data-env="env_a"]', "flash")).toBe(false);
+  expect(has(".srow", "flash")).toBe(false);
+  root.replaceChildren(sub("1m left", "Limited"));
+  update(sub("", "Available"), "tick");
+  expect(has(".stt", "fade")).toBe(true);
+  expect(has(".srow", "flash")).toBe(true);
+});
+
+test("a pill count slides up when it rises and down when it falls", () => {
+  const pill = (n: string) =>
+    h("button", { class: "pill" }, "Blocked", h("b", { class: "fig" }, n));
+  root.append(pill("1"));
+  update(pill("2"), "data");
+  expect(has(".pill b", "count-up")).toBe(true);
+  update(pill("0"), "data");
+  expect(has(".pill b", "count-down")).toBe(true);
+  expect(has(".pill b", "count-up")).toBe(false);
+});
+
+test("Live to Reconnecting cross-fades the indicator", () => {
+  const live = (on: boolean) =>
+    h(
+      "span",
+      { class: on ? "live" : "live off" },
+      on ? "Live" : "Reconnecting",
+    );
+  root.append(live(true));
+  update(live(false), "data");
+  expect(has(".live", "fade")).toBe(true);
+});
+
+test("Copy message to Copied cross-fades the label and morphs the icon, even as the person's own action", () => {
+  const button = (copied: boolean) =>
+    h(
+      "div",
+      { class: "act" },
+      h(
+        "button",
+        { class: copied ? "btn ok" : "btn" },
+        h("svg", {}),
+        h("span", { class: "lb" }, copied ? "Copied" : "Copy message"),
+      ),
+    );
+  root.append(button(false));
+  update(button(true), "user");
+  expect(has(".lb", "fade")).toBe(true);
+  expect(has(".act svg", "icon")).toBe(true);
+});
+
+test("a changed percentage cross-fades", () => {
+  root.append(h("span", { class: "pc" }, "12% used"));
+  update(h("span", { class: "pc" }, "13% used"), "data");
+  expect(has(".pc", "fade")).toBe(true);
+});
+
+/** Lets an exit animation run on every element, as a browser with the stylesheet would. */
+const animating = () =>
+  vi
+    .spyOn(Element.prototype, "getAnimations")
+    .mockReturnValue([{} as Animation]);
+
+test("the offline banner enters, and on its way out stays until its exit animation ends", () => {
+  animating();
+  const banner = () => h("div", { class: "lostwrap", "data-key": "banner" });
+  update([banner(), h("h1")], "data");
+  expect(has(".lostwrap", "enter")).toBe(true);
+  const node = root.querySelector(".lostwrap") as HTMLElement;
+  update([h("h1")], "data");
+  expect(node.isConnected).toBe(true);
+  expect(node.hasAttribute("data-fx-leave")).toBe(true);
+  endFx(
+    Object.assign(new Event("animationend"), {
+      animationName: "fx-leave",
+    }) as AnimationEvent,
+    node,
+  );
+  expect(node.isConnected).toBe(false);
+});
+
+test("a node on its way out goes after a while even when no animation ends", () => {
+  animating();
+  vi.useFakeTimers();
+  try {
+    update(h("div", { class: "lostwrap", "data-key": "banner" }), "data");
+    const node = root.querySelector(".lostwrap") as HTMLElement;
+    update([], "data");
+    expect(node.isConnected).toBe(true);
+    vi.advanceTimersByTime(1_000);
+    expect(node.isConnected).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+test("with no exit animation to run, a leaving node goes at once and its controls lose their keys", () => {
+  update(
+    h(
+      "div",
+      { class: "lostwrap", "data-key": "banner" },
+      h("button", { "data-key": "retry" }),
+    ),
+    "data",
+  );
+  const node = root.querySelector(".lostwrap") as HTMLElement;
+  const button = node.querySelector("button") as HTMLElement;
+  update([], "data");
+  expect(node.isConnected).toBe(false);
+  expect(button.hasAttribute("data-key")).toBe(false);
+});
+
+test("Saved and Undo reveal after a pointer drop, and appear without it after a keyboard one", () => {
+  const row = (saved: boolean) =>
+    h(
+      "div",
+      { class: "nmc" },
+      h("div", { class: "nm" }, "a"),
+      saved ? h("div", { class: "cfw" }) : null,
+    );
+  root.append(row(false));
+  update(row(true), "user", true);
+  expect(has(".cfw", "enter")).toBe(true);
+  root.replaceChildren(row(false));
+  update(row(true), "user", false);
+  expect(has(".cfw", "enter")).toBe(false);
+});
+
+test("an ended animation takes its mark off the element", () => {
+  const p = h("p", { "data-fx-flash": "" });
+  endFx(
+    Object.assign(new Event("animationend"), {
+      animationName: "fx-flash",
+    }) as AnimationEvent,
+    p,
+  );
+  expect(p.hasAttribute("data-fx-flash")).toBe(false);
+  // a variant of a mark's animation, for one kind of element, takes the same mark off
+  p.setAttribute("data-fx-enter", "");
+  endFx(
+    Object.assign(new Event("animationend"), {
+      animationName: "fx-enter--banner",
+    }) as AnimationEvent,
+    p,
+  );
+  expect(p.hasAttribute("data-fx-enter")).toBe(false);
+});
+
+test("a connection lost or back moves the banner and the indicator, not the rows whose durations it rewrites", () => {
+  root.append(envRow("42 min"), h("span", { class: "live" }, "Live"));
+  update(
+    [
+      h("div", { class: "lostwrap", "data-key": "banner" }),
+      envRow("since 11:51"),
+      h("span", { class: "live off" }, "Reconnecting"),
+    ],
+    "link",
+  );
+  expect(has(".lostwrap", "enter")).toBe(true);
+  expect(has(".live", "fade")).toBe(true);
+  expect(has('[data-env="env_a"]', "flash")).toBe(false);
+  expect(has(".for", "fade")).toBe(false);
+});
+
+test("in a stream update the clock's own work (For, the lane sliding, an hour tick) flashes nothing, and a new run's bar does", () => {
+  const row = (forText: string, left: string, bars: string[]) =>
+    h(
+      "ul",
+      { class: "rows", "data-key": "running" },
+      h(
+        "li",
+        { class: "row", "data-env": "env_a" },
+        h("div", { class: "for" }, forText),
+        h(
+          "div",
+          { class: "lane" },
+          h(
+            "span",
+            { class: "ticks" },
+            ...bars
+              .filter((b) => b === "tick")
+              .map(() => h("i", { class: "tick" })),
+          ),
+          h(
+            "span",
+            { class: "bars" },
+            ...bars
+              .filter((b) => b !== "tick")
+              .map((b) => h("i", { class: b, style: `left:${left}` })),
+          ),
+        ),
+      ),
+    );
+  root.append(row("42 min", "10%", ["tick", "b run"]));
+  update(row("49 min", "8%", ["tick", "tick", "b run"]), "data");
+  expect(root.querySelector("[data-fx-flash], [data-fx-fade]")).toBeNull();
+  update(row("49 min", "8%", ["tick", "tick", "b past", "b run"]), "data");
+  expect(has('[data-env="env_a"]', "flash")).toBe(true);
+});

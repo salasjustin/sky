@@ -7,6 +7,7 @@ export * from "./environment.js";
 export * from "./event.js";
 export * from "./ids.js";
 export * from "./key.js";
+export * from "./live-event.js";
 export * from "./memory-cap.js";
 export * from "./preview.js";
 export * from "./rebuild.js";

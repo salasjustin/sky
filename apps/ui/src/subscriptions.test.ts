@@ -1,13 +1,14 @@
 import { expect, test } from "vitest";
 import {
+  accountName,
   type Credential,
   displayName,
+  grouped,
   heading,
   inOrder,
   isLimited,
   move,
   sameOrder,
-  sentenceCase,
   statusOf,
   switchNote,
 } from "./subscriptions.js";
@@ -16,6 +17,7 @@ const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
 const cred = (name: string, over: Partial<Credential> = {}): Credential => ({
   name,
   kind: "subscription",
+  email: null,
   limitedUntil: null,
   outOfCredit: false,
   position: null,
@@ -57,38 +59,69 @@ test("an API key reads as API key, or API key with its name", () => {
   expect(displayName(key("api-key"))).toBe("API key");
   expect(displayName(key("api-key:backup"))).toBe("API key backup");
   expect(displayName(cred("default (hi@)"))).toBe("default (hi@)");
-  expect(sentenceCase("proton")).toBe("Proton");
 });
 
-test("the heading names the top row: used first with the switch on, preferred with it off", () => {
-  const rows = [cred("default (hi@)"), cred("proton")];
-  expect(heading(rows, true)).toBe("Default is used first");
-  expect(heading(rows, false)).toBe("Default is preferred");
-  expect(heading([cred("proton"), ...rows], true)).toBe("Proton is used first");
+test("a credential is shown by its account's email, and by its name while the email is unknown", () => {
+  expect(accountName(cred("default", { email: "justin@better.giving" }))).toBe(
+    "justin@better.giving",
+  );
+  expect(accountName(key("api-key", { email: "hi@justinsalas.dev" }))).toBe(
+    "hi@justinsalas.dev",
+  );
+  expect(accountName(cred("default (hi@)"))).toBe("default (hi@)");
+  expect(accountName(key("api-key:backup"))).toBe("API key backup");
+});
+
+test("the heading names the top row as it is shown: used first with the switch on, preferred with it off", () => {
+  const rows = [
+    cred("default", { email: "justin@better.giving" }),
+    cred("proton"),
+  ];
+  expect(heading(rows, true)).toEqual({
+    name: "justin@better.giving",
+    rest: " is used first",
+  });
+  expect(heading(rows, false)).toEqual({
+    name: "justin@better.giving",
+    rest: " is preferred",
+  });
+  // no address is cut from a name the server has no email for
+  expect(heading([cred("default (hi@)")], true)).toEqual({
+    name: "default (hi@)",
+    rest: " is used first",
+  });
   // with the switch off an API key is the last resort, so it is never named the preferred one
-  expect(heading([key("api-key")], false)).toBe("Subscriptions are preferred");
+  expect(heading([key("api-key")], false)).toEqual({
+    name: null,
+    rest: "Subscriptions are preferred",
+  });
+  expect(heading([], true)).toEqual({ name: null, rest: "No credentials" });
+});
+
+test("the line under the switch follows the switch and names nobody", () => {
+  const top = cred("proton", { email: "salasjustin@proton.me" });
+  expect(switchNote(top, true)).toBe("Used until it's limited, then the next");
+  expect(switchNote(top, false)).toBe(
+    "Use is spread by what each has left, and API keys are used only once every subscription is out",
+  );
   expect(switchNote(key("api-key"), false)).toContain(
     "only once every subscription is out",
   );
-  expect(heading([], true)).toBe("No credentials");
 });
 
-test("the line under the switch follows the switch", () => {
-  const top = cred("proton");
-  expect(switchNote(top, true)).toBe(
-    "Proton is used until it's limited, then the next",
-  );
-  expect(switchNote(top, false)).toBe(
-    "Proton is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out",
-  );
+test("the order splits into subscriptions, then API keys, each keeping its order", () => {
+  const order = [key("api-key:b"), cred("a"), key("api-key"), cred("c")];
+  const { subscriptions, apiKeys } = grouped(order);
+  expect(subscriptions.map((c) => c.name)).toEqual(["a", "c"]);
+  expect(apiKeys.map((c) => c.name)).toEqual(["api-key:b", "api-key"]);
 });
 
-test("a status is available, limited until a day and time, or out of credit", () => {
+test("a status is available, limited until a moment, or out of credit", () => {
   const until = new Date(2026, 11, 7, 2, 10).toISOString();
   expect(statusOf(cred("a"), NOW)).toEqual({ kind: "available" });
   expect(statusOf(cred("a", { limitedUntil: until }), NOW)).toEqual({
     kind: "limited",
-    until: "Mon 7 Dec 02:10",
+    until: Date.parse(until),
   });
   // a limit that has passed is no limit
   expect(

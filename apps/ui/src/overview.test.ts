@@ -1,12 +1,6 @@
 import { expect, test } from "vitest";
 import type { AgentRow, EnvironmentRow, LaneEnv, LaneRun } from "./model.js";
-import {
-  numberWord,
-  overview,
-  PROVISION_MS,
-  STALL_MS,
-  WINDOW_MS,
-} from "./overview.js";
+import { overview, PROVISION_MS, STALL_MS, WINDOW_MS } from "./overview.js";
 import { clock } from "./time.js";
 
 const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
@@ -316,24 +310,20 @@ test("an environment in two states takes the one that needs a person most", () =
   expect(o.blocked.map((i) => i.kind)).toEqual(["waiting"]);
 });
 
-test("the finding counts the blocked among all, and says when nothing is", () => {
+test("the groups count the blocked, the running and the idle among all", () => {
   const envs = ["a", "b", "c", "d"].map((n) => env(n));
   const agents = [
     agent("a", { state: "waiting_approval", startedMin: 90, lastMin: 42 }),
     agent("b", { state: "failed", startedMin: 70, endedMin: 27 }),
+    agent("c", { startedMin: 10, lastMin: 1 }),
   ];
-  expect(look(envs, agents).finding).toBe(
-    "Two of 4 environments are blocked or not running",
-  );
-  expect(look(envs, agents.slice(0, 1)).finding).toBe(
-    "One of 4 environments is blocked or not running",
-  );
-  expect(look(envs, []).finding).toBe("Nothing needs attention");
-  expect(numberWord(5)).toBe("Five");
-  expect(numberWord(20)).toBe("20");
+  const o = look(envs, agents);
+  expect([o.blocked.length, o.running.length, o.idle.length, o.total]).toEqual([
+    2, 1, 1, 4,
+  ]);
 });
 
-test("offline, every duration reads since a time, in the message too, and the finding goes to the past", () => {
+test("offline, every duration reads since a time, in the message too", () => {
   const o = look(
     [env("design-system", { owner: "Pia" }), env("bg-app")],
     [
@@ -354,9 +344,6 @@ test("offline, every duration reads since a time, in the message too, and the fi
     `Pia, design-system has been waiting on an approval since ${since}. Please pick it up.`,
   );
   expect(o.blocked[1]?.forText).toBe(`since ${clock(NOW - 51 * MIN)}`);
-  expect(o.finding).toBe(
-    "Two of 2 environments were blocked or not running at the last update",
-  );
 });
 
 test("a lane draws past runs hollow, the current run solid and a wait in amber after it", () => {

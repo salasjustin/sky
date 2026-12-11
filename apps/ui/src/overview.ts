@@ -63,24 +63,6 @@ const owned = (owner: string | null | undefined) => {
   return name ? name : null;
 };
 
-/** The words a number takes in a sentence: "Six", then digits past twelve. */
-const WORDS = [
-  "Zero",
-  "One",
-  "Two",
-  "Three",
-  "Four",
-  "Five",
-  "Six",
-  "Seven",
-  "Eight",
-  "Nine",
-  "Ten",
-  "Eleven",
-  "Twelve",
-];
-export const numberWord = (n: number) => WORDS[n] ?? String(n);
-
 /** The message to a PM, or about an environment with none. */
 function say(owner: string | null, env: string, rest: string) {
   return owner ? `${owner}, ${env} ${rest}` : `The ${env} environment ${rest}`;
@@ -340,8 +322,6 @@ export type Overview = {
   running: Item[];
   idle: EnvironmentRow[];
   total: number;
-  /** The one sentence at the top. */
-  finding: string;
 };
 
 export function overview(
@@ -389,24 +369,5 @@ export function overview(
     running,
     idle,
     total: envs.length,
-    finding: finding(blocked.length, envs.length, options),
   };
-}
-
-function finding(blocked: number, total: number, o: Options) {
-  const past = o.offlineAt !== undefined;
-  if (total === 0) return "No environments yet";
-  if (blocked === 0)
-    return past
-      ? "Nothing needed attention at the last update"
-      : "Nothing needs attention";
-  // "of 20 environments" is always plural; the verb agrees with the count before it
-  const verb = past
-    ? blocked === 1
-      ? "was"
-      : "were"
-    : blocked === 1
-      ? "is"
-      : "are";
-  return `${numberWord(blocked)} of ${total} environments ${verb} blocked or not running${past ? " at the last update" : ""}`;
 }
