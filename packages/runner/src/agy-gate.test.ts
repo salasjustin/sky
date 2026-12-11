@@ -6,18 +6,22 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   AGY_GATED_TOOLS,
+  AGY_HOOK_MATCHER,
   agyCallOf,
+  HookInstallError,
   hookScriptOf,
   installAgyHook,
   startAgyGate,
+  unreadableAgyCall,
 } from "./agy-gate.js";
 import { fxToolCallOf } from "./fx.js";
 
@@ -78,6 +82,96 @@ describe("agyCallOf", () => {
   });
 });
 
+describe("AGY_HOOK_MATCHER", () => {
+  const matches = (tool: string) => new RegExp(AGY_HOOK_MATCHER).test(tool);
+
+  test("holds every gated tool", () => {
+    for (const tool of AGY_GATED_TOOLS) expect(matches(tool)).toBe(true);
+  });
+
+  test("holds nothing else: no near miss in prefix, suffix, case or whitespace", () => {
+    for (const tool of [
+      "",
+      "view_file",
+      "run_command2",
+      "xrun_command",
+      "Run_Command",
+      "write_to_file_x",
+      "run_command\n",
+      " run_command",
+      "run_command|view_file",
+      "send_command",
+    ])
+      expect(matches(tool)).toBe(false);
+  });
+});
+
+describe("unreadableAgyCall", () => {
+  test("a run_command with no command names the keys it did have", () => {
+    expect(unreadableAgyCall("run_command", {})).toBe(
+      "Sky couldn't read the command in agy's run_command call (its input has no keys), so it was not run",
+    );
+    expect(
+      unreadableAgyCall("run_command", { cmd_line: "ls", Cwd: "/wt" }),
+    ).toBe(
+      `Sky couldn't read the command in agy's run_command call (its input has "cmd_line", "Cwd"), so it was not run`,
+    );
+    expect(unreadableAgyCall("run_command", { CommandLine: "  " })).toBe(
+      `Sky couldn't read the command in agy's run_command call (its input has "CommandLine"), so it was not run`,
+    );
+  });
+
+  test("a run_command with a command under any name agy uses is readable", () => {
+    for (const key of ["CommandLine", "command", "command_line", "cmd"])
+      expect(unreadableAgyCall("run_command", { [key]: "ls" })).toBeUndefined();
+  });
+
+  test("a file tool with no path names the tool and the keys it did have", () => {
+    for (const tool of [
+      "write_to_file",
+      "write_file",
+      "create_file",
+      "edit_file",
+      "replace_file_content",
+      "multi_replace_file_content",
+      "apply_patch",
+      "delete_file",
+    ])
+      expect(unreadableAgyCall(tool, { content: "x" })).toBe(
+        `Sky couldn't read which file agy's ${tool} call changes (its input has "content"), so it was not run`,
+      );
+  });
+
+  test("a file tool with a path under any name agy uses is readable", () => {
+    for (const key of [
+      "TargetFile",
+      "AbsolutePath",
+      "path",
+      "file_path",
+      "filePath",
+      "file",
+    ])
+      expect(
+        unreadableAgyCall("apply_patch", { [key]: "/wt/a" }),
+      ).toBeUndefined();
+  });
+
+  test("an input that isn't an object is unreadable, and says so", () => {
+    for (const input of ["ls", null, ["ls"], undefined, 7])
+      expect(unreadableAgyCall("run_command", input)).toBe(
+        "Sky couldn't read the command in agy's run_command call (its input is not an object), so it was not run",
+      );
+    expect(unreadableAgyCall("write_to_file", "a.txt")).toBe(
+      "Sky couldn't read which file agy's write_to_file call changes (its input is not an object), so it was not run",
+    );
+  });
+
+  test("send_command_input and a tool the gate doesn't hold have nothing to read", () => {
+    expect(unreadableAgyCall("send_command_input", {})).toBeUndefined();
+    expect(unreadableAgyCall("view_file", {})).toBeUndefined();
+  });
+});
+
 describe("startAgyGate", () => {
   let dir: string;
   beforeEach(() => {
@@ -123,15 +217,23 @@ describe("startAgyGate", () => {
     expect(existsSync(socketPath)).toBe(false);
   });
 
-  test("tells the judge when the hook stopped waiting", async () => {
+  test("tells the judge when the hook stopped waiting, and not before", async () => {
     const socketPath = join(dir, "g.sock");
-    let aborted: Promise<void> | undefined;
+    let signal: AbortSignal | undefined;
+    let judging!: () => void;
+    let abortedNow!: () => void;
+    const judged = new Promise<void>((resolve) => {
+      judging = resolve;
+    });
+    const aborted = new Promise<void>((resolve) => {
+      abortedNow = resolve;
+    });
     const gate = await startAgyGate({
       socketPath,
-      judge: (_call, signal) => {
-        aborted = new Promise<void>((resolve) =>
-          signal.addEventListener("abort", () => resolve()),
-        );
+      judge: (_call, given) => {
+        signal = given;
+        given.addEventListener("abort", () => abortedNow());
+        judging();
         return new Promise(() => {});
       },
     });
@@ -139,9 +241,11 @@ describe("startAgyGate", () => {
       const socket = net.createConnection(socketPath);
       await new Promise((r) => socket.on("connect", r));
       socket.write(`${JSON.stringify({ toolName: "x", toolInput: {} })}\n`);
-      await new Promise((r) => setTimeout(r, 50));
+      await judged;
+      expect(signal?.aborted).toBe(false);
       socket.destroy();
       await aborted;
+      expect(signal?.aborted).toBe(true);
     } finally {
       await gate.close();
     }
@@ -259,5 +363,53 @@ describe("installAgyHook", () => {
         timeoutSeconds: 1,
       }),
     ).toThrow(/absolute/);
+  });
+
+  const lockFile = () => join(config(), "sky-agy-gate.lock");
+
+  test("a lock held by a process that is gone is broken, and released when the install is done", () => {
+    mkdirSync(config(), { recursive: true });
+    writeFileSync(lockFile(), "2147483646");
+    const undo = install("run_a");
+    expect(existsSync(lockFile())).toBe(false);
+    expect(hooks().hooks.PreToolUse).toHaveLength(1);
+    undo();
+    expect(readdirSync(config())).toEqual([]);
+  });
+
+  test("a lock file with no pid in it, older than any wait, is broken", () => {
+    mkdirSync(config(), { recursive: true });
+    writeFileSync(lockFile(), "");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockFile(), old, old);
+    install("run_a")();
+    expect(readdirSync(config())).toEqual([]);
+  });
+
+  test("a lock held by a live process makes the install throw, with nothing of the run written", () => {
+    mkdirSync(config(), { recursive: true });
+    writeFileSync(lockFile(), String(process.pid));
+    // each clock read moves time past the wait, so the install gives up at once instead of after 5 s
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => {
+      now += 6_000;
+      return now;
+    });
+    let error: unknown;
+    try {
+      install("run_a");
+    } catch (thrown) {
+      error = thrown;
+    } finally {
+      clock.mockRestore();
+    }
+    expect(error).toBeInstanceOf(HookInstallError);
+    expect((error as Error).message).toMatch(
+      /^another run has held .*sky-agy-gate\.lock for over 5 s \(.*hooks\.json\)$/,
+    );
+    expect(readFileSync(lockFile(), "utf8")).toBe(String(process.pid));
+    expect(existsSync(join(config(), "hooks.json"))).toBe(false);
+    expect(existsSync(join(config(), "sky-agy-gate.sh"))).toBe(false);
+    expect(readdirSync(join(config(), "sky-agy-gate.runs"))).toEqual([]);
   });
 });
