@@ -126,6 +126,40 @@ export async function ensureFx(
 
 /** The fx install ran on the sprite and failed; any other failure of `ensureFx` is the exec's own. */
 export class FxInstallError extends Error {}
+export const AGY_BIN = `${RUNNER_DIR}/bin/agy`;
+// exits 0 when AGY_BIN already runs, 3 when the installer had to put it there, 1 otherwise. Google's
+// installer takes the target directory and does nothing when the target file exists, so a binary that is
+// there but doesn't run is removed first. Under a lock like fx's; the installer also keeps its own staging
+// files and shell setup in the user's home, and agy isn't pinned: it updates itself
+export const ENSURE_AGY = `present() { [ -x ${AGY_BIN} ] && ${AGY_BIN} --version >/dev/null 2>&1; }; present && exit 0; exec 9>/tmp/sky-agy-install.lock && flock -w 600 9 || exit 1; present && exit 0; [ -w ${RUNNER_DIR} ] || sudo install -d -o "$(id -u)" -g "$(id -g)" ${RUNNER_DIR}; mkdir -p ${RUNNER_DIR}/bin && rm -f ${AGY_BIN} && curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir ${RUNNER_DIR}/bin >&2 && present && exit 3; echo "agy is still not at ${AGY_BIN} after the install" >&2; exit 1`;
+
+/**
+ * Makes the sprite hold the Antigravity CLI at `AGY_BIN`, which every `agy` run finds there without
+ * installing it: `installed` when it had to, `present` when it was there. Throws with the install's
+ * output tail when it fails.
+ */
+export async function ensureAgy(
+  sprites: SpriteOps,
+  spriteName: string,
+): Promise<"present" | "installed"> {
+  const out = await execInSprite(
+    sprites,
+    spriteName,
+    ["sh", "-c", ENSURE_AGY],
+    {
+      op: "ensure-agy",
+      timeoutMs: sprites.longTimeoutMs,
+    },
+  );
+  if (out.exitCode === 0) return "present";
+  if (out.exitCode === 3) return "installed";
+  throw new AgyInstallError(
+    `installing agy failed (exit ${out.exitCode}): ${out.stderr.trim().slice(-TAIL_CHARS)}`,
+  );
+}
+
+/** The agy install ran on the sprite and failed; any other failure of `ensureAgy` is the exec's own. */
+export class AgyInstallError extends Error {}
 // finds the SDK's bundled `claude` under the runner dir, which is the script's first argument
 const FIND_CLAUDE = `
 const sdk = process.argv[1] + "/node_modules/@anthropic-ai";

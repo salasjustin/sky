@@ -1,6 +1,12 @@
 import { zValidator } from "@hono/zod-validator";
 import { type Db, environments, runEnvVars, runs, secrets } from "@sky/db";
-import { EnvironmentId, FX_GOOGLE_AUTH_SECRET, type RunId } from "@sky/shared";
+import {
+  AGY_CREDENTIAL_SECRETS,
+  AGY_OAUTH_SECRET,
+  EnvironmentId,
+  FX_GOOGLE_AUTH_SECRET,
+  type RunId,
+} from "@sky/shared";
 import { and, asc, eq, isNotNull, lte, notInArray } from "drizzle-orm";
 import type { Context } from "hono";
 import { z } from "zod";
@@ -17,6 +23,7 @@ import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
 import type { KnownSecrets } from "./redact.js";
 import type { Tx } from "./runs.js";
+import { switchCommand } from "./runtime.js";
 import { body, jsonBody } from "./validation.js";
 
 /** Matches the DB's name CHECK on `secrets` and `run_env_vars`. */
@@ -209,7 +216,7 @@ export function postponeRunEnvVars(tx: Tx, runId: RunId, byMs: number): void {
   }
 }
 
-// the members of fx's google-auth.json that are credentials on their own
+// the members of fx's google-auth.json (and agy's token document) that are credentials on their own
 const GOOGLE_AUTH_SECRETS = new Set([
   "access_token",
   "refresh_token",
@@ -225,12 +232,13 @@ const secretLeaves = (value: unknown, out: string[]): void => {
 };
 
 /**
- * Values inside an `FX_GOOGLE_AUTH_JSON` that are secrets on their own: a token or the DPoP key, which
- * a log or a command's output can show without the whole document. Empty for any other secret, or for
+ * Values inside an `FX_GOOGLE_AUTH_JSON` or `AGY_OAUTH_TOKEN` that are secrets on their own: a token or
+ * the DPoP key, which a log or a command's output can show without the whole document. Empty for any other secret, or for
  * a value that isn't JSON.
  */
 export function secretParts(name: string, value: string): string[] {
-  if (name !== FX_GOOGLE_AUTH_SECRET) return [];
+  // agy's OAuth token is a document of the same kind when it isn't a bare token
+  if (name !== FX_GOOGLE_AUTH_SECRET && name !== AGY_OAUTH_SECRET) return [];
   const out: string[] = [];
   const walk = (node: unknown): void => {
     if (node === null || typeof node !== "object") return;
@@ -443,11 +451,38 @@ export function secretRoutes() {
     })
     .delete("/:id/secrets/:name", envParam, (c) => {
       const { id } = c.req.valid("param");
+      const name = c.req.param("name");
+      // an environment on agy can't lose its last credential: its next run would fail on it
+      const isAgyCredential = (
+        AGY_CREDENTIAL_SECRETS as readonly string[]
+      ).includes(name);
+      const owner = isAgyCredential
+        ? c.var.db
+            .select({
+              runtime: environments.runtime,
+              name: environments.name,
+            })
+            .from(environments)
+            .where(eq(environments.id, id))
+            .get()
+        : undefined;
+      if (
+        owner?.runtime === "agy" &&
+        hasSecret(c.var.db, id, name) &&
+        !AGY_CREDENTIAL_SECRETS.some(
+          (other) => other !== name && hasSecret(c.var.db, id, other),
+        )
+      ) {
+        return apiError(
+          c,
+          409,
+          "credential_required",
+          `${name} is the last of ${AGY_CREDENTIAL_SECRETS.join(" or ")} on this environment, which runs on agy and needs one of them; set the other first or switch the runtime: ${switchCommand(owner.name, "claude-code")}`,
+        );
+      }
       const deleted = c.var.db
         .delete(secrets)
-        .where(
-          and(eq(secrets.envId, id), eq(secrets.name, c.req.param("name"))),
-        )
+        .where(and(eq(secrets.envId, id), eq(secrets.name, name)))
         .returning({ name: secrets.name })
         .get();
       if (!deleted) return apiError(c, 404, "not_found", "no such secret");

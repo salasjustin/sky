@@ -2,6 +2,7 @@ import { appendFileSync, existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { runAgySession, withdrawAgyCredentials } from "./agy.js";
 import {
   brokerFetchMain,
   brokerPublishMain,
@@ -111,13 +112,19 @@ async function main(): Promise<void> {
   const credentialEnv = withdrawCredential(process.env);
   // a Codex run's AI Gateway key leaves the env the same way, for the gateway proxy alone; so do an fx
   // run's model credentials (the gateway key, a Gemini key, Google AI Ultra's auth JSON), which
-  // `runFxSession` hands out as narrowly as the provider allows
+  // `runFxSession` hands out as narrowly as the provider allows; an agy run's (its OAuth token, a Gemini
+  // key) likewise, through `runAgySession`
   const codexEnv =
-    config.runtime === "fx"
-      ? withdrawFxCredentials(process.env)
-      : config.runtime === "codex"
-        ? withdrawCodexKey(process.env)
-        : {};
+    config.runtime === "agy"
+      ? withdrawAgyCredentials(process.env)
+      : config.runtime === "fx"
+        ? withdrawFxCredentials(process.env)
+        : config.runtime === "codex"
+          ? withdrawCodexKey(process.env)
+          : {};
+  // agy's OAuth token is for an agy run alone: on any other runtime it would sit in the env the agent's
+  // commands inherit
+  if (config.runtime !== "agy") delete process.env.AGY_OAUTH_TOKEN;
   // sealed copies of the agent's binaries are kept between runs (`seal.ts`), in a directory of this user's
   const seal = createSeal(process.platform, {
     cache: join(tmpdir(), `sky-sealed-${process.getuid?.() ?? 0}`),
@@ -243,6 +250,7 @@ async function main(): Promise<void> {
   // sprite share the Kru store; a failed sync is logged, never the run's failure
   const codex = config.runtime === "codex";
   const fx = config.runtime === "fx";
+  const agy = config.runtime === "agy";
   if (!controller.signal.aborted)
     await step("store sync", () =>
       syncStoreQuietly("pull", { ...process.env, ...connector }, warn, {
@@ -305,9 +313,9 @@ async function main(): Promise<void> {
       warn(`runner: ${message}`);
       warningReporter(post, config.runId)(message);
     }
-  // a Codex or fx run skips the plugin refresh: it runs `claude`, whose plugins they don't load
+  // a Codex, fx or agy run skips the plugin refresh: it runs `claude`, whose plugins they don't load
   const pluginRefresh =
-    controller.signal.aborted || codex || fx
+    controller.signal.aborted || codex || fx || agy
       ? undefined
       : await setUpSession(
           controller.signal,
@@ -315,8 +323,8 @@ async function main(): Promise<void> {
         );
   warn("runner: session starting");
   try {
-    process.exitCode = fx
-      ? await runFxSession(config, {
+    process.exitCode = agy
+      ? await runAgySession(config, {
           post,
           awaitDecision: createDecisionWaiter(waiterOptions),
           signal: controller.signal,
@@ -325,30 +333,40 @@ async function main(): Promise<void> {
           connector,
           envRefresh,
         })
-      : codex
-        ? await runCodexSession(config, {
+      : fx
+        ? await runFxSession(config, {
             post,
             awaitDecision: createDecisionWaiter(waiterOptions),
             signal: controller.signal,
             warn,
-            codexEnv,
-            seal,
+            gatewayEnv: codexEnv,
             connector,
             envRefresh,
           })
-        : await runSession(config, {
-            query,
-            post,
-            awaitDecision: createDecisionWaiter(waiterOptions),
-            signal: controller.signal,
-            warn,
-            credentialEnv,
-            seal,
-            pluginRefresh,
-            envRefresh,
-            connector,
-            memoryCap,
-          });
+        : codex
+          ? await runCodexSession(config, {
+              post,
+              awaitDecision: createDecisionWaiter(waiterOptions),
+              signal: controller.signal,
+              warn,
+              codexEnv,
+              seal,
+              connector,
+              envRefresh,
+            })
+          : await runSession(config, {
+              query,
+              post,
+              awaitDecision: createDecisionWaiter(waiterOptions),
+              signal: controller.signal,
+              warn,
+              credentialEnv,
+              seal,
+              pluginRefresh,
+              envRefresh,
+              connector,
+              memoryCap,
+            });
   } finally {
     // the run is over, whatever way: nothing it started may keep its memory on a sprite other runs share
     await endSessionProcesses({ runId: config.runId, warn });

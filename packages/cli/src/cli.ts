@@ -104,18 +104,22 @@ const help = (io: Io) => `Usage:
       subscription named "all" can be listed there. Without --pool the
       list stays as it is, so --fallback alone never widens an ordered
       pool. Needs the admin key.
-  sky env set-runtime <env> <claude-code|codex|fx|default> [options]
-      Switch the environment's runs between Claude Code, Codex and fx; default
-      stores no runtime, so the environment follows its SKY_RUNTIME secret
-      again (Claude Code without one). Codex needs the environment's
-      AI_GATEWAY_API_KEY secret, and fx any of FX_GOOGLE_AUTH_JSON (Google AI
-      Ultra), GEMINI_API_KEY or AI_GATEWAY_API_KEY, else the switch is
-      refused with gateway_key_missing. Codex or fx is installed on the
-      sandbox if it lacks it, so the first switch to either can take a few
-      minutes; if the install fails the switch is refused with
-      codex_install_failed or fx_install_failed and the runtime is unchanged. An agent's next run after a switch
+  sky env set-runtime <env> <claude-code|codex|fx|agy|default> [options]
+      Switch the environment's runs between Claude Code, Codex, fx and agy
+      (Google's Antigravity CLI); default stores no runtime, so the
+      environment follows its SKY_RUNTIME secret again (Claude Code without
+      one). Codex needs the environment's AI_GATEWAY_API_KEY secret, fx any of
+      FX_GOOGLE_AUTH_JSON (Google AI Ultra), GEMINI_API_KEY or
+      AI_GATEWAY_API_KEY, and agy AGY_OAUTH_TOKEN or GEMINI_API_KEY, else the
+      switch is refused with gateway_key_missing. The last agy credential
+      can't be deleted while the environment runs on agy. Codex, fx or agy
+      is installed on the sandbox if it lacks it, so the first switch to any
+      can take a few minutes; if the install fails the switch is refused with
+      codex_install_failed, fx_install_failed or agy_install_failed and the
+      runtime is unchanged. An agent's next run after a switch
       starts a fresh session on its branch. A run that fails with
-      claude_unavailable:, codex_unavailable: or fx_unavailable: names the exact
+      claude_unavailable:, codex_unavailable:, fx_unavailable: or
+      agy_unavailable: names the exact
       set-runtime command to run. Needs the admin key.
   sky env set-refresh <env> <@file|-> [options]
       Set the script every run of the environment runs first (see Per-run

@@ -20,14 +20,18 @@ import {
   type RunnerEventPost,
 } from "@sky/shared";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  AcpConnection,
+  AcpError,
+  type PermissionOption,
+  permissionReply,
+} from "./acp.js";
 import type { BrokerDeps } from "./broker.js";
 import { startGatewayProxy } from "./codex-proxy.js";
 import { type Config, loadConfig } from "./config.js";
 import { CONNECTOR_ENV } from "./connector.js";
 import type { PostEvent } from "./events.js";
 import {
-  AcpConnection,
-  AcpError,
   DEFAULT_FX_GOOGLE_MODEL,
   DEFAULT_FX_MODEL,
   fxInstructions,
@@ -36,8 +40,6 @@ import {
   fxUnavailable,
   gatewayUnavailable,
   modelOf,
-  type PermissionOption,
-  permissionReply,
   runFxSession,
   SHELL_SESSION,
   updateText,

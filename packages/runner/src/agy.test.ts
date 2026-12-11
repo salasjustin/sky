@@ -1,0 +1,764 @@
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type Decision,
+  PendingRequest,
+  type RequestId,
+  type RunnerEventPost,
+} from "@sky/shared";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  agyDirOf,
+  agyRefusal,
+  agyTokenFileOf,
+  runAgySession,
+  selectGeminiProvider,
+  withdrawAgyCredentials,
+} from "./agy.js";
+import type { BrokerDeps } from "./broker.js";
+import { type Config, loadConfig } from "./config.js";
+import { CONNECTOR_ENV } from "./connector.js";
+import type { PostEvent } from "./events.js";
+import type { AwaitDecision } from "./requests.js";
+
+const base = {
+  AGENT_ID: "agt_1",
+  RUN_ID: "run_1",
+  PROMPT: "do it",
+  API_BASE_URL: "http://api.test",
+  AGENT_TOKEN: "tok",
+};
+
+describe("SKY_RUNTIME=agy", () => {
+  test("needs AGY_OAUTH_TOKEN or GEMINI_API_KEY and no Claude credential", () => {
+    expect(() => loadConfig({ ...base, SKY_RUNTIME: "agy" })).toThrow(
+      /AGY_OAUTH_TOKEN/,
+    );
+    for (const name of ["AGY_OAUTH_TOKEN", "GEMINI_API_KEY"])
+      expect(
+        loadConfig({ ...base, SKY_RUNTIME: "agy", [name]: "v" }).runtime,
+      ).toBe("agy");
+    // an AI Gateway key is no credential for agy
+    expect(() =>
+      loadConfig({ ...base, SKY_RUNTIME: "agy", AI_GATEWAY_API_KEY: "k" }),
+    ).toThrow(/AGY_OAUTH_TOKEN/);
+  });
+
+  test("SKY_AGY_MODEL and SKY_AGY_EFFORT are read for an agy run only", () => {
+    const agy = { ...base, SKY_RUNTIME: "agy", AGY_OAUTH_TOKEN: "t" };
+    expect(loadConfig(agy)).not.toHaveProperty("agyModel");
+    expect(
+      loadConfig({ ...agy, SKY_AGY_MODEL: "m", SKY_AGY_EFFORT: "high" }),
+    ).toMatchObject({ agyModel: "m", agyEffort: "high" });
+    expect(loadConfig({ ...agy, SKY_AGY_MODEL: "" }).agyModel).toBeUndefined();
+    expect(
+      loadConfig({
+        ...base,
+        CLAUDE_CODE_OAUTH_TOKEN: "t",
+        SKY_AGY_MODEL: "m",
+      }).agyModel,
+    ).toBeUndefined();
+  });
+});
+
+describe("withdrawAgyCredentials", () => {
+  test("takes both credentials out of the env and hands them back", () => {
+    const env: NodeJS.ProcessEnv = {
+      AGY_OAUTH_TOKEN: "t",
+      GEMINI_API_KEY: "k",
+      AI_GATEWAY_API_KEY: "g",
+      PATH: "/bin",
+    };
+    expect(withdrawAgyCredentials(env)).toEqual({
+      AGY_OAUTH_TOKEN: "t",
+      GEMINI_API_KEY: "k",
+    });
+    expect(env).toEqual({ AI_GATEWAY_API_KEY: "g", PATH: "/bin" });
+  });
+});
+
+describe("agyRefusal", () => {
+  test("reads authentication required, quota and rate limits", () => {
+    expect(agyRefusal("Authentication required")).toBe("key");
+    // out of credit wins over a rate limit in the same words
+    expect(agyRefusal("429 quota exceeded")).toBe("credit");
+    // the code alone, and the agent's own words about another login, are not agy's sign-in failing
+    expect(agyRefusal("error -32000")).toBeUndefined();
+    expect(agyRefusal("gh is not logged in")).toBeUndefined();
+    expect(agyRefusal("RESOURCE_EXHAUSTED: quota exceeded")).toBe("credit");
+    expect(agyRefusal("429 Too Many Requests")).toBe("rate");
+    expect(agyRefusal("the build failed")).toBeUndefined();
+  });
+});
+
+// an `agy acp` that speaks ACP over stdio: the frames are the ones `fx acp` sends, and FAKE_AGY_SCENARIO
+// picks what the turn does. It logs what it was given: argv, env, the token file and settings.json
+const FAKE_AGY = `#!/usr/bin/env node
+const { createInterface } = require("node:readline");
+const fs = require("node:fs");
+const net = require("node:net");
+const log = (v) => fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify(v) + "\\n");
+const dir = process.env.HOME + "/.gemini/antigravity-cli";
+const file = (name) => fs.existsSync(dir + "/" + name)
+  ? { content: fs.readFileSync(dir + "/" + name, "utf8"), mode: fs.statSync(dir + "/" + name).mode & 0o777 }
+  : null;
+const argv = process.argv.slice(2);
+log({ argv, cwd: process.cwd(), env: {
+  oauth: process.env.AGY_OAUTH_TOKEN ?? null,
+  gemini: process.env.GEMINI_API_KEY ?? null,
+  gateway: process.env.AI_GATEWAY_API_KEY ?? null,
+  token: process.env.AGENT_TOKEN ?? null,
+  connector: process.env.GITHUB_CONNECTOR ?? null,
+  brokerSocket: process.env.SKY_BROKER_SOCKET ?? null,
+  tokenFile: process.env.SKY_BROKER_TOKEN_FILE ?? null,
+}, tokenFile: file("antigravity-oauth-token"), settings: file("settings.json"),
+  dirMode: fs.existsSync(dir) ? fs.statSync(dir).mode & 0o777 : null });
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+const SID = "agy_sess_1";
+const note = (update) => send({ method: "session/update", params: { sessionId: SID, update } });
+const chunk = (kind, messageId, text) => note({ sessionUpdate: kind, messageId, content: { type: "text", text } });
+let nextId = 100;
+const waiting = new Map();
+const ask = (method, params) => new Promise((res) => { const id = nextId++; waiting.set(id, res); send({ id, method, params }); });
+const OPTIONS = [
+  { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+  { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+  { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+];
+const call = (toolCallId, name, kind, rawInput) =>
+  note({ sessionUpdate: "tool_call", toolCallId, name, title: "Running", kind, status: "pending", rawInput });
+const permission = async (toolCallId, name, kind, rawInput) => {
+  const reply = await ask("session/request_permission", { sessionId: SID, toolCall: { toolCallId, name, title: name, kind, status: "pending", rawInput }, options: OPTIONS });
+  log({ permission: { toolCallId, reply } });
+  return reply.outcome.outcome === "selected" && reply.outcome.optionId === "allow_once";
+};
+const completed = (toolCallId, text) =>
+  note({ sessionUpdate: "tool_call_update", toolCallId, status: "completed", content: [{ type: "content", content: { type: "text", text } }], command_result: { kind: "command", exit_code: 0 } });
+const failed = (toolCallId, text = "") =>
+  note({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [{ type: "content", content: { type: "text", text } }] });
+let promptId;
+const finish = (stopReason) => send({ id: promptId, result: { stopReason, usage: { inputTokens: 10, outputTokens: 3 } } });
+// a broker call as the agent's shell command makes it: the token comes from the file the runner wrote
+const brokered = async (request) => {
+  const token = fs.readFileSync(process.env.SKY_BROKER_TOKEN_FILE, "utf8").trim();
+  return new Promise((resolve) => {
+    const socket = net.createConnection(process.env.SKY_BROKER_SOCKET);
+    let buf = "";
+    socket.on("connect", () => socket.write(JSON.stringify({ ...request, token }) + "\\n"));
+    socket.on("data", (d) => { buf += d; });
+    socket.on("close", () => resolve(buf.trim().split("\\n").map((l) => JSON.parse(l))));
+  });
+};
+const scenarios = {
+  async shell() {
+    chunk("agent_message_chunk", "m1", "making a file");
+    const command = process.env.FAKE_AGY_COMMAND ?? "touch made.txt";
+    call("call_1", "shell", "execute", { command });
+    if (await permission("call_1", "shell", "execute", { command })) {
+      fs.writeFileSync("made.txt", "");
+      completed("call_1", "ok");
+    } else failed("call_1", "rejected");
+    chunk("agent_message_chunk", "m2", "made it");
+    finish("end_turn");
+  },
+  async write() {
+    const rawInput = { path: process.env.FAKE_AGY_PATH ?? "y.txt", content: "alpha" };
+    call("call_1", "write_file", "edit", rawInput);
+    if (await permission("call_1", "write_file", "edit", rawInput)) completed("call_1", "wrote");
+    else failed("call_1", "rejected");
+    finish("end_turn");
+  },
+  async publish() {
+    const command = process.env.FAKE_AGY_COMMAND;
+    call("call_1", "shell", "execute", { command });
+    const allowed = await permission("call_1", "shell", "execute", { command });
+    log({ tokenFileAtRun: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
+    if (allowed) {
+      const lines = await brokered({ op: process.env.FAKE_AGY_OP, title: "T", branch: "b" });
+      log({ brokerReply: lines });
+      completed("call_1", "done");
+    } else failed("call_1", "rejected");
+    await new Promise((r) => setTimeout(r, 100));
+    log({ tokenFileAfter: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
+    finish("end_turn");
+  },
+  // the command is recognised as a broker call and its token written, but never sent
+  async held() {
+    const command = process.env.FAKE_AGY_COMMAND;
+    call("call_1", "shell", "execute", { command });
+    await permission("call_1", "shell", "execute", { command });
+    log({ tokenFileAtRun: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
+    completed("call_1", "ok");
+    finish("end_turn");
+  },
+  async error() {
+    send({ id: promptId, error: { code: Number(process.env.FAKE_AGY_CODE ?? -32603), message: process.env.FAKE_AGY_ERROR } });
+  },
+};
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  log(m);
+  if (m.method === undefined) { const resolve = waiting.get(m.id); waiting.delete(m.id); resolve?.(m.result ?? m.error); return; }
+  switch (m.method) {
+    case "initialize":
+      if (process.env.FAKE_AGY_FAIL === "initialize")
+        return send({ id: m.id, error: { code: -32000, message: "Authentication required" } });
+      return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } });
+    case "session/new": return send({ id: m.id, result: { sessionId: SID } });
+    case "session/resume":
+      if (m.params.sessionId !== SID) return send({ id: m.id, error: { code: -32602, message: "no such session" } });
+      return send({ id: m.id, result: {} });
+    case "session/prompt": promptId = m.id; setTimeout(() => scenarios[process.env.FAKE_AGY_SCENARIO](), 10); return;
+  }
+});
+`;
+
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+describe("runAgySession", () => {
+  let root: string;
+  let home: string;
+  let config: Config;
+  let bin: string;
+  let logFile: string;
+  let events: RunnerEventPost[];
+  let warnings: string[];
+  let decide: (request: { toolName?: string }) => "approve" | "deny" | "nobody";
+
+  beforeEach(() => {
+    vi.stubEnv("GITHUB_CONNECTOR", undefined);
+    // a runner started from a sandbox that holds one would pass it on
+    vi.stubEnv("AI_GATEWAY_API_KEY", undefined);
+    vi.stubEnv("SKY_BROKER_SOCKET", undefined);
+    vi.stubEnv("SKY_BROKER_TOKEN", undefined);
+    vi.stubEnv("SKY_BROKER_TOKEN_FILE", undefined);
+    root = mkdtempSync(join(tmpdir(), "runner-agy-"));
+    mkdirSync(join(root, "os-tmp"));
+    vi.stubEnv("TMPDIR", join(root, "os-tmp"));
+    home = join(root, "home");
+    mkdirSync(home);
+    vi.stubEnv("HOME", home);
+    const origin = join(root, "origin");
+    execFileSync("git", ["init", "-q", "-b", "main", origin]);
+    writeFileSync(join(origin, "README"), "hi\n");
+    git(origin, "add", ".");
+    git(
+      origin,
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@t",
+      "commit",
+      "-qm",
+      "init",
+    );
+    execFileSync("git", ["clone", "-q", origin, join(root, "repo")]);
+    bin = join(root, "fake-agy");
+    writeFileSync(bin, FAKE_AGY);
+    chmodSync(bin, 0o755);
+    logFile = join(root, "agy.log");
+    events = [];
+    warnings = [];
+    decide = () => "approve";
+    config = {
+      runtime: "agy",
+      agentId: "agt_1",
+      runId: "run_1",
+      prompt: "make a file",
+      sessionId: undefined,
+      apiBaseUrl: "https://api.test",
+      agentToken: "agent-secret",
+      claudeAuth: "oauth",
+      repoDir: join(root, "repo"),
+      worktreesDir: join(root, "worktrees"),
+      approvalPolicy: ["Bash", "Edit", "Write"],
+      autoApprove: { defaults: true, commands: [] },
+      sessionEnv: {
+        FAKE_AGY_LOG: logFile,
+        FAKE_AGY_SCENARIO: "shell",
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+      },
+      checks: [],
+      mcpServers: {},
+      approvalWaitMs: 60_000,
+      publishWaitMs: 60_000,
+      launchDeadlineMs: 15 * 60_000,
+      storeHome: undefined,
+      startBranch: undefined,
+    };
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const post: PostEvent = async (event) => {
+    if (event.type === "run.waiting")
+      PendingRequest.parse(event.payload.request);
+    events.push(event);
+  };
+  const awaitDecision: AwaitDecision = async (id) => {
+    const requestId = id as RequestId;
+    const waiting = events.find(
+      (e) =>
+        e.type === "run.waiting" && e.payload.request.requestId === requestId,
+    );
+    const request =
+      waiting?.type === "run.waiting" ? waiting.payload.request : undefined;
+    const verdict = decide(request && "toolName" in request ? request : {});
+    if (verdict === "nobody") return { kind: "expired" };
+    const decision: Decision =
+      verdict === "deny"
+        ? { requestId, decision: "deny" }
+        : { requestId, decision: "approve" };
+    return { kind: "decided", decision };
+  };
+  const run = (
+    scenario?: string,
+    options: {
+      held?: NodeJS.ProcessEnv;
+      connector?: NodeJS.ProcessEnv;
+      brokerRuns?: Pick<BrokerDeps, "publishRun" | "syncRun">;
+    } = {},
+  ) => {
+    if (scenario) config.sessionEnv.FAKE_AGY_SCENARIO = scenario;
+    return runAgySession(config, {
+      post,
+      awaitDecision,
+      signal: new AbortController().signal,
+      warn: (line) => warnings.push(line),
+      gatewayEnv: options.held ?? { AGY_OAUTH_TOKEN: "oauth-secret" },
+      bin,
+      stopGraceMs: 2_000,
+      ...(options.connector && { connector: options.connector }),
+      ...(options.brokerRuns && { brokerRuns: options.brokerRuns }),
+    });
+  };
+  const sent = () =>
+    readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const ofType = <T extends RunnerEventPost["type"]>(type: T) =>
+    events.filter(
+      (e): e is Extract<RunnerEventPost, { type: T }> => e.type === type,
+    );
+  const permissionReplies = () =>
+    sent()
+      .filter((m) => m.permission)
+      .map((m) => m.permission.reply);
+  const tokenFile = () => agyTokenFileOf({ HOME: home });
+
+  describe("AGY_OAUTH_TOKEN", () => {
+    test("is written 0600 to the token file for the run, never in agy's env, and removed when the run ends", async () => {
+      vi.stubEnv("AGENT_TOKEN", "agent-secret");
+      expect(await run()).toBe(0);
+      const first = sent()[0];
+      expect(first.argv).toEqual(["acp", "--disable-telemetry"]);
+      expect(first.argv.join(" ")).not.toContain("skip-permissions");
+      expect(first.cwd).toMatch(/worktrees\/agt_1$/);
+      expect(first.env).toEqual({
+        oauth: null,
+        gemini: null,
+        gateway: null,
+        token: null,
+        connector: null,
+        brokerSocket: null,
+        tokenFile: null,
+      });
+      expect(first.tokenFile).toEqual({ content: "oauth-secret", mode: 0o600 });
+      expect(first.dirMode).toBe(0o700);
+      // the OAuth path leaves agy's settings alone
+      expect(first.settings).toBeNull();
+      expect(existsSync(tokenFile())).toBe(false);
+      expect(JSON.stringify(events)).not.toContain("oauth-secret");
+    });
+
+    test("replaces a token file a killed run left, whatever its mode, by a rename", async () => {
+      mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
+      writeFileSync(tokenFile(), "stale", { mode: 0o644 });
+      chmodSync(tokenFile(), 0o644);
+      expect(await run()).toBe(0);
+      expect(sent()[0].tokenFile).toEqual({
+        content: "oauth-secret",
+        mode: 0o600,
+      });
+      expect(existsSync(tokenFile())).toBe(false);
+    });
+
+    test("is removed when the run fails", async () => {
+      config.sessionEnv.FAKE_AGY_ERROR = "boom";
+      expect(await run("error")).toBe(1);
+      expect(existsSync(tokenFile())).toBe(false);
+      expect(readdirSync(agyDirOf({ HOME: home }))).toEqual([]);
+    });
+
+    test("wins over a Gemini key, which agy then isn't given", async () => {
+      expect(
+        await run(undefined, {
+          held: { AGY_OAUTH_TOKEN: "oauth-secret", GEMINI_API_KEY: "gem" },
+        }),
+      ).toBe(0);
+      expect(sent()[0].env.gemini).toBeNull();
+      expect(sent()[0].settings).toBeNull();
+    });
+  });
+
+  describe("GEMINI_API_KEY", () => {
+    const held = { GEMINI_API_KEY: "gem-key" };
+
+    test("selects the gemini model provider in settings.json and goes to agy's env", async () => {
+      expect(await run(undefined, { held })).toBe(0);
+      const first = sent()[0];
+      expect(first.env.gemini).toBe("gem-key");
+      expect(first.tokenFile).toBeNull();
+      expect(JSON.parse(first.settings.content)).toEqual({
+        modelProvider: "gemini",
+      });
+      expect(first.settings.mode).toBe(0o600);
+    });
+
+    test("removes a token file a killed run left, so agy signs in with the key", async () => {
+      mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
+      writeFileSync(tokenFile(), "stale");
+      expect(await run(undefined, { held })).toBe(0);
+      expect(sent()[0].tokenFile).toBeNull();
+    });
+
+    test("keeps the other keys settings.json already has", async () => {
+      mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
+      writeFileSync(
+        join(agyDirOf({ HOME: home }), "settings.json"),
+        JSON.stringify({ theme: "dark", modelProvider: "other" }),
+      );
+      expect(await run(undefined, { held })).toBe(0);
+      expect(JSON.parse(sent()[0].settings.content)).toEqual({
+        theme: "dark",
+        modelProvider: "gemini",
+      });
+    });
+
+    test("selectGeminiProvider replaces a file that isn't a JSON object", () => {
+      const dir = agyDirOf({ HOME: home });
+      mkdirSync(dir, { recursive: true });
+      for (const junk of ["not json", "[1]"]) {
+        writeFileSync(join(dir, "settings.json"), junk);
+        selectGeminiProvider(dir);
+        expect(
+          JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")),
+        ).toEqual({ modelProvider: "gemini" });
+      }
+    });
+  });
+
+  test("SKY_AGY_MODEL and SKY_AGY_EFFORT are agy's --model and --effort", async () => {
+    config.agyModel = "gemini-x";
+    config.agyEffort = "high";
+    expect(await run()).toBe(0);
+    expect(sent()[0].argv).toEqual([
+      "acp",
+      "--disable-telemetry",
+      "--model",
+      "gemini-x",
+      "--effort",
+      "high",
+    ]);
+  });
+
+  test("speaks the ACP handshake with session/new in the worktree and records the turn", async () => {
+    expect(await run()).toBe(0);
+    const log = sent();
+    expect(log.find((m) => m.method === "initialize")).toMatchObject({
+      jsonrpc: "2.0",
+      params: { protocolVersion: 1 },
+    });
+    expect(log.find((m) => m.method === "session/new").params).toEqual({
+      cwd: expect.stringMatching(/worktrees\/agt_1$/),
+      mcpServers: [],
+    });
+    expect(
+      log.find((m) => m.method === "session/prompt").params.prompt[0].text,
+    ).toMatch(/make a file$/);
+    expect(ofType("run.started")[0]?.payload).toEqual({
+      sessionId: "agy_sess_1",
+    });
+    expect(ofType("run.finished")[0]?.payload.summary).toBe("made it");
+    expect(
+      git(join(root, "worktrees", "agt_1"), "show", "--name-only", "--format="),
+    ).toBe("made.txt");
+  });
+
+  test("a follow-up resumes its session in the worktree", async () => {
+    config.sessionId = "agy_sess_1";
+    config.approvalPolicy = [];
+    expect(await run()).toBe(0);
+    const log = sent();
+    expect(log.some((m) => m.method === "session/new")).toBe(false);
+    expect(log.find((m) => m.method === "session/resume").params).toEqual({
+      sessionId: "agy_sess_1",
+      cwd: expect.stringMatching(/worktrees\/agt_1$/),
+      mcpServers: [],
+    });
+  });
+
+  test("a session agy doesn't have fails the run saying so", async () => {
+    config.sessionId = "gone";
+    expect(await run()).toBe(1);
+    expect(ofType("run.failed")[0]?.payload.error).toContain(
+      "agy has no session gone to resume: no such session",
+    );
+  });
+
+  describe("session/request_permission", () => {
+    test("a held call is asked about, and an approval answers allow_once, never allow_always", async () => {
+      expect(await run()).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+        expect.objectContaining({
+          toolName: "Bash",
+          toolSummary: "touch made.txt",
+        }),
+      ]);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+      ]);
+    });
+
+    test("a denial answers reject_once and the call is recorded as failed", async () => {
+      decide = () => "deny";
+      expect(await run()).toBe(0);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject_once" } },
+      ]);
+      expect(ofType("claude.PostToolUseFailure")).toHaveLength(1);
+    });
+
+    test("no one answering in time cancels the call and fails the run", async () => {
+      decide = () => "nobody";
+      expect(await run()).toBe(1);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "cancelled" } },
+      ]);
+      expect(ofType("run.failed")[0]?.payload.error).toBe("waiting_timeout");
+    });
+
+    test("a call no policy pattern holds runs without asking", async () => {
+      config.approvalPolicy = [];
+      expect(await run()).toBe(0);
+      expect(ofType("run.waiting")).toHaveLength(0);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+      ]);
+    });
+
+    test("a default read-only command under a bare Bash pattern is auto-approved and noted", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = "git status";
+      expect(await run()).toBe(0);
+      expect(ofType("run.waiting")).toHaveLength(0);
+      expect(ofType("claude.PreToolUse")[0]?.payload).toMatchObject({
+        autoApproved: { verdict: "approved" },
+      });
+    });
+
+    test("a write outside the worktree is held even when the policy would run it", async () => {
+      config.approvalPolicy = [];
+      config.sessionEnv.FAKE_AGY_PATH = "../outside.txt";
+      decide = () => "deny";
+      expect(await run("write")).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toMatchObject(
+        [
+          {
+            toolName: "Write",
+            toolSummary: join(root, "worktrees", "outside.txt"),
+          },
+        ],
+      );
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject_once" } },
+      ]);
+    });
+  });
+
+  describe("brokered publish, sync and fetch", () => {
+    const plan = {
+      localBranch: "claude/agt_1",
+      branch: "claude/agt_1",
+      base: "main",
+      head: "a".repeat(40),
+      mergeBase: "b".repeat(40),
+      commits: [{ sha: "a".repeat(40), subject: "Add a" }],
+      files: [{ path: "a.txt", added: 1, removed: 0 }],
+    };
+    const publishRun = vi.fn<NonNullable<BrokerDeps["publishRun"]>>();
+    const fetchRun = vi.fn<NonNullable<BrokerDeps["fetchRun"]>>();
+    const syncRun = vi.fn<NonNullable<BrokerDeps["syncRun"]>>();
+    const command = (op: string) =>
+      `${process.execPath} ${process.argv[1]} ${op}`;
+    const brokering = (scenario: string) =>
+      run(scenario, {
+        connector: { [CONNECTOR_ENV]: "conn_1" },
+        brokerRuns: { publishRun, syncRun, fetchRun } as never,
+      });
+    const approvals = () =>
+      ofType("run.waiting").map((e) =>
+        "toolName" in e.payload.request ? e.payload.request.toolName : "",
+      );
+
+    beforeEach(() => {
+      publishRun.mockReset().mockImplementation(async (_v, _e, io, hooks) => {
+        await hooks?.review?.(plan as never);
+        io.stdout("https://github.com/o/r/pull/9\n");
+        return 0;
+      });
+      fetchRun.mockReset().mockImplementation(async (_a, _e, io) => {
+        io.stdout("fetched\n");
+        return 0;
+      });
+      syncRun.mockReset();
+    });
+
+    test("publish asks nothing as a Bash call, gets its token through a 0600 file, and opens the broker's one approval", async () => {
+      config.sessionEnv.FAKE_AGY_OP = "publish";
+      config.sessionEnv.FAKE_AGY_COMMAND = `${command("publish")} --title T`;
+      expect(await brokering("publish")).toBe(0);
+      const log = sent();
+      expect(log[0].env.brokerSocket).toMatch(/broker\.sock$/);
+      expect(log[0].env.tokenFile).toMatch(/broker-token$/);
+      expect(log[0].env.connector).toBeNull();
+      expect(
+        log.find((m) => m.tokenFileAtRun !== undefined).tokenFileAtRun,
+      ).toBe(true);
+      expect(approvals()).toEqual(["Publish"]);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+      ]);
+      expect(publishRun).toHaveBeenCalledOnce();
+      expect(
+        log
+          .find((m) => m.brokerReply)
+          .brokerReply.some((l: { s?: string }) => l.s?.includes("pull/9")),
+      ).toBe(true);
+      expect(
+        log.find((m) => m.tokenFileAfter !== undefined).tokenFileAfter,
+      ).toBe(false);
+      expect(
+        log.find((m) => m.method === "session/prompt").params.prompt[0].text,
+      ).toContain("publish");
+    });
+
+    test("a denied publish is refused by the broker's own approval", async () => {
+      decide = () => "deny";
+      config.sessionEnv.FAKE_AGY_OP = "publish";
+      config.sessionEnv.FAKE_AGY_COMMAND = `${command("publish")} --title T`;
+      expect(await brokering("publish")).toBe(0);
+      expect(approvals()).toEqual(["Publish"]);
+      expect(
+        sent()
+          .find((m) => m.brokerReply)
+          .brokerReply.at(-1).code,
+      ).not.toBe(0);
+    });
+
+    test("fetch runs through the broker with no approval at all", async () => {
+      config.sessionEnv.FAKE_AGY_OP = "fetch";
+      config.sessionEnv.FAKE_AGY_COMMAND = command("fetch main");
+      expect(await brokering("publish")).toBe(0);
+      expect(approvals()).toEqual([]);
+      expect(fetchRun).toHaveBeenCalledOnce();
+      expect(fetchRun.mock.calls[0]?.[0]).toEqual(["b"]);
+    });
+
+    test("a sync command is the broker's: no Bash approval, and its token is written", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = command("sync");
+      expect(await brokering("held")).toBe(0);
+      expect(approvals()).toEqual([]);
+      expect(
+        sent().find((m) => m.tokenFileAtRun !== undefined).tokenFileAtRun,
+      ).toBe(true);
+    });
+
+    test("without a connector the run says publish and sync are unavailable", async () => {
+      expect(await run()).toBe(0);
+      expect(warnings.join("\n")).toContain("publish and sync are unavailable");
+      expect(
+        sent().find((m) => m.method === "session/prompt").params.prompt[0].text,
+      ).not.toContain("publish");
+    });
+
+    test("the same words in another form of command are an ordinary Bash call", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = `${command("publish")} && echo hi`;
+      expect(await brokering("shell")).toBe(0);
+      expect(approvals()).toEqual(["Bash"]);
+      expect(publishRun).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("refusals", () => {
+    test("Authentication required on initialize (-32000) fails the run as agy_unavailable", async () => {
+      config.sessionEnv.FAKE_AGY_FAIL = "initialize";
+      expect(await run()).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^agy_unavailable: agy needs a sign-in and refused this environment's AGY_OAUTH_TOKEN or GEMINI_API_KEY \(agy said: Authentication required/,
+      );
+      expect(existsSync(tokenFile())).toBe(false);
+    });
+
+    test("Authentication required during the prompt turn (-32000) fails the run the same way", async () => {
+      config.sessionEnv.FAKE_AGY_ERROR = "Authentication required";
+      config.sessionEnv.FAKE_AGY_CODE = "-32000";
+      expect(await run("error")).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^agy_unavailable: agy needs a sign-in/,
+      );
+      expect(existsSync(tokenFile())).toBe(false);
+    });
+
+    test.each([
+      [
+        "RESOURCE_EXHAUSTED: quota exceeded",
+        /^agy_unavailable: Google is out of quota/,
+      ],
+      [
+        "429 Too Many Requests",
+        /^agy_unavailable: Google rate-limited this run/,
+      ],
+    ])(
+      "a turn failing with %s is agy_unavailable",
+      async (message, expected) => {
+        config.sessionEnv.FAKE_AGY_ERROR = message;
+        expect(await run("error")).toBe(1);
+        expect(ofType("run.failed")[0]?.payload.error).toMatch(expected);
+      },
+    );
+
+    test("any other failure keeps its own words", async () => {
+      config.sessionEnv.FAKE_AGY_ERROR = "the model fell over";
+      expect(await run("error")).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toBe(
+        "the model fell over",
+      );
+    });
+
+    test("a run holding neither credential fails before agy starts", async () => {
+      expect(await run(undefined, { held: {} })).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^agy_unavailable: this environment has neither AGY_OAUTH_TOKEN nor GEMINI_API_KEY/,
+      );
+      expect(existsSync(logFile)).toBe(false);
+    });
+  });
+});

@@ -1,4 +1,6 @@
 import {
+  AGY_CREDENTIAL_SECRETS,
+  AGY_OAUTH_SECRET,
   AgentId,
   type AutoApprove,
   AutoApproveConfig,
@@ -36,8 +38,20 @@ const Env = z.object({
   AGENT_TOKEN: z.string().min(1),
   // which agent drives the session: Claude Code through the Agent SDK, or Codex through its app server
   // (`codex.ts`), whose model is reached through the Vercel AI Gateway rather than a Claude credential
-  // or fx through `fx acp` (`fx.ts`), reached through the same gateway
-  SKY_RUNTIME: z.enum(["claude-code", "codex", "fx"]).default("claude-code"),
+  // or fx through `fx acp` (`fx.ts`), reached through the same gateway, or Google's Antigravity CLI
+  // through `agy acp` (`agy.ts`), which runs on its own OAuth token or a Gemini key
+  SKY_RUNTIME: z
+    .enum(["claude-code", "codex", "fx", "agy"])
+    .default("claude-code"),
+  // the agy session's model and reasoning effort, passed to `agy acp` as --model and --effort; agy's own default when unset
+  SKY_AGY_MODEL: z
+    .string()
+    .optional()
+    .transform((s) => s || undefined),
+  SKY_AGY_EFFORT: z
+    .string()
+    .optional()
+    .transform((s) => s || undefined),
   // the Codex session's model, as the AI Gateway names it; `DEFAULT_CODEX_MODEL` when unset
   SKY_CODEX_MODEL: z
     .string()
@@ -124,16 +138,19 @@ const Env = z.object({
 /**
  * The variable holding the credential the run's session can't start without: for Claude Code, the one
  * `SKY_CLAUDE_AUTH` names; for Codex, the AI Gateway key, which only the run's gateway proxy reads; for
- * fx, the first of its three credentials the env holds (`fx.ts` picks among them), else the gateway key.
+ * fx, the first of its three credentials the env holds (`fx.ts` picks among them), else the gateway key;
+ * for agy, its OAuth token or else a Gemini key (`agy.ts`), the token when neither is held.
  */
 const credentialVariable = (env: NodeJS.ProcessEnv) =>
-  env.SKY_RUNTIME === "fx"
-    ? (FX_CREDENTIAL_SECRETS.find((name) => env[name]) ?? CODEX_KEY_ENV)
-    : env.SKY_RUNTIME === "codex"
-      ? CODEX_KEY_ENV
-      : env.SKY_CLAUDE_AUTH === "api-key"
-        ? "SKY_CLAUDE_API_KEY"
-        : "CLAUDE_CODE_OAUTH_TOKEN";
+  env.SKY_RUNTIME === "agy"
+    ? (AGY_CREDENTIAL_SECRETS.find((name) => env[name]) ?? AGY_OAUTH_SECRET)
+    : env.SKY_RUNTIME === "fx"
+      ? (FX_CREDENTIAL_SECRETS.find((name) => env[name]) ?? CODEX_KEY_ENV)
+      : env.SKY_RUNTIME === "codex"
+        ? CODEX_KEY_ENV
+        : env.SKY_CLAUDE_AUTH === "api-key"
+          ? "SKY_CLAUDE_API_KEY"
+          : "CLAUDE_CODE_OAUTH_TOKEN";
 
 /** The AI Gateway key a Codex run's model calls carry; `main` takes it out of the env for the run's gateway proxy alone. */
 export const CODEX_KEY_ENV = CODEX_GATEWAY_SECRET;
@@ -143,7 +160,11 @@ export type Config = {
    * `codex` when `SKY_RUNTIME=codex`, which runs through `runCodexSession`, or `fx` when it is `fx`
    * (`runFxSession`); absent for Claude Code, so a Claude Code run's config holds no runtime field at all.
    */
-  runtime?: "codex" | "fx";
+  runtime?: "codex" | "fx" | "agy";
+  /** The agy session's model, from `SKY_AGY_MODEL`; set only on an agy run that names one. */
+  agyModel?: string;
+  /** The agy reasoning effort, from `SKY_AGY_EFFORT`; set only on an agy run that names one. */
+  agyEffort?: string;
   /** The fx session's model, from `SKY_FX_MODEL`; set only on an fx run that names one. */
   fxModel?: string;
   /** The fx provider, from `SKY_FX_PROVIDER`; set only on an fx run that names one. */
@@ -216,6 +237,11 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
       runtime: e.SKY_RUNTIME,
       ...(e.SKY_FX_MODEL && { fxModel: e.SKY_FX_MODEL }),
       ...(e.SKY_FX_PROVIDER && { fxProvider: e.SKY_FX_PROVIDER }),
+    }),
+    ...(e.SKY_RUNTIME === "agy" && {
+      runtime: e.SKY_RUNTIME,
+      ...(e.SKY_AGY_MODEL && { agyModel: e.SKY_AGY_MODEL }),
+      ...(e.SKY_AGY_EFFORT && { agyEffort: e.SKY_AGY_EFFORT }),
     }),
     ...(e.SKY_RUNTIME === "codex" && {
       runtime: e.SKY_RUNTIME,

@@ -71,6 +71,8 @@ describe("the env the script gets", () => {
     GITHUB_CONNECTOR: "conn_1",
     GITHUB_GATEWAY_URL: "https://gateway.test",
     AI_GATEWAY_API_KEY: "gateway-key-value",
+    AGY_OAUTH_TOKEN: "agy-oauth-value",
+    GEMINI_API_KEY: "gemini-key-value",
     SKY_CODEX_GATEWAY_TOKEN: "proxy-token-value",
     SKY_PI_GATEWAY_TOKEN: "pi-proxy-token-value",
     AGENT_TOKEN: "agent-secret",
@@ -79,7 +81,7 @@ describe("the env the script gets", () => {
     PROJECT_SECRET: "the-projects-own",
   };
 
-  test("holds no more than the agent does: the credential, connector, gateway key and proxy tokens are withdrawn", () => {
+  test("holds no more than the agent does: the credential, connector, gateway key, agy's OAuth token and proxy tokens are withdrawn", () => {
     const env = refreshEnv(held, { SESSION_VAR: "from the profile" });
     expect(env).toEqual({
       PATH: "/usr/bin",
@@ -87,6 +89,8 @@ describe("the env the script gets", () => {
       // what the session's commands start from, the project's own secrets and the profile's variables included
       PROJECT_SECRET: "the-projects-own",
       SESSION_VAR: "from the profile",
+      // an ordinary secret on a run that isn't fx or agy, whose `main` withdraws it before this env is made
+      GEMINI_API_KEY: "gemini-key-value",
     });
   });
 
@@ -111,6 +115,7 @@ describe("the env the script gets", () => {
         "GITHUB_CONNECTOR",
         "GITHUB_GATEWAY_URL",
         "AI_GATEWAY_API_KEY",
+        "AGY_OAUTH_TOKEN",
         "SKY_CODEX_GATEWAY_TOKEN",
         "SKY_PI_GATEWAY_TOKEN",
         "AGENT_TOKEN",
@@ -119,6 +124,7 @@ describe("the env the script gets", () => {
       for (const value of [
         "oauth-secret-value",
         "gateway-key-value",
+        "agy-oauth-value",
         "proxy-token-value",
         "conn_1",
       ])

@@ -21,6 +21,7 @@ const RUNTIME_NAMES: Record<Runtime, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   fx: "fx",
+  agy: "Antigravity (agy)",
 };
 
 export const runtimeName = (runtime: Runtime) => RUNTIME_NAMES[runtime];
@@ -48,6 +49,8 @@ export const CLAUDE_UNAVAILABLE = "claude_unavailable:";
 export const CODEX_UNAVAILABLE = "codex_unavailable:";
 /** The code an fx run fails with for the same reasons: a refused or missing gateway key, or an fx install that failed. */
 export const FX_UNAVAILABLE = "fx_unavailable:";
+/** The code an `agy` run fails with for the same reasons: a refused or missing credential, or an agy install that failed. */
+export const AGY_UNAVAILABLE = "agy_unavailable:";
 
 /**
  * The prompt of a follow-up whose agent's last session ran on the other runtime, which can't resume

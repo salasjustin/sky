@@ -960,6 +960,18 @@ test("env set-runtime codex waits 15 minutes for the switch; the env lookup keep
   expect(timeouts).toEqual([30_000, 15 * 60_000]);
 });
 
+test("env set-runtime agy waits 15 minutes for the switch, as Codex and fx do", async () => {
+  server.use(list, putRuntime("agy"));
+  const { r, timeouts } = await timeoutsOf([
+    "env",
+    "set-runtime",
+    "web",
+    "agy",
+  ]);
+  expect(r.code).toBe(0);
+  expect(timeouts).toEqual([30_000, 15 * 60_000]);
+});
+
 test("env set-runtime claude-code and other commands keep the 30 s timeout", async () => {
   server.use(list, getEnv, putRuntime("claude-code"));
   const set = await timeoutsOf(["env", "set-runtime", "web", "claude-code"]);
@@ -1042,12 +1054,12 @@ test.each([
 test.each([
   [
     ["env", "set-runtime", "web"],
-    /takes <env> <claude-code\|codex\|fx\|default>/,
+    /takes <env> <claude-code\|codex\|fx\|agy\|default>/,
   ],
   [["env", "set-runtime", "web", "codex", "extra"], /takes <env>/],
   [
     ["env", "set-runtime", "web", "claude"],
-    /use claude-code, codex, fx or default/,
+    /use claude-code, codex, fx, agy or default/,
   ],
 ])("%j is a usage error with no request", async (argv, message) => {
   let requests = 0;

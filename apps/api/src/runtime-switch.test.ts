@@ -1050,3 +1050,130 @@ test("the stored runtime beats both a SKY_RUNTIME envVar and the secret", async 
   expect(r.file.SKY_RUNTIME).toBe("claude-code");
   expect(r.file.SKY_CLAUDE_AUTH).toBe("oauth");
 });
+
+const AGY_INSTALL = "antigravity.google/cli/install.sh";
+
+test("switching to agy is refused without AGY_OAUTH_TOKEN or GEMINI_API_KEY, installs agy on the live sprite and stores the runtime", async () => {
+  const envId = readyEnv();
+  const refusedSwitch = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "agy",
+  });
+  expect(refusedSwitch.status).toBe(409);
+  const message = (
+    (await refusedSwitch.json()) as { error: { message: string } }
+  ).error.message;
+  expect(message).toContain("AGY_OAUTH_TOKEN");
+  expect(message).toContain("GEMINI_API_KEY");
+  // the gateway key is no agy credential
+  await setGatewayKey(envId);
+  expect(
+    (
+      await call("PUT", `/v1/environments/${envId}/runtime`, {
+        runtime: "agy",
+      })
+    ).status,
+  ).toBe(409);
+  await setSecret(envId, "AGY_OAUTH_TOKEN", "agy-oauth-token-value");
+  const before = wire.calls.length;
+  const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "agy",
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ id: envId, runtime: "agy" });
+  const made = wire.calls.slice(before);
+  expect(made).toHaveLength(1);
+  expect(made[0]).toContain(AGY_INSTALL);
+  expect(made[0]).toContain("flock -w 600");
+  expect(made[0]).toContain("/opt/sky/bin/agy --version");
+  expect(made[0]).toContain("--dir /opt/sky/bin");
+});
+
+test("a Gemini key alone is enough to switch to agy", async () => {
+  const envId = readyEnv();
+  await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+  expect(
+    (
+      await call("PUT", `/v1/environments/${envId}/runtime`, {
+        runtime: "agy",
+      })
+    ).status,
+  ).toBe(200);
+});
+
+test("an agy launch takes GEMINI_API_KEY in place of the OAuth token, and a run envVar counts too", async () => {
+  const envId = readyEnv({ runtime: "agy" });
+  await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+  const r = await launched(envId);
+  expect(r.file.SKY_RUNTIME).toBe("agy");
+  expect(r.file.GEMINI_API_KEY).toBe("gem-key-value");
+  expect(r.file.AGY_OAUTH_TOKEN).toBeUndefined();
+  const viaEnvVar = readyEnv({ runtime: "agy" });
+  const second = await launched(viaEnvVar, undefined, "go", {
+    AGY_OAUTH_TOKEN: "agy-oauth-var-value",
+  });
+  expect(second.file.AGY_OAUTH_TOKEN).toBe("agy-oauth-var-value");
+});
+
+test("a switch that can't install agy is refused agy_install_failed and leaves the runtime as it was", async () => {
+  const envId = readyEnv();
+  await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+  wire.exec = () => ({ exitCode: 1, stderr: "curl: (22) 404\n" });
+  const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "agy",
+  });
+  expect(res.status).toBe(502);
+  const body = (await res.json()) as {
+    error: { code: string; message: string };
+  };
+  expect(body.error.code).toBe("agy_install_failed");
+  expect(
+    db.select().from(environments).where(eq(environments.id, envId)).get()
+      ?.runtime,
+  ).toBeNull();
+});
+
+test("an agy launch installs agy before the runner starts, hands it its credential and no Claude one", async () => {
+  const envId = readyEnv({ runtime: "agy" });
+  await setSecret(envId, "AGY_OAUTH_TOKEN", "agy-oauth-token-value");
+  const base = wire.exec;
+  const ensures: string[] = [];
+  wire.exec = (argv, sprite) => {
+    if (argv[0] === "sh" && argv[2]?.includes(AGY_INSTALL)) {
+      ensures.push(argv[2]);
+      return { exitCode: 3 };
+    }
+    return base(argv, sprite);
+  };
+  const r = await launched(envId);
+  expect(ensures).toHaveLength(1);
+  expect(r.file.SKY_RUNTIME).toBe("agy");
+  expect(r.file.AGY_OAUTH_TOKEN).toBe("agy-oauth-token-value");
+  expect(r.file.SKY_CLAUDE_AUTH).toBeUndefined();
+  expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+  expect(r.file.SKY_CLAUDE_API_KEY).toBeUndefined();
+});
+
+test("an agy launch whose install fails fails the run agy_unavailable, naming the way back to Claude Code", async () => {
+  const envId = readyEnv({ runtime: "agy" });
+  await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+  const base = wire.exec;
+  wire.exec = (argv, sprite) =>
+    argv[0] === "sh" && argv[2]?.includes(AGY_INSTALL)
+      ? { exitCode: 1, stderr: "installer failed\n" }
+      : base(argv, sprite);
+  const error = await refused(envId);
+  expect(error).toMatch(/^agy_unavailable: /);
+  expect(error).toContain("installer failed");
+  expect(error.endsWith(`sky env set-runtime ${envId} claude-code`)).toBe(true);
+  expect(wire.sessions).toHaveLength(0);
+});
+
+test("an agy launch with no credential fails at once, naming both and the way back", async () => {
+  const envId = readyEnv({ runtime: "agy" });
+  const error = await refused(envId);
+  expect(error).toMatch(/^agy_unavailable: /);
+  expect(error).toContain("AGY_OAUTH_TOKEN");
+  expect(error).toContain("GEMINI_API_KEY");
+  expect(error).toContain(`sky env set-runtime ${envId} claude-code`);
+  expect(wire.calls).toEqual([]);
+});
