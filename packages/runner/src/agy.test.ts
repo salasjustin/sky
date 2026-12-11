@@ -314,7 +314,7 @@ describe("runAgySession", () => {
   afterEach(() => {
     try {
       // a tool call the fake ran without asking means the runner didn't write the settings that make agy
-      // ask; a test refused before agy starts leaves no log
+      // ask; a test that never starts agy (refused first, or calling requireCommandApproval itself) leaves no log
       const unasked = existsSync(logFile)
         ? sent().filter((m) => m.ranUnasked)
         : [];
