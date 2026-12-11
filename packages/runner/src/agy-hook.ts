@@ -27,7 +27,10 @@ export type GateReply =
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** The tool and input a PreToolUse hook's stdin names, in the names agy (as Claude Code does) gives them. */
+/**
+ * The tool and input a PreToolUse hook's stdin names: `{toolCall: {name, args}}` as agy's hook docs give
+ * it, or the top-level names Claude Code gives them.
+ */
 export function gateRequestOf(stdin: string): GateRequest | undefined {
   let parsed: unknown;
   try {
@@ -36,11 +39,16 @@ export function gateRequestOf(stdin: string): GateRequest | undefined {
     return undefined;
   }
   if (!isRecord(parsed)) return undefined;
-  const name = [parsed.tool_name, parsed.toolName, parsed.tool].find(
-    (v) => typeof v === "string" && v !== "",
-  );
+  const call = isRecord(parsed.toolCall) ? parsed.toolCall : {};
+  const name = [
+    call.name,
+    parsed.tool_name,
+    parsed.toolName,
+    parsed.tool,
+  ].find((v) => typeof v === "string" && v !== "");
   if (typeof name !== "string") return undefined;
   const input = [
+    call.args,
     parsed.tool_input,
     parsed.toolInput,
     parsed.input,
@@ -51,14 +59,24 @@ export function gateRequestOf(stdin: string): GateRequest | undefined {
 
 type Io = { stdout: (s: string) => void };
 
-const deny = (io: Io, reason: string) =>
-  io.stdout(`${JSON.stringify({ decision: "deny", reason })}\n`);
+/**
+ * How long the hook waits when it is given no usable deadline: below the shortest timeout the runner
+ * writes to agy's `hooks.json` (`agy.ts`, at least 121 s), so the hook still answers before agy gives up
+ * on it.
+ */
+export const AGY_HOOK_DEFAULT_DEADLINE_MS = 60_000;
 
-/** Asks the runner at `socketPath` and resolves to its answer; a closed socket or a late answer is a denial. */
+const TIMED_OUT: GateReply = {
+  decision: "deny",
+  reason:
+    "Sky didn't get an answer before this hook's time limit, so the command was not run",
+};
+
+/** Asks the runner at `socketPath` and resolves to its answer; a closed socket is a denial, and so is `stop`. */
 function ask(
   socketPath: string,
   request: GateRequest,
-  deadlineMs: number | undefined,
+  stop: AbortSignal,
 ): Promise<GateReply> {
   return new Promise<GateReply>((resolve) => {
     const socket = net.createConnection(socketPath);
@@ -68,24 +86,14 @@ function ask(
     const done = (reply: GateReply) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      stop.removeEventListener("abort", stopped);
       socket.destroy();
       resolve(reply);
     };
-    // sooner than agy's own timeout for the hook, which would let the call run; the runner sees the
-    // socket close and withdraws what it asked the person
-    const timer =
-      deadlineMs === undefined
-        ? undefined
-        : setTimeout(
-            () =>
-              done({
-                decision: "deny",
-                reason:
-                  "Sky didn't get an answer before this hook's time limit, so the command was not run",
-              }),
-            deadlineMs,
-          );
+    // the runner sees the socket close and withdraws what it asked the person
+    const stopped = () => done(TIMED_OUT);
+    stop.addEventListener("abort", stopped, { once: true });
+    if (stop.aborted) stopped();
     socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
     socket.on("data", (chunk: string) => {
       received += chunk;
@@ -126,46 +134,75 @@ function ask(
   });
 }
 
-/**
- * `runner.mjs agy-hook [--deadline-ms N]`: reads the PreToolUse payload from `stdin`, asks the run's
- * runner and prints the decision. Always exits 0 with a decision on stdout: an exit status agy reads as
- * a failed hook would let the call through.
- */
-export async function agyHookMain(
-  argv: string[],
+/** A deadline as given, or the default when it is missing, not a number, or not above zero. */
+export function hookDeadlineOf(value: string | undefined): number {
+  const ms = Number(value);
+  // setTimeout fires at once for anything past 2^31-1 ms
+  return Number.isFinite(ms) && ms > 0
+    ? Math.min(ms, 2 ** 31 - 1)
+    : AGY_HOOK_DEFAULT_DEADLINE_MS;
+}
+
+type Stdin = AsyncIterable<string | Buffer> | Iterable<string | Buffer>;
+
+/** Reads the call from `stdin` and asks the runner; what it can't read or ask is a denial. */
+async function decide(
   env: NodeJS.ProcessEnv,
-  stdin: AsyncIterable<string | Buffer> | Iterable<string | Buffer>,
-  io: Io,
-): Promise<number> {
-  const at = argv.indexOf("--deadline-ms");
-  const parsed = at >= 0 ? Number(argv[at + 1]) : undefined;
-  const deadlineMs =
-    parsed !== undefined && Number.isFinite(parsed) && parsed > 0
-      ? parsed
-      : undefined;
+  stdin: Stdin,
+  stop: AbortSignal,
+): Promise<GateReply> {
   let text = "";
   try {
     for await (const chunk of stdin) text += chunk.toString();
   } catch {
     // a payload that can't be read is one that can't be judged
   }
+  if (stop.aborted) return TIMED_OUT;
   const request = gateRequestOf(text);
-  if (!request) {
-    deny(
-      io,
-      "Sky couldn't read the tool call agy sent its hook, so the command was not run",
-    );
-    return 0;
-  }
+  if (!request)
+    return {
+      decision: "deny",
+      reason:
+        "Sky couldn't read the tool call agy sent its hook, so the command was not run",
+    };
   const socketPath = env[AGY_GATE_SOCKET_ENV];
-  if (!socketPath) {
-    deny(
-      io,
-      `${AGY_GATE_SOCKET_ENV} is not in the hook's environment, so there is no runner to ask and the command was not run`,
-    );
-    return 0;
-  }
-  const reply = await ask(socketPath, request, deadlineMs);
+  if (!socketPath)
+    return {
+      decision: "deny",
+      reason: `${AGY_GATE_SOCKET_ENV} is not in the hook's environment, so there is no runner to ask and the command was not run`,
+    };
+  return ask(socketPath, request, stop);
+}
+
+/** Lets go of a stdin agy still holds open, which would keep this process, and so agy, waiting. */
+function release(stdin: Stdin) {
+  if ("destroy" in stdin && typeof stdin.destroy === "function")
+    stdin.destroy();
+}
+
+/**
+ * `runner.mjs agy-hook [--deadline-ms N]`: reads the PreToolUse payload from `stdin`, asks the run's
+ * runner and prints the decision. Always exits 0 with one decision on stdout: an exit status agy reads
+ * as a failed hook would let the call through. One deadline covers the whole hook, the stdin read
+ * included, because agy reads a hook past its own timeout as no hook and runs the call.
+ */
+export async function agyHookMain(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  stdin: Stdin,
+  io: Io,
+): Promise<number> {
+  const at = argv.indexOf("--deadline-ms");
+  const deadlineMs = hookDeadlineOf(at >= 0 ? argv[at + 1] : undefined);
+  const stop = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<GateReply>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), deadlineMs);
+  });
+  const reply = await Promise.race([decide(env, stdin, stop.signal), late]);
+  clearTimeout(timer);
+  stop.abort();
   io.stdout(`${JSON.stringify(reply)}\n`);
+  release(stdin);
   return 0;
 }
