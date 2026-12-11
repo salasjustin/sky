@@ -122,6 +122,9 @@ async function main(): Promise<void> {
         : config.runtime === "codex"
           ? withdrawCodexKey(process.env)
           : {};
+  // agy's OAuth token is for an agy run alone: on any other runtime it would sit in the env the agent's
+  // commands inherit
+  if (config.runtime !== "agy") delete process.env.AGY_OAUTH_TOKEN;
   // sealed copies of the agent's binaries are kept between runs (`seal.ts`), in a directory of this user's
   const seal = createSeal(process.platform, {
     cache: join(tmpdir(), `sky-sealed-${process.getuid?.() ?? 0}`),

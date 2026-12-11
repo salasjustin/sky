@@ -22,7 +22,7 @@ export const CODEX_GATEWAY_SECRET = "AI_GATEWAY_API_KEY";
 
 /** The env secret holding fx's `google-auth.json` (from `fx login google`, a Google AI Ultra sign-in). */
 export const FX_GOOGLE_AUTH_SECRET = "FX_GOOGLE_AUTH_JSON";
-/** The env secret holding a Gemini API key, which fx can use as its Google credential. */
+/** The env secret holding a Gemini API key, which fx can use as its Google credential and agy as its model key. */
 export const GEMINI_API_SECRET = "GEMINI_API_KEY";
 /** The secrets an fx run can reach its model with, any one of them: Google AI Ultra, a Gemini key or the AI Gateway key. */
 export const FX_CREDENTIAL_SECRETS = [

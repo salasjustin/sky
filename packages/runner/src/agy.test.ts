@@ -91,7 +91,11 @@ describe("withdrawAgyCredentials", () => {
 describe("agyRefusal", () => {
   test("reads authentication required, quota and rate limits", () => {
     expect(agyRefusal("Authentication required")).toBe("key");
-    expect(agyRefusal("error -32000")).toBe("key");
+    // out of credit wins over a rate limit in the same words
+    expect(agyRefusal("429 quota exceeded")).toBe("credit");
+    // the code alone, and the agent's own words about another login, are not agy's sign-in failing
+    expect(agyRefusal("error -32000")).toBeUndefined();
+    expect(agyRefusal("gh is not logged in")).toBeUndefined();
     expect(agyRefusal("RESOURCE_EXHAUSTED: quota exceeded")).toBe("credit");
     expect(agyRefusal("429 Too Many Requests")).toBe("rate");
     expect(agyRefusal("the build failed")).toBeUndefined();
@@ -429,6 +433,13 @@ describe("runAgySession", () => {
       expect(first.settings.mode).toBe(0o600);
     });
 
+    test("removes a token file a killed run left, so agy signs in with the key", async () => {
+      mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
+      writeFileSync(tokenFile(), "stale");
+      expect(await run(undefined, { held })).toBe(0);
+      expect(sent()[0].tokenFile).toBeNull();
+    });
+
     test("keeps the other keys settings.json already has", async () => {
       mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
       writeFileSync(
@@ -702,6 +713,16 @@ describe("runAgySession", () => {
       expect(await run()).toBe(1);
       expect(ofType("run.failed")[0]?.payload.error).toMatch(
         /^agy_unavailable: agy needs a sign-in and refused this environment's AGY_OAUTH_TOKEN or GEMINI_API_KEY \(agy said: Authentication required/,
+      );
+      expect(existsSync(tokenFile())).toBe(false);
+    });
+
+    test("Authentication required during the prompt turn (-32000) fails the run the same way", async () => {
+      config.sessionEnv.FAKE_AGY_ERROR = "Authentication required";
+      config.sessionEnv.FAKE_AGY_CODE = "-32000";
+      expect(await run("error")).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^agy_unavailable: agy needs a sign-in/,
       );
       expect(existsSync(tokenFile())).toBe(false);
     });

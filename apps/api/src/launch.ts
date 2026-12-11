@@ -364,7 +364,7 @@ const claudeEnv = (auth: ClaudeAuth): [string, string][] =>
 /** A launch refused for want of memory on its sprite; its message is the run's error. */
 class LowMemoryError extends Error {}
 
-/** A Codex or fx launch refused before any sprite work (no gateway key) or by a failed install; its message is the run's error. */
+/** A Codex, fx or agy launch refused before any sprite work (no gateway key) or by a failed install; its message is the run's error. */
 class CodexLaunchError extends Error {}
 
 /**
@@ -1165,7 +1165,7 @@ export function createLauncher({
     const runtime = effectiveRuntime(env.runtime, runtimeVariable);
     db.update(runs).set({ runtime }).where(eq(runs.id, launch.runId)).run();
     // before any sprite work: a launch with no usable credential fails at once, not after a dead run.
-    // A Codex or fx run's model calls carry the gateway key, never a Claude credential
+    // A Codex or fx run's model calls carry the gateway key, and an agy run's its own credential; none uses a Claude one
     let auth: ClaudeAuth | undefined;
     if (runtime === "codex" || runtime === "fx") {
       const name = runtimeName(runtime);
@@ -1275,7 +1275,7 @@ export function createLauncher({
     await step(launch, "bundle", () =>
       ensureBundle(launch.spriteName, launch.runId),
     );
-    // fx is never part of provisioning, and a sprite provisioned before Codex was has no Codex binary;
+    // fx and agy are never part of provisioning, and a sprite provisioned before Codex was has no Codex binary;
     // the runner would fail on either
     if (runtime === "fx") {
       await step(launch, "fx", () =>
@@ -1552,7 +1552,7 @@ export function createLauncher({
       .from(runs)
       .where(eq(runs.id, runId))
       .get();
-    // `failureError` already found nothing left to run it on, and a Codex or fx run has no Claude credential
+    // `failureError` already found nothing left to run it on, and a Codex, fx or agy run has no Claude credential
     // to move off
     if (
       failed?.runtime === "codex" ||
@@ -1698,7 +1698,7 @@ export function createLauncher({
    * Claude run whose subscription hit its limit with no credential left to retry on, or whose API
    * key is out of credit (which marks the key so) with no key left to retry on, fails
    * `claude_unavailable`; a Codex run the runner found refused by the AI Gateway
-   * (`codex_unavailable`, or `fx_unavailable` for fx) keeps its words. Either gets the command that moves its environment to
+   * (`codex_unavailable`, `fx_unavailable` for fx, `agy_unavailable` for agy) keeps its words. Either gets the command that moves its environment to
    * the other runtime. Marks a limited subscription as `onRunFailed` does, so the retry it then
    * picks agrees with what this said.
    */

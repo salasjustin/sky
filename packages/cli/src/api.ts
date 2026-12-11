@@ -201,7 +201,7 @@ export class ApiError extends Error {
 }
 
 const requestTimeoutMs = 30_000;
-/** A switch to Codex or fx waits for the server to install it on the sandbox when it's missing. */
+/** A switch to Codex, fx or agy waits for the server to install it on the sandbox when it's missing. */
 const codexSwitchTimeoutMs = 15 * 60_000;
 /** A rebuild answers after its unpublished-work check (up to SPRITES_TIMEOUT_MS in apps/api/src/sprites.ts) and the preview stop, both sprite calls. */
 const rebuildTimeoutMs = 3 * 60_000;

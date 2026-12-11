@@ -681,7 +681,7 @@ export function environmentRoutes(
                 `this environment has no ${CODEX_GATEWAY_SECRET} secret, which ${label} runs need; set it with sky secret set ${env.name} ${CODEX_GATEWAY_SECRET}, then switch again`,
               );
             }
-            // a sprite provisioned before Codex was lacks it, and fx is never part of provisioning;
+            // a sprite provisioned before Codex was lacks it, and fx and agy are never part of provisioning;
             // provisioning installs Codex on one still provisioning
             if (env.status === "ready") {
               try {

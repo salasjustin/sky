@@ -473,7 +473,7 @@ export type AcpStart = {
 export type AcpLaunch = {
   child: ChildProcess;
   model?: string;
-  /** The model provider an fx run reaches (`google` or `gateway`); unset for a runtime with one. */
+  /** The model provider an fx run reaches (`google` or `gateway`); unset for a runtime with a single provider. */
   provider?: FxProvider;
   /** The status the run's model proxy saw its provider refuse with, when there is a proxy. */
   limitStatus?: () => number | undefined;

@@ -1100,6 +1100,20 @@ test("a Gemini key alone is enough to switch to agy", async () => {
   ).toBe(200);
 });
 
+test("an agy launch takes GEMINI_API_KEY in place of the OAuth token, and a run envVar counts too", async () => {
+  const envId = readyEnv({ runtime: "agy" });
+  await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+  const r = await launched(envId);
+  expect(r.file.SKY_RUNTIME).toBe("agy");
+  expect(r.file.GEMINI_API_KEY).toBe("gem-key-value");
+  expect(r.file.AGY_OAUTH_TOKEN).toBeUndefined();
+  const viaEnvVar = readyEnv({ runtime: "agy" });
+  const second = await launched(viaEnvVar, undefined, "go", {
+    AGY_OAUTH_TOKEN: "agy-oauth-var-value",
+  });
+  expect(second.file.AGY_OAUTH_TOKEN).toBe("agy-oauth-var-value");
+});
+
 test("a switch that can't install agy is refused agy_install_failed and leaves the runtime as it was", async () => {
   const envId = readyEnv();
   await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");

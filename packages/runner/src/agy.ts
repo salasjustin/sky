@@ -11,8 +11,10 @@
  *
  * agy reaches its model one of two ways, and no Claude credential is used:
  * - `AGY_OAUTH_TOKEN` is written to `~/.gemini/antigravity-cli/antigravity-oauth-token`, mode 0600,
- *   by a rename so a file left by a killed run is replaced whole, and removed when the run ends. It is
- *   never in agy's env, so neither it nor the agent's commands see it there.
+ *   by a rename so a file left by a killed run is replaced whole, and removed when the run ends (a
+ *   runner that is killed leaves it until the next agy run replaces or removes it). It is never in
+ *   agy's env, so neither it nor the agent's commands see it there; one sprite's concurrent agy runs
+ *   share the file, so the first to end removes it for the others.
  * - `GEMINI_API_KEY` goes to agy's env, with `"modelProvider": "gemini"` in
  *   `~/.gemini/antigravity-cli/settings.json` (other keys kept). agy reads the key from its env, so the
  *   agent's own commands can read it too; this is the same exception fx makes for it.
@@ -103,8 +105,9 @@ export function selectGeminiProvider(dir: string): void {
   );
 }
 
-const AUTH_TEXT =
-  /authentication required|\bnot (?:logged|signed) in\b|-32000/i;
+// agy's own words for ACP error -32000; the runner keeps an error's message and not its code, and the
+// code is too general (agy and fx use it for other failures) to stand in for the words
+const AUTH_TEXT = /authentication required/i;
 
 /** Whether what agy said means it has no usable sign-in, or Google refused the run for credit, rate or credential; out of credit wins. */
 export function agyRefusal(said: string): GatewayUnavailable | undefined {
@@ -150,6 +153,8 @@ const agyRuntime: AcpRuntime = {
       defer(() => rmSync(file, { force: true }));
       writePrivate(file, token);
     } else if (key) {
+      // a token file a killed run left would make agy sign in with it and not the key
+      rmSync(agyTokenFileOf(sessionEnv), { force: true });
       selectGeminiProvider(dir);
       childEnv[GEMINI_API_SECRET] = key;
     }
