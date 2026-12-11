@@ -15,6 +15,8 @@ import net from "node:net";
 
 /** The env var agy's hook finds the run's gate socket in; the runner puts it in the env it starts agy with. */
 export const AGY_GATE_SOCKET_ENV = "SKY_AGY_GATE_SOCKET";
+/** The env var the hook reads its deadline from, in milliseconds; the runner sets it beside the socket. */
+export const AGY_GATE_DEADLINE_ENV = "SKY_AGY_GATE_DEADLINE_MS";
 
 /** What the hook asks the runner: the tool agy is about to run, and its input as agy gave it. */
 export type GateRequest = { toolName: string; toolInput: unknown };
@@ -181,19 +183,19 @@ function release(stdin: Stdin) {
 }
 
 /**
- * `runner.mjs agy-hook [--deadline-ms N]`: reads the PreToolUse payload from `stdin`, asks the run's
- * runner and prints the decision. Always exits 0 with one decision on stdout: an exit status agy reads
- * as a failed hook would let the call through. One deadline covers the whole hook, the stdin read
- * included, because agy reads a hook past its own timeout as no hook and runs the call.
+ * `runner.mjs agy-hook`: reads the PreToolUse payload from `stdin`, asks the run's runner and prints
+ * the decision. Always exits 0 with one decision on stdout: an exit status agy reads as a failed hook
+ * would let the call through. One deadline, `AGY_GATE_DEADLINE_ENV` from the env agy runs it with,
+ * covers the whole hook, the stdin read included, because agy reads a hook past its own timeout as no
+ * hook and runs the call.
  */
 export async function agyHookMain(
-  argv: string[],
+  _argv: string[],
   env: NodeJS.ProcessEnv,
   stdin: Stdin,
   io: Io,
 ): Promise<number> {
-  const at = argv.indexOf("--deadline-ms");
-  const deadlineMs = hookDeadlineOf(at >= 0 ? argv[at + 1] : undefined);
+  const deadlineMs = hookDeadlineOf(env[AGY_GATE_DEADLINE_ENV]);
   const stop = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<GateReply>((resolve) => {

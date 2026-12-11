@@ -42,6 +42,7 @@ import {
 } from "@sky/shared";
 import { isRecord } from "./acp.js";
 import { installAgyHook } from "./agy-gate.js";
+import { AGY_GATE_DEADLINE_ENV } from "./agy-hook.js";
 import type { Config } from "./config.js";
 import {
   type AcpRuntime,
@@ -187,6 +188,7 @@ const agyRuntime: AcpRuntime = {
     // the gate: agy runs its tools without asking over ACP, so every shell command and file change is
     // held by a PreToolUse hook that asks this runner. No hook, no run
     const deadlineMs = config.approvalWaitMs + HOOK_SLACK_MS;
+    childEnv[AGY_GATE_DEADLINE_ENV] = String(deadlineMs);
     try {
       defer(
         installAgyHook({
@@ -196,7 +198,6 @@ const agyRuntime: AcpRuntime = {
             execPath: process.execPath,
             script: process.argv[1],
           },
-          deadlineMs,
           timeoutSeconds: Math.min(
             2 ** 31 - 1,
             Math.ceil(deadlineMs / 1000) + HOOK_LIMIT_MARGIN_S,

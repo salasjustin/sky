@@ -20,12 +20,16 @@
  * a mistaken agent, not a hostile one. The same holds of the Claude Code path.
  */
 import {
+  closeSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import net from "node:net";
 import { isAbsolute, join } from "node:path";
@@ -249,15 +253,13 @@ const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 /**
  * The hook's script: the runner's own `agy-hook` on the runner's node, and a denial of its own when that
  * prints nothing, so a runner that is gone or a node that won't start is never an exit status agy could
- * read as a failed (and so skipped) hook. The same bytes for every run, so concurrent runs share it.
+ * read as a failed (and so skipped) hook. The same bytes for every run, so concurrent runs share it:
+ * what differs between runs (the socket, the deadline) is in the env each run starts agy with.
  */
-export const hookScriptOf = (
-  runner: { execPath: string; script: string },
-  deadlineMs: number,
-) =>
+export const hookScriptOf = (runner: { execPath: string; script: string }) =>
   `#!/bin/sh
 # written by Sky's runner for the length of an agy run; see packages/runner/src/agy-gate.ts
-out=$(${shellQuote(runner.execPath)} ${shellQuote(runner.script)} agy-hook --deadline-ms ${deadlineMs} 2>/dev/null)
+out=$(${shellQuote(runner.execPath)} ${shellQuote(runner.script)} agy-hook 2>/dev/null)
 case "$out" in
   *'"decision"'*) printf '%s\\n' "$out" ;;
   *) printf '%s\\n' ${shellQuote(FALLBACK)} ;;
@@ -268,14 +270,26 @@ exit 0
 /** What went wrong installing the hook; the caller words it as an `agy_unavailable:` error. */
 export class HookInstallError extends Error {}
 
-const readObject = (path: string): Record<string, unknown> => {
+/** `hooks.json` as an object, `{}` when there is none; throws when it holds anything else, which is the user's to fix. */
+const readHooksFile = (path: string): Record<string, unknown> => {
+  let text: string;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (isRecord(parsed)) return parsed;
-  } catch {
-    // none yet, or unreadable: a fresh one
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
   }
-  return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  if (!isRecord(parsed))
+    throw new Error(
+      "agy's hooks.json isn't a JSON object, and Sky won't write over it",
+    );
+  return parsed;
 };
 
 const writeAtomic = (path: string, content: string, mode: number) => {
@@ -304,44 +318,119 @@ const isOurs = (group: unknown, script: string) =>
   Array.isArray(group.hooks) &&
   group.hooks.some((h) => isRecord(h) && h.command === script);
 
+/** The longest timeout on this module's hook in `groups`, 0 when there is none: a live run may need it. */
+const ourTimeoutIn = (groups: unknown[], script: string) => {
+  let longest = 0;
+  for (const group of groups) {
+    if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
+    for (const hook of group.hooks)
+      if (
+        isRecord(hook) &&
+        hook.command === script &&
+        typeof hook.timeout === "number" &&
+        Number.isFinite(hook.timeout)
+      )
+        longest = Math.max(longest, hook.timeout);
+  }
+  return longest;
+};
+
+const LOCK_NAME = "sky-agy-gate.lock";
+/** How long an install or uninstall waits for another run's hold on the hook's files. */
+const LOCK_WAIT_MS = 5_000;
+const LOCK_POLL_MS = 25;
+
+const pause = (ms: number) =>
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Whether the lock's holder is gone: its pid is dead, or it never wrote one in longer than any wait. */
+const abandoned = (lockFile: string) => {
+  try {
+    const pid = Number(readFileSync(lockFile, "utf8"));
+    if (Number.isInteger(pid) && pid > 0) return !alive(pid);
+    return Date.now() - statSync(lockFile).mtimeMs > LOCK_WAIT_MS;
+  } catch {
+    // released meanwhile: the next try takes it
+    return false;
+  }
+};
+
+/**
+ * Takes the lock on the hook's shared files, so one run's install and another's uninstall can't
+ * interleave across runner processes: `lockFile`, created exclusively, holding this process's pid.
+ * Waits for it synchronously, up to `LOCK_WAIT_MS`, and breaks it when its holder is dead. Returns what
+ * releases it, or `undefined` when another run still holds it; throws when it can't be made at all.
+ */
+function lockHookFiles(lockFile: string): (() => void) | undefined {
+  const until = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    let fd: number;
+    try {
+      fd = openSync(lockFile, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (abandoned(lockFile)) rmSync(lockFile, { force: true });
+      else if (Date.now() >= until) return undefined;
+      else pause(LOCK_POLL_MS);
+      continue;
+    }
+    try {
+      writeSync(fd, String(process.pid));
+    } catch (error) {
+      rmSync(lockFile, { force: true });
+      throw error;
+    } finally {
+      closeSync(fd);
+    }
+    return () => rmSync(lockFile, { force: true });
+  }
+}
+
 /**
  * Installs the hook for one run: the script, `~/.gemini/config/hooks.json` with a `PreToolUse` group on
  * `AGY_GATED_TOOLS` (the file's other keys and groups are kept), and a marker saying this run needs
- * them. `timeoutSeconds` is agy's limit on the hook; the hook answers by `deadlineMs`, sooner than that,
- * whatever the runner does, because a hook past its limit is skipped and the call runs. Returns what
- * undoes it, which removes the files only when no other live run of this user still needs them. Throws
- * `HookInstallError` when any of it can't be written; the caller doesn't start agy then.
+ * them. `timeoutSeconds` is agy's limit on the hook, written as the longest of it and the limit already
+ * on Sky's group, since another live run may need that one; each run's hook answers by the deadline in
+ * the env that run starts agy with, sooner than its limit, because a hook past its limit is skipped and
+ * the call runs. Install and uninstall hold `sky-agy-gate.lock` beside `hooks.json`, so concurrent runs
+ * of this user can't interleave them. Returns what undoes it, which removes the files only when no other
+ * live run still needs them. Throws `HookInstallError` when any of it can't be written, when the lock
+ * stays held, or when `hooks.json` isn't a JSON object (which is left as it is); the caller doesn't
+ * start agy then.
  */
 export function installAgyHook(options: {
   home: string;
   runId: string;
   runner: { execPath: string; script: string | undefined };
   timeoutSeconds: number;
-  deadlineMs: number;
 }): () => void {
   const { home, runId, runner } = options;
   const dir = agyConfigDirOf(home);
   const script = join(dir, SCRIPT_NAME);
   const runs = join(dir, RUNS_DIR);
   const hooksFile = join(dir, "hooks.json");
+  const lockFile = join(dir, LOCK_NAME);
+  let unlock: (() => void) | undefined;
   try {
     if (!isAbsolute(home))
       throw new Error(`HOME ${JSON.stringify(home)} is not an absolute path`);
     if (!runner.script || !isAbsolute(runner.script))
       throw new Error("the runner's own script path is not known");
     mkdirSync(runs, { recursive: true, mode: 0o700 });
+    unlock = lockHookFiles(lockFile);
+    if (!unlock)
+      throw new Error(
+        `another run has held ${lockFile} for over ${LOCK_WAIT_MS / 1000} s`,
+      );
+    const file = readHooksFile(hooksFile);
+    const hooks = isRecord(file.hooks) ? file.hooks : {};
+    const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
     writeFileSync(join(runs, runId), String(process.pid));
     writeAtomic(
       script,
-      hookScriptOf(
-        { execPath: runner.execPath, script: runner.script },
-        options.deadlineMs,
-      ),
+      hookScriptOf({ execPath: runner.execPath, script: runner.script }),
       0o700,
     );
-    const file = readObject(hooksFile);
-    const hooks = isRecord(file.hooks) ? file.hooks : {};
-    const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
     writeAtomic(
       hooksFile,
       `${JSON.stringify(
@@ -357,7 +446,10 @@ export function installAgyHook(options: {
                   {
                     type: "command",
                     command: script,
-                    timeout: options.timeoutSeconds,
+                    timeout: Math.max(
+                      options.timeoutSeconds,
+                      ourTimeoutIn(groups, script),
+                    ),
                   },
                 ],
               },
@@ -370,14 +462,36 @@ export function installAgyHook(options: {
       0o600,
     );
   } catch (error) {
-    uninstall();
+    if (unlock) undo();
     throw new HookInstallError(
       `${error instanceof Error ? error.message : String(error)} (${hooksFile})`,
     );
+  } finally {
+    unlock?.();
   }
   return uninstall;
 
   function uninstall() {
+    let release: (() => void) | undefined;
+    try {
+      release = lockHookFiles(lockFile);
+    } catch {
+      // no lock to be had: as when another run holds it
+    }
+    if (!release) {
+      // the files stay; once no run is listening, the hook they name denies every call
+      rmSync(join(runs, runId), { force: true });
+      return;
+    }
+    try {
+      undo();
+    } finally {
+      release();
+    }
+  }
+
+  /** Takes this run's marker out and, when no other live run has one, the hook; run under the lock. */
+  function undo() {
     rmSync(join(runs, runId), { force: true });
     let others = false;
     try {
@@ -393,7 +507,7 @@ export function installAgyHook(options: {
     rmSync(script, { force: true });
     rmSync(runs, { recursive: true, force: true });
     try {
-      const file = readObject(hooksFile);
+      const file = readHooksFile(hooksFile);
       const hooks = isRecord(file.hooks) ? file.hooks : {};
       const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
       const kept = groups.filter((g) => !isOurs(g, script));
