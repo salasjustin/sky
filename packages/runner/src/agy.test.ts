@@ -517,7 +517,7 @@ describe("runAgySession", () => {
       expect(written().permissions.ask).toEqual(["command(*)"]);
     });
 
-    test("an auto mode, always-proceed and allow rules the file had are overridden or sit behind the ask rule; deny and allow are kept", async () => {
+    test("a file's auto mode and always-proceed are overridden, and its allow, deny and ask rules are kept with command(*) added to ask", async () => {
       mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
       writeFileSync(
         join(agyDirOf({ HOME: home }), "settings.json"),
