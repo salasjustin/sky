@@ -3,7 +3,12 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { AGY_GATE_SOCKET_ENV, agyHookMain, gateRequestOf } from "./agy-hook.js";
+import {
+  AGY_GATE_DEADLINE_ENV,
+  AGY_GATE_SOCKET_ENV,
+  agyHookMain,
+  gateRequestOf,
+} from "./agy-hook.js";
 
 const payload = (extra: object = {}) =>
   JSON.stringify({
@@ -59,10 +64,9 @@ describe("agyHookMain", () => {
   const hook = async (
     stdin: string,
     env: NodeJS.ProcessEnv = { [AGY_GATE_SOCKET_ENV]: socketPath },
-    argv: string[] = [],
   ) => {
     let out = "";
-    const code = await agyHookMain(argv, env, [stdin], {
+    const code = await agyHookMain([], env, [stdin], {
       stdout: (s) => {
         out += s;
       },
@@ -119,11 +123,10 @@ describe("agyHookMain", () => {
   test("no answer before the deadline is a denial, whatever agy's own limit is", async () => {
     await listen(() => {});
     const started = Date.now();
-    const { code, out } = await hook(
-      payload(),
-      { [AGY_GATE_SOCKET_ENV]: socketPath },
-      ["--deadline-ms", "100"],
-    );
+    const { code, out } = await hook(payload(), {
+      [AGY_GATE_SOCKET_ENV]: socketPath,
+      [AGY_GATE_DEADLINE_ENV]: "100",
+    });
     expect(code).toBe(0);
     expect(out).toMatchObject({
       decision: "deny",

@@ -156,7 +156,7 @@ describe("hookScriptOf", () => {
         const script = join(dir, "hook.sh");
         writeFileSync(
           script,
-          hookScriptOf({ execPath: process.execPath, script: runnerScript }, 5),
+          hookScriptOf({ execPath: process.execPath, script: runnerScript }),
           { mode: 0o700 },
         );
         return execFileSync(script, { encoding: "utf8", input: "{}" });
@@ -190,7 +190,6 @@ describe("installAgyHook", () => {
         script: extra.script ?? "/opt/sky/runner.mjs",
       },
       timeoutSeconds: 100,
-      deadlineMs: 50_000,
     });
   const hooks = () =>
     JSON.parse(readFileSync(join(config(), "hooks.json"), "utf8"));
@@ -200,10 +199,11 @@ describe("installAgyHook", () => {
   });
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-  test("the script is the runner's agy-hook with the deadline baked in, and hooks.json names it", () => {
+  test("the script is the runner's agy-hook with nothing per-run baked in, and hooks.json names it", () => {
     const undo = install("run_a");
     const text = readFileSync(join(config(), "sky-agy-gate.sh"), "utf8");
-    expect(text).toContain("/opt/sky/runner.mjs' agy-hook --deadline-ms 50000");
+    expect(text).toContain("/opt/sky/runner.mjs' agy-hook 2>/dev/null");
+    expect(text).not.toContain("deadline");
     expect(hooks().hooks.PreToolUse).toEqual([
       expect.objectContaining({
         hooks: [
@@ -257,7 +257,6 @@ describe("installAgyHook", () => {
         runId: "r",
         runner: { execPath: process.execPath, script: "/opt/sky/runner.mjs" },
         timeoutSeconds: 1,
-        deadlineMs: 1,
       }),
     ).toThrow(/absolute/);
   });
