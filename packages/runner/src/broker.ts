@@ -125,7 +125,7 @@ export const isBrokerCall = (
 export const BROKER_TOKEN_ENV = "SKY_BROKER_TOKEN";
 
 /**
- * For a runtime whose commands the runner can't rewrite (fx's: the agent's tool runs the command as
+ * For a runtime whose commands the runner can't rewrite (fx's and agy's: the agent's tool runs the command as
  * written), the file the runner writes a call's one-time token to while that call runs, and removes
  * after; the call reads it when its own env holds no `BROKER_TOKEN_ENV`.
  */

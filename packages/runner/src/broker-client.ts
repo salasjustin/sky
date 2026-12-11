@@ -18,7 +18,7 @@ import {
 /**
  * Set in the env of a Codex run's commands, and not a secret: `tools` when the run serves the
  * `sky_publish` and `sky_sync` tools, `none` when its environment has no connector to serve them with.
- * `runner.mjs publish`, `sync` and `fetch` work only in Claude Code and fx runs, where the runner
+ * `runner.mjs publish`, `sync` and `fetch` work only in Claude Code, fx and agy runs, where the runner
  * hands its commands a broker socket, so on a Codex run `publish` and `sync` say which of the two
  * holds, and `fetch` says a Codex run can't fetch, instead of failing for want of a socket. Any
  * other non-empty value reads as `tools`.

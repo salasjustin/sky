@@ -38,7 +38,8 @@ const Env = z.object({
   AGENT_TOKEN: z.string().min(1),
   // which agent drives the session: Claude Code through the Agent SDK, or Codex through its app server
   // (`codex.ts`), whose model is reached through the Vercel AI Gateway rather than a Claude credential
-  // or fx through `fx acp` (`fx.ts`), reached through the same gateway
+  // or fx through `fx acp` (`fx.ts`), reached through the same gateway, or Google's Antigravity CLI
+  // through `agy acp` (`agy.ts`), which runs on its own OAuth token or a Gemini key
   SKY_RUNTIME: z
     .enum(["claude-code", "codex", "fx", "agy"])
     .default("claude-code"),
@@ -137,7 +138,8 @@ const Env = z.object({
 /**
  * The variable holding the credential the run's session can't start without: for Claude Code, the one
  * `SKY_CLAUDE_AUTH` names; for Codex, the AI Gateway key, which only the run's gateway proxy reads; for
- * fx, the first of its three credentials the env holds (`fx.ts` picks among them), else the gateway key.
+ * fx, the first of its three credentials the env holds (`fx.ts` picks among them), else the gateway key;
+ * for agy, its OAuth token or else a Gemini key (`agy.ts`), the token when neither is held.
  */
 const credentialVariable = (env: NodeJS.ProcessEnv) =>
   env.SKY_RUNTIME === "agy"

@@ -112,7 +112,8 @@ async function main(): Promise<void> {
   const credentialEnv = withdrawCredential(process.env);
   // a Codex run's AI Gateway key leaves the env the same way, for the gateway proxy alone; so do an fx
   // run's model credentials (the gateway key, a Gemini key, Google AI Ultra's auth JSON), which
-  // `runFxSession` hands out as narrowly as the provider allows
+  // `runFxSession` hands out as narrowly as the provider allows; an agy run's (its OAuth token, a Gemini
+  // key) likewise, through `runAgySession`
   const codexEnv =
     config.runtime === "agy"
       ? withdrawAgyCredentials(process.env)

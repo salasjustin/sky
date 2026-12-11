@@ -10,6 +10,10 @@
  * `GEMINI_API_KEY`, or the `gateway` provider (the Vercel AI Gateway) with its `AI_GATEWAY_API_KEY`;
  * see `fxProviderOf`.
  *
+ * The session loop below, `runAcpSession`, is not fx's alone: `agy.ts` runs it too, with its own
+ * `AcpRuntime` (credentials, command line, how a refusal reads). What an `AcpRuntime` leaves to the loop
+ * is everything in the paragraphs that follow.
+ *
  * The session is `initialize` (protocol 1), `session/new` with the worktree as `cwd` (or
  * `session/resume` for a follow-up, which replays nothing), then one `session/prompt`. Its
  * `session/update` frames become run events: message and thought chunks as text, `tool_call` and
