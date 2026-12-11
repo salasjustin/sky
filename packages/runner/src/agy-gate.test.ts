@@ -16,10 +16,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   AGY_GATED_TOOLS,
   AGY_HOOK_MATCHER,
+  AGY_READ_ONLY_TOOLS,
   agyCallOf,
   HookInstallError,
   hookScriptOf,
   installAgyHook,
+  isKnownAgyTool,
   startAgyGate,
   unreadableAgyCall,
 } from "./agy-gate.js";
@@ -85,24 +87,75 @@ describe("agyCallOf", () => {
 describe("AGY_HOOK_MATCHER", () => {
   const matches = (tool: string) => new RegExp(AGY_HOOK_MATCHER).test(tool);
 
-  test("holds every gated tool", () => {
-    for (const tool of AGY_GATED_TOOLS) expect(matches(tool)).toBe(true);
+  test("catches every tool: gated, read-only, new, renamed or reached through MCP", () => {
+    for (const tool of [
+      ...AGY_GATED_TOOLS,
+      ...AGY_READ_ONLY_TOOLS,
+      "call_mcp_tool",
+      "invoke_subagent",
+      "define_subagent",
+      "schedule",
+      "manage_task",
+      "run_command2",
+      "Run_Command",
+      "mcp__server__tool",
+      "something_agy_adds_later",
+    ])
+      expect(matches(tool)).toBe(true);
+  });
+});
+
+describe("the read-only tools", () => {
+  test("are none of the tools that run a command or change a file", () => {
+    for (const tool of AGY_READ_ONLY_TOOLS)
+      expect(AGY_GATED_TOOLS as readonly string[]).not.toContain(tool);
   });
 
-  test("holds nothing else: no near miss in prefix, suffix, case or whitespace", () => {
-    for (const tool of [
-      "",
-      "view_file",
-      "run_command2",
-      "xrun_command",
-      "Run_Command",
-      "write_to_file_x",
-      "run_command\n",
-      " run_command",
-      "run_command|view_file",
-      "send_command",
-    ])
-      expect(matches(tool)).toBe(false);
+  test("a tool is known when gated or read-only, and a new one is not", () => {
+    expect(isKnownAgyTool("run_command")).toBe(true);
+    expect(isKnownAgyTool("view_file")).toBe(true);
+    for (const tool of ["call_mcp_tool", "invoke_subagent", "schedule", ""])
+      expect(isKnownAgyTool(tool)).toBe(false);
+  });
+
+  test("the gate allows one at the socket without asking the judge, even while the judge is stuck on another call", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-gate-ro-"));
+    const socketPath = join(dir, "g.sock");
+    const judged: string[] = [];
+    const gate = await startAgyGate({
+      socketPath,
+      judge: ({ toolName }) => {
+        judged.push(toolName);
+        return new Promise(() => {});
+      },
+    });
+    const ask = (toolName: string) =>
+      new Promise<string>((resolve) => {
+        const socket = net.createConnection(socketPath);
+        let got = "";
+        socket.on("connect", () =>
+          socket.write(`${JSON.stringify({ toolName, toolInput: {} })}\n`),
+        );
+        socket.on("data", (d) => {
+          got += d;
+        });
+        socket.on("close", () => resolve(got.trim()));
+      });
+    try {
+      // a held call waits on the judge, and never answers
+      const held = net.createConnection(socketPath);
+      await new Promise((r) => held.on("connect", r));
+      held.write(
+        `${JSON.stringify({ toolName: "run_command", toolInput: {} })}\n`,
+      );
+      for (const tool of AGY_READ_ONLY_TOOLS)
+        expect(JSON.parse(await ask(tool))).toEqual({ decision: "allow" });
+      expect(judged).toEqual(["run_command"]);
+      held.destroy();
+    } finally {
+      await gate.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

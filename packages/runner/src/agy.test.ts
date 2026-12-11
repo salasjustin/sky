@@ -710,6 +710,49 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       expect(existsSync(tokenFile())).toBe(false);
     });
 
+    describe("every tool agy has is gated, not a list of names", () => {
+      const tool = (name: string, policy: string[], input: unknown = {}) => {
+        config.approvalPolicy = policy;
+        config.sessionEnv.FAKE_AGY_TOOL = name;
+        config.sessionEnv.FAKE_AGY_TOOL_INPUT = JSON.stringify(input);
+        return run("rawcall");
+      };
+      const unknownWarnings = () =>
+        ofType("runner.warning")
+          .map((e) => e.payload.message)
+          .filter((m) => m.includes("no reading of"));
+
+      test("a read-only tool is allowed with no one asked and no warning, even under a policy that names it", async () => {
+        expect(await tool("view_file", ["view_file"])).toBe(0);
+        expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+        expect(ofType("run.waiting")).toHaveLength(0);
+        expect(unknownWarnings()).toEqual([]);
+      });
+
+      test("a tool Sky doesn't know is judged under its own name: held when the policy names it, with its name in the request", async () => {
+        decide = () => "deny";
+        expect(
+          await tool("call_mcp_tool", ["call_mcp_tool"], { server: "s" }),
+        ).toBe(0);
+        expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+          expect.objectContaining({ toolName: "call_mcp_tool" }),
+        ]);
+        expect(hookDecisions()).toEqual([
+          { decision: "deny", reason: "The user denied this call." },
+        ]);
+        expect(made()).toBe(false);
+      });
+
+      test("a tool Sky doesn't know runs when the policy doesn't name it, and its name is said once", async () => {
+        expect(await tool("invoke_subagent", ["Bash"])).toBe(0);
+        expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+        expect(ofType("run.waiting")).toHaveLength(0);
+        expect(unknownWarnings()).toEqual([
+          expect.stringContaining('"invoke_subagent"'),
+        ]);
+      });
+    });
+
     describe("a call agy sends whose command or path Sky can't read", () => {
       const rawcall = (tool: string, input: unknown) => {
         config.approvalPolicy = [];
@@ -720,22 +763,22 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
 
       test("a run_command whose input has only an unknown key is denied under a policy that runs anything, and warned of", async () => {
         const reason = `Sky couldn't read the command in agy's run_command call (its input has "cmd_line"), so it was not run`;
-        expect(await rawcall("run_command", { cmd_line: "touch made.txt" })).toBe(
-          0,
-        );
+        expect(
+          await rawcall("run_command", { cmd_line: "touch made.txt" }),
+        ).toBe(0);
         expect(hookDecisions()).toEqual([{ decision: "deny", reason }]);
         expect(made()).toBe(false);
         expect(ofType("run.waiting")).toHaveLength(0);
         expect(warnings).toContain(`runner: ${reason}`);
-        expect(ofType("runner.warning").map((e) => e.payload.message)).toContain(
-          reason,
-        );
+        expect(
+          ofType("runner.warning").map((e) => e.payload.message),
+        ).toContain(reason);
       });
 
       test("the same call with a command it can read runs under that policy", async () => {
-        expect(await rawcall("run_command", { CommandLine: "touch made.txt" })).toBe(
-          0,
-        );
+        expect(
+          await rawcall("run_command", { CommandLine: "touch made.txt" }),
+        ).toBe(0);
         expect(hookDecisions()).toEqual([{ decision: "allow" }]);
         expect(made()).toBe(true);
         expect(
@@ -773,47 +816,53 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       ["a string", '"x"'],
       ["null", "null"],
       ["empty", ""],
-    ])("a hooks.json that is %s refuses the run and is left byte for byte", async (_name, text) => {
-      mkdirSync(configDir(), { recursive: true });
-      writeFileSync(hooksFile(), text);
-      expect(await run()).toBe(1);
-      expect(ofType("run.failed")[0]?.payload.error).toMatch(
-        /^agy_unavailable: agy can't be made to ask before it runs commands \(agy's hooks\.json isn't a JSON object/,
-      );
-      expect(existsSync(logFile)).toBe(false);
-      expect(readFileSync(hooksFile(), "utf8")).toBe(text);
-      expect(readdirSync(configDir())).toEqual(["hooks.json"]);
-    });
+    ])(
+      "a hooks.json that is %s refuses the run and is left byte for byte",
+      async (_name, text) => {
+        mkdirSync(configDir(), { recursive: true });
+        writeFileSync(hooksFile(), text);
+        expect(await run()).toBe(1);
+        expect(ofType("run.failed")[0]?.payload.error).toMatch(
+          /^agy_unavailable: agy can't be made to ask before it runs commands \(agy's hooks\.json isn't a JSON object/,
+        );
+        expect(existsSync(logFile)).toBe(false);
+        expect(readFileSync(hooksFile(), "utf8")).toBe(text);
+        expect(readdirSync(configDir())).toEqual(["hooks.json"]);
+      },
+    );
 
     test.each([
       [500, 500],
       [50, 180],
-    ])("a hook timeout of %i s already on Sky's group is written as %i s: the longer of it and this run's", async (existing, written) => {
-      mkdirSync(configDir(), { recursive: true });
-      writeFileSync(
-        hooksFile(),
-        JSON.stringify({
-          hooks: {
-            PreToolUse: [
-              {
-                matcher: "^old$",
-                hooks: [
-                  { type: "command", command: script(), timeout: existing },
-                ],
-              },
-            ],
+    ])(
+      "a hook timeout of %i s already on Sky's group is written as %i s: the longer of it and this run's",
+      async (existing, written) => {
+        mkdirSync(configDir(), { recursive: true });
+        writeFileSync(
+          hooksFile(),
+          JSON.stringify({
+            hooks: {
+              PreToolUse: [
+                {
+                  matcher: "^old$",
+                  hooks: [
+                    { type: "command", command: script(), timeout: existing },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+        expect(await run()).toBe(0);
+        expect(sent()[0].hooks.content.hooks.PreToolUse).toEqual([
+          {
+            matcher: AGY_HOOK_MATCHER,
+            hooks: [{ type: "command", command: script(), timeout: written }],
           },
-        }),
-      );
-      expect(await run()).toBe(0);
-      expect(sent()[0].hooks.content.hooks.PreToolUse).toEqual([
-        {
-          matcher: AGY_HOOK_MATCHER,
-          hooks: [{ type: "command", command: script(), timeout: written }],
-        },
-      ]);
-      expect(readdirSync(configDir())).toEqual([]);
-    });
+        ]);
+        expect(readdirSync(configDir())).toEqual([]);
+      },
+    );
 
     test("a lock a dead process held doesn't stop the run", async () => {
       mkdirSync(configDir(), { recursive: true });

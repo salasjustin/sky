@@ -83,6 +83,7 @@ import {
   agyCallOf,
   agyGateSocketIn,
   type GateJudge,
+  isKnownAgyTool,
   startAgyGate,
   unreadableAgyCall,
 } from "./agy-gate.js";
@@ -762,6 +763,7 @@ export async function runAcpSession(
   let tokenCommand: string | undefined;
   // set once the session's tool steps are tracked; agy's hook asks through it
   let judgeGate: GateJudge | undefined;
+  const unknownTools = new Set<string>();
   let gate: AgyGate | undefined;
 
   const dropToken = (callId: string) => {
@@ -1271,6 +1273,14 @@ export async function runAcpSession(
       if (unreadable) {
         warning(unreadable);
         return { allow: false, reason: unreadable };
+      }
+      // a tool Sky has no reading of is judged under its own name; its name is said once, so a person
+      // learns what agy calls
+      if (!isKnownAgyTool(call.toolName) && !unknownTools.has(call.toolName)) {
+        unknownTools.add(call.toolName);
+        warning(
+          `agy called a tool Sky has no reading of: ${JSON.stringify(call.toolName)}. It is judged by the approval policy under that name, and runs unless the policy names it.`,
+        );
       }
       const asked = agyCallOf(call.toolName, call.toolInput);
       const { toolName, input } = fxToolCallOf(asked, cwd);

@@ -13,8 +13,10 @@
  *   agy → ~/.gemini/config/hooks.json → the hook script → `runner.mjs agy-hook` (`agy-hook.ts`)
  *       → this run's gate socket → `judge` in `fx.ts` (the environment's approval policy, the person)
  *
- * What agy runs unasked is the call the policy `run`s or auto-approves, as on a Claude Code run; every
- * other call waits for a person in the inbox, and a denial stops it with the person's reason.
+ * The hook matches every tool. A tool known to be read-only is allowed at the socket; any other is judged
+ * by the policy under its own name, so what agy adds later is held when the policy names it. What agy runs
+ * unasked is the call the policy `run`s or auto-approves, as on a Claude Code run; every other call waits
+ * for a person in the inbox, and a denial stops it with the person's reason.
  *
  * Trust: the hook, the agent's shell and the runner all run as the sprite's user, so this guards against
  * a mistaken agent, not a hostile one. The same holds of the Claude Code path.
@@ -49,8 +51,30 @@ export const AGY_GATED_TOOLS = [
   "apply_patch",
   "delete_file",
 ] as const;
-/** The matcher the hook is installed with: exactly those tools. */
-export const AGY_HOOK_MATCHER = `^(${AGY_GATED_TOOLS.join("|")})$`;
+/**
+ * agy's tools that only read the worktree or the state of a command, named as agy 1.5.28's binary names
+ * them. The runner answers these `allow` at the socket without asking the policy or anyone: a read-heavy
+ * run makes one of these calls after another, and none may wait behind an approval. Everything else, known
+ * or not, goes to the policy under its own name.
+ */
+export const AGY_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "view_file",
+  "view_file_outline",
+  "view_code_item",
+  "list_dir",
+  "grep_search",
+  "find_by_name",
+  "code_search",
+  "command_status",
+]);
+
+/** Whether `toolName` is one Sky has a reading of: a gated tool or a read-only one. Any other is new to it. */
+export const isKnownAgyTool = (toolName: string) =>
+  AGY_READ_ONLY_TOOLS.has(toolName) ||
+  (AGY_GATED_TOOLS as readonly string[]).includes(toolName);
+
+/** The matcher the hook is installed with: every tool, so one agy adds, renames or reaches through MCP is held too. */
+export const AGY_HOOK_MATCHER = ".*";
 
 const COMMAND_KEYS = ["CommandLine", "command", "command_line", "cmd"];
 const PATH_KEYS = [
@@ -208,6 +232,11 @@ export async function startAgyGate(options: {
           allow: false,
           reason: "Sky's runner couldn't read the request",
         });
+        return;
+      }
+      // the cheap path: a read-only tool is answered here, before the judge, the policy or any queue
+      if (AGY_READ_ONLY_TOOLS.has(request.toolName)) {
+        reply({ allow: true });
         return;
       }
       options
@@ -388,7 +417,7 @@ function lockHookFiles(lockFile: string): (() => void) | undefined {
 
 /**
  * Installs the hook for one run: the script, `~/.gemini/config/hooks.json` with a `PreToolUse` group on
- * `AGY_GATED_TOOLS` (the file's other keys and groups are kept), and a marker saying this run needs
+ * `AGY_HOOK_MATCHER` (the file's other keys and groups are kept), and a marker saying this run needs
  * them. `timeoutSeconds` is agy's limit on the hook, written as the longest of it and the limit already
  * on Sky's group, since another live run may need that one; each run's hook answers by the deadline in
  * the env that run starts agy with, sooner than its limit, because a hook past its limit is skipped and

@@ -42,12 +42,9 @@ export function gateRequestOf(stdin: string): GateRequest | undefined {
   }
   if (!isRecord(parsed)) return undefined;
   const call = isRecord(parsed.toolCall) ? parsed.toolCall : {};
-  const name = [
-    call.name,
-    parsed.tool_name,
-    parsed.toolName,
-    parsed.tool,
-  ].find((v) => typeof v === "string" && v !== "");
+  const name = [call.name, parsed.tool_name, parsed.toolName, parsed.tool].find(
+    (v) => typeof v === "string" && v !== "",
+  );
   if (typeof name !== "string") return undefined;
   const input = [
     call.args,
@@ -56,7 +53,8 @@ export function gateRequestOf(stdin: string): GateRequest | undefined {
     parsed.input,
     parsed.arguments,
   ].find((v) => v !== undefined);
-  return { toolName: name, toolInput: input ?? {} };
+  // an input that isn't an object goes on as it is: the gate refuses a command or path it can't read
+  return { toolName: name, toolInput: input === undefined ? {} : input };
 }
 
 type Io = { stdout: (s: string) => void };

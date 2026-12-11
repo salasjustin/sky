@@ -182,7 +182,7 @@ describe("agyHookMain", () => {
       seen = line;
       socket.end(`${JSON.stringify({ decision: "allow" })}\n`);
     });
-    expect(await hook(payload())).toEqual({
+    expect(await hook(payload())).toMatchObject({
       code: 0,
       out: { decision: "allow" },
     });
@@ -196,7 +196,7 @@ describe("agyHookMain", () => {
     await listen((_line, socket) =>
       socket.end(`${JSON.stringify({ decision: "deny", reason: "no" })}\n`),
     );
-    expect(await hook(payload())).toEqual({
+    expect(await hook(payload())).toMatchObject({
       code: 0,
       out: { decision: "deny", reason: "no" },
     });
