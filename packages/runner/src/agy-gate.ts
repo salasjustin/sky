@@ -66,11 +66,46 @@ const firstString = (raw: Record<string, unknown>, keys: string[]) => {
   return undefined;
 };
 
+/** The gated tools that change a file, `apply_patch` included; each must name its path. */
+const FILE_TOOLS: readonly string[] = AGY_GATED_TOOLS.filter(
+  (tool) => tool !== "run_command" && tool !== "send_command_input",
+);
+
+const inputKeysOf = (toolInput: unknown) => {
+  if (!isRecord(toolInput)) return "its input is not an object";
+  const keys = Object.keys(toolInput);
+  return keys.length > 0
+    ? `its input has ${keys.map((key) => JSON.stringify(key)).join(", ")}`
+    : "its input has no keys";
+};
+
+/**
+ * Why a gated call can't be judged: a `run_command` with no command Sky can read, or a file tool with
+ * no path. Judged as it reads, it would reach the policy as the shell command `run_command` or as an
+ * edit of the worktree root, either of which the policy could let run; the gate denies it instead.
+ */
+export function unreadableAgyCall(
+  toolName: string,
+  toolInput: unknown,
+): string | undefined {
+  const raw = isRecord(toolInput) ? toolInput : {};
+  if (toolName === "run_command")
+    return firstString(raw, COMMAND_KEYS) === undefined
+      ? `Sky couldn't read the command in agy's run_command call (${inputKeysOf(toolInput)}), so it was not run`
+      : undefined;
+  if (
+    FILE_TOOLS.includes(toolName) &&
+    firstString(raw, PATH_KEYS) === undefined
+  )
+    return `Sky couldn't read which file agy's ${toolName} call changes (${inputKeysOf(toolInput)}), so it was not run`;
+  return undefined;
+}
+
 /**
  * agy's tool call in the shape `fxToolCallOf` reads, so the policy sees what it sees of an fx call:
- * `run_command` is a shell call with its command (a call with none readable is held, never
- * auto-approved), `send_command_input` a call on a running session (always held), the file tools
- * edits of their path, and any other tool keeps its name.
+ * `run_command` is a shell call with its command, `send_command_input` a call on a running session
+ * (always held), the file tools edits of their path, and any other tool keeps its name. A gated call
+ * with no command or path readable is denied by `unreadableAgyCall` before it gets here.
  */
 export function agyCallOf(toolName: string, toolInput: unknown): FxToolCall {
   const raw = isRecord(toolInput) ? toolInput : {};

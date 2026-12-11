@@ -84,6 +84,7 @@ import {
   agyGateSocketIn,
   type GateJudge,
   startAgyGate,
+  unreadableAgyCall,
 } from "./agy-gate.js";
 import { AGY_GATE_SOCKET_ENV } from "./agy-hook.js";
 import {
@@ -1266,6 +1267,11 @@ export async function runAcpSession(
     judgeGate = async (call, signal) => {
       if (abortController.signal.aborted || signal.aborted)
         return { allow: false, reason: "the run is ending" };
+      const unreadable = unreadableAgyCall(call.toolName, call.toolInput);
+      if (unreadable) {
+        warning(unreadable);
+        return { allow: false, reason: unreadable };
+      }
       const asked = agyCallOf(call.toolName, call.toolInput);
       const { toolName, input } = fxToolCallOf(asked, cwd);
       const inputJson = JSON.stringify(input);
