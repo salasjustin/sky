@@ -358,7 +358,7 @@ A run on agy runs Google's Antigravity CLI (`agy`) instead of Claude Code, as a 
 
 - **Install.** Provisioning doesn't install agy. `sky env set-runtime <env> agy` runs Google's installer (`https://antigravity.google/cli/install.sh`) on a running sandbox, into `/opt/sky/bin`, and so does an agy launch that finds it missing. If the install fails on the switch, the switch is refused with `agy_install_failed` and the runtime stays as it was.
 - **Switching and deleting.** The switch is refused with `gateway_key_missing` until the environment has `AGY_OAUTH_TOKEN` or `GEMINI_API_KEY`, and while it runs on agy the last of the two can't be deleted (`credential_required`).
-- **`agy_unavailable`.** An agy run that can't go on fails with `agy_unavailable: …`, ending with the `sky env set-runtime <env> claude-code` command. It covers the environment having neither credential, an install that failed at launch, agy answering `Authentication required` (ACP error `-32000`), and Google refusing the run for quota or rate limit; the error quotes what agy said.
+- **`agy_unavailable`.** An agy run that can't go on fails with `agy_unavailable: …`, ending with the `sky env set-runtime <env> claude-code` command. It covers the environment having neither credential, an install that failed at launch, agy answering `Authentication required`, and Google refusing the run for quota or rate limit; the error quotes what agy said.
 - **Approvals, publishing, syncing and fetching** work as on an fx run: every permission request is answered from the environment's `approvalPolicy` (`allow_once`, `reject_once` or cancelled, never "always allow"), and `publish`, `sync` and `fetch` are the `node /opt/sky/runner.mjs …` shell form through the broker, on a one-time token the runner writes to `SKY_BROKER_TOKEN_FILE` for exactly that command.
 - **No Claude plugins.** Kru's `kru:reflect` and `kru:text-fix` passes are Claude Code plugin commands and don't run on an agy run.
 
@@ -731,23 +731,23 @@ A `runs` key lists only the agents it started, and `env` names it may not use ma
 
 Errors come back as `{ "error": { "code": …, "message": … } }`. The ones you'll meet:
 
-| code                   | means                                                                                                                                      |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `concurrency_cap`      | the environment already runs its max agents; wait for one to end or stop one                                                               |
-| `run_active`           | a run is in progress; wait for it or stop it                                                                                               |
-| `env_not_ready`        | the environment isn't ready to launch agents yet                                                                                           |
-| `provisioning`         | the environment is still provisioning; wait for it to finish                                                                               |
-| `agents_exist`         | repo or setup can't change while unarchived agents exist                                                                                   |
-| `unpublished_work`     | a rebuild would lose work that exists only on the sprite; the agents at risk are in `agents`                                               |
-| `already_decided`      | the request was already decided differently; that decision stands                                                                          |
-| `request_closed`       | the request's run ended with the request still open; nothing was applied                                                                   |
-| `request_withdrawn`    | the run stopped waiting on the request before it was answered; nothing was applied                                                         |
-| `webhooks_filter`      | webhooks filter on the environment; delete them first (ids in `webhookIds`)                                                                |
-| `gateway_key_missing`  | the environment has no `AI_GATEWAY_API_KEY` secret, so it can't switch to Codex or fx; set it first                                        |
-| `codex_install_failed` | Codex couldn't be installed on the sandbox; the runtime is unchanged, and the message has the install's output                             |
-| `fx_install_failed`    | fx couldn't be installed on the sandbox; the runtime is unchanged, and the message has the install's output                                |
-| `agy_install_failed`   | agy couldn't be installed on the sandbox; the runtime is unchanged, and the message has the install's output                               |
-| `credential_required`  | the secret is the last of `AGY_OAUTH_TOKEN` and `GEMINI_API_KEY` on an environment that runs on agy; set the other first or switch runtime |
+| code                   | means                                                                                                          |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `concurrency_cap`      | the environment already runs its max agents; wait for one to end or stop one                                   |
+| `run_active`           | a run is in progress; wait for it or stop it                                                                   |
+| `env_not_ready`        | the environment isn't ready to launch agents yet                                                               |
+| `provisioning`         | the environment is still provisioning; wait for it to finish                                                   |
+| `agents_exist`         | repo or setup can't change while unarchived agents exist                                                       |
+| `unpublished_work`     | a rebuild would lose work that exists only on the sprite; the agents at risk are in `agents`                   |
+| `already_decided`      | the request was already decided differently; that decision stands                                              |
+| `request_closed`       | the request's run ended with the request still open; nothing was applied                                       |
+| `request_withdrawn`    | the run stopped waiting on the request before it was answered; nothing was applied                             |
+| `webhooks_filter`      | webhooks filter on the environment; delete them first (ids in `webhookIds`)                                    |
+| `gateway_key_missing`  | the environment has no `AI_GATEWAY_API_KEY` secret, so it can't switch to Codex or fx; set it first            |
+| `codex_install_failed` | Codex couldn't be installed on the sandbox; the runtime is unchanged, and the message has the install's output |
+| `fx_install_failed`    | fx couldn't be installed on the sandbox; the runtime is unchanged, and the message has the install's output    |
+| `agy_install_failed`   | agy couldn't be installed on the sandbox; the runtime is unchanged, and the message has the install's output   |
+| `credential_required`  | the last of `AGY_OAUTH_TOKEN` and `GEMINI_API_KEY` can't be deleted while the environment runs on agy          |
 
 ### Draining before a restart
 

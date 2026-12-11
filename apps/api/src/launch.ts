@@ -1210,7 +1210,6 @@ export function createLauncher({
       }
       log(`launching ${launch.runId}: runtime ${runtime}`);
     } else if (runtime === "agy") {
-      // agy runs on its OAuth token or a Gemini key, never a Claude credential
       if (
         !AGY_CREDENTIAL_SECRETS.some((n) => envVars.has(n) || envSecrets.has(n))
       ) {
