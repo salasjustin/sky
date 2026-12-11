@@ -1,11 +1,16 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { attachDrag, DRAG_THRESHOLD, targetIndex } from "./drag.js";
+import { attachDrag, DRAG_THRESHOLD, type Drop, targetIndex } from "./drag.js";
 
 const ROW = 100;
 const LIST_TOP = 100;
 
-type Calls = { drops: [string[], string][]; said: string[]; active: boolean[] };
+type Calls = {
+  drops: [string[], string][];
+  how: Drop[];
+  said: string[];
+  active: boolean[];
+};
 let list: HTMLElement;
 let calls: Calls;
 let detach: () => void;
@@ -41,6 +46,7 @@ function build(names = ["a", "b", "c", "d"]) {
     const row = document.createElement("li");
     row.className = "srow";
     row.dataset.name = name;
+    if (name === "c") row.dataset.label = "salasjustin@proton.me";
     const grip = document.createElement("button");
     grip.className = "grip";
     grip.dataset.key = `grip-${name}`;
@@ -56,10 +62,13 @@ function build(names = ["a", "b", "c", "d"]) {
     list.append(row);
   });
   document.body.replaceChildren(list);
-  calls = { drops: [], said: [], active: [] };
+  calls = { drops: [], how: [], said: [], active: [] };
   detach = attachDrag({
     list,
-    onDrop: (order, moved) => calls.drops.push([order, moved]),
+    onDrop: (order, moved, how) => {
+      calls.drops.push([order, moved]);
+      calls.how.push(how);
+    },
     announce: (t) => calls.said.push(t),
     onActive: (on) => calls.active.push(on),
   });
@@ -144,6 +153,10 @@ test("dragging a row up and dropping it inside the list reports the new order an
   expect(flow()).toEqual(["ph", "a", "b", "d"]);
   up(110);
   expect(calls.drops).toEqual([[["c", "a", "b", "d"], "c"]]);
+  // a pointer drop says where the lifted row stood, for the row's travel to its slot
+  expect(calls.how).toEqual([
+    { via: "pointer", from: expect.objectContaining({ top: 110 - 50 }) },
+  ]);
   expect(calls.active).toEqual([true, false]);
   expect(list.querySelector(".lift")).toBeNull();
   expect(list.querySelector(".ph")).toBeNull();
@@ -208,28 +221,39 @@ const key = (name: string, k: string) =>
     new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }),
   );
 
-test("Space lifts, the arrows move, Space drops: one drop with the new order, and each step is said", () => {
+test("Space lifts, the arrows move, Space drops: one drop with the new order, and each step is said by the row's label", () => {
   grip("c").focus();
   key("c", " ");
   expect(calls.active).toEqual([true]);
   expect(calls.said[0]).toBe(
-    "Lifted c, position 3 of 4. Use the arrow keys to move it, Space to drop it, Escape to cancel.",
+    "Lifted salasjustin@proton.me, position 3 of 4. Use the arrow keys to move it, Space to drop it, Escape to cancel.",
   );
   key("c", "ArrowUp");
-  expect(calls.said.at(-1)).toBe("Moved c to position 2 of 4");
+  expect(calls.said.at(-1)).toBe(
+    "salasjustin@proton.me moved to position 2 of 4",
+  );
   key("c", "ArrowUp");
-  expect(calls.said.at(-1)).toBe("Moved c to position 1 of 4");
+  expect(calls.said.at(-1)).toBe(
+    "salasjustin@proton.me moved to position 1 of 4",
+  );
   expect(holder()).toBe("c");
   // nothing above the top
   key("c", "ArrowUp");
   expect(names()).toEqual(["c", "a", "b", "d"]);
-  expect(calls.said.at(-1)).toBe("Moved c to position 1 of 4");
+  expect(calls.said.at(-1)).toBe(
+    "salasjustin@proton.me moved to position 1 of 4",
+  );
   key("c", "ArrowDown");
-  expect(calls.said.at(-1)).toBe("Moved c to position 2 of 4");
+  expect(calls.said.at(-1)).toBe(
+    "salasjustin@proton.me moved to position 2 of 4",
+  );
   key("c", "ArrowUp");
   key("c", " ");
   expect(calls.drops).toEqual([[["c", "a", "b", "d"], "c"]]);
-  expect(calls.said.at(-1)).toBe("Dropped c at position 1 of 4");
+  expect(calls.how).toEqual([{ via: "keyboard" }]);
+  expect(calls.said.at(-1)).toBe(
+    "Dropped salasjustin@proton.me at position 1 of 4",
+  );
   expect(calls.active).toEqual([true, false]);
 });
 
@@ -247,7 +271,9 @@ test("Escape while a row is held puts it back and says so", () => {
   key("c", "Escape");
   expect(names()).toEqual(["a", "b", "c", "d"]);
   expect(holder()).toBe("a");
-  expect(calls.said.at(-1)).toBe("Put c back at position 3 of 4");
+  expect(calls.said.at(-1)).toBe(
+    "Put salasjustin@proton.me back at position 3 of 4",
+  );
   expect(calls.drops).toEqual([]);
   expect(calls.active).toEqual([true, false]);
 });
@@ -266,4 +292,24 @@ test("focus leaving a held row lets it go where it began", () => {
   );
   expect(names()).toEqual(["a", "b", "c", "d"]);
   expect(calls.active).toEqual([true, false]);
+});
+
+test("a finger lifts the row after a 150ms hold without moving; a mouse needs its 4 px", () => {
+  vi.useFakeTimers();
+  try {
+    const touch = pointer("pointerdown", 350);
+    Object.defineProperty(touch, "pointerType", { value: "touch" });
+    grip("c").dispatchEvent(touch);
+    vi.advanceTimersByTime(149);
+    expect(list.querySelector(".lift")).toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(list.querySelector(".lift")?.getAttribute("data-name")).toBe("c");
+    up(350, 5000);
+    down("b", 250);
+    vi.advanceTimersByTime(500);
+    expect(list.querySelector(".lift")).toBeNull();
+    up(250);
+  } finally {
+    vi.useRealTimers();
+  }
 });

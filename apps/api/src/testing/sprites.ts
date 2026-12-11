@@ -24,6 +24,7 @@ export const testConfig = (overrides: Partial<Config> = {}): Config => ({
   claudeOauthTokens: {},
   anthropicApiKey: undefined,
   anthropicApiKeys: {},
+  accountEmails: {},
   publicBaseUrl: "https://sky.test",
   runnerBundlePath: "/unused/runner.mjs",
   cliBundlePath: "/unused/sky.mjs",

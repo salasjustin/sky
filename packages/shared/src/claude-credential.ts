@@ -108,6 +108,11 @@ export const ClaudeCredentialSummary = z.object({
   /** A subscription's name, or an API key's credential: `api-key`, or `api-key:<name>` for a named one. */
   name: z.string(),
   kind: z.enum(["subscription", "api-key"]),
+  /**
+   * The account's email: one set in the server's env, else a subscription's profile email once looked
+   * up; null when neither is known, and the name is all there is to show.
+   */
+  email: z.string().nullable().default(null),
   /** The environments assigned this credential. */
   environments: z.array(z.object({ id: EnvironmentId, name: z.string() })),
   /** While a subscription is at its usage limit, when it resets; null otherwise. */

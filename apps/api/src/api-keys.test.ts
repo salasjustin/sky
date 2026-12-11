@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
 import { type Db, environments, events, migrate, openDb, runs } from "@sky/db";
-import type { EnvironmentId, RunId } from "@sky/shared";
+import {
+  CredentialsLiveEvent,
+  type EnvironmentId,
+  type RunId,
+} from "@sky/shared";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
@@ -25,6 +29,7 @@ import {
   stubSprites,
   testConfig,
 } from "./testing/sprites.js";
+import { sseReader } from "./testing/sse.js";
 
 // opaque on purpose: none matches a token pattern `redact` knows, so only the registered values can scrub them
 const DEFAULT_TOKEN = "default-subscription-opaque-1";
@@ -566,4 +571,33 @@ test("a run that hits its limit retries on the keys in the saved order, skipping
   await failWith(onWork, fiveHourLimit().text);
   await sessionOpened(6);
   expect(keyOf(5)).toBe(BACKUP_KEY);
+});
+
+test("a key running out of credit, and its mark cleared, reach an admin's stream as credit changes", async () => {
+  const res = await app.request("/v1/stream?types=claude_credentials.changed", {
+    headers: { Authorization: admin },
+  });
+  const s = sseReader(res);
+  try {
+    // the open's id-only frame: the stream is subscribed once it is written
+    await s.next();
+    /** The next credit frame's mark on the plain key. */
+    const plainKeyMark = async () => {
+      for (;;) {
+        const frame = await s.event();
+        const changed = CredentialsLiveEvent.parse(
+          JSON.parse(frame?.data ?? ""),
+        );
+        if (changed.reason !== "credit") continue;
+        return changed.data.data.find((c) => c.name === "api-key")?.outOfCredit;
+      }
+    };
+    const envId = readyEnv({ claudeCredential: "api-key" });
+    await failWith(await launchedRun(envId), CREDIT_LOW);
+    expect(await plainKeyMark()).toBe(true);
+    expect((await clearCredit("api-key")).status).toBe(200);
+    expect(await plainKeyMark()).toBe(false);
+  } finally {
+    await s.cancel();
+  }
 });

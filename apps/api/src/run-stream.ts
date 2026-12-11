@@ -12,6 +12,12 @@ const SHUTDOWN_RETRY_MS = 2_000;
 /** One read's frames; `done` ends the stream once they're written, `more` reads again without waiting. */
 export type Batch = { frames: SSEMessage[]; done?: boolean; more?: boolean };
 
+/** A frame to write once the stream gets to it; undefined writes nothing. */
+export type LiveFrame = () => Omit<SSEMessage, "id"> | undefined;
+
+/** Subscribes `push` to a stream's live frames; returns the unsubscribe. */
+export type LiveSource = (push: (frame: LiveFrame) => void) => () => void;
+
 /**
  * Streams `read()`'s frames as SSE, reading again after each publish on `channel`, with a `: ping`
  * comment once `heartbeatMs` passes with nothing written. `read` runs after an await, never inside the
@@ -19,7 +25,9 @@ export type Batch = { frames: SSEMessage[]; done?: boolean; more?: boolean };
  * client that reconnects before any matching event still resumes where the server read to. When
  * `c.var.closing` aborts, the stream ends with one `server.shutdown` frame (its `id` the cursor, when
  * there is one) whose `retry` tells the client to reconnect to the next process soon; a stream stuck
- * behind a stalled reader gets no frame and is cut at the shutdown drain.
+ * behind a stalled reader gets no frame and is cut at the shutdown drain. With `live`, the frames it
+ * pushes go out in order between reads, with no `id`: they are not stored, so they never move the
+ * cursor a reconnect resumes from.
  */
 export function tailSSE(
   c: Context<AppEnv>,
@@ -28,6 +36,7 @@ export function tailSSE(
   heartbeatMs: number,
   onFail: (err: unknown) => void,
   cursor?: () => number,
+  live?: LiveSource,
 ) {
   return streamSSE(c, async (stream) => {
     // set by every publish, so one landing mid-read is never missed
@@ -44,8 +53,15 @@ export function tailSSE(
       dirty = true;
       wake();
     });
+    const pending: LiveFrame[] = [];
+    const unsubscribeLive =
+      live?.((frame) => {
+        pending.push(frame);
+        wake();
+      }) ?? (() => {});
     stream.onAbort(() => {
       unsubscribe();
+      unsubscribeLive();
       wake();
     });
     const closing = c.var.closing;
@@ -54,7 +70,12 @@ export function tailSSE(
     try {
       if (cursor) await tracked(stream.write(`${idField()}\n`));
       while (!stream.aborted && !closing.aborted) {
+        for (const frame of pending.splice(0)) {
+          const message = frame();
+          if (message) await tracked(stream.writeSSE(message));
+        }
         if (!dirty) {
+          if (pending.length > 0) continue;
           // publishes that yield no frames (a filtered stream) don't count as traffic
           const quiet = Date.now() - lastWrite;
           if (quiet >= heartbeatMs) {
@@ -87,6 +108,7 @@ export function tailSSE(
       onFail(err);
     } finally {
       unsubscribe();
+      unsubscribeLive();
       closing.removeEventListener("abort", onClosing);
     }
   });

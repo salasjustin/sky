@@ -1,13 +1,26 @@
 import { zValidator } from "@hono/zod-validator";
-import { agents, type Db, events, runs } from "@sky/db";
-import { type AgentId, type Event, EventCursor, EventType } from "@sky/shared";
+import { agents, type Db, environments, events, runs } from "@sky/db";
+import {
+  type AgentId,
+  type ClaudeCredentialList,
+  type CredentialsChangeReason,
+  type CredentialsLiveEvent,
+  type EnvironmentLiveEvent,
+  type Event,
+  EventCursor,
+  EventType,
+  LiveEventType,
+} from "@sky/shared";
 import { and, asc, eq, gt, inArray, max } from "drizzle-orm";
+import type { Context } from "hono";
 import { z } from "zod";
-import { ownAgents, type Principal } from "./auth.js";
+import { canUseEnv, ownAgents, type Principal } from "./auth.js";
+import { presentEnvironment } from "./environments.js";
 import { apiError } from "./errors.js";
-import { factory } from "./factory.js";
+import { type AppEnv, factory } from "./factory.js";
+import { liveEvents } from "./live-events.js";
 import { anyRun, presentEvent, runEvents } from "./run-events.js";
-import { tailSSE } from "./run-stream.js";
+import { type LiveSource, tailSSE } from "./run-stream.js";
 
 const PAGE = 100;
 
@@ -63,6 +76,82 @@ function readEvents(
   };
 }
 
+/** How long a burst of credential changes gathers before its one frame goes out. */
+const CREDENTIALS_COALESCE_MS = 250;
+
+/**
+ * The live frames a `/v1/stream` of `principal` gets: `types` of them, each read from the stream's own
+ * database after the change. An environment frame goes to whoever may see the environment, as
+ * `GET /v1/environments` lists it; a credentials frame to the admin only, one per burst.
+ */
+function liveSource(
+  c: Context<AppEnv>,
+  types: ReadonlySet<LiveEventType>,
+  credentials: () => ClaudeCredentialList,
+): LiveSource {
+  const { db, config, principal } = c.var;
+  return (push) => {
+    let timer: NodeJS.Timeout | undefined;
+    let reason: CredentialsChangeReason = "order";
+    const unsubscribe = liveEvents.subscribe((signal) => {
+      if (signal.kind === "environment") {
+        const { environmentId, change } = signal;
+        const type = `environment.${change}` as const;
+        if (!types.has(type) || !canUseEnv(principal, environmentId)) return;
+        push(() => {
+          if (type === "environment.deleted") {
+            return frame({ type, environmentId, environment: null });
+          }
+          const row = db
+            .select()
+            .from(environments)
+            .where(eq(environments.id, environmentId))
+            .get();
+          // gone by the time the stream got to it: its delete has a frame of its own
+          if (!row) return undefined;
+          return frame({
+            type,
+            environmentId,
+            environment: presentEnvironment(
+              db,
+              row,
+              config.spriteMemoryLimitMb,
+            ),
+          });
+        });
+        return;
+      }
+      if (
+        principal.role !== "admin" ||
+        !types.has("claude_credentials.changed")
+      ) {
+        return;
+      }
+      reason = signal.reason;
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        const last = reason;
+        push(() =>
+          frame({
+            type: "claude_credentials.changed",
+            reason: last,
+            data: credentials(),
+          }),
+        );
+      }, CREDENTIALS_COALESCE_MS);
+    });
+    return () => {
+      unsubscribe();
+      clearTimeout(timer);
+    };
+  };
+}
+
+const frame = (event: EnvironmentLiveEvent | CredentialsLiveEvent) => ({
+  event: event.type,
+  data: JSON.stringify(event),
+});
+
 const Cursor = EventCursor.transform((s) => Number(s.replace("evt_", "")));
 
 const filterQuery = {
@@ -74,6 +163,19 @@ const filterQuery = {
   agentId: z.string().optional(),
   after: Cursor.optional(),
 };
+
+/** `/v1/stream` also takes the live frames' types. */
+const streamFilterQuery = {
+  ...filterQuery,
+  types: z
+    .string()
+    .transform((s) => s.split(","))
+    .pipe(z.array(z.union([EventType, LiveEventType])))
+    .optional(),
+};
+
+const isLiveType = (type: string): type is LiveEventType =>
+  LiveEventType.safeParse(type).success;
 
 const query = <T extends z.ZodRawShape>(shape: T) =>
   zValidator("query", z.object(shape), (result, c) => {
@@ -125,6 +227,7 @@ const knownAgent = (
 export function accountEventRoutes(
   heartbeatMs: number,
   log: (line: string) => void,
+  credentials: () => ClaudeCredentialList,
 ) {
   return factory
     .createApp()
@@ -183,13 +286,25 @@ export function accountEventRoutes(
         }
       },
     )
-    .get("/stream", query(filterQuery), lastEventId, (c) => {
+    .get("/stream", query(streamFilterQuery), lastEventId, (c) => {
       const db = c.var.db;
       const { types, after, ...q } = c.req.valid("query");
       const { principal } = c.var;
       const agent = knownAgent(db, q.agentId, principal);
       if (!agent) return apiError(c, 404, "not_found", "no such agent");
-      const filter = { types, agentId: agent.agentId, principal };
+      // a filtered stream gets the live frames its types name; an unfiltered one gets them all
+      const liveTypes = new Set<LiveEventType>(
+        types
+          ? types.filter(isLiveType)
+          : q.agentId === undefined
+            ? LiveEventType.options
+            : [],
+      );
+      const filter = {
+        types: types?.filter((t): t is EventType => !isLiveType(t)),
+        agentId: agent.agentId,
+        principal,
+      };
       // a reconnecting EventSource keeps its original URL, so the header is the fresher cursor
       let cursor =
         c.req.valid("header")["last-event-id"] ?? after ?? latestEventId(db);
@@ -211,6 +326,7 @@ export function accountEventRoutes(
         heartbeatMs,
         (err) => log(`streaming account events failed: ${err}`),
         () => cursor,
+        liveTypes.size > 0 ? liveSource(c, liveTypes, credentials) : undefined,
       );
     });
 }

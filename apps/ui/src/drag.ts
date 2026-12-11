@@ -1,9 +1,14 @@
+import { reducedMotion } from "./motion.js";
+
+/** How a drop was made: a pointer drop says where the lifted row stood as it was let go. */
+export type Drop = { via: "pointer"; from: DOMRect } | { via: "keyboard" };
+
 /** Moves rows of the credential list by pointer (from the handle only) or by keyboard (on the handle). */
 export type DragHost = {
-  /** The list element; its `.srow` children each carry `data-name` and a `.grip` handle. */
+  /** The list element; its `.srow` children each carry `data-name`, `data-label` and a `.grip` handle. */
   list: HTMLElement;
-  /** The order of names after a drop that changed it, and the name that moved. */
-  onDrop: (order: string[], moved: string) => void;
+  /** The order of names after a drop that changed it, the name that moved, and how. */
+  onDrop: (order: string[], moved: string, how: Drop) => void;
   /** Text for the live region. */
   announce: (text: string) => void;
   /** True while a row is held, so the page doesn't rebuild the list under it. */
@@ -12,6 +17,8 @@ export type DragHost = {
 
 /** A pointer must move this far from where it went down before the row lifts. */
 export const DRAG_THRESHOLD = 4;
+/** A finger held still on the handle this long lifts the row. */
+export const HOLD_MS = 150;
 /** Within this many pixels of the window's top or bottom edge, the page scrolls. */
 const EDGE = 80;
 const SCROLL_STEP = 14;
@@ -22,6 +29,26 @@ const rowsOf = (list: HTMLElement) =>
   );
 
 const nameOf = (row: HTMLElement) => row.dataset.name ?? "";
+/** What a person hears a row called: its label, else its name. */
+const labelOf = (row: HTMLElement) => row.dataset.label ?? nameOf(row);
+
+/**
+ * Lets `change` move rows, then slides each row that moved from where it stood to its new slot.
+ * Under reduced motion the rows jump.
+ */
+function glide(rows: HTMLElement[], change: () => void) {
+  if (reducedMotion()) return change();
+  const before = new Map(rows.map((r) => [r, r.getBoundingClientRect().top]));
+  change();
+  for (const [row, top] of before) {
+    const dy = top - row.getBoundingClientRect().top;
+    if (Math.abs(dy) < 0.5 || typeof row.animate !== "function") continue;
+    row.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], {
+      duration: 200,
+      easing: "cubic-bezier(0.77, 0, 0.175, 1)",
+    });
+  }
+}
 
 /** The index a held row's centre falls at among the rows that stay put, by their midpoints. */
 export function targetIndex(centre: number, mids: number[]) {
@@ -43,6 +70,7 @@ type Pointer = {
   home?: HTMLElement | null;
   before?: string[];
   frame?: number;
+  hold?: ReturnType<typeof setTimeout>;
 };
 
 type Held = {
@@ -117,10 +145,15 @@ export function attachDrag(host: DragHost) {
     });
     const index = targetIndex(top + height / 2, mids);
     const next = others[index];
+    const placeholder = p.placeholder;
+    // the other rows slide to open the gap where the held row would land
     if (next) {
-      if (p.placeholder.nextElementSibling !== next) next.before(p.placeholder);
+      if (placeholder.nextElementSibling !== next)
+        glide(others, () => next.before(placeholder));
     } else if (others.length > 0) {
-      others[others.length - 1]?.after(p.placeholder);
+      const last = others[others.length - 1] as HTMLElement;
+      if (last.nextElementSibling !== placeholder)
+        glide(others, () => last.after(placeholder));
     }
     pin(p.switchEl);
   }
@@ -138,6 +171,7 @@ export function attachDrag(host: DragHost) {
   }
 
   function release(p: Pointer) {
+    clearTimeout(p.hold);
     cancelAnimationFrame(p.frame ?? 0);
     p.placeholder?.remove();
     p.row.classList.remove("lift");
@@ -184,10 +218,15 @@ export function attachDrag(host: DragHost) {
     p.lastY = e.clientY;
     if (!p.started) {
       if (Math.abs(e.clientY - p.startY) < DRAG_THRESHOLD) return;
-      lift(p);
-      scrollLoop(p);
+      start(p);
     }
     place(p);
+  }
+
+  function start(p: Pointer) {
+    clearTimeout(p.hold);
+    lift(p);
+    scrollLoop(p);
   }
 
   function onUp(e: PointerEvent) {
@@ -208,10 +247,11 @@ export function attachDrag(host: DragHost) {
     const changed = names.some((n, i) => n !== p.before?.[i]);
     // a drop outside the list, or one that changes nothing, puts the row back
     if (!inside || !changed) return putBack(p);
+    const from = p.row.getBoundingClientRect();
     release(p);
     pointer = undefined;
     setActive(false);
-    host.onDrop(names, nameOf(p.row));
+    host.onDrop(names, nameOf(p.row), { via: "pointer", from });
   }
 
   function onCancel(e: PointerEvent) {
@@ -235,7 +275,7 @@ export function attachDrag(host: DragHost) {
     const grip = (e.target as Element | null)?.closest<HTMLElement>(".grip");
     const row = grip?.closest<HTMLElement>(".srow");
     if (!grip || !row || row.parentElement !== list) return;
-    pointer = {
+    const p: Pointer = {
       row,
       grip,
       pointerId: e.pointerId,
@@ -244,6 +284,13 @@ export function attachDrag(host: DragHost) {
       offsetY: 0,
       started: false,
     };
+    pointer = p;
+    if (e.pointerType === "touch")
+      p.hold = setTimeout(() => {
+        if (pointer !== p || p.started) return;
+        start(p);
+        place(p);
+      }, HOLD_MS);
     try {
       grip.setPointerCapture?.(e.pointerId);
     } catch {
@@ -277,7 +324,7 @@ export function attachDrag(host: DragHost) {
     const grip = (e.target as Element | null)?.closest<HTMLElement>(".grip");
     const row = grip?.closest<HTMLElement>(".srow");
     if (!grip || !row || row.parentElement !== list || pointer) return;
-    const name = nameOf(row);
+    const name = labelOf(row);
     const total = rowsOf(list).length;
     if (!held) {
       if (e.key !== " " && e.key !== "Enter") return;
@@ -311,7 +358,7 @@ export function attachDrag(host: DragHost) {
       else row.before(sibling);
       pin(held.switchEl);
       grip.focus();
-      host.announce(`Moved ${name} to position ${position(row)} of ${total}`);
+      host.announce(`${name} moved to position ${position(row)} of ${total}`);
     } else if (e.key === " " || e.key === "Enter") {
       e.preventDefault();
       const after = rowsOf(list).map(nameOf);
@@ -319,16 +366,16 @@ export function attachDrag(host: DragHost) {
       endHold(!changed);
       host.announce(
         changed
-          ? `Dropped ${name} at position ${after.indexOf(name) + 1} of ${total}`
-          : `Dropped ${name} where it was, position ${after.indexOf(name) + 1} of ${total}`,
+          ? `Dropped ${name} at position ${position(row)} of ${total}`
+          : `Dropped ${name} where it was, position ${position(row)} of ${total}`,
       );
-      if (changed) host.onDrop(after, name);
+      if (changed) host.onDrop(after, nameOf(row), { via: "keyboard" });
     } else if (e.key === "Escape") {
       e.preventDefault();
       const h = held;
       endHold(true);
       host.announce(
-        `Put ${name} back at position ${h.before.indexOf(name) + 1} of ${total}`,
+        `Put ${name} back at position ${h.before.indexOf(nameOf(row)) + 1} of ${total}`,
       );
       grip.focus();
     }

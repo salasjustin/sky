@@ -11,6 +11,7 @@ import {
   UNKNOWN_RESET_MS,
 } from "./claude-credentials.js";
 import type { Config } from "./config.js";
+import { liveEvents } from "./live-events.js";
 
 const MESSAGES_URL = "https://api.anthropic.com/v1/messages";
 /** The cheapest model: the probe asks for one token. */
@@ -249,7 +250,10 @@ export function createUsageProbe({
       }
       failures.delete(name);
       const { usage } = answer;
-      if (usage) saveUsage(db, name, usage);
+      if (usage) {
+        saveUsage(db, name, usage);
+        liveEvents.credentialsChanged("usage");
+      }
       const windows = usage ? [usage.fiveHour, usage.sevenDay] : [];
       const full = windows.filter((w) => w !== null && w.utilization >= 1);
       const until = latestReset(full, now);

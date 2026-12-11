@@ -27,6 +27,7 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
       claudeOauthTokens: {},
       anthropicApiKey: undefined,
       anthropicApiKeys: {},
+      accountEmails: {},
       publicBaseUrl: "https://sky.example.com",
       runnerBundlePath: expect.stringMatching(/\/runner\.mjs$/),
       cliBundlePath: expect.stringMatching(/\/sky\.mjs$/),
@@ -436,6 +437,51 @@ test("an API key variable that names no usable key is refused by its variable na
     "SKY_ANTHROPIC_API_KEY_POOL",
     `SKY_ANTHROPIC_API_KEY_${"A".repeat(65)}`,
     "SKY_ANTHROPIC_API_KEY_NOT-A-NAME",
+  ]) {
+    const result = loadConfig({ ...required, [variable]: value });
+    expect(result).toEqual({
+      ok: false,
+      message: expect.stringContaining(`${variable} is invalid`),
+    });
+    if (!result.ok) expect(result.message).not.toContain(value);
+  }
+});
+
+test("account emails come from CLAUDE_OAUTH_EMAIL[_<NAME>] and SKY_ANTHROPIC_API_KEY_EMAIL[_<NAME>], by credential name", () => {
+  const result = loadConfig({
+    ...required,
+    CLAUDE_OAUTH_EMAIL: "default@example.com",
+    CLAUDE_OAUTH_EMAIL_WORK_2: "work@example.com",
+    SKY_ANTHROPIC_API_KEY: "plain-key-opaque",
+    SKY_ANTHROPIC_API_KEY_BACKUP: "backup-key-opaque",
+    SKY_ANTHROPIC_API_KEY_EMAIL: "billing@example.com",
+    SKY_ANTHROPIC_API_KEY_EMAIL_BACKUP: "backup@example.com",
+    CLAUDE_OAUTH_EMAIL_EMPTY: "",
+  });
+  expect(result.ok).toBe(true);
+  if (result.ok) {
+    expect(result.config.accountEmails).toEqual({
+      default: "default@example.com",
+      work_2: "work@example.com",
+      "api-key": "billing@example.com",
+      "api-key:backup": "backup@example.com",
+    });
+    // an email variable is never read as a key named `email` or `email_<name>`
+    expect(result.config.anthropicApiKeys).toEqual({
+      backup: "backup-key-opaque",
+    });
+    expect(result.config.anthropicApiKey).toBe("plain-key-opaque");
+  }
+});
+
+test("an email variable that names no usable credential is refused by its variable name, never its value", () => {
+  const value = "never-echoed@example.com";
+  for (const variable of [
+    "CLAUDE_OAUTH_EMAIL_DEFAULT",
+    "CLAUDE_OAUTH_EMAIL_POOL",
+    "CLAUDE_OAUTH_EMAIL_NOT-A-NAME",
+    "SKY_ANTHROPIC_API_KEY_EMAIL_DEFAULT",
+    `SKY_ANTHROPIC_API_KEY_EMAIL_${"A".repeat(65)}`,
   ]) {
     const result = loadConfig({ ...required, [variable]: value });
     expect(result).toEqual({

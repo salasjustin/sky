@@ -41,6 +41,7 @@ import { applyEnvWebhook } from "./environment-webhook.js";
 import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
 import { mintId } from "./ids.js";
+import { liveEvents } from "./live-events.js";
 import type { Previews } from "./previews.js";
 import {
   ensureAgy,
@@ -174,7 +175,12 @@ const webhookOf = (db: Db | Tx, row: EnvRow): Environment["webhook"] => {
     : null;
 };
 
-const present = (db: Db | Tx, row: EnvRow, serverMemoryLimitMb: number) => ({
+/** One environment as `GET /v1/environments` lists it. */
+export const presentEnvironment = (
+  db: Db | Tx,
+  row: EnvRow,
+  serverMemoryLimitMb: number,
+) => ({
   ...({
     id: row.id,
     name: row.name,
@@ -337,6 +343,27 @@ const envParam = zValidator(
   },
 );
 
+/**
+ * Publishes the environment a write route changed. Each write here answers 2xx only after its change
+ * commits, and refuses with anything else before writing, so the answer says whether to; a create
+ * names its environment in `Location`.
+ */
+const publishChange = factory.createMiddleware(async (c, next) => {
+  await next();
+  if (!c.res.ok) return;
+  const created = c.res.headers.get("Location")?.split("/").pop();
+  if (created) {
+    liveEvents.environmentChanged(created as EnvironmentId, "created");
+    return;
+  }
+  const id = c.req.param("id") as EnvironmentId | undefined;
+  if (!id) return;
+  liveEvents.environmentChanged(
+    id,
+    c.req.method === "DELETE" ? "deleted" : "updated",
+  );
+});
+
 /** `/v1/environments`; an issued key reads the ones on its list and changes none. */
 export function environmentRoutes(
   provisioner: Provisioner,
@@ -350,6 +377,9 @@ export function environmentRoutes(
       .on("POST", ["/", "/:id/retry", "/:id/rebuild"], adminOnly)
       .on(["PATCH", "DELETE"], "/:id", adminOnly)
       .on("PUT", "/:id/runtime", adminOnly)
+      .on("POST", ["/", "/:id/retry", "/:id/rebuild"], publishChange)
+      .on(["PATCH", "DELETE"], "/:id", publishChange)
+      .on("PUT", "/:id/runtime", publishChange)
       .get("/", (c) => {
         const { principal } = c.var;
         const rows = c.var.db
@@ -366,7 +396,11 @@ export function environmentRoutes(
         return c.json(
           {
             data: rows.map((row) =>
-              present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+              presentEnvironment(
+                c.var.db,
+                row,
+                c.var.config.spriteMemoryLimitMb,
+              ),
             ),
           },
           200,
@@ -454,7 +488,7 @@ export function environmentRoutes(
         provisioner.start(row);
         c.header("Location", `/v1/environments/${id}`);
         return c.json(
-          present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          presentEnvironment(c.var.db, row, c.var.config.spriteMemoryLimitMb),
           202,
         );
       })
@@ -465,7 +499,7 @@ export function environmentRoutes(
           : undefined;
         if (!row) return apiError(c, 404, "not_found", notFound);
         return c.json(
-          present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          presentEnvironment(c.var.db, row, c.var.config.spriteMemoryLimitMb),
           200,
         );
       })
@@ -629,7 +663,11 @@ export function environmentRoutes(
         }
         // what a webhook in the body did, so `sky apply` can tell a change from a no-op
         const presented = {
-          ...present(c.var.db, outcome.row, c.var.config.spriteMemoryLimitMb),
+          ...presentEnvironment(
+            c.var.db,
+            outcome.row,
+            c.var.config.spriteMemoryLimitMb,
+          ),
           ...(outcome.webhookChange && {
             webhookChange: outcome.webhookChange,
           }),
@@ -712,7 +750,7 @@ export function environmentRoutes(
             .get();
           if (!row) return apiError(c, 404, "not_found", notFound);
           return c.json(
-            present(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+            presentEnvironment(c.var.db, row, c.var.config.spriteMemoryLimitMb),
             200,
           );
         },
@@ -750,7 +788,11 @@ export function environmentRoutes(
         }
         provisioner.start(outcome.row);
         return c.json(
-          present(c.var.db, outcome.row, c.var.config.spriteMemoryLimitMb),
+          presentEnvironment(
+            c.var.db,
+            outcome.row,
+            c.var.config.spriteMemoryLimitMb,
+          ),
           202,
         );
       })
@@ -846,7 +888,7 @@ export function environmentRoutes(
           provisioner.start(outcome.row);
           return c.json(
             {
-              ...present(
+              ...presentEnvironment(
                 c.var.db,
                 outcome.row,
                 c.var.config.spriteMemoryLimitMb,

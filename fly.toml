@@ -9,6 +9,8 @@
 # Optional secrets (the README's "Claude credentials" explains them):
 #   CLAUDE_OAUTH_TOKEN_<NAME>  another subscription's token, named by <NAME> lowercased (CLAUDE_OAUTH_TOKEN_PERSONAL is "personal");
 #                              <NAME> is up to 64 letters, digits and _, and not DEFAULT or POOL; a bad name stops the API from booting
+#   CLAUDE_OAUTH_EMAIL[_<NAME>]  the account email shown for the default (or <NAME>) subscription; unset, Sky looks it up
+#   SKY_ANTHROPIC_API_KEY_EMAIL[_<NAME>]  the account email shown for `api-key` (or `api-key:<name>`); unset, none is shown
 #   SPRITES_TOKEN_BETA         key for the Sprites 2 beta org; without it a `sprites: v2` environment is refused at create
 #   SKY_ANTHROPIC_API_KEY      a pay-per-use Anthropic API key: `api-key`, assignable to an environment, and the fallback while
 #                              an environment's subscription is at its limit

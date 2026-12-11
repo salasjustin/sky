@@ -73,6 +73,7 @@ import type { Config } from "./config.js";
 import { open, runLaunchAad, seal } from "./crypto.js";
 import { mintId } from "./ids.js";
 import { LEASE_MS } from "./leases.js";
+import { liveEvents } from "./live-events.js";
 import { readMemory } from "./memory.js";
 import {
   AgyInstallError,
@@ -1460,6 +1461,7 @@ export function createLauncher({
       )
       .run();
     if (marked.changes > 0) {
+      liveEvents.environmentChanged(launch.envId);
       log(
         `sprite ${launch.spriteName} is gone; environment ${launch.envId} marked failed`,
       );
@@ -1752,6 +1754,7 @@ export function createLauncher({
   function markOutOfCredit(credential: string, runId: RunId): void {
     if (keysOutOfCredit.has(credential)) return;
     keysOutOfCredit.add(credential);
+    liveEvents.credentialsChanged("credit");
     log(
       `the Anthropic API key ${credential} is out of credit (${runId}); launches skip it until it is cleared or the API restarts`,
     );
@@ -1811,8 +1814,10 @@ export function createLauncher({
     );
     if (!credential) return undefined;
     const wasOut = keysOutOfCredit.delete(credential);
-    if (wasOut)
+    if (wasOut) {
       log(`the Anthropic API key ${credential} was cleared as having credit`);
+      liveEvents.credentialsChanged("credit");
+    }
     return { credential, wasOut };
   }
 

@@ -114,6 +114,7 @@ function makeWorld(): World {
 const INFO: Record<string, object> = {
   "default (hi@)": {
     kind: "subscription",
+    email: "justin@better.giving",
     limitedUntil: null,
     usage: {
       fiveHour: {
@@ -143,6 +144,7 @@ const INFO: Record<string, object> = {
 const credentials = (w: World) =>
   w.order.map((name, i) => ({
     name,
+    email: null,
     outOfCredit: false,
     ...INFO[name],
     position: i + 1,
@@ -349,18 +351,21 @@ test("a key without access says so in place of the content, and a key that can't
 
 // environments ----------------------------------------------------------------
 
-test("the home screen finds what is blocked, and the Environments tab and the page title carry the count", async () => {
+test("the home screen counts what is blocked in the pills, the Environments tab and the page title, under a hidden heading", async () => {
   signedIn(makeWorld());
   await vi.waitFor(() =>
     expect(key("tab-environments")?.textContent).toContain("2"),
   );
   expect(document.title).toBe("(2) Sky");
-  expect(q("h1")?.textContent).toBe(
-    "Two of 3 environments are blocked or not running",
-  );
-  expect(q(".stamp")?.textContent).toBe(`Updated ${clock(NOW)}`);
+  expect(q("h1")?.textContent).toBe("Environments");
+  expect(q("h1")?.className).toBe("sr");
+  expect(
+    [...root.querySelectorAll(".strip .pill")].map((p) => p.textContent),
+  ).toEqual(["Blocked2", "Running0", "Idle1"]);
+  expect(key("pill-blocked")?.className).toBe("pill hot");
+  expect(q(".stamp")).toBeNull();
   const labels = [...root.querySelectorAll(".gl")].map((e) => e.textContent);
-  expect(labels).toEqual(["Idle1"]);
+  expect(labels).toEqual(["Idle"]);
   // blocked first: the PM's wait, then the stall
   expect(
     [...root.querySelectorAll("[data-env]")].map((r) =>
@@ -369,13 +374,14 @@ test("the home screen finds what is blocked, and the Environments tab and the pa
   ).toEqual(["env_a", "env_b"]);
 });
 
-test("with nothing to attend to, the finding says so and no blocked rows show", async () => {
+test("with nothing to attend to, Blocked reads 0 in a tint pill and no blocked rows show", async () => {
   const w = makeWorld();
   w.agents = [];
   signedIn(w);
   await vi.waitFor(() =>
-    expect(q("h1")?.textContent).toBe("Nothing needs attention"),
+    expect(key("pill-blocked")?.textContent).toBe("Blocked0"),
   );
+  expect(key("pill-blocked")?.className).toBe("pill");
   expect(root.querySelectorAll("[data-env]")).toHaveLength(0);
   expect(document.title).toBe("Sky");
 });
@@ -556,12 +562,16 @@ test("the Subscriptions tab lists every credential in the order Sky uses them, t
   click("tab-subscriptions");
   await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
   expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
-  expect(q("h1")?.textContent).toBe("Default is used first");
-  expect(q('[data-name="work"]')?.textContent).toContain("Limited until");
+  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
+  expect(q("h1 span")?.textContent).toBe("justin@better.giving");
+  expect(q('[data-name="default (hi@)"] .nm')?.textContent).toBe(
+    "justin@better.giving",
+  );
+  expect(q('[data-name="work"] > .stt b')?.textContent).toBe("Limited");
   expect(q('[data-name="api-key"]')?.textContent).toContain("Out of credit");
   expect(text()).not.toMatch(/Weight|1st|2nd|Save weights|Use first/);
   expect(grip("proton").getAttribute("aria-label")).toBe(
-    "Move proton, position 2 of 4",
+    "Move proton, position 2 of 3",
   );
 });
 
@@ -574,7 +584,7 @@ test("a keyboard drop writes the whole order in one request, shows Saved with Un
     ["proton", "default (hi@)", "work", "api-key"],
   ]);
   expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]);
-  expect(q("h1")?.textContent).toBe("Proton is used first");
+  expect(q("h1")?.textContent).toBe("proton is used first");
   expect(q('[data-name="proton"] [data-key="undo"]')?.textContent).toBe("Undo");
   expect(q('[data-name="proton"] .cf')?.textContent).toContain("Saved");
   expect(w.order[0]).toBe("proton");
@@ -586,7 +596,7 @@ test("a keyboard drop writes the whole order in one request, shows Saved with Un
     ["default (hi@)", "proton", "work", "api-key"],
   ]);
   expect(text()).toContain("Saved");
-  expect(q("h1")?.textContent).toBe("Default is used first");
+  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
 });
 
 test("a failed write says Couldn't save, puts the list back, and Try again writes the move once more", async () => {
@@ -599,7 +609,7 @@ test("a failed write says Couldn't save, puts the list back, and Try again write
   expect(q('[data-name="proton"] [data-key="retry-save"]')?.textContent).toBe(
     "Try again",
   );
-  expect(q("h1")?.textContent).toBe("Default is used first");
+  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
   w.failWrites = false;
   click("retry-save");
   await vi.waitFor(() => expect(text()).toContain("Saved"));
@@ -698,7 +708,7 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
   const calls = await onSubscriptions(w);
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
   click("switch");
-  expect(q("h1")?.textContent).toBe("Default is preferred");
+  expect(q("h1")?.textContent).toBe("justin@better.giving is preferred");
   await vi.waitFor(() =>
     expect(q('[data-name="default (hi@)"] .cf')?.textContent).toContain(
       "Saved",
@@ -712,7 +722,7 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
   ).toEqual([JSON.stringify({ exhaustFirst: false })]);
   expect(w.exhaustFirst).toBe(false);
   expect(text()).toContain(
-    "Default is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out",
+    "Use is spread by what each has left, and API keys are used only once every subscription is out",
   );
 });
 
@@ -723,7 +733,7 @@ test("a failed switch goes back, says Couldn't save beside it, and Try again wri
   click("switch");
   await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
-  expect(q("h1")?.textContent).toBe("Default is used first");
+  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
   w.failWrites = false;
   click("retry-switch");
   await vi.waitFor(() =>
@@ -746,9 +756,7 @@ test("a key that can't read subscriptions, opened on #/subscriptions, lands on E
   w.deny = new Set(["/v1/claude-credentials"]);
   location.hash = "#/subscriptions";
   signedIn(w);
-  await vi.waitFor(() =>
-    expect(q("h1")?.textContent).toContain("environments are blocked"),
-  );
+  await vi.waitFor(() => expect(q('[data-env="env_a"]')).not.toBeNull());
   expect(key("tab-subscriptions")).toBeNull();
   expect(location.hash).toBe("");
 });
@@ -781,13 +789,13 @@ test("a failed credentials read on a #/subscriptions deep link shows an error wi
 const sse = (event: object, id = "1") =>
   `id: ${id}\ndata: ${JSON.stringify(event)}\n\n`;
 
-test("the stream: a frame moves an agent into the blocked rows, and Updated follows the clock while the stream is open", async () => {
+test("the stream: a frame moves an agent into the blocked rows, and the top bar says Live while it is open", async () => {
   const w = makeWorld();
   w.streamOn = true;
-  let t = NOW;
-  signedIn(w, { now: () => t });
+  signedIn(w);
   await vi.waitFor(() => expect(w.pipes.length).toBe(1));
-  await vi.waitFor(() => expect(q("h1")?.textContent).toContain("Two of 3"));
+  await vi.waitFor(() => expect(q(".live")?.textContent).toBe("Live"));
+  expect(q(".live")?.className).toBe("live");
   expect(text()).not.toContain("Offline");
   // bg-app was stalled; its run asks for an approval, so it moves to waiting
   w.pipes[0]?.push(
@@ -806,21 +814,15 @@ test("the stream: a frame moves an agent into the blocked rows, and Updated foll
       "Waiting on approval",
     ),
   );
-  // a minute on, the stream is still open, so the page knew it was current just now
-  t += 60_000;
-  await vi.waitFor(
-    () => expect(q(".stamp")?.textContent).toBe(`Updated ${clock(t)}`),
-    { timeout: 3_000 },
-  );
 });
 
-test("the stream dropping with the API gone shows Offline with a countdown; the time freezes; Retry now recovers", async () => {
+test("the stream dropping with the API gone shows Offline with a countdown and Reconnecting in the top bar; the time freezes; Retry now recovers", async () => {
   const w = makeWorld();
   w.streamOn = true;
   let t = NOW;
   signedIn(w, { now: () => t, baseDelayMs: 20_000 });
   await vi.waitFor(() => expect(w.pipes.length).toBe(1));
-  await vi.waitFor(() => expect(text()).toContain("Updated"));
+  await vi.waitFor(() => expect(q(".live")?.textContent).toBe("Live"));
   t += 7 * MIN;
   w.down = true;
   w.pipes[0]?.close();
@@ -830,7 +832,11 @@ test("the stream dropping with the API gone shows Offline with a countdown; the 
     `This page shows what it had at ${clock(NOW + 7 * MIN)}.`,
   );
   expect(text()).toContain("Retrying in 20 seconds");
-  expect(q(".stamp")?.textContent).toBe(`Last update ${clock(NOW + 7 * MIN)}`);
+  expect(q(".live")?.textContent).toBe("Reconnecting");
+  expect(q(".live")?.className).toBe("live off");
+  // the durations turned to "since", but no row changed: none flashes
+  expect(root.querySelector("[data-env][data-fx-flash]")).toBeNull();
+  expect(q(".lostwrap")?.hasAttribute("data-fx-enter")).toBe(true);
   // what it had is still there, with durations as "since"
   expect(q('[data-env="env_a"] .for')?.textContent).toBe(
     `since ${clock(NOW - 42 * MIN)}`,
@@ -843,6 +849,7 @@ test("the stream dropping with the API gone shows Offline with a countdown; the 
   click("retry");
   await vi.waitFor(() => expect(text()).not.toContain("Offline"));
   await vi.waitFor(() => expect(w.pipes.length).toBe(2));
+  await vi.waitFor(() => expect(q(".live")?.textContent).toBe("Live"));
 });
 
 test("an unreachable API at the start shows the offline banner rather than a blank page", async () => {
@@ -858,10 +865,7 @@ test("with no environments the page says so and how to make one, with no table",
   w.envs = [];
   w.agents = [];
   signedIn(w);
-  await vi.waitFor(() =>
-    expect(q("h1")?.textContent).toBe("No environments yet"),
-  );
-  expect(text()).toContain("run sky apply");
+  await vi.waitFor(() => expect(text()).toContain("run sky apply"));
   expect(q(".cols")).toBeNull();
   expect(document.title).toBe("Sky");
 });
@@ -928,7 +932,7 @@ test("while offline the page is not rebuilt each second: only the countdown chan
   let t = NOW;
   signedIn(w, { now: () => t, baseDelayMs: 20_000 });
   await vi.waitFor(() => expect(w.pipes.length).toBe(1));
-  await vi.waitFor(() => expect(text()).toContain("Updated"));
+  await vi.waitFor(() => expect(q(".live")?.textContent).toBe("Live"));
   w.down = true;
   w.pipes[0]?.close();
   await vi.waitFor(() => expect(text()).toContain("Retrying in 20 seconds"));
@@ -1013,4 +1017,318 @@ test("the Environments table gives each cell its column name for a screen reader
   expect(table?.querySelectorAll('[role="rowgroup"]').length).toBeGreaterThan(
     0,
   );
+});
+
+// live state frames, and updates that keep the page in place ------------------
+
+/** A state frame as the stream sends it: no id, its type as the SSE event. */
+const liveFrame = (event: { type: string; [field: string]: unknown }) =>
+  `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+
+async function streaming(w: World, deps: AppDeps = {}) {
+  w.streamOn = true;
+  const calls = signedIn(w, deps);
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(q('[data-env="env_a"]')).not.toBeNull());
+  return calls;
+}
+
+test("environment frames add, change and remove an environment in place, and the pills follow", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  const rowA = q('[data-env="env_a"]');
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "environment.created",
+      environmentId: "env_d",
+      environment: {
+        id: "env_d",
+        name: "kru-docs",
+        status: "ready",
+        owner: null,
+        createdAt: ago(1),
+      },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(q(".names")?.textContent).toContain("kru-docs"),
+  );
+  expect(key("pill-idle")?.textContent).toBe("Idle2");
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "environment.updated",
+      environmentId: "env_a",
+      environment: { ...envs[0], owner: "Marcus" },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_a"] .pm')?.textContent).toBe("Marcus"),
+  );
+  // the row that changed is the same row, patched
+  expect(q('[data-env="env_a"]')).toBe(rowA);
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "environment.deleted",
+      environmentId: "env_d",
+      environment: null,
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(q(".names")?.textContent).not.toContain("kru-docs"),
+  );
+  expect(key("pill-idle")?.textContent).toBe("Idle1");
+});
+
+test("a credentials frame replaces the list: names, order and the switch follow at once", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  location.hash = "#/subscriptions";
+  signedIn(w);
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
+  w.order = ["proton", "default (hi@)", "work", "api-key"];
+  w.exhaustFirst = false;
+  const data = credentials(w).map((c) =>
+    c.name === "proton" ? { ...c, email: "salasjustin@proton.me" } : c,
+  );
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "claude_credentials.changed",
+      reason: "order",
+      data: { data, exhaustFirst: false },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]),
+  );
+  expect(q('[data-name="proton"] .nm')?.textContent).toBe(
+    "salasjustin@proton.me",
+  );
+  expect(q("h1")?.textContent).toBe("salasjustin@proton.me is preferred");
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+});
+
+test("a credentials frame doesn't rebuild the list under a held row, and keeps a move whose write is still out", async () => {
+  const w = makeWorld();
+  w.streamOn = true;
+  location.hash = "#/subscriptions";
+  signedIn(w);
+  await vi.waitFor(() => expect(w.pipes.length).toBe(1));
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
+  const frame = () =>
+    liveFrame({
+      type: "claude_credentials.changed",
+      reason: "usage",
+      data: { data: credentials(w), exhaustFirst: true },
+    });
+  // held: the frame waits for the drop
+  grip("proton").focus();
+  press("proton", " ");
+  press("proton", "ArrowUp");
+  w.pipes[0]?.push(frame());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]);
+  press("proton", "Escape");
+  expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
+  // a write in flight: the server's older order in a frame doesn't undo the move on screen
+  let release: () => void = () => {};
+  w.holdNext = new Promise((resolve) => {
+    release = resolve;
+  });
+  moveUp("work", 1);
+  await vi.waitFor(() =>
+    expect(rowNames()).toEqual(["default (hi@)", "work", "proton", "api-key"]),
+  );
+  w.pipes[0]?.push(frame());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(rowNames()).toEqual(["default (hi@)", "work", "proton", "api-key"]);
+  release();
+  await vi.waitFor(() => expect(text()).toContain("Saved"));
+});
+
+test("on each wall-clock minute the durations move in place: the same nodes, new text", async () => {
+  const w = makeWorld();
+  let t = NOW;
+  signedIn(w, { now: () => t });
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_a"] .for')?.textContent).toBe("42 min"),
+  );
+  const cell = q('[data-env="env_a"] .for');
+  const textNode = cell?.firstChild;
+  const row = q('[data-env="env_a"]');
+  t += 60_000;
+  await vi.waitFor(() => expect(cell?.textContent).toBe("43 min"), {
+    timeout: 3_000,
+  });
+  expect(cell?.firstChild).toBe(textNode);
+  expect(q('[data-env="env_a"]')).toBe(row);
+  expect(q('[data-env="env_a"] .for')).toBe(cell);
+});
+
+test("a subscription's time left counts down on the minute, in place", async () => {
+  let t = NOW;
+  await onSubscriptions(makeWorld(), { now: () => t });
+  const left = q('[data-name="default (hi@)"] .m5 .left');
+  expect(left?.textContent).toBe("2h 40m left");
+  t += 60_000;
+  await vi.waitFor(() => expect(left?.textContent).toBe("2h 39m left"), {
+    timeout: 3_000,
+  });
+  expect(q('[data-name="default (hi@)"] .m5 .left')).toBe(left);
+});
+
+test("a stream update keeps the focused control and the rows it didn't change as the same nodes", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  const button = key("copy-env_a") as HTMLElement;
+  button.focus();
+  const header = q(".top");
+  w.pipes[0]?.push(
+    sse({
+      id: "e1",
+      agentId: "agt_b",
+      environmentId: "env_b",
+      runId: "run_b",
+      ts: new Date(NOW).toISOString(),
+      type: "run.waiting",
+      payload: { request: { kind: "approval" } },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_b"] .st b')?.textContent).toBe(
+      "Waiting on approval",
+    ),
+  );
+  expect(key("copy-env_a")).toBe(button);
+  expect(document.activeElement).toBe(button);
+  expect(q(".top")).toBe(header);
+});
+
+test("a pill filters the page to its group and pressing it again clears it", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("pill-blocked")).not.toBeNull());
+  click("pill-idle");
+  expect(key("pill-idle")?.getAttribute("aria-pressed")).toBe("true");
+  expect(q('[data-env="env_a"]')).toBeNull();
+  expect(q(".names")?.textContent).toBe("trail");
+  click("pill-blocked");
+  expect(key("pill-idle")?.getAttribute("aria-pressed")).toBe("false");
+  expect(key("pill-blocked")?.getAttribute("aria-pressed")).toBe("true");
+  expect(q('[data-env="env_a"]')).not.toBeNull();
+  expect(q(".names")).toBeNull();
+  click("pill-blocked");
+  expect(key("pill-blocked")?.getAttribute("aria-pressed")).toBe("false");
+  expect(q(".names")).not.toBeNull();
+});
+
+// motion ----------------------------------------------------------------------
+
+const ended = (el: Element, animationName: string) =>
+  el.dispatchEvent(
+    Object.assign(new Event("animationend", { bubbles: true }), {
+      animationName,
+    }),
+  );
+
+const waiting = () =>
+  sse({
+    id: "e1",
+    agentId: "agt_b",
+    environmentId: "env_b",
+    runId: "run_b",
+    ts: new Date(NOW).toISOString(),
+    type: "run.waiting",
+    payload: { request: { kind: "approval" } },
+  });
+
+test("a stream update flashes the row it changed, and the mark comes off when the flash ends", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  w.pipes[0]?.push(waiting());
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_b"]')?.hasAttribute("data-fx-flash")).toBe(true),
+  );
+  expect(q('[data-env="env_a"]')?.hasAttribute("data-fx-flash")).toBe(false);
+  ended(q('[data-env="env_b"]') as HTMLElement, "fx-flash");
+  expect(q('[data-env="env_b"]')?.hasAttribute("data-fx-flash")).toBe(false);
+});
+
+test("a hidden tab pauses the ring and takes updates without motion", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  document.dispatchEvent(new Event("visibilitychange"));
+  expect(root.hasAttribute("data-hidden")).toBe(true);
+  w.pipes[0]?.push(waiting());
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_b"] .st b')?.textContent).toBe(
+      "Waiting on approval",
+    ),
+  );
+  expect(
+    root.querySelector("[data-env][data-fx-flash], [data-env] [data-fx-fade]"),
+  ).toBeNull();
+  hidden.mockReturnValue(false);
+  document.dispatchEvent(new Event("visibilitychange"));
+  expect(root.hasAttribute("data-hidden")).toBe(false);
+});
+
+test("a keyboard drop shows Saved and Undo at once, with no reveal and no settle", async () => {
+  await onSubscriptions(makeWorld());
+  moveUp("proton", 1);
+  await vi.waitFor(() => expect(q(".cfw")).not.toBeNull());
+  expect(q(".cfw")?.hasAttribute("data-fx-enter")).toBe(false);
+  expect(q('[data-name="proton"]')?.hasAttribute("data-fx-settle")).toBe(false);
+  // what is said names the row as it is shown
+  expect(liveText()).toContain("proton");
+});
+
+test("a pointer drop settles the row and reveals Saved and Undo under its name", async () => {
+  const w = makeWorld();
+  await onSubscriptions(w);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      const el = this as HTMLElement;
+      const list = q(".slist") as HTMLElement;
+      const rect = (top: number, height = 100) => ({
+        top,
+        bottom: top + height,
+        height,
+        left: 0,
+        right: 1000,
+        width: 1000,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      });
+      if (el === list) return rect(100, list.children.length * 100);
+      if (el.classList.contains("lift"))
+        return rect(Number.parseFloat(el.style.top || "0"));
+      const flow = [...list.children].filter(
+        (c) => !c.classList.contains("lift"),
+      );
+      const at = flow.indexOf(el);
+      return at === -1 ? rect(0, 0) : rect(100 + at * 100);
+    },
+  );
+  const event = (type: string, y: number) =>
+    Object.assign(
+      new MouseEvent(type, {
+        clientX: 500,
+        clientY: y,
+        button: 0,
+        bubbles: true,
+      }),
+      { pointerId: 1 },
+    );
+  grip("work").dispatchEvent(event("pointerdown", 350));
+  document.dispatchEvent(event("pointermove", 300));
+  document.dispatchEvent(event("pointermove", 120));
+  document.dispatchEvent(event("pointerup", 120));
+  await vi.waitFor(() =>
+    expect(q('[data-name="work"] .cfw')?.hasAttribute("data-fx-enter")).toBe(
+      true,
+    ),
+  );
+  expect(q('[data-name="work"]')?.hasAttribute("data-fx-settle")).toBe(true);
 });

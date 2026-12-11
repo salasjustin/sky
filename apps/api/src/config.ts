@@ -111,6 +111,11 @@ export type Config = {
   anthropicApiKey: string | undefined;
   /** Named pay-per-use keys, `SKY_ANTHROPIC_API_KEY_<NAME>` by lowercased name; the plain key is not among them. */
   anthropicApiKeys: Record<string, string>;
+  /**
+   * Account emails set by hand, by credential name (`default`, a subscription's, `api-key`,
+   * `api-key:<name>`): `CLAUDE_OAUTH_EMAIL[_<NAME>]` and `SKY_ANTHROPIC_API_KEY_EMAIL[_<NAME>]`.
+   */
+  accountEmails: Record<string, string>;
   publicBaseUrl: string;
   runnerBundlePath: string;
   cliBundlePath: string;
@@ -139,7 +144,10 @@ type Env = Record<string, string | undefined>;
 const RETIRED_SETTINGS = ["WAIT_TIMEOUT_MINUTES"];
 
 const NAMED_TOKEN = /^CLAUDE_OAUTH_TOKEN_(.+)$/;
-const NAMED_API_KEY = /^SKY_ANTHROPIC_API_KEY_(.+)$/;
+// SKY_ANTHROPIC_API_KEY_EMAIL[_<NAME>] is a key's account email, not a key named `email`
+const NAMED_API_KEY = /^SKY_ANTHROPIC_API_KEY_(?!EMAIL(?:_|$))(.+)$/;
+const NAMED_EMAIL = /^CLAUDE_OAUTH_EMAIL_(.+)$/;
+const NAMED_API_KEY_EMAIL = /^SKY_ANTHROPIC_API_KEY_EMAIL_(.+)$/;
 
 /**
  * The named credentials in `env` that `pattern` matches, by lowercased name, and the variables whose
@@ -165,6 +173,22 @@ function namedClaudeTokens(env: Env, pattern: RegExp = NAMED_TOKEN) {
   return { tokens, invalid };
 }
 
+/** Hand-set account emails by credential name, and the variables whose names can't be a credential's. */
+function accountEmails(env: Env) {
+  const subscriptions = namedClaudeTokens(env, NAMED_EMAIL);
+  const keys = namedClaudeTokens(env, NAMED_API_KEY_EMAIL);
+  const emails: Record<string, string> = { ...subscriptions.tokens };
+  for (const [name, email] of Object.entries(keys.tokens)) {
+    emails[`api-key:${name}`] = email;
+  }
+  if (env.CLAUDE_OAUTH_EMAIL)
+    emails[DEFAULT_CLAUDE_CREDENTIAL] = env.CLAUDE_OAUTH_EMAIL;
+  if (env.SKY_ANTHROPIC_API_KEY_EMAIL) {
+    emails["api-key"] = env.SKY_ANTHROPIC_API_KEY_EMAIL;
+  }
+  return { emails, invalid: [...subscriptions.invalid, ...keys.invalid] };
+}
+
 /**
  * A union no branch matched reports one issue at the union, "Invalid input"; its branches' own
  * issues, with their full paths, are what name the field that's wrong.
@@ -187,10 +211,12 @@ export function loadConfig(
   const parsed = configSchema.safeParse(env);
   const named = namedClaudeTokens(env);
   const namedKeys = namedClaudeTokens(env, NAMED_API_KEY);
+  const emails = accountEmails(env);
   if (
     parsed.success &&
     named.invalid.length === 0 &&
-    namedKeys.invalid.length === 0
+    namedKeys.invalid.length === 0 &&
+    emails.invalid.length === 0
   ) {
     const e = parsed.data;
     return {
@@ -205,6 +231,7 @@ export function loadConfig(
         claudeOauthTokens: named.tokens,
         anthropicApiKey: env.SKY_ANTHROPIC_API_KEY || undefined,
         anthropicApiKeys: namedKeys.tokens,
+        accountEmails: emails.emails,
         publicBaseUrl: e.PUBLIC_BASE_URL,
         runnerBundlePath: e.RUNNER_BUNDLE_PATH,
         cliBundlePath: e.CLI_BUNDLE_PATH,
@@ -249,6 +276,12 @@ export function loadConfig(
     ...namedKeys.invalid.map(
       (variable) =>
         `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is SKY_ANTHROPIC_API_KEY) or "pool"`,
+    ),
+  );
+  problems.push(
+    ...emails.invalid.map(
+      (variable) =>
+        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is the variable without a name) or "pool"`,
     ),
   );
   return { ok: false, message: `invalid config: ${problems.join("; ")}` };

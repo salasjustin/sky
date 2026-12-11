@@ -12,6 +12,7 @@ import { eq, sql } from "drizzle-orm";
 import { storeEnv } from "./base-profile.js";
 import { ensureMemoryCap } from "./cgroup.js";
 import type { Config } from "./config.js";
+import { liveEvents } from "./live-events.js";
 import { type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import { cloneUrl } from "./remote.js";
 import type { BundleInstaller } from "./runner-bundle.js";
@@ -785,6 +786,7 @@ export function createProvisioner({
         .set({ ...statusTo("ready"), checkpointId, failureStep: null })
         .where(eq(environments.id, env.id))
         .run();
+      liveEvents.environmentChanged(env.id);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       db.update(environments)
@@ -798,6 +800,7 @@ export function createProvisioner({
         })
         .where(eq(environments.id, env.id))
         .run();
+      liveEvents.environmentChanged(env.id);
     }
   }
 
@@ -824,12 +827,15 @@ export const statusTo = (status: EnvironmentStatus) => ({
  * failed at the step it was in, `create` when it never started one.
  */
 export function failInterruptedProvisioning(db: Db): void {
-  db.update(environments)
+  const failed = db
+    .update(environments)
     .set({
       ...statusTo("failed"),
       failureStep: sql`coalesce(${environments.failureStep}, 'create')`,
       failureStderr: INTERRUPTED,
     })
     .where(eq(environments.status, "provisioning"))
-    .run();
+    .returning({ id: environments.id })
+    .all();
+  for (const { id } of failed) liveEvents.environmentChanged(id);
 }

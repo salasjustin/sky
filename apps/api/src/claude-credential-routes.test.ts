@@ -4,8 +4,11 @@ import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
 import { claudeWeights, type Db, environments, migrate, openDb } from "@sky/db";
 import { CreatedApiKey, type EnvironmentId } from "@sky/shared";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { HttpResponse, http } from "msw";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
+import { PROFILE_URL } from "./claude-email.js";
 import type { Config } from "./config.js";
 import { spritesToken, stubSprites, testConfig } from "./testing/sprites.js";
 
@@ -340,4 +343,52 @@ test("an API key's weight is set only through the order: its own weight route is
   );
   expect(del.status).toBe(404);
   expect(storedWeightsByName()["api-key"]).toBe(40);
+});
+
+test("each credential carries its account email: one set in the env, else a subscription's looked-up profile email, else null", async () => {
+  const asked: (string | null)[] = [];
+  server.use(
+    http.get(PROFILE_URL, ({ request }) => {
+      asked.push(request.headers.get("authorization"));
+      return request.headers.get("authorization") ===
+        "Bearer personal-email-opaque"
+        ? HttpResponse.json({ account: { email: "me@example.com" } })
+        : new HttpResponse(null, { status: 403 });
+    }),
+  );
+  // tokens of their own: lookups the earlier tests' apps started can land during this one
+  buildApp({
+    claudeOauthToken: "default-email-opaque",
+    claudeOauthTokens: {
+      personal: "personal-email-opaque",
+      work: "work-email-opaque",
+    },
+    accountEmails: {
+      work: "work@example.com",
+      "api-key:backup": "backup@example.com",
+    },
+  });
+  const emails = async () => {
+    const res = await call(admin, "GET", "/v1/claude-credentials");
+    const { data } = (await res.json()) as {
+      data: { name: string; email: string | null }[];
+    };
+    return Object.fromEntries(data.map((e) => [e.name, e.email]));
+  };
+  // the first list never waits on Anthropic
+  expect(await emails()).toEqual({
+    default: null,
+    personal: null,
+    work: "work@example.com",
+    "api-key": null,
+    "api-key:backup": "backup@example.com",
+  });
+  await vi.waitFor(async () =>
+    expect((await emails()).personal).toBe("me@example.com"),
+  );
+  // the env's email is never looked up, and neither is an API key's
+  expect(asked.filter((a) => a?.includes("email-opaque")).sort()).toEqual([
+    "Bearer default-email-opaque",
+    "Bearer personal-email-opaque",
+  ]);
 });

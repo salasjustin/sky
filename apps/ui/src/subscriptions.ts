@@ -1,10 +1,10 @@
-import { dayAndTime } from "./time.js";
-
 export type Window = { utilization: number; resetsAt: string | null };
 
 export type Credential = {
   name: string;
   kind: "subscription" | "api-key";
+  /** The account's email; null while the server knows none. */
+  email: string | null;
   limitedUntil: string | null;
   outOfCredit: boolean;
   /** Where Sky uses it among every credential, from 1; null from a server that doesn't say. */
@@ -22,13 +22,9 @@ export function displayName(c: Pick<Credential, "name" | "kind">) {
   return named ? `API key ${named}` : "API key";
 }
 
-/** "default (hi@)" reads "Default" at the start of a sentence. */
-export const sentenceCase = (text: string) =>
-  text.charAt(0).toUpperCase() + text.slice(1);
-
-/** The name as a sentence says it: "default (hi@)" is "Default", an account's address left out. */
-const spoken = (c: Pick<Credential, "name" | "kind">) =>
-  sentenceCase(displayName(c).replace(/\s*\([^)]*\)\s*$/, ""));
+/** How a row names a credential: its account's email, else its name. */
+export const accountName = (c: Pick<Credential, "name" | "kind" | "email">) =>
+  c.email ?? displayName(c);
 
 /** Every credential in the order Sky uses them: by the server's position, else as listed. */
 export function inOrder(list: Credential[]): Credential[] {
@@ -51,6 +47,14 @@ export function move<T>(order: readonly T[], from: number, to: number): T[] {
   return next;
 }
 
+/** The order split in two: subscriptions, then the API keys used once every subscription is out. */
+export function grouped(order: Credential[]) {
+  return {
+    subscriptions: order.filter((c) => c.kind !== "api-key"),
+    apiKeys: order.filter((c) => c.kind === "api-key"),
+  };
+}
+
 export const sameOrder = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((name, i) => name === b[i]);
 
@@ -59,33 +63,34 @@ export const isLimited = (c: Credential, now: number) =>
 
 export type Status =
   | { kind: "available" }
-  | { kind: "limited"; until: string }
+  | { kind: "limited"; until: number }
   | { kind: "no-credit" };
 
 export function statusOf(c: Credential, now: number): Status {
   if (c.outOfCredit) return { kind: "no-credit" };
   if (isLimited(c, now) && c.limitedUntil)
-    return { kind: "limited", until: dayAndTime(Date.parse(c.limitedUntil)) };
+    return { kind: "limited", until: Date.parse(c.limitedUntil) };
   return { kind: "available" };
 }
 
-/** The heading: names the top row, and whether it is used up first or only preferred. */
-export function heading(order: Credential[], exhaustFirst: boolean) {
+/** The heading: the top row's name, which the page sets apart, and the words after it. */
+export function heading(
+  order: Credential[],
+  exhaustFirst: boolean,
+): { name: string | null; rest: string } {
   const top = order[0];
-  if (!top) return "No credentials";
-  const name = spoken(top);
-  if (exhaustFirst) return `${name} is used first`;
+  if (!top) return { name: null, rest: "No credentials" };
+  if (exhaustFirst) return { name: accountName(top), rest: " is used first" };
   // with the switch off an API key is the last resort, wherever it is ranked
   return top.kind === "api-key"
-    ? "Subscriptions are preferred"
-    : `${name} is preferred`;
+    ? { name: null, rest: "Subscriptions are preferred" }
+    : { name: accountName(top), rest: " is preferred" };
 }
 
-/** The line under the switch. */
+/** The line under the switch, which sits on the top row and so needs no name. */
 export function switchNote(top: Credential, exhaustFirst: boolean) {
-  const name = spoken(top);
-  if (exhaustFirst) return `${name} is used until it's limited, then the next`;
+  if (exhaustFirst) return "Used until it's limited, then the next";
   return top.kind === "api-key"
     ? "Subscriptions come first, spread by what each has left. API keys are used only once every subscription is out"
-    : `${name} is preferred. Use is spread by what each has left, and API keys are used only once every subscription is out`;
+    : "Use is spread by what each has left, and API keys are used only once every subscription is out";
 }

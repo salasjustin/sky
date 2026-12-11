@@ -11,6 +11,7 @@ import {
 } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import type { Config } from "./config.js";
+import { liveEvents } from "./live-events.js";
 
 /** What a run's Claude session authenticates with; `credential` is the name recorded on the run. */
 export type ClaudeAuth =
@@ -332,14 +333,16 @@ export function markLimited(db: Db, credential: string, until: Date): void {
       set: { limitedUntil },
     })
     .run();
+  liveEvents.credentialsChanged("limit");
 }
 
 /** Deletes the subscription's stored limit; whether it had one. */
 export function clearLimit(db: Db, credential: string): boolean {
-  return (
+  const cleared =
     db.delete(claudeLimits).where(eq(claudeLimits.credential, credential)).run()
-      .changes > 0
-  );
+      .changes > 0;
+  if (cleared) liveEvents.credentialsChanged("limit");
+  return cleared;
 }
 
 /**
