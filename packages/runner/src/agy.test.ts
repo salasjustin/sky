@@ -728,11 +728,70 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           .map((e) => e.payload.message)
           .filter((m) => m.includes("no reading of"));
 
-      test("a read-only tool is allowed with no one asked and no warning, even under a policy that names it", async () => {
-        expect(await tool("view_file", ["view_file"])).toBe(0);
+      const inWorktree = (name: string) =>
+        join(root, "worktrees", "agt_1", name);
+
+      test("read_file of a path inside the worktree is allowed with no one asked and no warning, even under a policy that names Read", async () => {
+        expect(
+          await tool("read_file", ["Read"], {
+            Path: inWorktree("README"),
+            StartLine: 1,
+            EndLine: 20,
+          }),
+        ).toBe(0);
         expect(hookDecisions()).toEqual([{ decision: "allow" }]);
         expect(ofType("run.waiting")).toHaveLength(0);
         expect(unknownWarnings()).toEqual([]);
+      });
+
+      test("read_file of the OAuth token file is held as a Read of that path, whatever the policy says, and a denial stops it", async () => {
+        decide = () => "deny";
+        const path = agyTokenFileOf({ HOME: home });
+        expect(await tool("read_file", [], { Path: path })).toBe(0);
+        expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+          expect.objectContaining({ toolName: "Read", toolSummary: path }),
+        ]);
+        expect(hookDecisions()).toEqual([
+          { decision: "deny", reason: "The user denied this call." },
+        ]);
+        expect(unknownWarnings()).toEqual([]);
+      });
+
+      test("read_file of a path outside the worktree runs when the person approves it", async () => {
+        expect(
+          await tool("read_file", [], { Path: join(root, "origin", "README") }),
+        ).toBe(0);
+        expect(ofType("run.waiting")).toHaveLength(1);
+        expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+      });
+
+      test("search_web is judged under its own name, not allowed on a fast path, and isn't warned of", async () => {
+        decide = () => "deny";
+        expect(
+          await tool("search_web", ["search_web"], { query: "agy hooks" }),
+        ).toBe(0);
+        expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+          expect.objectContaining({ toolName: "search_web" }),
+        ]);
+        expect(hookDecisions()).toEqual([
+          { decision: "deny", reason: "The user denied this call." },
+        ]);
+        expect(unknownWarnings()).toEqual([]);
+      });
+
+      test("a write_file with agy's real keys (Path, Content, Overwrite) is a Write of that path, held and approved", async () => {
+        const path = inWorktree("made.txt");
+        expect(
+          await tool("write_file", ["Write"], {
+            Path: path,
+            Content: "sky-probe-write",
+            Overwrite: true,
+          }),
+        ).toBe(0);
+        expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+          expect.objectContaining({ toolName: "Write", toolSummary: path }),
+        ]);
+        expect(hookDecisions()).toEqual([{ decision: "allow" }]);
       });
 
       test("a tool Sky doesn't know is judged under its own name: held when the policy names it, with its name in the request", async () => {
@@ -765,7 +824,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           ["invoke_subagent", {}],
           ["schedule", {}],
           ["run_command", { CommandLine: "touch made.txt" }],
-          ["view_file", {}],
+          ["read_file", { Path: join(root, "worktrees", "agt_1", "README") }],
         ]);
         expect(await run("rawcalls")).toBe(0);
         // every call reached the hook and ran, so the warnings below are of five calls, not of one

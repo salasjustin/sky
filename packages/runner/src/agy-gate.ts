@@ -13,7 +13,7 @@
  *   agy → ~/.gemini/config/hooks.json → the hook script → `runner.mjs agy-hook` (`agy-hook.ts`)
  *       → this run's gate socket → `judge` in `fx.ts` (the environment's approval policy, the person)
  *
- * The hook matches every tool. A tool known to be read-only is allowed at the socket; any other is judged
+ * The hook matches every tool. A `read_file` inside the worktree is allowed at the socket; any other call is judged
  * by the policy under its own name, so what agy adds later is held when the policy names it. What agy runs
  * unasked is the call the policy `run`s or auto-approves, as on a Claude Code run; every other call waits
  * for a person in the inbox, and a denial stops it with the person's reason.
@@ -27,6 +27,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -34,7 +35,7 @@ import {
   writeSync,
 } from "node:fs";
 import net from "node:net";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { isRecord, textOf } from "./acp.js";
 import type { FxToolCall } from "./fx.js";
 
@@ -52,33 +53,34 @@ export const AGY_GATED_TOOLS = [
   "delete_file",
 ] as const;
 /**
- * agy's tools that neither write nor run anything, named as agy 1.5.28's binary names them. The runner
- * answers these `allow` at the socket without asking the policy or anyone, so `approvalPolicy` can't hold
- * them, and no path they name is checked: they can read outside the worktree. A read-heavy run makes one
- * of these calls after another, and none may wait behind an approval. Everything else, known or not, goes
- * to the policy under its own name.
+ * The one tool measured on agy 1.5.28 over ACP that reads and nothing else. It reads any absolute `Path`,
+ * so the runner answers it `allow` at the socket, without asking the policy or anyone, only when that
+ * path is inside the run's worktree (`readsInsideWorktree`): a read-heavy run makes one of these calls
+ * after another, and none may wait behind an approval. A read of anything else goes to the policy as a
+ * `Read` of that path, and is held for a person, as on a Claude Code run.
  */
-export const AGY_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "view_file",
-  "view_file_outline",
-  "view_code_item",
-  "list_dir",
-  "grep_search",
-  "find_by_name",
-  "code_search",
-  "command_status",
-]);
+export const AGY_READ_TOOL = "read_file";
 
-/** Whether `toolName` is one Sky has a reading of: a gated tool or a read-only one. Any other is new to it. */
+/**
+ * The other tools measured on agy 1.5.28 over ACP: `manage_task` (background tasks) and `search_web`
+ * (which reaches the network). Sky has a reading of them, but no fast path: they go to the policy under
+ * their own name. A tool in none of these lists is new to Sky, and is warned of once.
+ */
+const AGY_JUDGED_TOOLS = ["manage_task", "search_web"];
+
+/** Whether `toolName` is one Sky has a reading of: a gated tool, the read tool, or a judged one. Any other is new to it. */
 export const isKnownAgyTool = (toolName: string) =>
-  AGY_READ_ONLY_TOOLS.has(toolName) ||
+  toolName === AGY_READ_TOOL ||
+  AGY_JUDGED_TOOLS.includes(toolName) ||
   (AGY_GATED_TOOLS as readonly string[]).includes(toolName);
 
 /** The matcher the hook is installed with: every tool, so one agy adds, renames or reaches through MCP is held too. */
 export const AGY_HOOK_MATCHER = ".*";
 
 const COMMAND_KEYS = ["CommandLine", "command", "command_line", "cmd"];
+// agy 1.5.28's own keys are PascalCase (`Path` on `read_file` and `write_file`); the rest are other spellings it may use
 const PATH_KEYS = [
+  "Path",
   "TargetFile",
   "AbsolutePath",
   "path",
@@ -163,6 +165,12 @@ export function agyCallOf(toolName: string, toolInput: unknown): FxToolCall {
       kind: "edit",
       rawInput: { ...(path && { path }) },
     };
+  // a read the gate didn't allow at the socket: a `Read` of its path, which the loop holds outside the worktree
+  if (toolName === AGY_READ_TOOL)
+    return {
+      name: "Read",
+      rawInput: { ...(path && { file_path: path }) },
+    };
   if ((AGY_GATED_TOOLS as readonly string[]).includes(toolName))
     return {
       name: toolName,
@@ -170,6 +178,40 @@ export function agyCallOf(toolName: string, toolInput: unknown): FxToolCall {
       rawInput: { ...(path && { path }) },
     };
   return { name: toolName, rawInput: raw };
+}
+
+const realOrSelf = (path: string) => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/**
+ * Where a `read_file` call reads, as an absolute path with links resolved when the file exists, or
+ * undefined when the call names no path. A relative path is the worktree's.
+ */
+export function readPathOf(
+  toolInput: unknown,
+  cwd: string,
+): string | undefined {
+  const path = firstString(isRecord(toolInput) ? toolInput : {}, PATH_KEYS);
+  return path === undefined ? undefined : realOrSelf(resolve(cwd, path));
+}
+
+const inside = (root: string, path: string) =>
+  path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+
+/** Whether `toolName` is `read_file` reading a path inside `cwd`, links resolved: the one call allowed without asking. */
+export function readsInsideWorktree(
+  toolName: string,
+  toolInput: unknown,
+  cwd: string,
+): boolean {
+  if (toolName !== AGY_READ_TOOL) return false;
+  const path = readPathOf(toolInput, cwd);
+  return path !== undefined && inside(realOrSelf(cwd), path);
 }
 
 /** What the runner decides for one call the hook asks about. */
@@ -191,6 +233,8 @@ const REQUEST_MAX = 8 * 1024 * 1024;
 /** The run's gate socket: one JSON line in (`GateRequest`), one out (`GateReply`), per hook call. */
 export async function startAgyGate(options: {
   socketPath: string;
+  /** The run's worktree, which a `read_file` must stay inside to be allowed at the socket. */
+  cwd: string;
   judge: GateJudge;
 }): Promise<AgyGate> {
   rmSync(options.socketPath, { force: true });
@@ -235,8 +279,10 @@ export async function startAgyGate(options: {
         });
         return;
       }
-      // the cheap path: a read-only tool is answered here, before the judge, the policy or any queue
-      if (AGY_READ_ONLY_TOOLS.has(request.toolName)) {
+      // the cheap path: a read inside the worktree is answered here, before the judge, the policy or any queue
+      if (
+        readsInsideWorktree(request.toolName, request.toolInput, options.cwd)
+      ) {
         reply({ allow: true });
         return;
       }

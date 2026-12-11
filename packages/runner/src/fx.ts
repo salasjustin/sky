@@ -79,11 +79,13 @@ import {
   textOf,
 } from "./acp.js";
 import {
+  AGY_READ_TOOL,
   type AgyGate,
   agyCallOf,
   agyGateSocketIn,
   type GateJudge,
   isKnownAgyTool,
+  readPathOf,
   startAgyGate,
   unreadableAgyCall,
 } from "./agy-gate.js";
@@ -812,6 +814,7 @@ export async function runAcpSession(
       gate = await step("gate", () =>
         startAgyGate({
           socketPath,
+          cwd,
           judge: (call, signal) =>
             judgeGate
               ? judgeGate(call, signal)
@@ -1122,6 +1125,7 @@ export async function runAcpSession(
       merged: FxToolCall,
       callId: string | undefined,
       signal: AbortSignal = abortController.signal,
+      readFile?: string,
     ): Promise<Verdict> => {
       const { toolName, input, files } = fxToolCallOf(merged, cwd);
       // a shell call with no readable command is shown under its title, which is fx's label and not the
@@ -1193,7 +1197,10 @@ export async function runAcpSession(
               ),
             ];
       // a change to a file outside the worktree is the person's to approve, whatever the policy says
-      const outsideWorktree = files.some((path) => outside(cwd, path));
+      // (and so is agy's read of one, which `readFile` is the path of)
+      const outsideWorktree =
+        files.some((path) => outside(cwd, path)) ||
+        (readFile !== undefined && outside(cwd, readFile));
       const outcome =
         outsideWorktree ||
         outcomes.includes("hold") ||
@@ -1296,7 +1303,14 @@ export async function runAcpSession(
         callId = id;
         break;
       }
-      const result = await judge(asked, callId, signal);
+      const result = await judge(
+        asked,
+        callId,
+        signal,
+        call.toolName === AGY_READ_TOOL
+          ? readPathOf(call.toolInput, cwd)
+          : undefined,
+      );
       const { verdict } = result;
       if (verdict === "allow") return { allow: true };
       return {

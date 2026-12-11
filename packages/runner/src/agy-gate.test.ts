@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -16,12 +17,13 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   AGY_GATED_TOOLS,
   AGY_HOOK_MATCHER,
-  AGY_READ_ONLY_TOOLS,
+  AGY_READ_TOOL,
   agyCallOf,
   HookInstallError,
   hookScriptOf,
   installAgyHook,
   isKnownAgyTool,
+  readsInsideWorktree,
   startAgyGate,
   unreadableAgyCall,
 } from "./agy-gate.js";
@@ -82,20 +84,32 @@ describe("agyCallOf", () => {
         as(tool, {}).toolName,
       );
   });
+
+  test("read_file is a Read of its resolved path, and a write_file takes agy's PascalCase Path", () => {
+    expect(as("read_file", { Path: "/x/y.md" })).toMatchObject({
+      toolName: "Read",
+      input: { file_path: "/x/y.md" },
+    });
+    expect(as("write_file", { Path: "a.txt", Content: "c" })).toMatchObject({
+      toolName: "Write",
+      files: ["/wt/a.txt"],
+    });
+  });
 });
 
 describe("AGY_HOOK_MATCHER", () => {
   const matches = (tool: string) => new RegExp(AGY_HOOK_MATCHER).test(tool);
 
-  test("catches every tool: gated, read-only, new, renamed or reached through MCP", () => {
+  test("catches every tool: gated, measured, new, renamed or reached through MCP", () => {
     for (const tool of [
       ...AGY_GATED_TOOLS,
-      ...AGY_READ_ONLY_TOOLS,
+      AGY_READ_TOOL,
+      "search_web",
+      "manage_task",
       "call_mcp_tool",
       "invoke_subagent",
       "define_subagent",
       "schedule",
-      "manage_task",
       "run_command2",
       "Run_Command",
       "mcp__server__tool",
@@ -105,54 +119,79 @@ describe("AGY_HOOK_MATCHER", () => {
   });
 });
 
-describe("the read-only tools", () => {
-  // the set is answered `allow` with nobody asked, so a name added to it is a name the policy can't hold
-  test("are these eight, named as agy names them", () => {
-    expect([...AGY_READ_ONLY_TOOLS].sort()).toEqual([
-      "code_search",
-      "command_status",
-      "find_by_name",
-      "grep_search",
-      "list_dir",
-      "view_code_item",
-      "view_file",
-      "view_file_outline",
-    ]);
+describe("read_file at the socket", () => {
+  let dir: string;
+  let worktree: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "agy-gate-ro-"));
+    worktree = join(dir, "wt");
+    mkdirSync(join(worktree, "sub"), { recursive: true });
+    writeFileSync(join(worktree, "a.md"), "x");
+    writeFileSync(join(dir, "secret"), "s");
+    symlinkSync(join(dir, "secret"), join(worktree, "link"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("is allowed only for a path inside the worktree, links resolved", () => {
+    const reads = (input: unknown) =>
+      readsInsideWorktree("read_file", input, worktree);
+    expect(reads({ Path: join(worktree, "a.md") })).toBe(true);
+    expect(reads({ Path: join(worktree, "sub") })).toBe(true);
+    // a file not made yet, and a relative path: the worktree's own
+    expect(reads({ Path: join(worktree, "later.md") })).toBe(true);
+    expect(reads({ Path: "a.md" })).toBe(true);
+    // outside, by path, by `..`, by a link, and for a prefix that merely starts the same
+    expect(reads({ Path: join(dir, "secret") })).toBe(false);
+    expect(reads({ Path: join(worktree, "..", "secret") })).toBe(false);
+    expect(reads({ Path: join(worktree, "link") })).toBe(false);
+    expect(reads({ Path: `${worktree}-other/x` })).toBe(false);
+    expect(
+      reads({
+        Path: "/home/sprite/.gemini/antigravity-cli/antigravity-oauth-token",
+      }),
+    ).toBe(false);
+    // no path, or no object
+    for (const input of [{}, null, "a.md", { Path: "" }, { StartLine: 1 }])
+      expect(reads(input)).toBe(false);
+    // and no other tool, under a name that reads like a read
+    for (const tool of ["view_file", "list_dir", "grep_search", "read_files"])
+      expect(
+        readsInsideWorktree(tool, { Path: join(worktree, "a.md") }, worktree),
+      ).toBe(false);
   });
 
-  test("are none of the tools that run a command or change a file", () => {
-    for (const tool of AGY_READ_ONLY_TOOLS)
-      expect(AGY_GATED_TOOLS as readonly string[]).not.toContain(tool);
-  });
-
-  test("a tool is known when gated or read-only, and a new one is not", () => {
-    expect(isKnownAgyTool("run_command")).toBe(true);
-    expect(isKnownAgyTool("view_file")).toBe(true);
-    for (const tool of ["call_mcp_tool", "invoke_subagent", "schedule", ""])
+  test("a tool is known when gated, measured or the read tool, and a new one is not", () => {
+    for (const tool of [
+      "run_command",
+      "read_file",
+      "search_web",
+      "manage_task",
+    ])
+      expect(isKnownAgyTool(tool)).toBe(true);
+    for (const tool of ["view_file", "call_mcp_tool", "invoke_subagent", ""])
       expect(isKnownAgyTool(tool)).toBe(false);
   });
 
-  test("the gate allows one at the socket without asking the judge, even while the judge is stuck on another call", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "agy-gate-ro-"));
+  test("the gate allows an inside read without asking the judge, even while the judge is stuck, and sends every other call to it", async () => {
     const socketPath = join(dir, "g.sock");
     const judged: string[] = [];
-    // a read that reaches the judge is answered `judged`, so a regression reads as a wrong answer, not a timeout
+    // anything that reaches the judge is answered `judged`, so a regression reads as a wrong answer, not a timeout
     const gate = await startAgyGate({
       socketPath,
+      cwd: worktree,
       judge: ({ toolName }) => {
         judged.push(toolName);
         if (toolName === "run_command") return new Promise(() => {});
         return Promise.resolve({ allow: false as const, reason: "judged" });
       },
     });
-    // a held call waits on the judge, and never answers
     const held = net.createConnection(socketPath);
-    const ask = (toolName: string) =>
+    const ask = (toolName: string, toolInput: unknown) =>
       new Promise<string>((resolve) => {
         const socket = net.createConnection(socketPath);
         let got = "";
         socket.on("connect", () =>
-          socket.write(`${JSON.stringify({ toolName, toolInput: {} })}\n`),
+          socket.write(`${JSON.stringify({ toolName, toolInput })}\n`),
         );
         socket.on("data", (d) => {
           got += d;
@@ -164,13 +203,29 @@ describe("the read-only tools", () => {
       held.write(
         `${JSON.stringify({ toolName: "run_command", toolInput: {} })}\n`,
       );
-      for (const tool of AGY_READ_ONLY_TOOLS)
-        expect(JSON.parse(await ask(tool))).toEqual({ decision: "allow" });
+      for (let i = 0; i < 20; i++)
+        expect(
+          JSON.parse(await ask("read_file", { Path: join(worktree, "a.md") })),
+        ).toEqual({ decision: "allow" });
       expect(judged).toEqual(["run_command"]);
+      expect(
+        JSON.parse(await ask("read_file", { Path: join(dir, "secret") })),
+      ).toMatchObject({ decision: "deny", reason: "judged" });
+      expect(
+        JSON.parse(await ask("view_file", { Path: join(worktree, "a.md") })),
+      ).toMatchObject({ decision: "deny", reason: "judged" });
+      expect(JSON.parse(await ask("search_web", { query: "x" })).decision).toBe(
+        "deny",
+      );
+      expect(judged).toEqual([
+        "run_command",
+        "read_file",
+        "view_file",
+        "search_web",
+      ]);
     } finally {
       held.destroy();
       await gate.close();
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
@@ -263,6 +318,7 @@ describe("startAgyGate", () => {
     const socketPath = join(dir, "g.sock");
     const gate = await startAgyGate({
       socketPath,
+      cwd: tmpdir(),
       judge: async ({ toolName }) => {
         if (toolName === "boom") throw new Error("broke");
         return toolName === "ok"
@@ -299,6 +355,7 @@ describe("startAgyGate", () => {
     });
     const gate = await startAgyGate({
       socketPath,
+      cwd: tmpdir(),
       judge: (_call, given) => {
         signal = given;
         given.addEventListener("abort", () => abortedNow());
@@ -324,24 +381,25 @@ describe("startAgyGate", () => {
   const judgedGate = async (judged: string[]) =>
     startAgyGate({
       socketPath: join(dir, "g.sock"),
+      cwd: tmpdir(),
       judge: async ({ toolName }) => {
         judged.push(toolName);
         return { allow: false, reason: "judged" };
       },
     });
 
-  test("a name that only resembles a read-only tool reaches the judge, and is not allowed", async () => {
+  test("a name that only resembles read_file reaches the judge, and is not allowed, however safe its path", async () => {
     const judged: string[] = [];
     const gate = await judgedGate(judged);
     const socketPath = join(dir, "g.sock");
     const nearMisses = [
-      "View_File",
-      " view_file",
-      "view_file ",
-      "view_file\n",
-      "view_file2",
-      "xview_file",
-      "mcp__s__view_file",
+      "Read_File",
+      " read_file",
+      "read_file ",
+      "read_file\n",
+      "read_file2",
+      "xread_file",
+      "mcp__s__read_file",
       "__proto__",
       "constructor",
     ];
@@ -351,7 +409,10 @@ describe("startAgyGate", () => {
         JSON.parse(
           await ask(
             socketPath,
-            JSON.stringify({ toolName: "view_file", toolInput: {} }),
+            JSON.stringify({
+              toolName: "read_file",
+              toolInput: { Path: join(tmpdir(), "x") },
+            }),
           ),
         ),
       ).toEqual({ decision: "allow" });
@@ -359,7 +420,13 @@ describe("startAgyGate", () => {
       for (const toolName of nearMisses)
         expect(
           JSON.parse(
-            await ask(socketPath, JSON.stringify({ toolName, toolInput: {} })),
+            await ask(
+              socketPath,
+              JSON.stringify({
+                toolName,
+                toolInput: { Path: join(tmpdir(), "x") },
+              }),
+            ),
           ),
         ).toEqual({ decision: "deny", reason: "judged" });
       expect(judged).toEqual(nearMisses);
@@ -391,22 +458,22 @@ describe("startAgyGate", () => {
     },
   );
 
-  // a read-only tool is allowed on its name alone: nothing is read of its input
+  // read_file is allowed on its path alone: a call with no readable path is judged, never allowed
   test.each([
-    ["a string", { toolName: "view_file", toolInput: "a.txt" }],
-    ["a number", { toolName: "view_file", toolInput: 7 }],
-    ["null", { toolName: "view_file", toolInput: null }],
-    ["missing", { toolName: "view_file" }],
+    ["a string", { toolName: "read_file", toolInput: "a.txt" }],
+    ["a number", { toolName: "read_file", toolInput: 7 }],
+    ["null", { toolName: "read_file", toolInput: null }],
+    ["missing", { toolName: "read_file" }],
   ])(
-    "a read-only tool whose input is %s is allowed without the judge",
+    "a read_file whose input is %s goes to the judge, not the fast path",
     async (_name, request) => {
       const judged: string[] = [];
       const gate = await judgedGate(judged);
       try {
         expect(
           JSON.parse(await ask(join(dir, "g.sock"), JSON.stringify(request))),
-        ).toEqual({ decision: "allow" });
-        expect(judged).toEqual([]);
+        ).toEqual({ decision: "deny", reason: "judged" });
+        expect(judged).toEqual(["read_file"]);
       } finally {
         await gate.close();
       }
@@ -442,6 +509,7 @@ describe("startAgyGate", () => {
     const socketPath = join(dir, "g.sock");
     const gate = await startAgyGate({
       socketPath,
+      cwd: tmpdir(),
       judge: async () => ({ allow: true }),
     });
     await gate.close();
@@ -451,7 +519,7 @@ describe("startAgyGate", () => {
         let got = "";
         socket.on("connect", () =>
           socket.write(
-            `${JSON.stringify({ toolName: "view_file", toolInput: {} })}\n`,
+            `${JSON.stringify({ toolName: "run_command", toolInput: {} })}\n`,
           ),
         );
         socket.on("data", (d) => {
