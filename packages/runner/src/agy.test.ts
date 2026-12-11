@@ -383,8 +383,10 @@ describe("runAgySession", () => {
       });
       expect(first.tokenFile).toEqual({ content: "oauth-secret", mode: 0o600 });
       expect(first.dirMode).toBe(0o700);
-      // the OAuth path leaves agy's settings alone
-      expect(first.settings).toBeNull();
+      // the OAuth path doesn't pick a model provider; it only makes agy ask
+      expect(JSON.parse(first.settings.content)).not.toHaveProperty(
+        "modelProvider",
+      );
       expect(existsSync(tokenFile())).toBe(false);
       expect(JSON.stringify(events)).not.toContain("oauth-secret");
     });
@@ -405,7 +407,7 @@ describe("runAgySession", () => {
       config.sessionEnv.FAKE_AGY_ERROR = "boom";
       expect(await run("error")).toBe(1);
       expect(existsSync(tokenFile())).toBe(false);
-      expect(readdirSync(agyDirOf({ HOME: home }))).toEqual([]);
+      expect(readdirSync(agyDirOf({ HOME: home }))).toEqual(["settings.json"]);
     });
 
     test("wins over a Gemini key, which agy then isn't given", async () => {
@@ -415,7 +417,9 @@ describe("runAgySession", () => {
         }),
       ).toBe(0);
       expect(sent()[0].env.gemini).toBeNull();
-      expect(sent()[0].settings).toBeNull();
+      expect(JSON.parse(sent()[0].settings.content)).not.toHaveProperty(
+        "modelProvider",
+      );
     });
   });
 
@@ -427,7 +431,7 @@ describe("runAgySession", () => {
       const first = sent()[0];
       expect(first.env.gemini).toBe("gem-key");
       expect(first.tokenFile).toBeNull();
-      expect(JSON.parse(first.settings.content)).toEqual({
+      expect(JSON.parse(first.settings.content)).toMatchObject({
         modelProvider: "gemini",
       });
       expect(first.settings.mode).toBe(0o600);
@@ -447,7 +451,7 @@ describe("runAgySession", () => {
         JSON.stringify({ theme: "dark", modelProvider: "other" }),
       );
       expect(await run(undefined, { held })).toBe(0);
-      expect(JSON.parse(sent()[0].settings.content)).toEqual({
+      expect(JSON.parse(sent()[0].settings.content)).toMatchObject({
         theme: "dark",
         modelProvider: "gemini",
       });
@@ -463,6 +467,76 @@ describe("runAgySession", () => {
           JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")),
         ).toEqual({ modelProvider: "gemini" });
       }
+    });
+  });
+
+  describe("command approval", () => {
+    test("settings make agy ask about every command, with either credential, and no skip flag is passed", async () => {
+      for (const held of [
+        { AGY_OAUTH_TOKEN: "tok" },
+        { GEMINI_API_KEY: "gem-key" },
+      ]) {
+        expect(await run(undefined, { held })).toBe(0);
+        const first = sent()[0];
+        expect(JSON.parse(first.settings.content)).toMatchObject({
+          agentMode: "",
+          toolPermission: "strict",
+          permissions: { ask: ["command(*)"] },
+        });
+        expect(first.argv.join(" ")).not.toMatch(/skip-permissions/);
+      }
+    });
+
+    test("an auto mode, always-proceed and allow rules the file had are overridden or sit behind the ask rule; deny and allow are kept", async () => {
+      mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
+      writeFileSync(
+        join(agyDirOf({ HOME: home }), "settings.json"),
+        JSON.stringify({
+          agentMode: "auto",
+          toolPermission: "always-proceed",
+          permissions: {
+            allow: ["command(*)"],
+            deny: ["command(sudo)"],
+            ask: ["command(git push)"],
+          },
+        }),
+      );
+      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
+        0,
+      );
+      expect(JSON.parse(sent()[0].settings.content)).toEqual({
+        agentMode: "",
+        toolPermission: "strict",
+        permissions: {
+          allow: ["command(*)"],
+          deny: ["command(sudo)"],
+          ask: ["command(git push)", "command(*)"],
+        },
+      });
+    });
+
+    test("a settings file that can't be written refuses the run before agy starts", async () => {
+      const dir = agyDirOf({ HOME: home });
+      mkdirSync(join(dir, "settings.json"), { recursive: true });
+      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
+        1,
+      );
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^agy_unavailable: agy can't be made to ask/,
+      );
+      expect(existsSync(logFile)).toBe(false);
+    });
+
+    test("a command the policy holds is answered reject_once on a denial and doesn't run", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = "curl https://example.com";
+      decide = () => "deny";
+      expect(await run()).toBe(0);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject_once" } },
+      ]);
+      expect(existsSync(join(root, "worktrees", "agt_1", "made.txt"))).toBe(
+        false,
+      );
     });
   });
 

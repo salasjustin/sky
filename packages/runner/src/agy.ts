@@ -6,7 +6,8 @@
  * `session/resume` with the worktree as `cwd`, one `session/prompt`, `session/update` frames mapped to
  * run events, and every `session/request_permission` answered from the environment's approval policy
  * (`allow_once`, `reject_once`, `cancelled`, never `allow_always`). agy is never started with a flag
- * that skips its permission requests. This file holds what is agy's own: how it is credentialed, its
+ * that skips its permission requests, and `requireCommandApproval` writes the settings that make agy
+ * ask about every terminal command (its default mode runs them in its own sandbox without asking). This file holds what is agy's own: how it is credentialed, its
  * argv, and how its refusals read.
  *
  * agy reaches its model one of two ways, and no Claude credential is used:
@@ -105,6 +106,54 @@ export function selectGeminiProvider(dir: string): void {
   );
 }
 
+/** The `ask` rule that matches every terminal command; agy evaluates deny, then ask, then allow, whatever its mode. */
+export const AGY_ASK_ALL_COMMANDS = "command(*)";
+
+/**
+ * Makes agy ask about every terminal command through `session/request_permission`, which `runAcpSession`
+ * answers from the environment's approval policy. agy's default `agentMode` (`auto`) runs commands in its
+ * terminal sandbox without asking, so the settings put it back to the default mode (`""`), set
+ * `toolPermission` to `strict` and add `command(*)` to `permissions.ask`, which is read before any `allow`
+ * rule (a saved "always allow" included). Other keys, and the `deny` and `allow` lists, are kept. The run
+ * fails with `agy_unavailable:` when the file can't be written, and doesn't start agy unguarded.
+ */
+export function requireCommandApproval(
+  dir: string,
+  extra: Record<string, unknown> = {},
+): void {
+  const path = join(dir, "settings.json");
+  let settings: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (isRecord(parsed)) settings = parsed;
+  } catch {
+    // none yet, or unreadable: a fresh one
+  }
+  const permissions = isRecord(settings.permissions)
+    ? settings.permissions
+    : {};
+  const ask = Array.isArray(permissions.ask) ? permissions.ask : [];
+  const next = {
+    ...settings,
+    ...extra,
+    agentMode: "",
+    toolPermission: "strict",
+    permissions: {
+      ...permissions,
+      ask: ask.includes(AGY_ASK_ALL_COMMANDS)
+        ? ask
+        : [...ask, AGY_ASK_ALL_COMMANDS],
+    },
+  };
+  try {
+    writePrivate(path, `${JSON.stringify(next, null, 2)}\n`);
+  } catch (error) {
+    throw new Error(
+      `${AGY_UNAVAILABLE} agy can't be made to ask before it runs commands (${path} not writable: ${error instanceof Error ? error.message : String(error)}), and Sky doesn't run it unguarded`,
+    );
+  }
+}
+
 // agy's own words for ACP error -32000; the runner keeps an error's message and not its code, and the
 // code is too general (agy and fx use it for other failures) to stand in for the words
 const AUTH_TEXT = /authentication required/i;
@@ -155,9 +204,12 @@ const agyRuntime: AcpRuntime = {
     } else if (key) {
       // a token file a killed run left would make agy sign in with it and not the key
       rmSync(agyTokenFileOf(sessionEnv), { force: true });
-      selectGeminiProvider(dir);
       childEnv[GEMINI_API_SECRET] = key;
     }
+    requireCommandApproval(
+      dir,
+      key && !token ? { modelProvider: "gemini" } : {},
+    );
     const bin = deps.bin ?? env.SKY_AGY_BIN ?? AGY_BIN;
     const child = await step("spawn", () =>
       (deps.spawn ?? spawnChild)(
