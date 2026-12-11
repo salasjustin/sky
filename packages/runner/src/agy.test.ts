@@ -819,9 +819,9 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           });
           expect(await run("asksCall")).toBe(0);
           expect(ofType("run.waiting")).toHaveLength(waits ? 1 : 0);
-          expect(sent().find((m) => m.permissionReply)?.permissionReply).toEqual(
-            { outcome: { outcome: "selected", optionId } },
-          );
+          expect(
+            sent().find((m) => m.permissionReply)?.permissionReply,
+          ).toEqual({ outcome: { outcome: "selected", optionId } });
         },
       );
 
@@ -986,17 +986,23 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       // each names the worktree's own README, so only its shape keeps it off the fast path
       test.each([
         { shape: "relative", pathIn: (_wt: string) => "README" },
-        { shape: "with a `..`", pathIn: (wt: string) => `${wt}/../agt_1/README` },
-        { shape: "padded with a space", pathIn: (wt: string) => ` ${wt}/README` },
+        {
+          shape: "with a `..`",
+          pathIn: (wt: string) => `${wt}/../agt_1/README`,
+        },
+        {
+          shape: "padded with a space",
+          pathIn: (wt: string) => ` ${wt}/README`,
+        },
       ])(
         "a read_file whose Path is $shape waits for a person under a policy that runs anything",
         async ({ pathIn }) => {
           decide = () => "deny";
           const path = pathIn(join(root, "worktrees", "agt_1"));
           expect(await rawcall("read_file", { Path: path })).toBe(0);
-          expect(
-            ofType("run.waiting").map((e) => e.payload.request),
-          ).toEqual([expect.objectContaining({ toolName: "Read" })]);
+          expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+            expect.objectContaining({ toolName: "Read" }),
+          ]);
           expect(hookDecisions()).toEqual([
             { decision: "deny", reason: "The user denied this call." },
           ]);

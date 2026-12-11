@@ -197,8 +197,14 @@ describe("read_file at the socket", () => {
       ["a file made later in the linked directory", "dirlink/later.md"],
       ["a file two directories down the link", "dirlink/deep/x"],
       ["a file made later two directories down the link", "dirlink/deep/later"],
-      ["a file under a directory not made yet in the link's target", "dirlink/nope/later"],
-      ["a file under a directory not made yet in the worktree", "nope/later.md"],
+      [
+        "a file under a directory not made yet in the link's target",
+        "dirlink/nope/later",
+      ],
+      [
+        "a file under a directory not made yet in the worktree",
+        "nope/later.md",
+      ],
     ])("is not allowed for %s", (_name, relative) => {
       expect(reads({ Path: join(worktree, relative) })).toBe(false);
     });
@@ -219,10 +225,26 @@ describe("read_file at the socket", () => {
     // the run's cwd may be the link while agy names the real path, or the other way round: both resolve
     // to the same directory, so both are inside, and what lies outside it still is not
     test.each([
-      ["the link's path, the cwd the link", (v: string) => join(v, "a.md"), true],
-      ["the real path, the cwd the link", (_v: string) => join(worktree, "a.md"), true],
-      ["a path beside it, the cwd the link", (_v: string) => join(dir, "secret"), false],
-      ["a link out of it, the cwd the link", (v: string) => join(v, "link"), false],
+      [
+        "the link's path, the cwd the link",
+        (v: string) => join(v, "a.md"),
+        true,
+      ],
+      [
+        "the real path, the cwd the link",
+        (_v: string) => join(worktree, "a.md"),
+        true,
+      ],
+      [
+        "a path beside it, the cwd the link",
+        (_v: string) => join(dir, "secret"),
+        false,
+      ],
+      [
+        "a link out of it, the cwd the link",
+        (v: string) => join(v, "link"),
+        false,
+      ],
     ])("%s", (_name, path, inside) => {
       expect(reads({ Path: path(via) }, via)).toBe(inside);
     });

@@ -9,11 +9,7 @@ import {
   startAgyGate,
   unreadableAgyCall,
 } from "./agy-gate.js";
-import {
-  AGY_GATE_SOCKET_ENV,
-  agyHookMain,
-  gateRequestOf,
-} from "./agy-hook.js";
+import { AGY_GATE_SOCKET_ENV, agyHookMain, gateRequestOf } from "./agy-hook.js";
 import { fxToolCallOf } from "./fx.js";
 
 // The PreToolUse payloads a real agy 1.5.28 sent a logging hook (matcher `.*`) on a sprite, one JSON line
@@ -133,10 +129,14 @@ describe("the payloads agy 1.5.28 sent its hook", () => {
       toolName: "Read",
       input: { file_path: `${WORKTREE}/README.md` },
     });
-    // the measurement's worktree doesn't exist here, and one that can't be resolved has nothing inside it
-    expect(readsInsideWorktree("read_file", read?.toolInput, WORKTREE)).toBe(
-      false,
-    );
+    // a worktree that can't be resolved has nothing inside it; the measurement's own may exist on this machine, so a root that can't is named
+    expect(
+      readsInsideWorktree(
+        "read_file",
+        read?.toolInput,
+        "/nonexistent/agy-payloads-worktree",
+      ),
+    ).toBe(false);
     // the same args, moved under a worktree that does
     const dir = mkdtempSync(join(tmpdir(), "agy-payloads-"));
     try {
