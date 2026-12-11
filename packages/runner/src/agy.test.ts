@@ -139,7 +139,7 @@ const OPTIONS = [
 const call = (toolCallId, name, kind, rawInput) =>
   note({ sessionUpdate: "tool_call", toolCallId, name, title: "Running", kind, status: "pending", rawInput });
 // stand-in gate: every permission request, command or edit, is sent only when these settings say to ask
-// about every command. agy's own edit gating isn't modelled, so the edit tests cover the runner's answer
+// about every command. agy's own edit gating isn't modelled, so the edit tests check only how the runner answers
 const asks = () => {
   try {
     const s = JSON.parse(fs.readFileSync(dir + "/settings.json", "utf8"));
@@ -313,8 +313,8 @@ describe("runAgySession", () => {
   });
   afterEach(() => {
     try {
-      // a tool call the fake ran without asking means the runner never wrote the asking settings; the
-      // refusal tests stop before agy starts, so they leave no log
+      // a tool call the fake ran without asking means the runner didn't write the settings that make agy
+      // ask; a test refused before agy starts leaves no log
       const unasked = existsSync(logFile)
         ? sent().filter((m) => m.ranUnasked)
         : [];
