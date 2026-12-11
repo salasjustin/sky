@@ -13,8 +13,8 @@ import { Webhook } from "./webhook.js";
 export const EnvironmentStatus = z.enum(["provisioning", "ready", "failed"]);
 export type EnvironmentStatus = z.infer<typeof EnvironmentStatus>;
 
-/** Which agent drives an environment's runs: Claude Code, or Codex or fx through the AI Gateway. */
-export const Runtime = z.enum(["claude-code", "codex", "fx"]);
+/** Which agent drives an environment's runs: Claude Code, Codex, fx or Google's Antigravity CLI (`agy`). */
+export const Runtime = z.enum(["claude-code", "codex", "fx", "agy"]);
 export type Runtime = z.infer<typeof Runtime>;
 
 /** The env secret a Codex run's model calls carry, and one of the three an fx run can use; switching to Codex needs it. */
@@ -29,6 +29,14 @@ export const FX_CREDENTIAL_SECRETS = [
   FX_GOOGLE_AUTH_SECRET,
   GEMINI_API_SECRET,
   CODEX_GATEWAY_SECRET,
+] as const;
+
+/** The env secret holding the Antigravity CLI's OAuth token, written to its token file for the run. */
+export const AGY_OAUTH_SECRET = "AGY_OAUTH_TOKEN";
+/** The secrets an `agy` run can reach its model with, any one of them: the OAuth token or a Gemini key. */
+export const AGY_CREDENTIAL_SECRETS = [
+  AGY_OAUTH_SECRET,
+  GEMINI_API_SECRET,
 ] as const;
 
 /** Which Bash commands run without an approval request; see `isAutoApproved`. */

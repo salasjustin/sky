@@ -10,7 +10,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type EnvRefresh, FX_GOOGLE_AUTH_SECRET } from "@sky/shared";
+import {
+  AGY_OAUTH_SECRET,
+  type EnvRefresh,
+  FX_GOOGLE_AUTH_SECRET,
+} from "@sky/shared";
 import { CREDENTIAL_VARIABLES } from "./claude-auth.js";
 import { CODEX_KEY_ENV } from "./config.js";
 import { withoutConnector } from "./connector.js";
@@ -60,7 +64,8 @@ const PROXY_TOKEN = /^SKY_[A-Z0-9_]*GATEWAY_TOKEN$/;
 /**
  * The env the script gets: the agent session's own (the runner's, once its credentials are taken out,
  * under the profile's `sessionEnv`), less the run's event token, the Claude credential, the GitHub
- * connector, the AI Gateway key, fx's Google auth JSON and a model proxy's token. The session's commands
+ * connector, the AI Gateway key, fx's Google auth JSON, agy's OAuth token and a model proxy's token.
+ * A Gemini key stays: `main` withdraws it from fx and agy runs, and on any other run it is an ordinary secret. The session's commands
  * hold none of them but the gateway key on a Claude Code run, and the script is kept from that one too.
  * The script runs from paths an earlier run's agent could have written, so it holds nothing the agent
  * does not.
@@ -74,6 +79,7 @@ export function refreshEnv(
     ...CREDENTIAL_VARIABLES,
     CODEX_KEY_ENV,
     FX_GOOGLE_AUTH_SECRET,
+    AGY_OAUTH_SECRET,
     "AGENT_TOKEN",
     "SKY_CODEX_HOME",
     "SKY_REFRESH",

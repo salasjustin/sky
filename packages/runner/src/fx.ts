@@ -47,7 +47,6 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import {
   type AutoApproved,
   type Decision,
@@ -65,6 +64,16 @@ import {
   type Usage,
   type WithdrawalReason,
 } from "@sky/shared";
+import {
+  ACP_PROTOCOL_VERSION,
+  AcpConnection,
+  AcpError,
+  isRecord,
+  messageOf,
+  type PermissionOption,
+  permissionReply,
+  textOf,
+} from "./acp.js";
 import {
   type ApprovalAnswer,
   type ApprovalAsk,
@@ -104,21 +113,13 @@ export const DEFAULT_FX_MODEL = "anthropic/claude-sonnet-5.5";
 export const DEFAULT_FX_GOOGLE_MODEL = "gemini-4-hydrogen";
 /** The AI Gateway's origin, which fx appends its own paths to; the run's proxy forwards there. */
 export const FX_GATEWAY_URL = "https://ai-gateway.vercel.sh";
-/** The ACP protocol version Sky speaks. */
-export const ACP_PROTOCOL_VERSION = 1;
 /** The code an fx run fails with when it can't reach its model; the API appends how to switch the environment's runtime. */
 export const FX_UNAVAILABLE = "fx_unavailable:";
 
 const STARTUP_TIMEOUT_MS = 60_000;
 
 const bound = (s: string) => s.slice(0, RUNNER_TEXT_MAX);
-const messageOf = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
 const warnStderr = (line: string) => process.stderr.write(`${line}\n`);
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-const textOf = (value: unknown): string | undefined =>
-  typeof value === "string" ? value : undefined;
 
 /** fx's home for the run: `$HOME/.sky/fx`, mode 0700, kept between runs; `FX_HOME` for fx and the environment's refresh script. */
 export const fxHomeOf = (env: NodeJS.ProcessEnv): string =>
@@ -165,217 +166,6 @@ export function fxProviderOf(
       ? `${FX_UNAVAILABLE} SKY_FX_PROVIDER is ${requested} but this environment has no ${needs} secret`
       : `${FX_UNAVAILABLE} this environment has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra), ${GEMINI_API_SECRET} or ${CODEX_KEY_ENV}`,
   );
-}
-
-/** A JSON-RPC error reply, from fx to a request of the runner's, or the runner's to one of fx's. */
-export class AcpError extends Error {
-  constructor(
-    readonly code: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-/** fx didn't answer a request within its time. */
-export class AcpTimeoutError extends Error {}
-
-type Pending = {
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-};
-
-/**
- * One `fx acp` process and its JSON-RPC: one JSON message per line each way. Requests fx sends go to
- * `onRequest`, whose result or thrown error is the answer; notifications go to `onNotification`. A line
- * that isn't a JSON-RPC message is warned of and dropped, never fatal.
- */
-export class AcpConnection {
-  onNotification: (method: string, params: unknown) => void = () => {};
-  onRequest: (id: string, method: string, params: unknown) => Promise<unknown> =
-    async (_id, method) => {
-      throw new AcpError(-32601, `no handler for ${method}`);
-    };
-  /** Resolves when the process exits, with the tail of what it wrote on stderr. */
-  readonly exited: Promise<{ status: "exited"; error: string }>;
-  private nextId = 1;
-  private readonly pending = new Map<number, Pending>();
-  private stderr = "";
-
-  constructor(
-    private readonly child: ChildProcess,
-    private readonly warn: (message: string) => void,
-  ) {
-    this.exited = new Promise((resolveExit) => {
-      const done = (detail: string) => {
-        const error = `${detail}${this.stderr ? `: ${this.stderr.slice(-500).trim()}` : ""}`;
-        for (const call of this.pending.values()) call.reject(new Error(error));
-        this.pending.clear();
-        resolveExit({ status: "exited", error });
-      };
-      child.once("exit", (code, signal) =>
-        done(`exit ${code ?? signal ?? "unknown"}`),
-      );
-      child.once("error", (error) => done(error.message));
-      // a write after the process died is an EPIPE here, which would otherwise crash the runner
-      child.stdin?.on("error", (error) => done(`stdin: ${error.message}`));
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      this.stderr = (this.stderr + chunk.toString()).slice(-4_000);
-    });
-    // a line can hold a whole command's output: no length cap
-    if (child.stdout)
-      createInterface({
-        input: child.stdout,
-        crlfDelay: Number.POSITIVE_INFINITY,
-      }).on("line", (line) => this.receive(line));
-  }
-
-  request(
-    method: string,
-    params?: unknown,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
-  ): Promise<unknown> {
-    const id = this.nextId++;
-    return new Promise((resolveCall, rejectCall) => {
-      let timer: NodeJS.Timeout | undefined;
-      const onAbort = () =>
-        settle(() => rejectCall(new Error(String(options.signal?.reason))));
-      const settle = (fn: () => void) => {
-        clearTimeout(timer);
-        options.signal?.removeEventListener("abort", onAbort);
-        this.pending.delete(id);
-        fn();
-      };
-      this.pending.set(id, {
-        resolve: (value) => settle(() => resolveCall(value)),
-        reject: (error) => settle(() => rejectCall(error)),
-      });
-      if (options.timeoutMs)
-        timer = setTimeout(
-          () =>
-            settle(() =>
-              rejectCall(
-                new AcpTimeoutError(
-                  `fx didn't answer ${method} within ${options.timeoutMs} ms`,
-                ),
-              ),
-            ),
-          options.timeoutMs,
-        );
-      if (options.signal?.aborted) return onAbort();
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-      this.send({ id, method, ...(params !== undefined && { params }) });
-    });
-  }
-
-  notify(method: string, params?: unknown): void {
-    this.send({ method, ...(params !== undefined && { params }) });
-  }
-
-  /** Ends the process: closes its stdin, then SIGTERM, then SIGKILL 5 s later if it is still running. */
-  async close(): Promise<void> {
-    const child = this.child;
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    child.stdin?.end();
-    child.kill("SIGTERM");
-    const timer = setTimeout(() => child.kill("SIGKILL"), 5_000);
-    await this.exited;
-    clearTimeout(timer);
-  }
-
-  private send(message: object): void {
-    if (!this.child.stdin?.writable) return;
-    this.child.stdin.write(
-      `${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`,
-    );
-  }
-
-  private receive(line: string): void {
-    if (!line.trim()) return;
-    let message: unknown;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      this.warn(`fx wrote a line that isn't JSON: ${line.slice(0, 200)}`);
-      return;
-    }
-    if (!isRecord(message)) {
-      this.warn(
-        `fx wrote a JSON line that isn't a message: ${line.slice(0, 200)}`,
-      );
-      return;
-    }
-    const { id, method, params } = message;
-    const validId = typeof id === "number" || typeof id === "string";
-    if (method === undefined) {
-      const call = typeof id === "number" ? this.pending.get(id) : undefined;
-      if (!call) {
-        if (!validId)
-          this.warn(
-            `fx wrote a message with no method and no id: ${line.slice(0, 200)}`,
-          );
-        return;
-      }
-      const error = message.error;
-      if (isRecord(error))
-        call.reject(
-          new AcpError(
-            typeof error.code === "number" ? error.code : -32603,
-            textOf(error.message) ?? `error ${String(error.code ?? "")}`,
-          ),
-        );
-      else call.resolve(message.result);
-      return;
-    }
-    if (typeof method !== "string") {
-      this.warn(
-        `fx wrote a message whose method isn't a string: ${line.slice(0, 200)}`,
-      );
-      return;
-    }
-    if (!validId) {
-      this.onNotification(method, params);
-      return;
-    }
-    void this.onRequest(String(id), method, params).then(
-      (result) => this.send({ id, result }),
-      (error: unknown) =>
-        this.send({
-          id,
-          error: {
-            code: error instanceof AcpError ? error.code : -32603,
-            message: messageOf(error),
-          },
-        }),
-    );
-  }
-}
-
-/** One option of a `session/request_permission`: the id to answer with and what it does. */
-export type PermissionOption = { optionId: string; kind: string };
-
-/** The reply to `session/request_permission`: the `allow_once` or `reject_once` option, or the call cancelled. Never `allow_always`. */
-export function permissionReply(
-  options: readonly PermissionOption[],
-  verdict: "allow" | "reject" | "cancel",
-): {
-  outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
-} {
-  const kind = verdict === "allow" ? "allow_once" : "reject_once";
-  const chosen =
-    verdict === "cancel" ? undefined : options.find((o) => o.kind === kind);
-  // an allow with no `allow_once` to pick is a refusal, never a stronger grant
-  if (!chosen) {
-    const refuse =
-      verdict === "allow"
-        ? options.find((o) => o.kind === "reject_once")
-        : undefined;
-    return refuse
-      ? { outcome: { outcome: "selected", optionId: refuse.optionId } }
-      : { outcome: { outcome: "cancelled" } };
-  }
-  return { outcome: { outcome: "selected", optionId: chosen.optionId } };
 }
 
 /** What fx says of a tool call, in `tool_call` and in the `toolCall` of a permission request. */
@@ -586,6 +376,8 @@ export function fxInstructions(options: {
   refreshed?: Refreshed;
   checks: string[];
   notes: string[];
+  /** What the agent is called in the instructions; `fx` when absent. */
+  agent?: string;
   /** The memory cap the run's work is under, in MB; none when it is not capped. */
   memoryCapMb?: number;
 }): string {
@@ -597,7 +389,7 @@ export function fxInstructions(options: {
   if (options.broker) {
     parts.push(publishInstructions(options.refreshed, options.holdMs));
     parts.push(
-      "fx's shell tool can hand back a session id before a command has ended: a `publish` or `sync` waiting on the person's approval is still running then, and its output, branch, commits, PR URL or refusal, and exit code arrive only when you read the session. Wait for it with the shell tool's interact action on that session, sending no input, until the command exits; never stop the session, which cancels the call.",
+      `${options.agent ?? "fx"}'s shell tool can hand back a session id before a command has ended: a \`publish\` or \`sync\` waiting on the person's approval is still running then, and its output, branch, commits, PR URL or refusal, and exit code arrive only when you read the session. Wait for it with the shell tool's interact action on that session, sending no input, until the command exits; never stop the session, which cancels the call.`,
     );
   }
   if (options.checks.length > 0)
@@ -656,12 +448,63 @@ export type FxDeps = {
   stopGraceMs?: number;
 };
 
+/** What `AcpRuntime.start` is given: the run's pieces, and the env the agent process will get. */
+export type AcpStart = {
+  config: Config;
+  deps: FxDeps;
+  /** The runner's env. */
+  env: NodeJS.ProcessEnv;
+  /** `env` under the profile's `sessionEnv`. */
+  sessionEnv: NodeJS.ProcessEnv;
+  /** The agent's env so far: `start` adds what its credentials need, and the process gets it. */
+  childEnv: NodeJS.ProcessEnv;
+  cwd: string;
+  step: ReturnType<typeof stepTimer>;
+  warning: (message: string) => void;
+  /** Registers what the run undoes, in order, when it ends; a call made before `start` throws still runs. */
+  defer: (undo: () => void | Promise<void>) => void;
+};
+
+/** The agent process `start` began, and the model it was asked for, none when the run names none. */
+export type AcpLaunch = {
+  child: ChildProcess;
+  model?: string;
+  /** The model provider an fx run reaches (`google` or `gateway`); unset for a runtime with one. */
+  provider?: FxProvider;
+  /** The status the run's model proxy saw its provider refuse with, when there is a proxy. */
+  limitStatus?: () => number | undefined;
+};
+
+/** What differs between the ACP runtimes `runAcpSession` drives: `fxRuntime` here, `agyRuntime` in `agy.ts`. */
+export type AcpRuntime = {
+  /** What the agent is called in warnings and errors: `fx` or `agy`. */
+  name: string;
+  /** The version Sky reports in `initialize`. */
+  version: string;
+  /** The code prefix of a run's error when the agent can't reach its model. */
+  unavailable: string;
+  /** The credentials `main` withdrew from the runner's env, kept out of the agent's env unless `start` hands one out. */
+  credentials: readonly string[];
+  /** Sets up the agent's credentials and spawns it; throws with `unavailable` when the run lacks one. */
+  start: (context: AcpStart) => Promise<AcpLaunch>;
+  /** What the agent is told at the head of the prompt. */
+  instructions: typeof fxInstructions;
+  /** The run's error for a failure the agent's provider caused (a refused credential, quota or rate limit), when `said` is one. */
+  refusal: (said: string, launch: AcpLaunch | undefined) => string | undefined;
+};
+
 /** Runs one fx turn for the run and reports it; resolves to the process exit code. */
-export async function runFxSession(
+export const runFxSession = (config: Config, deps: FxDeps): Promise<0 | 1> =>
+  runAcpSession(config, deps, fxRuntime);
+
+/** Runs one turn of an ACP agent for the run and reports it; resolves to the process exit code. */
+export async function runAcpSession(
   config: Config,
   deps: FxDeps,
+  runtime: AcpRuntime,
 ): Promise<0 | 1> {
   const { runId } = config;
+  const { name } = runtime;
   const warn = deps.warn ?? warnStderr;
   const env = deps.env ?? process.env;
   let queue = Promise.resolve();
@@ -871,9 +714,9 @@ export async function runFxSession(
   const scratch = scratchDirOf(runId);
   const tokenFile = join(scratch, "broker-token");
   let broker: Broker | undefined;
-  let proxy: Awaited<ReturnType<typeof startGatewayProxy>> | undefined;
-  let provider: FxProvider | undefined;
-  let googleAuthFile: string | undefined;
+  let launched: AcpLaunch | undefined;
+  // what the runtime's `start` set up, undone when the run ends, in the order it was registered
+  const deferred: Array<() => void | Promise<void>> = [];
   let usage: Usage | undefined;
   let lastText = "";
   const sessionEnv = { ...env, ...config.sessionEnv };
@@ -909,72 +752,36 @@ export async function runFxSession(
       warning(
         `publish and sync are unavailable in this run: the environment has no ${CONNECTOR_ENV} secret, so nothing can be published or synced from it. Set one with sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>.`,
       );
-    const held = deps.gatewayEnv;
-    provider = fxProviderOf(held, config.fxProvider);
-    const model =
-      config.fxModel ??
-      (provider === "google" ? DEFAULT_FX_GOOGLE_MODEL : DEFAULT_FX_MODEL);
-    // fx's env, which the agent's shell commands get whole: never the event token, the connector or a
-    // model credential, but the Gemini key, which fx reads from here (see the head of this file)
+    // the agent's env, which its shell commands get whole: never the event token, the connector or a
+    // model credential the runtime's `start` doesn't hand out itself
     const childEnv: NodeJS.ProcessEnv = { ...withSessionGitConfig(sessionEnv) };
     for (const name of [
       "AGENT_TOKEN",
       ...CONNECTOR_VARS,
-      ...FX_CREDENTIAL_SECRETS,
+      ...runtime.credentials,
     ])
       delete childEnv[name];
-    // fx's home, which the environment's refresh script sees too and may fill with what fx loads
-    // (skills, agents). It can be neither the user's home nor `/`. The run adds `google-auth.json` to it
-    // and removes that file alone when it ends
-    const fxHome = fxHomeOf(sessionEnv);
-    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
-    chmodSync(fxHome, 0o700);
-    childEnv.FX_HOME = fxHome;
     Object.assign(childEnv, {
       ...(broker && {
         [BROKER_SOCKET_ENV]: brokerSocketIn(scratch),
         [BROKER_TOKEN_FILE_ENV]: tokenFile,
       }),
     });
-    if (provider === "gateway") {
-      // fx sends its gateway calls to the proxy with a token made for this run in the key's place, so
-      // the key stays here; fx takes a loopback http `FX_GATEWAY_BASE_URL` and appends its own paths
-      proxy = await step("gateway-proxy", () =>
-        (deps.startProxy ?? startGatewayProxy)({
-          upstream: deps.gatewayUrl ?? FX_GATEWAY_URL,
-          key: held[CODEX_KEY_ENV] as string,
-          warn: warning,
-        }),
-      );
-      childEnv.FX_GATEWAY_BASE_URL = proxy.baseUrl;
-      childEnv[CODEX_KEY_ENV] = proxy.token;
-    } else if (held[FX_GOOGLE_AUTH_SECRET]) {
-      // written to a 0600 file of its own and renamed over any `google-auth.json` already there, so a
-      // file left by a killed run (of any mode) or a link planted at that path is replaced, not written through
-      googleAuthFile = join(fxHome, "google-auth.json");
-      const pending = join(fxHome, `google-auth.json.${process.pid}.tmp`);
-      writeFileSync(pending, held[FX_GOOGLE_AUTH_SECRET], {
-        mode: 0o600,
-        flag: "w",
-      });
-      renameSync(pending, googleAuthFile);
-    } else childEnv[GEMINI_API_SECRET] = held[GEMINI_API_SECRET];
-    const bin = deps.bin ?? env.SKY_FX_BIN ?? FX_BIN;
-    const child = await step("spawn", () =>
-      (deps.spawn ?? spawnChild)(
-        ...childArgv(bin, [
-          "acp",
-          "--ask",
-          // fx 0.0.20 refuses `initialize` for a provider named without a model
-          "--provider",
-          provider as FxProvider,
-          "--model",
-          model,
-        ]),
-        { cwd, env: childEnv },
-      ),
-    );
-    const server = new AcpConnection(child, warning);
+    launched = await runtime.start({
+      config,
+      deps,
+      env,
+      sessionEnv,
+      childEnv,
+      cwd,
+      step,
+      warning,
+      defer: (undo) => {
+        deferred.push(undo);
+      },
+    });
+    const { child, model } = launched;
+    const server = new AcpConnection(child, warning, name);
     acp = server;
     // a stop that landed before fx started is acted on once there is a session to cancel
     await step("initialize", () =>
@@ -983,7 +790,7 @@ export async function runFxSession(
         {
           protocolVersion: ACP_PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: "sky", title: "Sky", version: FX_VERSION },
+          clientInfo: { name: "sky", title: "Sky", version: runtime.version },
         },
         { timeoutMs: STARTUP_TIMEOUT_MS, signal: abortController.signal },
       ),
@@ -1005,7 +812,7 @@ export async function runFxSession(
           if (abortController.signal.aborted || !resuming) throw error;
           if (error instanceof AcpError)
             throw new Error(
-              `fx has no session ${config.sessionId} to resume: ${messageOf(error)}`,
+              `${name} has no session ${config.sessionId} to resume: ${messageOf(error)}`,
             );
           throw error;
         }),
@@ -1013,16 +820,16 @@ export async function runFxSession(
     const thread =
       textOf(isRecord(opened) ? opened.sessionId : undefined) ??
       config.sessionId;
-    if (!thread) throw new Error("fx's session/new named no session");
+    if (!thread) throw new Error(`${name}'s session/new named no session`);
     sessionId = thread;
     // no frame of a turn names its model; the session's own config option does, and says what fx will call
     const actual = modelOf(opened);
     warn(
-      `runner: fx session ${thread} model ${actual ?? "(not reported)"} (asked for ${model})`,
+      `runner: ${name} session ${thread} model ${actual ?? "(not reported)"} (asked for ${model ?? "its default"})`,
     );
-    if (actual !== undefined && actual !== model)
+    if (actual !== undefined && model !== undefined && actual !== model)
       warning(
-        `fx is using the model ${actual}, not the ${model} this run asked for`,
+        `${name} is using the model ${actual}, not the ${model} this run asked for`,
       );
     if (abortController.signal.aborted)
       server.notify("session/cancel", { sessionId: thread });
@@ -1236,7 +1043,7 @@ export async function runFxSession(
         if (method === "session/update") onUpdate(params);
       } catch (error) {
         warn(
-          `runner: unreadable fx ${method} notification: ${messageOf(error)}`,
+          `runner: unreadable ${name} ${method} notification: ${messageOf(error)}`,
         );
       }
     };
@@ -1373,7 +1180,7 @@ export async function runFxSession(
       }
     };
 
-    const instructions = fxInstructions({
+    const instructions = runtime.instructions({
       broker: broker !== undefined,
       holdMs: publishHoldMs(config.publishWaitMs),
       refreshed,
@@ -1415,7 +1222,7 @@ export async function runFxSession(
     if (outcome.status === "errored") {
       streamError ??= messageOf(outcome.error);
     } else if (outcome.status === "exited")
-      streamError ??= `fx acp exited: ${outcome.error}`.trim();
+      streamError ??= `${name} acp exited: ${outcome.error}`.trim();
     else if (outcome.status === "stopped") {
       // the stop is the reason; `stopReason` is set
     } else {
@@ -1444,7 +1251,7 @@ export async function runFxSession(
         // fx has answered a turn with a stop reason and no error when its gateway call was refused (seen once,
         // with a key the gateway didn't accept), so what it said last is kept for `gatewayUnavailable` to read
         const said = lastText.trim().slice(0, 300);
-        streamError ??= `fx ended the turn: ${reason ?? "no stop reason"}${said ? ` (${said})` : ""}`;
+        streamError ??= `${name} ended the turn: ${reason ?? "no stop reason"}${said ? ` (${said})` : ""}`;
       }
     }
   } catch (error) {
@@ -1456,8 +1263,7 @@ export async function runFxSession(
     heartbeat?.stop();
     await broker?.close().catch(() => {});
     await acp?.close();
-    await proxy?.close().catch(() => {});
-    if (googleAuthFile) rmSync(googleAuthFile, { force: true });
+    for (const undo of deferred) await Promise.resolve(undo()).catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
   }
 
@@ -1469,13 +1275,13 @@ export async function runFxSession(
   }
   const rollup = ended ? undefined : await rollupOf(cwd, runStart);
   let failure = stopReason ?? streamError;
-  // only a failure of fx's own: a stop, or Sky's own setup failing, is never the gateway's
-  if (streamError && !stopReason && !streamError.startsWith(FX_UNAVAILABLE)) {
-    const limited = proxy?.limitStatus?.();
-    const cause =
-      gatewayUnavailable(streamError) ??
-      (limited === 402 ? "credit" : limited === 429 ? "rate" : undefined);
-    if (cause) failure = fxUnavailable(cause, streamError, provider);
+  // only a failure of the agent's own: a stop, or Sky's own setup failing, is never its provider's
+  if (
+    streamError &&
+    !stopReason &&
+    !streamError.startsWith(runtime.unavailable)
+  ) {
+    failure = runtime.refusal(streamError, launched) ?? failure;
   }
   if (failure) return fail(failure, usage, rollup);
   if (commitError) return fail(commitError, usage, rollup);
@@ -1496,6 +1302,95 @@ export async function runFxSession(
     }
   }
 }
+
+const fxRuntime: AcpRuntime = {
+  name: "fx",
+  version: FX_VERSION,
+  unavailable: FX_UNAVAILABLE,
+  credentials: FX_CREDENTIAL_SECRETS,
+  instructions: fxInstructions,
+  refusal(said, launch) {
+    const limited = launch?.limitStatus?.();
+    const cause =
+      gatewayUnavailable(said) ??
+      (limited === 402 ? "credit" : limited === 429 ? "rate" : undefined);
+    return cause ? fxUnavailable(cause, said, launch?.provider) : undefined;
+  },
+  async start({
+    config,
+    deps,
+    env,
+    sessionEnv,
+    childEnv,
+    cwd,
+    step,
+    warning,
+    defer,
+  }) {
+    // the agent's shell commands get fx's env whole: no model credential reaches it but the Gemini
+    // key, which fx reads from here (see the head of this file)
+    const held = deps.gatewayEnv;
+    const provider = fxProviderOf(held, config.fxProvider);
+    const model =
+      config.fxModel ??
+      (provider === "google" ? DEFAULT_FX_GOOGLE_MODEL : DEFAULT_FX_MODEL);
+    // fx's home, which the environment's refresh script sees too and may fill with what fx loads
+    // (skills, agents). It can be neither the user's home nor `/`. The run adds `google-auth.json` to it
+    // and removes that file alone when it ends
+    const fxHome = fxHomeOf(sessionEnv);
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    chmodSync(fxHome, 0o700);
+    childEnv.FX_HOME = fxHome;
+    let proxy: Awaited<ReturnType<typeof startGatewayProxy>> | undefined;
+    if (provider === "gateway") {
+      // fx sends its gateway calls to the proxy with a token made for this run in the key's place, so
+      // the key stays here; fx takes a loopback http `FX_GATEWAY_BASE_URL` and appends its own paths
+      const started = await step("gateway-proxy", () =>
+        (deps.startProxy ?? startGatewayProxy)({
+          upstream: deps.gatewayUrl ?? FX_GATEWAY_URL,
+          key: held[CODEX_KEY_ENV] as string,
+          warn: warning,
+        }),
+      );
+      proxy = started;
+      defer(() => started.close());
+      childEnv.FX_GATEWAY_BASE_URL = started.baseUrl;
+      childEnv[CODEX_KEY_ENV] = started.token;
+    } else if (held[FX_GOOGLE_AUTH_SECRET]) {
+      // written to a 0600 file of its own and renamed over any `google-auth.json` already there, so a
+      // file left by a killed run (of any mode) or a link planted at that path is replaced, not written through
+      const googleAuthFile = join(fxHome, "google-auth.json");
+      const pending = join(fxHome, `google-auth.json.${process.pid}.tmp`);
+      defer(() => rmSync(googleAuthFile, { force: true }));
+      writeFileSync(pending, held[FX_GOOGLE_AUTH_SECRET], {
+        mode: 0o600,
+        flag: "w",
+      });
+      renameSync(pending, googleAuthFile);
+    } else childEnv[GEMINI_API_SECRET] = held[GEMINI_API_SECRET];
+    const bin = deps.bin ?? env.SKY_FX_BIN ?? FX_BIN;
+    const child = await step("spawn", () =>
+      (deps.spawn ?? spawnChild)(
+        ...childArgv(bin, [
+          "acp",
+          "--ask",
+          // fx 0.0.20 refuses `initialize` for a provider named without a model
+          "--provider",
+          provider,
+          "--model",
+          model,
+        ]),
+        { cwd, env: childEnv },
+      ),
+    );
+    return {
+      child,
+      model,
+      provider,
+      ...(proxy && { limitStatus: () => proxy.limitStatus?.() }),
+    };
+  },
+};
 
 /** The model a `session/new` or `session/resume` result's `model` config option says the session runs. */
 export function modelOf(opened: unknown): string | undefined {

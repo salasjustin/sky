@@ -19,6 +19,8 @@ const tokenPatterns = [
   token("sky_[0-9A-Za-z_-]{20,}"),
   // a Google OAuth access token, which fx refreshes during a run
   token("ya29\\.[0-9A-Za-z_-]{20,}"),
+  // a Google OAuth refresh token, which agy's token file may hold beside the access token
+  token("1//[0-9A-Za-z_-]{20,}"),
   token(String.raw`eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+`),
 ];
 

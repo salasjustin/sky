@@ -1,5 +1,7 @@
 import { agents, type Db, environments, runs } from "@sky/db";
 import {
+  AGY_CREDENTIAL_SECRETS,
+  AGY_OAUTH_SECRET,
   AgentId,
   type AutoApprove,
   apiKeyCredential,
@@ -73,7 +75,9 @@ import { mintId } from "./ids.js";
 import { LEASE_MS } from "./leases.js";
 import { readMemory } from "./memory.js";
 import {
+  AgyInstallError,
   CodexInstallError,
+  ensureAgy,
   ensureCodex,
   ensureFx,
   envFile,
@@ -97,6 +101,7 @@ import {
   type Tx,
 } from "./runs.js";
 import {
+  AGY_UNAVAILABLE,
   CLAUDE_UNAVAILABLE,
   CODEX_UNAVAILABLE,
   crossRuntimePrompt,
@@ -1204,6 +1209,20 @@ export function createLauncher({
         );
       }
       log(`launching ${launch.runId}: runtime ${runtime}`);
+    } else if (runtime === "agy") {
+      // agy runs on its OAuth token or a Gemini key, never a Claude credential
+      if (
+        !AGY_CREDENTIAL_SECRETS.some((n) => envVars.has(n) || envSecrets.has(n))
+      ) {
+        throw new CodexLaunchError(
+          withSwitch(
+            `agy_unavailable: this environment runs on agy but has neither ${AGY_OAUTH_SECRET} nor ${GEMINI_API_SECRET}; set one with sky secret set ${env.name} <name>`,
+            env.name,
+            "claude-code",
+          ),
+        );
+      }
+      log(`launching ${launch.runId}: runtime ${runtime}`);
     } else {
       try {
         auth = await claudeAuthFor(launch);
@@ -1265,6 +1284,20 @@ export function createLauncher({
           throw new CodexLaunchError(
             withSwitch(
               `${FX_UNAVAILABLE} ${err.message}`,
+              env.name,
+              "claude-code",
+            ),
+          );
+        }),
+      );
+    }
+    if (runtime === "agy") {
+      await step(launch, "agy", () =>
+        ensureAgy(sprites, launch.spriteName).catch((err: unknown) => {
+          if (!(err instanceof AgyInstallError)) throw err;
+          throw new CodexLaunchError(
+            withSwitch(
+              `${AGY_UNAVAILABLE} ${err.message}`,
               env.name,
               "claude-code",
             ),
@@ -1524,9 +1557,11 @@ export function createLauncher({
     if (
       failed?.runtime === "codex" ||
       failed?.runtime === "fx" ||
+      failed?.runtime === "agy" ||
       error.startsWith(CLAUDE_UNAVAILABLE) ||
       error.startsWith(CODEX_UNAVAILABLE) ||
-      error.startsWith(FX_UNAVAILABLE)
+      error.startsWith(FX_UNAVAILABLE) ||
+      error.startsWith(AGY_UNAVAILABLE)
     ) {
       forgetLaunch(runId);
       return;
@@ -1681,9 +1716,14 @@ export function createLauncher({
       .where(eq(runs.id, runId))
       .get();
     if (!row) return error;
-    if (row.runtime === "codex" || row.runtime === "fx") {
+    if (
+      row.runtime === "codex" ||
+      row.runtime === "fx" ||
+      row.runtime === "agy"
+    ) {
       return error.startsWith(CODEX_UNAVAILABLE) ||
-        error.startsWith(FX_UNAVAILABLE)
+        error.startsWith(FX_UNAVAILABLE) ||
+        error.startsWith(AGY_UNAVAILABLE)
         ? withSwitch(error, row.envName, "claude-code")
         : error;
     }

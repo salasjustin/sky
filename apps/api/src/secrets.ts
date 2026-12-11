@@ -1,6 +1,12 @@
 import { zValidator } from "@hono/zod-validator";
 import { type Db, environments, runEnvVars, runs, secrets } from "@sky/db";
-import { EnvironmentId, FX_GOOGLE_AUTH_SECRET, type RunId } from "@sky/shared";
+import {
+  AGY_CREDENTIAL_SECRETS,
+  AGY_OAUTH_SECRET,
+  EnvironmentId,
+  FX_GOOGLE_AUTH_SECRET,
+  type RunId,
+} from "@sky/shared";
 import { and, asc, eq, isNotNull, lte, notInArray } from "drizzle-orm";
 import type { Context } from "hono";
 import { z } from "zod";
@@ -230,7 +236,8 @@ const secretLeaves = (value: unknown, out: string[]): void => {
  * a value that isn't JSON.
  */
 export function secretParts(name: string, value: string): string[] {
-  if (name !== FX_GOOGLE_AUTH_SECRET) return [];
+  // agy's OAuth token is a document of the same kind when it isn't a bare token
+  if (name !== FX_GOOGLE_AUTH_SECRET && name !== AGY_OAUTH_SECRET) return [];
   const out: string[] = [];
   const walk = (node: unknown): void => {
     if (node === null || typeof node !== "object") return;
@@ -443,11 +450,33 @@ export function secretRoutes() {
     })
     .delete("/:id/secrets/:name", envParam, (c) => {
       const { id } = c.req.valid("param");
+      const name = c.req.param("name");
+      // an environment on agy can't lose its last credential: its next run would fail on it
+      const isAgyCredential = (
+        AGY_CREDENTIAL_SECRETS as readonly string[]
+      ).includes(name);
+      if (
+        isAgyCredential &&
+        c.var.db
+          .select({ runtime: environments.runtime })
+          .from(environments)
+          .where(eq(environments.id, id))
+          .get()?.runtime === "agy" &&
+        hasSecret(c.var.db, id, name) &&
+        !AGY_CREDENTIAL_SECRETS.some(
+          (other) => other !== name && hasSecret(c.var.db, id, other),
+        )
+      ) {
+        return apiError(
+          c,
+          409,
+          "credential_required",
+          `${name} is the last of ${AGY_CREDENTIAL_SECRETS.join(" or ")} on this environment, which runs on agy and needs one of them; set the other first or switch the runtime with sky env set-runtime <env> claude-code`,
+        );
+      }
       const deleted = c.var.db
         .delete(secrets)
-        .where(
-          and(eq(secrets.envId, id), eq(secrets.name, c.req.param("name"))),
-        )
+        .where(and(eq(secrets.envId, id), eq(secrets.name, name)))
         .returning({ name: secrets.name })
         .get();
       if (!deleted) return apiError(c, 404, "not_found", "no such secret");

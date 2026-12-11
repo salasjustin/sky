@@ -1,6 +1,7 @@
 import { SpritesClient } from "@fly/sprites";
 import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
 import type { AgentId, EnvironmentId, RunId } from "@sky/shared";
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
@@ -432,4 +433,59 @@ test("FX_GOOGLE_AUTH_JSON's tokens and DPoP key are scrubbed on their own, a key
   ]);
   expect(secretParts("OTHER", auth)).toEqual([]);
   expect(secretParts("FX_GOOGLE_AUTH_JSON", "not json")).toEqual([]);
+});
+
+test("AGY_OAUTH_TOKEN is scrubbed as a value, a Google token in it on its own, and a refresh token by its shape", async () => {
+  const envId = env();
+  await put(envId, "AGY_OAUTH_TOKEN", { value: opaque });
+  const post = runOn(envId);
+  expect((await post(app, `agy token ${opaque}`)).status).toBeLessThan(300);
+  expect(storedEvents()).not.toContain(opaque);
+  const json = JSON.stringify({
+    access_token: "ya29.agy-access-token-value",
+    refresh_token: "1//agy-refresh-token-value",
+  });
+  expect(secretParts("AGY_OAUTH_TOKEN", json)).toEqual([
+    "ya29.agy-access-token-value",
+    "1//agy-refresh-token-value",
+  ]);
+  expect(redact("seen 1//0gAbCdEfGhIjKlMnOpQrStUv here", [])).toBe(
+    "seen [redacted] here",
+  );
+});
+
+const del = (envId: string, name: string) =>
+  app.request(`/v1/environments/${envId}/secrets/${name}`, {
+    method: "DELETE",
+    headers: auth,
+  });
+
+test("the last of AGY_OAUTH_TOKEN and GEMINI_API_KEY can't be deleted while the environment runs on agy", async () => {
+  const envId = env();
+  db.update(environments)
+    .set({ runtime: "agy" })
+    .where(eq(environments.id, envId))
+    .run();
+  await put(envId, "AGY_OAUTH_TOKEN", { value: "oauth-value-one" });
+  await put(envId, "GEMINI_API_KEY", { value: "gemini-value-one" });
+  // one of the two remains
+  expect((await del(envId, "AGY_OAUTH_TOKEN")).status).toBe(204);
+  const refusal = await del(envId, "GEMINI_API_KEY");
+  expect(refusal.status).toBe(409);
+  const body = (await refusal.json()) as {
+    error: { code: string; message: string };
+  };
+  expect(body.error.code).toBe("credential_required");
+  expect(body.error.message).toContain("GEMINI_API_KEY");
+  expect(body.error.message).toContain("sky env set-runtime");
+  const left = (await list(envId)).body as { data: { name: string }[] };
+  expect(left.data.map((s) => s.name)).toEqual(["GEMINI_API_KEY"]);
+  // an unrelated secret deletes, and so does the credential once the environment runs on another runtime
+  await put(envId, "OTHER", { value: "other-value-one" });
+  expect((await del(envId, "OTHER")).status).toBe(204);
+  db.update(environments)
+    .set({ runtime: "claude-code" })
+    .where(eq(environments.id, envId))
+    .run();
+  expect((await del(envId, "GEMINI_API_KEY")).status).toBe(204);
 });

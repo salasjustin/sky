@@ -11,6 +11,8 @@ import {
   webhooks,
 } from "@sky/db";
 import {
+  AGY_CREDENTIAL_SECRETS,
+  AGY_OAUTH_SECRET,
   apiKeyCredential,
   apiKeyNameOf,
   CODEX_GATEWAY_SECRET,
@@ -41,6 +43,7 @@ import { factory } from "./factory.js";
 import { mintId } from "./ids.js";
 import type { Previews } from "./previews.js";
 import {
+  ensureAgy,
   ensureCodex,
   ensureFx,
   type Provisioner,
@@ -650,9 +653,18 @@ export function environmentRoutes(
           const db = c.var.db;
           const env = findEnv(db, id);
           if (!env) return apiError(c, 404, "not_found", notFound);
-          if (runtime === "codex" || runtime === "fx") {
+          if (runtime === "codex" || runtime === "fx" || runtime === "agy") {
             const label = runtimeName(runtime);
-            if (runtime === "fx") {
+            if (runtime === "agy") {
+              if (!AGY_CREDENTIAL_SECRETS.some((n) => hasSecret(db, id, n))) {
+                return apiError(
+                  c,
+                  409,
+                  "gateway_key_missing",
+                  `this environment has neither ${AGY_OAUTH_SECRET} nor ${GEMINI_API_SECRET}, which agy runs need one of; set one with sky secret set ${env.name} <name>, then switch again`,
+                );
+              }
+            } else if (runtime === "fx") {
               if (!FX_CREDENTIAL_SECRETS.some((n) => hasSecret(db, id, n))) {
                 return apiError(
                   c,
@@ -673,9 +685,11 @@ export function environmentRoutes(
             // provisioning installs Codex on one still provisioning
             if (env.status === "ready") {
               try {
-                const installed = await (runtime === "fx"
-                  ? ensureFx
-                  : ensureCodex)(sprites, env.spriteName);
+                const installed = await (runtime === "agy"
+                  ? ensureAgy
+                  : runtime === "fx"
+                    ? ensureFx
+                    : ensureCodex)(sprites, env.spriteName);
                 if (installed === "installed") {
                   log(`installed ${label} on ${env.spriteName} for ${id}`);
                 }
