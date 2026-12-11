@@ -6,9 +6,10 @@
  * `session/resume` with the worktree as `cwd`, one `session/prompt`, `session/update` frames mapped to
  * run events, and every `session/request_permission` answered from the environment's approval policy
  * (`allow_once`, `reject_once`, `cancelled`, never `allow_always`). agy is never started with a flag
- * that skips its permission requests, and `requireCommandApproval` writes the settings that make agy
- * ask about every terminal command (its `auto` mode runs them in its own sandbox without asking).
- * This file holds what is agy's own: how it is credentialed, its argv, and how its refusals read.
+ * that skips its permission requests. But agy sends none for its terminal commands or file writes: it
+ * runs them itself. What holds them is a PreToolUse hook the run installs (`agy-gate.ts`), which asks
+ * the same policy and the same person through the runner. This file holds what is agy's own: how it is
+ * credentialed, its argv, the hook's timeout, and how its refusals read.
  *
  * agy reaches its model one of two ways, and no Claude credential is used:
  * - `AGY_OAUTH_TOKEN` is written to `~/.gemini/antigravity-cli/antigravity-oauth-token`, mode 0600,
@@ -40,6 +41,8 @@ import {
   GEMINI_API_SECRET,
 } from "@sky/shared";
 import { isRecord } from "./acp.js";
+import { installAgyHook } from "./agy-gate.js";
+import { AGY_GATE_DEADLINE_ENV } from "./agy-hook.js";
 import type { Config } from "./config.js";
 import {
   type AcpRuntime,
@@ -91,22 +94,18 @@ function writePrivate(path: string, content: string): void {
   }
 }
 
-/** The `ask` rule that matches every terminal command; agy's docs evaluate deny, then ask, then allow. */
-export const AGY_ASK_ALL_COMMANDS = "command(*)";
-
 /**
- * Makes agy ask about every terminal command through `session/request_permission`, which `runAcpSession`
- * answers from the environment's approval policy. agy's `auto` agent mode runs commands in its terminal
- * sandbox without asking, so the settings set `agentMode` to `""` (its documented non-auto mode),
- * `toolPermission` to `strict` and add `command(*)` to `permissions.ask`, which agy's docs read before any
- * `allow` rule. Other keys, and the `deny` and `allow` lists, are kept. `extra` is merged in first, so it
- * can't loosen these. The run fails with `agy_unavailable:` when the file can't be written, and doesn't
- * start agy unguarded. Sky never answers `allow_always`, so it adds nothing to agy's own saved grants.
+ * Adds `extra` (the Gemini model provider) to agy's `settings.json`, keeping its other keys; nothing is
+ * written when `extra` is empty. It writes no `agentMode`, `toolPermission` or `permissions` rules:
+ * on `agy acp` they are inert (agy sends no permission request for a command whatever they say), and a
+ * later agy that honoured them would ask twice, once through ACP and once through the hook that really
+ * holds its calls (`agy-gate.ts`). A run fails with `agy_unavailable:` when the file can't be written.
  */
-export function requireCommandApproval(
+export function writeAgySettings(
   dir: string,
-  extra: Record<string, unknown> = {},
+  extra: Record<string, unknown>,
 ): void {
+  if (Object.keys(extra).length === 0) return;
   const path = join(dir, "settings.json");
   let settings: Record<string, unknown> = {};
   try {
@@ -115,30 +114,21 @@ export function requireCommandApproval(
   } catch {
     // none yet, or unreadable: a fresh one
   }
-  const permissions = isRecord(settings.permissions)
-    ? settings.permissions
-    : {};
-  const ask = Array.isArray(permissions.ask) ? permissions.ask : [];
-  const next = {
-    ...settings,
-    ...extra,
-    agentMode: "",
-    toolPermission: "strict",
-    permissions: {
-      ...permissions,
-      ask: ask.includes(AGY_ASK_ALL_COMMANDS)
-        ? ask
-        : [...ask, AGY_ASK_ALL_COMMANDS],
-    },
-  };
   try {
-    writePrivate(path, `${JSON.stringify(next, null, 2)}\n`);
+    writePrivate(
+      path,
+      `${JSON.stringify({ ...settings, ...extra }, null, 2)}\n`,
+    );
   } catch (error) {
     throw new Error(
-      `${AGY_UNAVAILABLE} agy can't be made to ask before it runs commands (${path} not writable: ${error instanceof Error ? error.message : String(error)}), and Sky doesn't run it unguarded`,
+      `${AGY_UNAVAILABLE} agy can't be pointed at the Gemini key (${path} not writable: ${error instanceof Error ? error.message : String(error)})`,
     );
   }
 }
+
+/** How long past the approval wait the hook answers by itself, and how much further agy's own limit on the hook lies. */
+const HOOK_SLACK_MS = 60_000;
+const HOOK_LIMIT_MARGIN_S = 60;
 
 // agy's own words for ACP error -32000; the runner keeps an error's message and not its code, and the
 // code is too general (agy and fx use it for other failures) to stand in for the words
@@ -166,6 +156,7 @@ const agyRuntime: AcpRuntime = {
   version: AGY_CLIENT_VERSION,
   unavailable: AGY_UNAVAILABLE,
   credentials: AGY_CREDENTIAL_SECRETS,
+  gate: true,
   instructions: (options) => fxInstructions({ ...options, agent: "agy" }),
   refusal(said) {
     const cause = agyRefusal(said);
@@ -192,10 +183,31 @@ const agyRuntime: AcpRuntime = {
       rmSync(agyTokenFileOf(sessionEnv), { force: true });
       childEnv[GEMINI_API_SECRET] = key;
     }
-    requireCommandApproval(
-      dir,
-      key && !token ? { modelProvider: "gemini" } : {},
-    );
+    writeAgySettings(dir, key && !token ? { modelProvider: "gemini" } : {});
+    // the gate: agy runs its tools without asking over ACP, so every tool call goes first to a
+    // PreToolUse hook that asks this runner. No hook, no run
+    const deadlineMs = config.approvalWaitMs + HOOK_SLACK_MS;
+    childEnv[AGY_GATE_DEADLINE_ENV] = String(deadlineMs);
+    try {
+      defer(
+        installAgyHook({
+          home: sessionEnv.HOME || homedir(),
+          runId: config.runId,
+          runner: deps.hookRunner ?? {
+            execPath: process.execPath,
+            script: process.argv[1],
+          },
+          timeoutSeconds: Math.min(
+            2 ** 31 - 1,
+            Math.ceil(deadlineMs / 1000) + HOOK_LIMIT_MARGIN_S,
+          ),
+        }),
+      );
+    } catch (error) {
+      throw new Error(
+        `${AGY_UNAVAILABLE} Sky couldn't install the hook that holds agy's tool calls for approval (${error instanceof Error ? error.message : String(error)}), so agy was not started`,
+      );
+    }
     const bin = deps.bin ?? env.SKY_AGY_BIN ?? AGY_BIN;
     const child = await step("spawn", () =>
       (deps.spawn ?? spawnChild)(

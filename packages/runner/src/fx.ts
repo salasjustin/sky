@@ -79,6 +79,18 @@ import {
   textOf,
 } from "./acp.js";
 import {
+  AGY_READ_TOOL,
+  type AgyGate,
+  agyCallOf,
+  agyGateSocketIn,
+  type GateJudge,
+  isKnownAgyTool,
+  readsInsideWorktree,
+  startAgyGate,
+  unreadableAgyCall,
+} from "./agy-gate.js";
+import { AGY_GATE_SOCKET_ENV } from "./agy-hook.js";
+import {
   type ApprovalAnswer,
   type ApprovalAsk,
   BROKER_SOCKET_ENV,
@@ -281,6 +293,21 @@ const outside = (root: string, path: string) => {
   return rel === ".." || rel.startsWith("../") || isAbsolute(rel);
 };
 
+/** What the policy and the person decided for one call, whichever way the agent asked. */
+type Verdict =
+  | { verdict: "allow" }
+  | { verdict: "reject"; reason?: string }
+  | { verdict: "cancel" };
+
+const commandOf = (inputJson: string): string | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(inputJson);
+    return isRecord(parsed) ? textOf(parsed.command) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /** What an approval shows for a call; never blank, which the API refuses. */
 const summaryOf = (toolName: string, input: Record<string, unknown>) => {
   if (toolName === SHELL_SESSION) {
@@ -440,6 +467,8 @@ export type FxDeps = {
   heartbeatMs?: number;
   /** The fx binary; `SKY_FX_BIN`, else `FX_BIN`. */
   bin?: string;
+  /** What an agy hook runs to reach the runner: this process's node and script unless a test stands in. */
+  hookRunner?: { execPath: string; script: string | undefined };
   /** Starts the fx process; `child_process.spawn` when absent. */
   spawn?: (
     command: string,
@@ -489,6 +518,8 @@ export type AcpRuntime = {
   unavailable: string;
   /** The credentials `main` withdrew from the runner's env, kept out of the agent's env unless `start` hands one out. */
   credentials: readonly string[];
+  /** Whether the agent runs its own tools without a permission request, so the loop serves the socket a PreToolUse hook asks through (`agy-gate.ts`); `start` installs the hook. */
+  gate?: boolean;
   /** Sets up the agent's credentials and spawns it; throws with `unavailable` when the run lacks one. */
   start: (context: AcpStart) => Promise<AcpLaunch>;
   /** What the agent is told at the head of the prompt. */
@@ -730,6 +761,12 @@ export async function runAcpSession(
   const progress = { giveUp: abortController.signal };
   // the broker call whose token is in `tokenFile`; one at a time, as the person answers one at a time
   let tokenHolder: string | undefined;
+  // set when that call came through agy's hook with no tool step matched to it: the command whose step ends it
+  let tokenCommand: string | undefined;
+  // set once the session's tool steps are tracked; agy's hook asks through it
+  let judgeGate: GateJudge | undefined;
+  const unknownTools = new Set<string>();
+  let gate: AgyGate | undefined;
 
   const dropToken = (callId: string) => {
     if (tokenHolder !== callId) return;
@@ -771,6 +808,25 @@ export async function runAcpSession(
         [BROKER_TOKEN_FILE_ENV]: tokenFile,
       }),
     });
+    if (runtime.gate) {
+      // the socket agy's PreToolUse hook asks through; the hook finds it in the env agy gives its hooks
+      const socketPath = agyGateSocketIn(scratch);
+      gate = await step("gate", () =>
+        startAgyGate({
+          socketPath,
+          cwd,
+          judge: (call, signal) =>
+            judgeGate
+              ? judgeGate(call, signal)
+              : Promise.resolve({
+                  allow: false,
+                  reason:
+                    "the run's agy session hasn't started yet, so the call was not run",
+                }),
+        }),
+      );
+      childEnv[AGY_GATE_SOCKET_ENV] = socketPath;
+    }
     launched = await runtime.start({
       config,
       deps,
@@ -918,6 +974,15 @@ export async function runAcpSession(
       emitPre(callId);
       heartbeat?.ended(callId);
       dropToken(callId);
+      if (
+        tokenHolder !== undefined &&
+        tokenCommand !== undefined &&
+        call.name === "Bash" &&
+        commandOf(call.input) === tokenCommand
+      ) {
+        tokenCommand = undefined;
+        dropToken(tokenHolder);
+      }
       calls.delete(callId);
       names.delete(callId);
       const durationMs = Math.max(0, Date.now() - call.at);
@@ -1052,28 +1117,17 @@ export async function runAcpSession(
       }
     };
 
-    const answerPermission = async (raw: unknown): Promise<unknown> => {
-      const params = isRecord(raw) ? raw : {};
-      const options = (
-        Array.isArray(params.options) ? params.options : []
-      ).flatMap((o): PermissionOption[] =>
-        isRecord(o) &&
-        typeof o.optionId === "string" &&
-        typeof o.kind === "string"
-          ? [{ optionId: o.optionId, kind: o.kind }]
-          : [],
-      );
-      const toolCall = isRecord(params.toolCall) ? params.toolCall : {};
-      const callId = textOf(toolCall.toolCallId);
-      if (params.sessionId !== thread || !callId)
-        return permissionReply(options, "reject");
-      const fxCall: FxToolCall = {
-        ...(textOf(toolCall.name) && { name: textOf(toolCall.name) }),
-        ...(textOf(toolCall.title) && { title: textOf(toolCall.title) }),
-        ...(textOf(toolCall.kind) && { kind: textOf(toolCall.kind) }),
-        rawInput: toolCall.rawInput ?? names.get(callId)?.rawInput,
-      };
-      const merged = { ...names.get(callId), ...fxCall };
+    /**
+     * What the approval policy and the person say of one tool call, whichever way the agent asks:
+     * fx's and agy's `session/request_permission` (`answerPermission`) or agy's PreToolUse hook
+     * (`judgeGate`). `callId` is the agent's tool call the verdict is for, when it is known.
+     */
+    const judge = async (
+      merged: FxToolCall,
+      callId: string | undefined,
+      signal: AbortSignal = abortController.signal,
+      heldRead = false,
+    ): Promise<Verdict> => {
       const { toolName, input, files } = fxToolCallOf(merged, cwd);
       // a shell call with no readable command is shown under its title, which is fx's label and not the
       // command: it is held rather than auto-approved, and never taken for a publish or sync
@@ -1087,12 +1141,14 @@ export async function runAcpSession(
         brokeredSessions.has(session.session) &&
         session.sent === undefined &&
         !session.stop;
-      track(callId, fxCall);
-      const tracked = calls.get(callId);
+      const tracked = callId === undefined ? undefined : calls.get(callId);
       if (tracked) {
         tracked.asked = true;
         clearTimeout(tracked.timer);
       }
+      const pre = () => {
+        if (callId !== undefined) emitPre(callId);
+      };
       // the agent's own publish or sync: the broker opens the person's approval, so this call asks
       // nothing, and holds the call's one-time token in the file only that command reads
       const op =
@@ -1104,11 +1160,18 @@ export async function runAcpSession(
           : undefined;
       if (op && broker) {
         if (tokenHolder !== undefined)
-          return permissionReply(options, "reject");
-        tokenHolder = callId;
-        writeFileSync(tokenFile, broker.issue(callId, op), { mode: 0o600 });
-        emitPre(callId);
-        return permissionReply(options, "allow");
+          return {
+            verdict: "reject",
+            reason:
+              "another publish, sync or fetch from this run is still in progress, so this one was not run",
+          };
+        // a hook's call that no tool step could be matched to is released when a step with its command ends
+        const tokenId = callId ?? `gate_${randomUUID().replaceAll("-", "")}`;
+        tokenHolder = tokenId;
+        tokenCommand = callId === undefined ? String(input.command) : undefined;
+        writeFileSync(tokenFile, broker.issue(tokenId, op), { mode: 0o600 });
+        pre();
+        return { verdict: "allow" };
       }
       const scope = {
         root: cwd,
@@ -1140,7 +1203,9 @@ export async function runAcpSession(
               ),
             ];
       // a change to a file outside the worktree is the person's to approve, whatever the policy says
-      const outsideWorktree = files.some((path) => outside(cwd, path));
+      // (and so is agy's read the gate couldn't place inside it, which `heldRead` says)
+      const outsideWorktree =
+        files.some((path) => outside(cwd, path)) || heldRead;
       const outcome =
         outsideWorktree ||
         outcomes.includes("hold") ||
@@ -1156,8 +1221,8 @@ export async function runAcpSession(
             verdict: "approved",
             reason: "the command is on the default auto-approve list",
           };
-        emitPre(callId);
-        return permissionReply(options, "allow");
+        pre();
+        return { verdict: "allow" };
       }
       const decision = await decide(
         {
@@ -1166,14 +1231,103 @@ export async function runAcpSession(
           toolSummary: bound(summaryOf(toolName, input)),
           toolInput: JSON.stringify(input).slice(0, TOOL_INPUT_POST_MAX),
         },
-        abortController.signal,
+        signal,
         callId,
       );
       if (decision?.decision === "approve") {
-        emitPre(callId);
-        return permissionReply(options, "allow");
+        pre();
+        return { verdict: "allow" };
       }
-      return permissionReply(options, decision ? "reject" : "cancel");
+      if (!decision) return { verdict: "cancel" };
+      return {
+        verdict: "reject",
+        ...(decision.decision === "deny" &&
+          decision.reason && { reason: decision.reason }),
+      };
+    };
+
+    const answerPermission = async (raw: unknown): Promise<unknown> => {
+      const params = isRecord(raw) ? raw : {};
+      const options = (
+        Array.isArray(params.options) ? params.options : []
+      ).flatMap((o): PermissionOption[] =>
+        isRecord(o) &&
+        typeof o.optionId === "string" &&
+        typeof o.kind === "string"
+          ? [{ optionId: o.optionId, kind: o.kind }]
+          : [],
+      );
+      const toolCall = isRecord(params.toolCall) ? params.toolCall : {};
+      const callId = textOf(toolCall.toolCallId);
+      if (params.sessionId !== thread || !callId)
+        return permissionReply(options, "reject");
+      const fxCall: FxToolCall = {
+        ...(textOf(toolCall.name) && { name: textOf(toolCall.name) }),
+        ...(textOf(toolCall.title) && { title: textOf(toolCall.title) }),
+        ...(textOf(toolCall.kind) && { kind: textOf(toolCall.kind) }),
+        rawInput: toolCall.rawInput ?? names.get(callId)?.rawInput,
+      };
+      track(callId, fxCall);
+      const { verdict } = await judge(
+        { ...names.get(callId), ...fxCall },
+        callId,
+      );
+      return permissionReply(options, verdict);
+    };
+
+    // agy's PreToolUse hook (see `agy-gate.ts`): the same policy and the same person, asked for a call
+    // agy runs itself. The agent's tool step, when one has already arrived for the same call, is the
+    // call the verdict is for
+    judgeGate = async (call, signal) => {
+      if (abortController.signal.aborted || signal.aborted)
+        return {
+          allow: false,
+          reason: "the run is ending, so the call was not run",
+        };
+      const unreadable = unreadableAgyCall(call.toolName, call.toolInput);
+      if (unreadable) {
+        warning(unreadable);
+        return { allow: false, reason: unreadable };
+      }
+      // a tool Sky has no reading of is judged under its own name; its name is said once, so a person
+      // learns what agy calls
+      if (!isKnownAgyTool(call.toolName) && !unknownTools.has(call.toolName)) {
+        unknownTools.add(call.toolName);
+        warning(
+          `agy called a tool Sky doesn't know, ${JSON.stringify(call.toolName)}: the approval policy judges it under that name, and it runs without asking unless the policy holds it.`,
+        );
+      }
+      const asked = agyCallOf(call.toolName, call.toolInput);
+      const { toolName, input } = fxToolCallOf(asked, cwd);
+      const inputJson = JSON.stringify(input);
+      let callId: string | undefined;
+      for (const [id, tracked] of calls) {
+        if (
+          tracked.asked ||
+          tracked.name !== toolName ||
+          tracked.input !== inputJson
+        )
+          continue;
+        callId = id;
+        break;
+      }
+      const result = await judge(
+        asked,
+        callId,
+        signal,
+        call.toolName === AGY_READ_TOOL &&
+          !readsInsideWorktree(call.toolName, call.toolInput, cwd),
+      );
+      const { verdict } = result;
+      if (verdict === "allow") return { allow: true };
+      return {
+        allow: false,
+        reason:
+          (verdict === "reject" ? result.reason : undefined) ??
+          (verdict === "cancel"
+            ? "no one answered in time"
+            : "The user denied this call."),
+      };
     };
     server.onRequest = async (_id, method, params) => {
       switch (method) {
@@ -1266,6 +1420,7 @@ export async function runAcpSession(
     deps.signal.removeEventListener("abort", forward);
     heartbeat?.stop();
     await broker?.close().catch(() => {});
+    await gate?.close().catch(() => {});
     await acp?.close();
     for (const undo of deferred) await Promise.resolve(undo()).catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
