@@ -253,7 +253,7 @@ const scenarios = {
     for (const [i, [tool, input]] of calls.entries()) await gate("call_" + (i + 1), tool, input);
     finish("end_turn");
   },
-  // an `asks` for any call, FAKE_AGY_ASK_CALL as JSON {name, kind, rawInput}
+  // an "asks" for any call, FAKE_AGY_ASK_CALL as JSON {name, kind, rawInput}
   async asksCall() {
     const spec = JSON.parse(process.env.FAKE_AGY_ASK_CALL);
     call("call_1", spec.name, spec.kind, spec.rawInput);
