@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   agyCallOf,
@@ -114,12 +117,27 @@ describe("the payloads agy 1.5.28 sent its hook", () => {
       toolName: "Read",
       input: { file_path: `${WORKTREE}/README.md` },
     });
-    // the worktree of the measurement doesn't exist here, so each path is taken as written
+    // the measurement's worktree doesn't exist here, and one that can't be resolved has nothing inside it
     expect(readsInsideWorktree("read_file", read?.toolInput, WORKTREE)).toBe(
-      true,
+      false,
     );
-    expect(
-      readsInsideWorktree("read_file", read?.toolInput, "/workspace/other"),
-    ).toBe(false);
+    // the same args, moved under a worktree that does
+    const dir = mkdtempSync(join(tmpdir(), "agy-payloads-"));
+    try {
+      const worktree = join(dir, "wt");
+      mkdirSync(worktree);
+      writeFileSync(join(worktree, "README.md"), "x");
+      const args = JSON.parse(
+        JSON.stringify(read?.toolInput).replaceAll(WORKTREE, worktree),
+      );
+      expect(args.Path).toBe(join(worktree, "README.md"));
+      expect(readsInsideWorktree("read_file", args, worktree)).toBe(true);
+      mkdirSync(join(dir, "other"));
+      expect(readsInsideWorktree("read_file", args, join(dir, "other"))).toBe(
+        false,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

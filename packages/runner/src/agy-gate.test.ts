@@ -137,9 +137,8 @@ describe("read_file at the socket", () => {
       readsInsideWorktree("read_file", input, worktree);
     expect(reads({ Path: join(worktree, "a.md") })).toBe(true);
     expect(reads({ Path: join(worktree, "sub") })).toBe(true);
-    // a file not made yet, and a relative path: the worktree's own
+    // a file not made yet: its parent's
     expect(reads({ Path: join(worktree, "later.md") })).toBe(true);
-    expect(reads({ Path: "a.md" })).toBe(true);
     // outside, by path, by `..`, by a link, and for a prefix that merely starts the same
     expect(reads({ Path: join(dir, "secret") })).toBe(false);
     expect(reads({ Path: join(worktree, "..", "secret") })).toBe(false);
@@ -158,6 +157,61 @@ describe("read_file at the socket", () => {
       expect(
         readsInsideWorktree(tool, { Path: join(worktree, "a.md") }, worktree),
       ).toBe(false);
+  });
+
+  test("a `..` after a link climbs out of the link's target, not back up the worktree", () => {
+    mkdirSync(join(dir, "home", "sub"), { recursive: true });
+    writeFileSync(join(dir, "home", "outside"), "s");
+    writeFileSync(join(dir, "home", "sub", "x"), "s");
+    symlinkSync(join(dir, "home", "sub"), join(worktree, "dirlink"));
+    const reads = (path: string) =>
+      readsInsideWorktree("read_file", { Path: path }, worktree);
+    // as text this is `wt/outside`; the kernel reads `home/outside`
+    expect(reads(`${worktree}/dirlink/../outside`)).toBe(false);
+    expect(readFileSync(`${worktree}/dirlink/../outside`, "utf8")).toBe("s");
+    // through the link to a file there, and to one not made yet there
+    expect(reads(join(worktree, "dirlink", "x"))).toBe(false);
+    expect(reads(join(worktree, "dirlink", "later.md"))).toBe(false);
+    // a file not made yet under a directory not made yet has no parent to resolve
+    expect(reads(join(worktree, "nope", "later.md"))).toBe(false);
+  });
+
+  test("only an absolute, untrimmed `Path` with no `..` is allowed; every other shape or key is judged", () => {
+    const reads = (input: unknown) =>
+      readsInsideWorktree("read_file", input, worktree);
+    const inWorktree = join(worktree, "a.md");
+    for (const Path of [
+      "a.md",
+      "./a.md",
+      `${worktree}/sub/../a.md`,
+      `${worktree}/..`,
+      ` ${inWorktree}`,
+      `${inWorktree} `,
+      `${inWorktree}\n`,
+      `${inWorktree}\0`,
+      7,
+      true,
+      [inWorktree],
+      { Path: inWorktree },
+    ])
+      expect(reads({ Path })).toBe(false);
+    for (const key of [
+      "TargetFile",
+      "AbsolutePath",
+      "path",
+      "file_path",
+      "filePath",
+      "file",
+    ])
+      expect(reads({ [key]: inWorktree })).toBe(false);
+    expect(reads({ Path: 7, TargetFile: inWorktree })).toBe(false);
+  });
+
+  test("a worktree that can't be resolved has nothing inside it", () => {
+    const gone = join(dir, "gone");
+    expect(
+      readsInsideWorktree("read_file", { Path: join(gone, "a.md") }, gone),
+    ).toBe(false);
   });
 
   test("a tool is known when gated, measured or the read tool, and a new one is not", () => {
@@ -288,6 +342,23 @@ describe("unreadableAgyCall", () => {
     expect(unreadableAgyCall("write_to_file", "a.txt")).toBe(
       "Sky couldn't read which file agy's write_to_file call changes (its input is not an object), so it was not run",
     );
+  });
+
+  test("a read_file with no string Path names the keys it did have", () => {
+    expect(unreadableAgyCall("read_file", {})).toBe(
+      "Sky couldn't read which file agy's read_file call reads (its input has no keys), so it was not run",
+    );
+    for (const Path of [7, "", "  ", null, ["/wt/a"]])
+      expect(unreadableAgyCall("read_file", { Path })).toBe(
+        `Sky couldn't read which file agy's read_file call reads (its input has "Path"), so it was not run`,
+      );
+    expect(unreadableAgyCall("read_file", { TargetFile: "/wt/a" })).toBe(
+      `Sky couldn't read which file agy's read_file call reads (its input has "TargetFile"), so it was not run`,
+    );
+    expect(unreadableAgyCall("read_file", "/wt/a")).toBe(
+      "Sky couldn't read which file agy's read_file call reads (its input is not an object), so it was not run",
+    );
+    expect(unreadableAgyCall("read_file", { Path: "a.md" })).toBeUndefined();
   });
 
   test("send_command_input and a tool the gate doesn't hold have nothing to read", () => {

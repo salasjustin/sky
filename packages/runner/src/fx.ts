@@ -85,7 +85,7 @@ import {
   agyGateSocketIn,
   type GateJudge,
   isKnownAgyTool,
-  readPathOf,
+  readsInsideWorktree,
   startAgyGate,
   unreadableAgyCall,
 } from "./agy-gate.js";
@@ -1125,7 +1125,7 @@ export async function runAcpSession(
       merged: FxToolCall,
       callId: string | undefined,
       signal: AbortSignal = abortController.signal,
-      readFile?: string,
+      heldRead = false,
     ): Promise<Verdict> => {
       const { toolName, input, files } = fxToolCallOf(merged, cwd);
       // a shell call with no readable command is shown under its title, which is fx's label and not the
@@ -1197,10 +1197,9 @@ export async function runAcpSession(
               ),
             ];
       // a change to a file outside the worktree is the person's to approve, whatever the policy says
-      // (and so is agy's read of one, which `readFile` is the path of)
+      // (and so is agy's read the gate couldn't place inside it, which `heldRead` says)
       const outsideWorktree =
-        files.some((path) => outside(cwd, path)) ||
-        (readFile !== undefined && outside(cwd, readFile));
+        files.some((path) => outside(cwd, path)) || heldRead;
       const outcome =
         outsideWorktree ||
         outcomes.includes("hold") ||
@@ -1307,9 +1306,8 @@ export async function runAcpSession(
         asked,
         callId,
         signal,
-        call.toolName === AGY_READ_TOOL
-          ? readPathOf(call.toolInput, cwd)
-          : undefined,
+        call.toolName === AGY_READ_TOOL &&
+          !readsInsideWorktree(call.toolName, call.toolInput, cwd),
       );
       const { verdict } = result;
       if (verdict === "allow") return { allow: true };

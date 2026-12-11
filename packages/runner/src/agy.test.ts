@@ -892,6 +892,50 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
         ).toEqual([]);
       });
 
+      test.each([
+        { input: {}, keys: "its input has no keys", policy: [] },
+        { input: {}, keys: "its input has no keys", policy: ["Read"] },
+        { input: { Path: 7 }, keys: 'its input has "Path"', policy: [] },
+        { input: { Path: 7 }, keys: 'its input has "Path"', policy: ["Read"] },
+      ])(
+        "a read_file of $input is denied, not judged as a Read of nothing (policy $policy)",
+        async ({ input, keys, policy }) => {
+          config.approvalPolicy = policy;
+          config.sessionEnv.FAKE_AGY_TOOL = "read_file";
+          config.sessionEnv.FAKE_AGY_TOOL_INPUT = JSON.stringify(input);
+          expect(await run("rawcall")).toBe(0);
+          expect(hookDecisions()).toEqual([
+            {
+              decision: "deny",
+              reason: `Sky couldn't read which file agy's read_file call reads (${keys}), so it was not run`,
+            },
+          ]);
+          expect(made()).toBe(false);
+          expect(ofType("run.waiting")).toHaveLength(0);
+        },
+      );
+
+      // each names the worktree's own README, so only its shape keeps it off the fast path
+      test.each([
+        { shape: "relative", pathIn: (_wt: string) => "README" },
+        { shape: "with a `..`", pathIn: (wt: string) => `${wt}/../agt_1/README` },
+        { shape: "padded with a space", pathIn: (wt: string) => ` ${wt}/README` },
+      ])(
+        "a read_file whose Path is $shape waits for a person under a policy that runs anything",
+        async ({ pathIn }) => {
+          decide = () => "deny";
+          const path = pathIn(join(root, "worktrees", "agt_1"));
+          expect(await rawcall("read_file", { Path: path })).toBe(0);
+          expect(
+            ofType("run.waiting").map((e) => e.payload.request),
+          ).toEqual([expect.objectContaining({ toolName: "Read" })]);
+          expect(hookDecisions()).toEqual([
+            { decision: "deny", reason: "The user denied this call." },
+          ]);
+          expect(made()).toBe(false);
+        },
+      );
+
       test("an apply_patch with no path is denied, not judged as an edit of the worktree", async () => {
         expect(await rawcall("apply_patch", { patch: "x" })).toBe(0);
         expect(hookDecisions()).toEqual([

@@ -35,7 +35,7 @@ import {
   writeSync,
 } from "node:fs";
 import net from "node:net";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { isRecord, textOf } from "./acp.js";
 import type { FxToolCall } from "./fx.js";
 
@@ -111,9 +111,10 @@ const inputKeysOf = (toolInput: unknown) => {
 };
 
 /**
- * Why a gated call can't be judged: a `run_command` with no command Sky can read, or a file tool with
- * no path. Judged as it reads, it would reach the policy as the shell command `run_command` or as an
- * edit of the worktree root, either of which the policy could let run; the gate denies it instead.
+ * Why a gated call can't be judged: a `run_command` with no command Sky can read, a file tool with
+ * no path, or a `read_file` with no `Path`. Judged as it reads, it would reach the policy as the shell
+ * command `run_command`, an edit of the worktree root or a `Read` of nothing, any of which the policy
+ * could let run; the gate denies it instead.
  */
 export function unreadableAgyCall(
   toolName: string,
@@ -124,6 +125,10 @@ export function unreadableAgyCall(
     return firstString(raw, COMMAND_KEYS) === undefined
       ? `Sky couldn't read the command in agy's run_command call (${inputKeysOf(toolInput)}), so it was not run`
       : undefined;
+  if (toolName === AGY_READ_TOOL)
+    return textOf(raw.Path)?.trim()
+      ? undefined
+      : `Sky couldn't read which file agy's read_file call reads (${inputKeysOf(toolInput)}), so it was not run`;
   if (
     FILE_TOOLS.includes(toolName) &&
     firstString(raw, PATH_KEYS) === undefined
@@ -165,7 +170,7 @@ export function agyCallOf(toolName: string, toolInput: unknown): FxToolCall {
       kind: "edit",
       rawInput: { ...(path && { path }) },
     };
-  // a read the gate didn't allow at the socket: a `Read` of its path, which the loop holds outside the worktree
+  // a read the gate didn't allow at the socket: a `Read` of its path, which the loop holds
   if (toolName === AGY_READ_TOOL)
     return {
       name: "Read",
@@ -180,25 +185,41 @@ export function agyCallOf(toolName: string, toolInput: unknown): FxToolCall {
   return { name: toolName, rawInput: raw };
 }
 
-const realOrSelf = (path: string) => {
+/**
+ * `path` with every link resolved by the kernel's own walk, so a `..` after a link climbs out of the
+ * link's target (`path.resolve` and JS `realpathSync` collapse it as text first). A file not made yet is
+ * its resolved parent's; any other failure is undefined.
+ */
+const realPathOf = (path: string): string | undefined => {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+  }
+  try {
+    return join(realpathSync.native(dirname(path)), basename(path));
   } catch {
-    return path;
+    return undefined;
   }
 };
 
 /**
- * Where a `read_file` call reads, as an absolute path with links resolved when the file exists, or
- * undefined when the call names no path. A relative path is the worktree's.
+ * Where a `read_file` reads, links resolved, when its `Path` is as agy 1.5.28 was measured sending it:
+ * a string, absolute, with no `..` segment, no surrounding whitespace and no NUL. Any other shape, or
+ * any other key, is undefined, so the call is judged rather than allowed.
  */
-export function readPathOf(
-  toolInput: unknown,
-  cwd: string,
-): string | undefined {
-  const path = firstString(isRecord(toolInput) ? toolInput : {}, PATH_KEYS);
-  return path === undefined ? undefined : realOrSelf(resolve(cwd, path));
-}
+const fastReadPathOf = (toolInput: unknown): string | undefined => {
+  const path = isRecord(toolInput) ? textOf(toolInput.Path) : undefined;
+  if (
+    path === undefined ||
+    !isAbsolute(path) ||
+    path !== path.trim() ||
+    path.includes("\0") ||
+    path.split(sep).includes("..")
+  )
+    return undefined;
+  return realPathOf(path);
+};
 
 const inside = (root: string, path: string) =>
   path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
@@ -210,8 +231,15 @@ export function readsInsideWorktree(
   cwd: string,
 ): boolean {
   if (toolName !== AGY_READ_TOOL) return false;
-  const path = readPathOf(toolInput, cwd);
-  return path !== undefined && inside(realOrSelf(cwd), path);
+  const path = fastReadPathOf(toolInput);
+  if (path === undefined) return false;
+  let root: string;
+  try {
+    root = realpathSync.native(cwd);
+  } catch {
+    return false;
+  }
+  return inside(root, path);
 }
 
 /** What the runner decides for one call the hook asks about. */
