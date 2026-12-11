@@ -7,8 +7,8 @@
  * run events, and every `session/request_permission` answered from the environment's approval policy
  * (`allow_once`, `reject_once`, `cancelled`, never `allow_always`). agy is never started with a flag
  * that skips its permission requests, and `requireCommandApproval` writes the settings that make agy
- * ask about every terminal command (its default mode runs them in its own sandbox without asking). This file holds what is agy's own: how it is credentialed, its
- * argv, and how its refusals read.
+ * ask about every terminal command (its `auto` mode runs them in its own sandbox without asking).
+ * This file holds what is agy's own: how it is credentialed, its argv, and how its refusals read.
  *
  * agy reaches its model one of two ways, and no Claude credential is used:
  * - `AGY_OAUTH_TOKEN` is written to `~/.gemini/antigravity-cli/antigravity-oauth-token`, mode 0600,
@@ -53,7 +53,7 @@ import { childArgv } from "./memory-cap.js";
 
 /** Where `provision.ts` installs agy; `SKY_AGY_BIN` overrides it. */
 export const AGY_BIN = "/opt/sky/bin/agy";
-/** The code an agy run fails with when it can't reach its model; the API appends how to switch the environment's runtime. */
+/** The code an agy run fails with when it can't reach its model, or can't be made to ask before it runs commands; the API appends how to switch the environment's runtime. */
 export const AGY_UNAVAILABLE = "agy_unavailable:";
 /** The version Sky reports to agy in `initialize`; agy isn't pinned to a release. */
 const AGY_CLIENT_VERSION = "1";
@@ -82,40 +82,26 @@ export function withdrawAgyCredentials(
 /** Writes `content` to `path` through a 0600 file of its own and a rename, so no earlier file or link at `path` is written through. */
 function writePrivate(path: string, content: string): void {
   const pending = `${path}.${process.pid}.tmp`;
-  writeFileSync(pending, content, { mode: 0o600, flag: "w" });
-  renameSync(pending, path);
-}
-
-/**
- * Makes `settings.json` in `dir` name Gemini as the model provider, keeping every other key it has. A
- * file that isn't a JSON object is replaced.
- */
-export function selectGeminiProvider(dir: string): void {
-  const path = join(dir, "settings.json");
-  let settings: Record<string, unknown> = {};
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (isRecord(parsed)) settings = parsed;
-  } catch {
-    // none yet, or unreadable: a fresh one
+    writeFileSync(pending, content, { mode: 0o600, flag: "w" });
+    renameSync(pending, path);
+  } catch (error) {
+    rmSync(pending, { force: true });
+    throw error;
   }
-  if (settings.modelProvider === "gemini") return;
-  writePrivate(
-    path,
-    `${JSON.stringify({ ...settings, modelProvider: "gemini" }, null, 2)}\n`,
-  );
 }
 
-/** The `ask` rule that matches every terminal command; agy evaluates deny, then ask, then allow, whatever its mode. */
+/** The `ask` rule that matches every terminal command; agy's docs evaluate deny, then ask, then allow. */
 export const AGY_ASK_ALL_COMMANDS = "command(*)";
 
 /**
  * Makes agy ask about every terminal command through `session/request_permission`, which `runAcpSession`
- * answers from the environment's approval policy. agy's default `agentMode` (`auto`) runs commands in its
- * terminal sandbox without asking, so the settings put it back to the default mode (`""`), set
- * `toolPermission` to `strict` and add `command(*)` to `permissions.ask`, which is read before any `allow`
- * rule (a saved "always allow" included). Other keys, and the `deny` and `allow` lists, are kept. The run
- * fails with `agy_unavailable:` when the file can't be written, and doesn't start agy unguarded.
+ * answers from the environment's approval policy. agy's `auto` agent mode runs commands in its terminal
+ * sandbox without asking, so the settings set `agentMode` to `""` (its documented non-auto mode),
+ * `toolPermission` to `strict` and add `command(*)` to `permissions.ask`, which agy's docs read before any
+ * `allow` rule. Other keys, and the `deny` and `allow` lists, are kept. `extra` is merged in first, so it
+ * can't loosen these. The run fails with `agy_unavailable:` when the file can't be written, and doesn't
+ * start agy unguarded. Sky never answers `allow_always`, so it adds nothing to agy's own saved grants.
  */
 export function requireCommandApproval(
   dir: string,
