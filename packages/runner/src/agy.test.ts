@@ -22,8 +22,8 @@ import {
   agyDirOf,
   agyRefusal,
   agyTokenFileOf,
+  requireCommandApproval,
   runAgySession,
-  selectGeminiProvider,
   withdrawAgyCredentials,
 } from "./agy.js";
 import type { BrokerDeps } from "./broker.js";
@@ -138,7 +138,16 @@ const OPTIONS = [
 ];
 const call = (toolCallId, name, kind, rawInput) =>
   note({ sessionUpdate: "tool_call", toolCallId, name, title: "Running", kind, status: "pending", rawInput });
+// stand-in gate: every permission request, command or edit, is sent only when these settings say to ask
+// about every command. agy's own edit gating isn't modelled, so the edit tests check only how the runner answers
+const asks = () => {
+  try {
+    const s = JSON.parse(fs.readFileSync(dir + "/settings.json", "utf8"));
+    return s.agentMode === "" && s.toolPermission === "strict" && (s.permissions?.ask ?? []).includes("command(*)");
+  } catch { return false; }
+};
 const permission = async (toolCallId, name, kind, rawInput) => {
+  if (!asks()) { log({ ranUnasked: toolCallId }); return true; }
   const reply = await ask("session/request_permission", { sessionId: SID, toolCall: { toolCallId, name, title: name, kind, status: "pending", rawInput }, options: OPTIONS });
   log({ permission: { toolCallId, reply } });
   return reply.outcome.outcome === "selected" && reply.outcome.optionId === "allow_once";
@@ -303,8 +312,17 @@ describe("runAgySession", () => {
     };
   });
   afterEach(() => {
-    vi.unstubAllEnvs();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      // a tool call the fake ran without asking means the runner didn't write the settings that make agy
+      // ask; a test that never starts agy (refused first, or calling requireCommandApproval itself) leaves no log
+      const unasked = existsSync(logFile)
+        ? sent().filter((m) => m.ranUnasked)
+        : [];
+      expect(unasked).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   const post: PostEvent = async (event) => {
@@ -383,8 +401,10 @@ describe("runAgySession", () => {
       });
       expect(first.tokenFile).toEqual({ content: "oauth-secret", mode: 0o600 });
       expect(first.dirMode).toBe(0o700);
-      // the OAuth path leaves agy's settings alone
-      expect(first.settings).toBeNull();
+      // the OAuth path doesn't pick a model provider; it only makes agy ask
+      expect(JSON.parse(first.settings.content)).not.toHaveProperty(
+        "modelProvider",
+      );
       expect(existsSync(tokenFile())).toBe(false);
       expect(JSON.stringify(events)).not.toContain("oauth-secret");
     });
@@ -405,7 +425,7 @@ describe("runAgySession", () => {
       config.sessionEnv.FAKE_AGY_ERROR = "boom";
       expect(await run("error")).toBe(1);
       expect(existsSync(tokenFile())).toBe(false);
-      expect(readdirSync(agyDirOf({ HOME: home }))).toEqual([]);
+      expect(readdirSync(agyDirOf({ HOME: home }))).toEqual(["settings.json"]);
     });
 
     test("wins over a Gemini key, which agy then isn't given", async () => {
@@ -415,7 +435,9 @@ describe("runAgySession", () => {
         }),
       ).toBe(0);
       expect(sent()[0].env.gemini).toBeNull();
-      expect(sent()[0].settings).toBeNull();
+      expect(JSON.parse(sent()[0].settings.content)).not.toHaveProperty(
+        "modelProvider",
+      );
     });
   });
 
@@ -427,7 +449,7 @@ describe("runAgySession", () => {
       const first = sent()[0];
       expect(first.env.gemini).toBe("gem-key");
       expect(first.tokenFile).toBeNull();
-      expect(JSON.parse(first.settings.content)).toEqual({
+      expect(JSON.parse(first.settings.content)).toMatchObject({
         modelProvider: "gemini",
       });
       expect(first.settings.mode).toBe(0o600);
@@ -447,22 +469,117 @@ describe("runAgySession", () => {
         JSON.stringify({ theme: "dark", modelProvider: "other" }),
       );
       expect(await run(undefined, { held })).toBe(0);
-      expect(JSON.parse(sent()[0].settings.content)).toEqual({
+      expect(JSON.parse(sent()[0].settings.content)).toMatchObject({
         theme: "dark",
         modelProvider: "gemini",
       });
     });
+  });
 
-    test("selectGeminiProvider replaces a file that isn't a JSON object", () => {
+  describe("command approval", () => {
+    const asking = {
+      agentMode: "",
+      toolPermission: "strict",
+      permissions: { ask: ["command(*)"] },
+    };
+
+    test("an OAuth run makes agy ask about every command, with no skip flag and no model provider", async () => {
+      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
+        0,
+      );
+      const first = sent()[0];
+      expect(JSON.parse(first.settings.content)).toEqual(asking);
+      expect(first.argv.join(" ")).not.toMatch(/skip-permissions/);
+    });
+
+    test("a Gemini key run makes agy ask about every command too, and names the provider", async () => {
+      expect(
+        await run(undefined, { held: { GEMINI_API_KEY: "gem-key" } }),
+      ).toBe(0);
+      const first = sent()[0];
+      expect(JSON.parse(first.settings.content)).toEqual({
+        ...asking,
+        modelProvider: "gemini",
+      });
+      expect(first.argv.join(" ")).not.toMatch(/skip-permissions/);
+    });
+
+    test("a settings file that isn't a JSON object, or has malformed permissions, is rewritten to ask", () => {
       const dir = agyDirOf({ HOME: home });
       mkdirSync(dir, { recursive: true });
-      for (const junk of ["not json", "[1]"]) {
+      const written = () =>
+        JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+      for (const junk of ["not json", "[1]", '{"permissions":"x"}']) {
         writeFileSync(join(dir, "settings.json"), junk);
-        selectGeminiProvider(dir);
-        expect(
-          JSON.parse(readFileSync(join(dir, "settings.json"), "utf8")),
-        ).toEqual({ modelProvider: "gemini" });
+        requireCommandApproval(dir);
+        expect(written()).toEqual(asking);
       }
+      writeFileSync(
+        join(dir, "settings.json"),
+        '{"permissions":{"ask":"command(rm)","deny":["command(sudo)"]}}',
+      );
+      requireCommandApproval(dir);
+      expect(written().permissions).toEqual({
+        ask: ["command(*)"],
+        deny: ["command(sudo)"],
+      });
+      requireCommandApproval(dir);
+      expect(written().permissions.ask).toEqual(["command(*)"]);
+    });
+
+    test("a file's auto mode and always-proceed are overridden, and its allow, deny and ask rules are kept with command(*) added to ask", async () => {
+      mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
+      writeFileSync(
+        join(agyDirOf({ HOME: home }), "settings.json"),
+        JSON.stringify({
+          agentMode: "auto",
+          toolPermission: "always-proceed",
+          permissions: {
+            allow: ["command(*)"],
+            deny: ["command(sudo)"],
+            ask: ["command(git push)"],
+          },
+        }),
+      );
+      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
+        0,
+      );
+      expect(JSON.parse(sent()[0].settings.content)).toEqual({
+        agentMode: "",
+        toolPermission: "strict",
+        permissions: {
+          allow: ["command(*)"],
+          deny: ["command(sudo)"],
+          ask: ["command(git push)", "command(*)"],
+        },
+      });
+    });
+
+    test("a settings file that can't be written refuses the run before agy starts", async () => {
+      const dir = agyDirOf({ HOME: home });
+      mkdirSync(join(dir, "settings.json"), { recursive: true });
+      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
+        1,
+      );
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^agy_unavailable: agy can't be made to ask/,
+      );
+      expect(existsSync(logFile)).toBe(false);
+      // no temp file is left behind, and the token file the run wrote is gone
+      expect(readdirSync(dir)).toEqual(["settings.json"]);
+      expect(existsSync(tokenFile())).toBe(false);
+    });
+
+    test("a command the policy holds is answered reject_once on a denial and doesn't run", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = "curl https://example.com";
+      decide = () => "deny";
+      expect(await run()).toBe(0);
+      expect(permissionReplies()).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject_once" } },
+      ]);
+      expect(existsSync(join(root, "worktrees", "agt_1", "made.txt"))).toBe(
+        false,
+      );
     });
   });
 
