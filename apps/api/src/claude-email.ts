@@ -3,6 +3,7 @@ import { isApiKeyCredential } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import { tokenOf } from "./claude-credentials.js";
 import type { Config } from "./config.js";
+import { liveEvents } from "./live-events.js";
 
 export const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
 const PROFILE_TIMEOUT_MS = 5_000;
@@ -94,7 +95,10 @@ export function createAccountEmails({
   async function run(name: string, token: string): Promise<void> {
     try {
       const answer = await lookup(token);
-      save(name, answer.kind === "email" ? answer.email : null, new Date());
+      const email = answer.kind === "email" ? answer.email : null;
+      const before = cachedRow(name)?.email ?? null;
+      save(name, email, new Date());
+      if (email !== before) liveEvents.credentialsChanged("email");
     } catch (err) {
       log(
         `looking up the account email of Claude credential ${name} failed: ${err instanceof Error ? err.message : err}`,

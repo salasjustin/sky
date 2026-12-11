@@ -217,6 +217,50 @@ test("a sprite that stops answering, and answers again, reaches the stream as up
   expect(cleared.event.environment?.health).toBeNull();
 });
 
+test("failures past the mark publish once: a sprite still not answering is no change", async () => {
+  const envId = readyEnv();
+  const changed: unknown[] = [];
+  const unsubscribe = liveEvents.subscribe((signal) => changed.push(signal));
+  try {
+    const health = createSpriteHealth({
+      db,
+      secrets: KnownSecrets.fromConfig(config),
+      log: () => {},
+      markAfter: 1,
+    });
+    for (let i = 0; i < 3; i++) {
+      health.failed(spriteNameFor(envId), new Error("fetch failed"), true);
+    }
+    expect(changed).toEqual([
+      { kind: "environment", environmentId: envId, change: "updated" },
+    ]);
+  } finally {
+    unsubscribe();
+  }
+});
+
+test("changes to one environment waiting on the stream go out as one frame: a delete wins, then a create", async () => {
+  const [churned, gone, made] = [readyEnv(), readyEnv(), readyEnv()];
+  const s = await open(
+    "?types=environment.created,environment.updated,environment.deleted",
+  );
+  // published in one tick, so all wait on the stream together
+  for (let i = 0; i < 5; i++) liveEvents.environmentChanged(churned);
+  liveEvents.environmentChanged(gone);
+  liveEvents.environmentChanged(gone, "deleted");
+  liveEvents.environmentChanged(gone);
+  liveEvents.environmentChanged(made, "created");
+  liveEvents.environmentChanged(made);
+  const frames = await framesWithin(s, 300);
+  expect(
+    frames.map((f) => [f.event, JSON.parse(f.data ?? "").environmentId]),
+  ).toEqual([
+    ["environment.updated", churned],
+    ["environment.deleted", gone],
+    ["environment.created", made],
+  ]);
+});
+
 test("an issued key's stream gets the environments on its list only, and no credentials", async () => {
   const mine = readyEnv();
   const other = readyEnv();
@@ -228,6 +272,20 @@ test("an issued key's stream gets the environments on its list only, and no cred
   expect(
     frames.map((f) => [f.event, JSON.parse(f.data ?? "").environmentId]),
   ).toEqual([["environment.updated", mine]]);
+});
+
+test("a key revoked while its stream is open gets no environment frame after", async () => {
+  const mine = readyEnv();
+  const res = await call("POST", "/v1/keys", {
+    name: "ci",
+    role: "runs",
+    environmentIds: [mine],
+  });
+  const key = CreatedApiKey.parse(await res.json());
+  const s = await open("", `Bearer ${key.secret}`);
+  expect((await call("DELETE", `/v1/keys/${key.id}`)).status).toBe(200);
+  await call("PATCH", `/v1/environments/${mine}`, { owner: "Ada" });
+  expect(await framesWithin(s, 300)).toEqual([]);
 });
 
 // --- credentials ----------------------------------------------------------------------------------------
@@ -275,6 +333,36 @@ test("a burst of changes goes out as one frame, with the last change's reason", 
   await call("PUT", "/v1/claude-credentials/pool", { exhaustFirst: true });
   const frames = await framesWithin(s, 600);
   expect(frames.map((f) => JSON.parse(f.data ?? "").reason)).toEqual(["pool"]);
+});
+
+const untilTrue = async (check: () => boolean) => {
+  for (let i = 0; i < 200 && !check(); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  expect(check()).toBe(true);
+};
+
+test("a disconnected stream releases its live subscription and its pending credentials timer", async () => {
+  const before = liveEvents.listenerCount();
+  const coalesce: unknown[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    fn: () => void,
+    ms?: number,
+  ) => {
+    const handle = realSetTimeout(fn, ms);
+    if (ms === 250) coalesce.push(handle);
+    return handle;
+  }) as typeof setTimeout);
+  const clear = vi.spyOn(globalThis, "clearTimeout");
+  const s = await open("?types=claude_credentials.changed");
+  expect(liveEvents.listenerCount()).toBe(before + 1);
+  // a change inside the coalesce window leaves the stream's timer pending
+  liveEvents.credentialsChanged("order");
+  expect(coalesce).toHaveLength(1);
+  await s.cancel();
+  await untilTrue(() => liveEvents.listenerCount() === before);
+  expect(clear).toHaveBeenCalledWith(coalesce[0]);
 });
 
 test("a usage probe storing a reading reaches the stream with the reading", async () => {

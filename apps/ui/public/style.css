@@ -23,7 +23,7 @@
   --font-lanes: "Inter", system-ui, sans-serif;
   /* times, durations and percentages: tabular digits and a plain zero */
   --font-figures: "Inter", system-ui, sans-serif;
-  /* motion: the SKY-284 spec's curves and times */
+  /* motion: the page's curves and times */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   /* a gesture's spring (280ms, bounce 0.15) as CSS has it */

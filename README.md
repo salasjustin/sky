@@ -221,7 +221,7 @@ Runs authenticate to Claude with a credential the server holds as a secret. Each
 | `CLAUDE_OAUTH_EMAIL`                 | the account email shown for `default`; without it Sky asks Anthropic for the token's profile email, which a `setup-token` token may not be allowed to read |
 | `CLAUDE_OAUTH_EMAIL_<NAME>`          | the account email shown for subscription `<NAME>`, as above                                                                                                |
 | `SKY_ANTHROPIC_API_KEY_EMAIL`        | the account email shown for `api-key`; an API key's email is only ever the one set here                                                                    |
-| `SKY_ANTHROPIC_API_KEY_EMAIL_<NAME>` | the account email shown for `api-key:<name>`, so no key can be named `email`                                                                               |
+| `SKY_ANTHROPIC_API_KEY_EMAIL_<NAME>` | the account email shown for `api-key:<name>`, so no key can be named `email` or `email_…`; a name matching no key is ignored silently                      |
 
 A `<NAME>` is up to 64 letters, digits and `_`, and not `DEFAULT` or `POOL`, for a token and for an API key alike. A secret with any other name stops the API from booting. Whenever Sky falls back on an API key (a limited subscription's launch or retry, a key out of credit, a pool), it takes the keys with credit in the saved order, skipping any out of credit; keys that no order has ranked come after the ranked ones, in a fixed order: `api-key` first, then the named keys by name.
 

@@ -1221,6 +1221,93 @@ test("a pill filters the page to its group and pressing it again clears it", asy
   expect(q(".names")).not.toBeNull();
 });
 
+test("a pressed pill whose group empties goes back to every group", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  click("pill-idle");
+  expect(key("pill-idle")?.getAttribute("aria-pressed")).toBe("true");
+  expect(q('[data-env="env_a"]')).toBeNull();
+  // trail is the only idle environment: deleting it empties the pressed group
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "environment.deleted",
+      environmentId: "env_c",
+      environment: null,
+    }),
+  );
+  await vi.waitFor(() => expect(q('[data-env="env_a"]')).not.toBeNull());
+  expect(key("pill-idle")?.getAttribute("aria-pressed")).toBe("false");
+  expect(key("pill-blocked")?.getAttribute("aria-pressed")).toBe("false");
+  expect(q('[data-env="env_b"]')).not.toBeNull();
+});
+
+test("a frame that is not JSON is ignored, and the next real frame still lands", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  const rows = q(".rows")?.innerHTML;
+  w.pipes[0]?.push("event: environment.updated\ndata: {not json\n\n");
+  await new Promise((r) => setTimeout(r, 20));
+  expect(q(".rows")?.innerHTML).toBe(rows);
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "environment.updated",
+      environmentId: "env_a",
+      environment: { ...envs[0], owner: "Marcus" },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_a"] .pm')?.textContent).toBe("Marcus"),
+  );
+});
+
+test("an update for an environment the page doesn't hold adds it, and leaves the others as they were", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  const rowA = q('[data-env="env_a"]');
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "environment.updated",
+      environmentId: "env_z",
+      environment: {
+        id: "env_z",
+        name: "late-arrival",
+        status: "ready",
+        owner: null,
+        createdAt: ago(1),
+      },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(q(".names")?.textContent).toContain("late-arrival"),
+  );
+  expect(q('[data-env="env_a"]')).toBe(rowA);
+  expect(q('[data-env="env_b"]')).not.toBeNull();
+});
+
+test("a credentials frame while on the Environments tab leaves the page as it was, and is there on the Subscriptions tab", async () => {
+  const w = makeWorld();
+  await streaming(w);
+  const rows = q(".rows")?.innerHTML;
+  w.order = ["proton", "default (hi@)", "work", "api-key"];
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "claude_credentials.changed",
+      reason: "order",
+      data: { data: credentials(w), exhaustFirst: true },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  expect(q(".rows")?.innerHTML).toBe(rows);
+  expect(q('[data-env="env_a"]')).not.toBeNull();
+  click("tab-subscriptions");
+  await vi.waitFor(() => expect(key("grip-proton")).not.toBeNull());
+  expect(
+    [...root.querySelectorAll("[data-name]")].map((r) =>
+      r.getAttribute("data-name"),
+    ),
+  ).toEqual(["proton", "default (hi@)", "work", "api-key"]);
+});
+
 // motion ----------------------------------------------------------------------
 
 const ended = (el: Element, animationName: string) =>

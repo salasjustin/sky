@@ -1,6 +1,6 @@
 import { APIError } from "@fly/sprites";
 import { type Db, environments } from "@sky/db";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { liveEvents } from "./live-events.js";
 import { type KnownSecrets, redact } from "./redact.js";
 
@@ -105,6 +105,17 @@ export function createSpriteHealth({
       const detail = redact(err instanceof Error ? err.message : String(err), [
         ...secrets.values(),
       ]).slice(0, ERROR_MAX);
+      // a mark refreshed on a sprite still not answering is no change a stream needs
+      const newlyMarked = db
+        .select({ id: environments.id })
+        .from(environments)
+        .where(
+          and(
+            eq(environments.spriteName, spriteName),
+            isNull(environments.health),
+          ),
+        )
+        .all();
       const marked = db
         .update(environments)
         .set({
@@ -115,7 +126,7 @@ export function createSpriteHealth({
         .where(eq(environments.spriteName, spriteName))
         .returning({ id: environments.id })
         .all();
-      for (const { id } of marked) liveEvents.environmentChanged(id);
+      for (const { id } of newlyMarked) liveEvents.environmentChanged(id);
       if (marked.length > 0) {
         clean.delete(spriteName);
         if (count === markAfter) {

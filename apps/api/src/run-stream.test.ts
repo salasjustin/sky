@@ -4,7 +4,9 @@ import type { AgentId, RunId } from "@sky/shared";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
+import { factory } from "./factory.js";
 import { runEvents } from "./run-events.js";
+import { type LiveFrame, tailSSE } from "./run-stream.js";
 import { failStaleRuns } from "./runs.js";
 import { spriteNameFor } from "./sprites.js";
 import {
@@ -209,6 +211,46 @@ test("a read that throws mid-stream is logged against the run", async () => {
   runEvents.publish(runId);
   await until(() => lines.length > 0);
   expect(lines[0]).toMatch(new RegExp(`^streaming ${runId} failed: `));
+  await s.cancel();
+});
+
+test("a live frame that throws while it is built is logged and skipped, and the stream carries on", async () => {
+  const skipped: unknown[] = [];
+  const failed: unknown[] = [];
+  let push: (frame: LiveFrame) => void = () => {};
+  const tail = factory
+    .createApp()
+    .use(async (c, next) => {
+      c.set("closing", closing.signal);
+      await next();
+    })
+    .get("/", (c) =>
+      tailSSE(
+        c,
+        "run_live" as RunId,
+        () => ({ frames: [] }),
+        50,
+        (err) => failed.push(err),
+        undefined,
+        {
+          source: (p) => {
+            push = p;
+            return () => {};
+          },
+          skipped: (err) => skipped.push(err),
+        },
+      ),
+    );
+  const s = sseReader(await tail.request("/"));
+  // subscribed once the first ping is written
+  expect((await s.next())?.comment).toBe("ping");
+  push(() => {
+    throw new Error("the row would not read");
+  });
+  push(() => ({ event: "after", data: "{}" }));
+  expect(await s.event()).toMatchObject({ event: "after" });
+  expect(skipped).toEqual([new Error("the row would not read")]);
+  expect(failed).toEqual([]);
   await s.cancel();
 });
 

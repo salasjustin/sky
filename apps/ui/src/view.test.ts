@@ -328,6 +328,16 @@ test("API keys sit in their own list under an API keys header that says when the
   expect(page.textContent).not.toMatch(/balance/i);
 });
 
+test("an API key with no email shows its own name beside the tag, never API key twice", () => {
+  const page = subs([sub("a"), apiKey("api-key"), apiKey("api-key:backup")]);
+  expect(page.querySelector('[data-name="api-key"] .nm')?.textContent).toBe(
+    "DefaultAPI key",
+  );
+  expect(
+    page.querySelector('[data-name="api-key:backup"] .nm')?.textContent,
+  ).toBe("backupAPI key");
+});
+
 test("with no API keys there is no API keys header", () => {
   expect(subs([sub("a")]).querySelector(".grp")).toBeNull();
 });

@@ -15,8 +15,14 @@ export type Batch = { frames: SSEMessage[]; done?: boolean; more?: boolean };
 /** A frame to write once the stream gets to it; undefined writes nothing. */
 export type LiveFrame = () => Omit<SSEMessage, "id"> | undefined;
 
-/** Subscribes `push` to a stream's live frames; returns the unsubscribe. */
+/**
+ * Subscribes `push` to a stream's live frames; returns the unsubscribe. A frame waits in memory until
+ * the stream gets to it, so a source bounds what it pushes: one pending frame per thing that changed.
+ */
 export type LiveSource = (push: (frame: LiveFrame) => void) => () => void;
+
+/** A stream's live frames; `skipped` hears of a frame whose building threw, which goes unwritten. */
+export type Live = { source: LiveSource; skipped: (err: unknown) => void };
 
 /**
  * Streams `read()`'s frames as SSE, reading again after each publish on `channel`, with a `: ping`
@@ -27,7 +33,7 @@ export type LiveSource = (push: (frame: LiveFrame) => void) => () => void;
  * there is one) whose `retry` tells the client to reconnect to the next process soon; a stream stuck
  * behind a stalled reader gets no frame and is cut at the shutdown drain. With `live`, the frames it
  * pushes go out in order between reads, with no `id`: they are not stored, so they never move the
- * cursor a reconnect resumes from.
+ * cursor a reconnect resumes from, and one that throws while it is built is skipped.
  */
 export function tailSSE(
   c: Context<AppEnv>,
@@ -36,7 +42,7 @@ export function tailSSE(
   heartbeatMs: number,
   onFail: (err: unknown) => void,
   cursor?: () => number,
-  live?: LiveSource,
+  live?: Live,
 ) {
   return streamSSE(c, async (stream) => {
     // set by every publish, so one landing mid-read is never missed
@@ -55,7 +61,7 @@ export function tailSSE(
     });
     const pending: LiveFrame[] = [];
     const unsubscribeLive =
-      live?.((frame) => {
+      live?.source((frame) => {
         pending.push(frame);
         wake();
       }) ?? (() => {});
@@ -71,7 +77,13 @@ export function tailSSE(
       if (cursor) await tracked(stream.write(`${idField()}\n`));
       while (!stream.aborted && !closing.aborted) {
         for (const frame of pending.splice(0)) {
-          const message = frame();
+          let message: ReturnType<LiveFrame>;
+          try {
+            message = frame();
+          } catch (err) {
+            live?.skipped(err);
+            continue;
+          }
           if (message) await tracked(stream.writeSSE(message));
         }
         if (!dirty) {

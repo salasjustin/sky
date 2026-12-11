@@ -9,6 +9,7 @@ import {
   PROFILE_URL,
 } from "./claude-email.js";
 import type { Config } from "./config.js";
+import { type LiveSignal, liveEvents } from "./live-events.js";
 import { testConfig } from "./testing/sprites.js";
 
 const WORK_TOKEN = "work-subscription-opaque-1";
@@ -145,6 +146,46 @@ test("an answer without an email caches none", async () => {
   expect(cached("work")).toMatchObject({ email: null });
 });
 
+test("a lookup that stores a new or changed email publishes the credentials change; one that changes nothing doesn't", async () => {
+  const signals: LiveSignal[] = [];
+  const unsubscribe = liveEvents.subscribe((s) => signals.push(s));
+  try {
+    let email = "work@example.com";
+    answerProfile(() => profile(email));
+    const emails = resolver();
+    await emails.refresh("work");
+    expect(signals).toEqual([{ kind: "credentials", reason: "email" }]);
+
+    const stale = new Date(Date.now() - EMAIL_FOUND_TTL_MS - 1000);
+    db.update(claudeAccountEmails)
+      .set({ checkedAt: stale.toISOString() })
+      .run();
+    await emails.refresh("work");
+    expect(signals).toHaveLength(1);
+
+    email = "moved@example.com";
+    db.update(claudeAccountEmails)
+      .set({ checkedAt: stale.toISOString() })
+      .run();
+    await emails.refresh("work");
+    expect(signals).toHaveLength(2);
+  } finally {
+    unsubscribe();
+  }
+});
+
+test("a failed lookup publishes nothing", async () => {
+  const signals: LiveSignal[] = [];
+  const unsubscribe = liveEvents.subscribe((s) => signals.push(s));
+  try {
+    answerProfile(() => new HttpResponse("upstream down", { status: 502 }));
+    await resolver().refresh("work");
+    expect(signals).toEqual([]);
+  } finally {
+    unsubscribe();
+  }
+});
+
 test("lookups for one subscription share one request", async () => {
   answerProfile(() => profile("work@example.com"));
   const emails = resolver();
@@ -188,4 +229,70 @@ test("an API key's email is only ever the one set in the env", async () => {
   expect(emails.emailOf("api-key:spare")).toBeNull();
   await emails.refresh("api-key:spare");
   expect(asked).toEqual([]);
+});
+
+test("a profile lookup that gets no answer is a failure: the attempt is recorded and the log names the credential, not the token", async () => {
+  answerProfile(() => HttpResponse.error());
+  const emails = resolver();
+  await emails.refresh("work");
+  expect(cached("work")).toMatchObject({ email: null });
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("no answer from the profile lookup");
+  expect(lines[0]).toContain("work");
+  expect(lines[0]).not.toContain(WORK_TOKEN);
+});
+
+test("a 200 that is not JSON is a failure that caches no email", async () => {
+  answerProfile(
+    () => new HttpResponse("<html>gateway</html>", { status: 200 }),
+  );
+  const emails = resolver();
+  await emails.refresh("work");
+  expect(emails.emailOf("work")).toBeNull();
+  expect(cached("work")).toMatchObject({ email: null });
+  expect(lines.join("\n")).toContain("answered with no JSON");
+});
+
+test("a failure with nothing cached records the attempt, and the next lookup waits the missing-email hour", async () => {
+  answerProfile(() => new HttpResponse("upstream down", { status: 502 }));
+  const emails = resolver();
+  await emails.refresh("work");
+  expect(cached("work")).toMatchObject({ email: null });
+  await emails.refresh(
+    "work",
+    new Date(Date.now() + EMAIL_MISSING_TTL_MS - 60_000),
+  );
+  expect(asked).toHaveLength(1);
+  await emails.refresh(
+    "work",
+    new Date(Date.now() + EMAIL_MISSING_TTL_MS + 60_000),
+  );
+  expect(asked).toHaveLength(2);
+});
+
+test("a failed lookup frees its slot, so a later refresh asks again", async () => {
+  let up = false;
+  answerProfile(() =>
+    up
+      ? profile("work@example.com")
+      : new HttpResponse("upstream down", { status: 502 }),
+  );
+  const emails = resolver();
+  await emails.refresh("work");
+  up = true;
+  await emails.refresh(
+    "work",
+    new Date(Date.now() + EMAIL_MISSING_TTL_MS + 60_000),
+  );
+  expect(asked).toHaveLength(2);
+  expect(emails.emailOf("work")).toBe("work@example.com");
+});
+
+test("a subscription with no token starts no lookup and caches nothing", async () => {
+  answerProfile(() => profile("work@example.com"));
+  const emails = resolver({ claudeOauthTokens: {} });
+  expect(emails.emailOf("work")).toBeNull();
+  await emails.refresh("work");
+  expect(asked).toEqual([]);
+  expect(cached("work")).toBeUndefined();
 });

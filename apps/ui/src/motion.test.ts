@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type Cause, endFx, motionHooks } from "./motion.js";
 import { patch } from "./patch.js";
 import { h } from "./view.js";
@@ -8,6 +8,10 @@ let root: HTMLElement;
 beforeEach(() => {
   root = h("div");
   document.body.replaceChildren(root);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 const envRow = (forText: string, state = "Running") =>

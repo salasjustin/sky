@@ -656,6 +656,12 @@ function feedbackEl(
 const moveName = (c: Credential) =>
   c.kind === "api-key" && c.email ? `API key ${c.email}` : accountName(c);
 
+/** The name on a row: an API key with no email shows its own name ("Default" for the plain key), since the tag beside it already says "API key". */
+const rowName = (c: Credential) =>
+  c.kind === "api-key" && !c.email
+    ? (/^api-key:(.+)$/.exec(c.name)?.[1] ?? "Default")
+    : accountName(c);
+
 function subRow(
   c: Credential,
   index: number,
@@ -688,7 +694,7 @@ function subRow(
       h(
         "div",
         { class: "nm" },
-        accountName(c),
+        rowName(c),
         isKey ? h("span", { class: "tag" }, "API key") : null,
       ),
       statusEl(c, v.now, "in-name"),

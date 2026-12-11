@@ -48,6 +48,7 @@ export const CredentialsChangeReason = z.enum([
   "usage",
   "limit",
   "credit",
+  "email",
 ]);
 export type CredentialsChangeReason = z.infer<typeof CredentialsChangeReason>;
 
@@ -64,3 +65,11 @@ export const LiveEvent = z.discriminatedUnion("type", [
   CredentialsLiveEvent,
 ]);
 export type LiveEvent = z.infer<typeof LiveEvent>;
+
+// LiveEventType must list exactly LiveEvent's types: the stream's `?types` filter and its unfiltered set (apps/api account-events.ts) come from it
+true satisfies [LiveEventType, LiveEvent["type"]] extends [
+  LiveEvent["type"],
+  LiveEventType,
+]
+  ? true
+  : never;

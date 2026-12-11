@@ -344,18 +344,13 @@ const envParam = zValidator(
 );
 
 /**
- * Publishes the environment a write route changed. Each write here answers 2xx only after its change
- * commits, and refuses with anything else before writing, so the answer says whether to; a create
- * names its environment in `Location`.
+ * Publishes the environment a write route on `/:id` changed. Each write here answers 2xx only after its
+ * change commits, and refuses with anything else before writing, so the answer says whether to. A
+ * create publishes from its own handler.
  */
 const publishChange = factory.createMiddleware(async (c, next) => {
   await next();
   if (!c.res.ok) return;
-  const created = c.res.headers.get("Location")?.split("/").pop();
-  if (created) {
-    liveEvents.environmentChanged(created as EnvironmentId, "created");
-    return;
-  }
   const id = c.req.param("id") as EnvironmentId | undefined;
   if (!id) return;
   liveEvents.environmentChanged(
@@ -377,7 +372,7 @@ export function environmentRoutes(
       .on("POST", ["/", "/:id/retry", "/:id/rebuild"], adminOnly)
       .on(["PATCH", "DELETE"], "/:id", adminOnly)
       .on("PUT", "/:id/runtime", adminOnly)
-      .on("POST", ["/", "/:id/retry", "/:id/rebuild"], publishChange)
+      .on("POST", ["/:id/retry", "/:id/rebuild"], publishChange)
       .on(["PATCH", "DELETE"], "/:id", publishChange)
       .on("PUT", "/:id/runtime", publishChange)
       .get("/", (c) => {
@@ -485,6 +480,8 @@ export function environmentRoutes(
         if ("kind" in row) {
           return apiError(c, 409, "name_taken", nameTakenMessage);
         }
+        // before the start, whose first updates can publish without an await
+        liveEvents.environmentChanged(id, "created");
         provisioner.start(row);
         c.header("Location", `/v1/environments/${id}`);
         return c.json(

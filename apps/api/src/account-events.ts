@@ -1,10 +1,11 @@
 import { zValidator } from "@hono/zod-validator";
-import { agents, type Db, environments, events, runs } from "@sky/db";
+import { agents, apiKeys, type Db, environments, events, runs } from "@sky/db";
 import {
   type AgentId,
   type ClaudeCredentialList,
   type CredentialsChangeReason,
   type CredentialsLiveEvent,
+  type EnvironmentId,
   type EnvironmentLiveEvent,
   type Event,
   EventCursor,
@@ -18,7 +19,7 @@ import { canUseEnv, ownAgents, type Principal } from "./auth.js";
 import { presentEnvironment } from "./environments.js";
 import { apiError } from "./errors.js";
 import { type AppEnv, factory } from "./factory.js";
-import { liveEvents } from "./live-events.js";
+import { type EnvironmentChange, liveEvents } from "./live-events.js";
 import { anyRun, presentEvent, runEvents } from "./run-events.js";
 import { type LiveSource, tailSSE } from "./run-stream.js";
 
@@ -79,10 +80,19 @@ function readEvents(
 /** How long a burst of credential changes gathers before its one frame goes out. */
 const CREDENTIALS_COALESCE_MS = 250;
 
+// which change a frame waiting for an environment carries when another lands: a delete ends it, and
+// a create read after its updates still tells the client the environment is new
+const RANK: Record<EnvironmentChange, number> = {
+  updated: 0,
+  created: 1,
+  deleted: 2,
+};
+
 /**
  * The live frames a `/v1/stream` of `principal` gets: `types` of them, each read from the stream's own
  * database after the change. An environment frame goes to whoever may see the environment, as
- * `GET /v1/environments` lists it; a credentials frame to the admin only, one per burst.
+ * `GET /v1/environments` lists it; a credentials frame to the admin only, one per burst. At most one
+ * frame waits per environment, and one for the credentials, however slowly the client reads.
  */
 function liveSource(
   c: Context<AppEnv>,
@@ -93,32 +103,55 @@ function liveSource(
   return (push) => {
     let timer: NodeJS.Timeout | undefined;
     let reason: CredentialsChangeReason = "order";
+    let credentialsWaiting = false;
+    const waiting = new Map<EnvironmentId, EnvironmentChange>();
+    // the stream's key, read as each frame is built: revoking it ends the frames, not the stream
+    const revoked = () =>
+      principal.role === "runs" &&
+      db
+        .select({ revokedAt: apiKeys.revokedAt })
+        .from(apiKeys)
+        .where(eq(apiKeys.id, principal.keyId))
+        .get()?.revokedAt != null;
+    const environmentFrame = (environmentId: EnvironmentId) => {
+      const change = waiting.get(environmentId) ?? "updated";
+      waiting.delete(environmentId);
+      if (revoked()) {
+        unsubscribe();
+        waiting.clear();
+        return undefined;
+      }
+      const type = `environment.${change}` as const;
+      if (type === "environment.deleted") {
+        return frame({ type, environmentId, environment: null });
+      }
+      const row = db
+        .select()
+        .from(environments)
+        .where(eq(environments.id, environmentId))
+        .get();
+      // gone by the time the stream got to it: its delete has a frame of its own
+      if (!row) return undefined;
+      return frame({
+        type,
+        environmentId,
+        environment: presentEnvironment(db, row, config.spriteMemoryLimitMb),
+      });
+    };
     const unsubscribe = liveEvents.subscribe((signal) => {
       if (signal.kind === "environment") {
         const { environmentId, change } = signal;
-        const type = `environment.${change}` as const;
-        if (!types.has(type) || !canUseEnv(principal, environmentId)) return;
-        push(() => {
-          if (type === "environment.deleted") {
-            return frame({ type, environmentId, environment: null });
-          }
-          const row = db
-            .select()
-            .from(environments)
-            .where(eq(environments.id, environmentId))
-            .get();
-          // gone by the time the stream got to it: its delete has a frame of its own
-          if (!row) return undefined;
-          return frame({
-            type,
-            environmentId,
-            environment: presentEnvironment(
-              db,
-              row,
-              config.spriteMemoryLimitMb,
-            ),
-          });
-        });
+        if (
+          !types.has(`environment.${change}`) ||
+          !canUseEnv(principal, environmentId)
+        ) {
+          return;
+        }
+        const held = waiting.get(environmentId);
+        if (held === undefined) push(() => environmentFrame(environmentId));
+        if (held === undefined || RANK[change] > RANK[held]) {
+          waiting.set(environmentId, change);
+        }
         return;
       }
       if (
@@ -130,14 +163,16 @@ function liveSource(
       reason = signal.reason;
       timer ??= setTimeout(() => {
         timer = undefined;
-        const last = reason;
-        push(() =>
-          frame({
+        if (credentialsWaiting) return;
+        credentialsWaiting = true;
+        push(() => {
+          credentialsWaiting = false;
+          return frame({
             type: "claude_credentials.changed",
-            reason: last,
+            reason,
             data: credentials(),
-          }),
-        );
+          });
+        });
       }, CREDENTIALS_COALESCE_MS);
     });
     return () => {
@@ -326,7 +361,13 @@ export function accountEventRoutes(
         heartbeatMs,
         (err) => log(`streaming account events failed: ${err}`),
         () => cursor,
-        liveTypes.size > 0 ? liveSource(c, liveTypes, credentials) : undefined,
+        liveTypes.size > 0
+          ? {
+              source: liveSource(c, liveTypes, credentials),
+              skipped: (err) =>
+                log(`streaming account events skipped a live frame: ${err}`),
+            }
+          : undefined,
       );
     });
 }
