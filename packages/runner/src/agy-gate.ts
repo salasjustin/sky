@@ -1,0 +1,385 @@
+/**
+ * How Sky holds an agy run's tool calls.
+ *
+ * agy runs its own shell commands and file writes. Over ACP, as of agy 1.5.28, it never sends
+ * `session/request_permission` for them, whatever its settings say (`toolPermission`, `ask` and `deny`
+ * rules are all inert there), so the approval policy `fx.ts` answers permission requests with is never
+ * asked. The one thing agy does honour is a `PreToolUse` hook: a command agy runs, with the call on stdin,
+ * before it runs the tool, and waits for. `{"decision":"deny","reason":…}` stops the call; agy can't be
+ * made to ask on its own (`force_ask` is ignored).
+ *
+ * So the runner installs a hook for the run, and the hook asks the runner:
+ *
+ *   agy → ~/.gemini/config/hooks.json → the hook script → `runner.mjs agy-hook` (`agy-hook.ts`)
+ *       → this run's gate socket → `judge` in `fx.ts` (the environment's approval policy, the person)
+ *
+ * What agy runs unasked is the call the policy `run`s or auto-approves, as on a Claude Code run; every
+ * other call waits for a person in the inbox, and a denial stops it with the person's reason.
+ *
+ * Trust: the hook, the agent's shell and the runner all run as the sprite's user, so this guards against
+ * a mistaken agent, not a hostile one. The same holds of the Claude Code path.
+ */
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import net from "node:net";
+import { isAbsolute, join } from "node:path";
+import { isRecord, textOf } from "./acp.js";
+import type { FxToolCall } from "./fx.js";
+
+/** agy's tools that run a command or change a file, which the hook asks the runner about. */
+export const AGY_GATED_TOOLS = [
+  "run_command",
+  "send_command_input",
+  "write_to_file",
+  "write_file",
+  "create_file",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "apply_patch",
+  "delete_file",
+] as const;
+/** The matcher the hook is installed with: exactly those tools. */
+export const AGY_HOOK_MATCHER = `^(${AGY_GATED_TOOLS.join("|")})$`;
+
+const COMMAND_KEYS = ["CommandLine", "command", "command_line", "cmd"];
+const PATH_KEYS = [
+  "TargetFile",
+  "AbsolutePath",
+  "path",
+  "file_path",
+  "filePath",
+  "file",
+];
+
+const firstString = (raw: Record<string, unknown>, keys: string[]) => {
+  for (const key of keys) {
+    const value = textOf(raw[key]);
+    if (value?.trim()) return value;
+  }
+  return undefined;
+};
+
+/**
+ * agy's tool call in the shape `fxToolCallOf` reads, so the policy sees what it sees of an fx call:
+ * `run_command` is a shell call with its command (a call with none readable is held, never
+ * auto-approved), `send_command_input` a call on a running session (always held), the file tools
+ * edits of their path, and any other tool keeps its name.
+ */
+export function agyCallOf(toolName: string, toolInput: unknown): FxToolCall {
+  const raw = isRecord(toolInput) ? toolInput : {};
+  if (toolName === "run_command")
+    return {
+      name: "shell",
+      title: toolName,
+      kind: "execute",
+      rawInput: { command: firstString(raw, COMMAND_KEYS) ?? "" },
+    };
+  if (toolName === "send_command_input")
+    return {
+      name: "shell",
+      title: toolName,
+      kind: "execute",
+      rawInput: { ...raw },
+    };
+  const path = firstString(raw, PATH_KEYS);
+  if (
+    toolName === "write_to_file" ||
+    toolName === "write_file" ||
+    toolName === "create_file"
+  )
+    return {
+      name: "write_file",
+      kind: "edit",
+      rawInput: { ...(path && { path }) },
+    };
+  if ((AGY_GATED_TOOLS as readonly string[]).includes(toolName))
+    return {
+      name: toolName,
+      kind: toolName === "delete_file" ? "delete" : "edit",
+      rawInput: { ...(path && { path }) },
+    };
+  return { name: toolName, rawInput: raw };
+}
+
+/** What the runner decides for one call the hook asks about. */
+export type GateAnswer = { allow: true } | { allow: false; reason: string };
+/** Decides one call; `signal` aborts when the hook stopped waiting, so what was asked of the person is withdrawn. */
+export type GateJudge = (
+  call: { toolName: string; toolInput: unknown },
+  signal: AbortSignal,
+) => Promise<GateAnswer>;
+export type AgyGate = { close: () => Promise<void> };
+
+const SOCKET_NAME = "agy-gate.sock";
+/** Where the run's gate listens: a socket in the run's scratch directory. */
+export const agyGateSocketIn = (dir: string) => join(dir, SOCKET_NAME);
+
+// a request is a tool name and what the agent gave the tool; a file write's content can be large
+const REQUEST_MAX = 8 * 1024 * 1024;
+
+/** The run's gate socket: one JSON line in (`GateRequest`), one out (`GateReply`), per hook call. */
+export async function startAgyGate(options: {
+  socketPath: string;
+  judge: GateJudge;
+}): Promise<AgyGate> {
+  rmSync(options.socketPath, { force: true });
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    const gone = new AbortController();
+    socket.setEncoding("utf8");
+    socket.on("close", () => {
+      sockets.delete(socket);
+      gone.abort();
+    });
+    socket.on("error", () => {});
+    let received = "";
+    let taken = false;
+    const reply = (answer: GateAnswer) => {
+      if (socket.destroyed) return;
+      socket.end(
+        `${JSON.stringify(answer.allow ? { decision: "allow" } : { decision: "deny", reason: answer.reason })}\n`,
+      );
+    };
+    socket.on("data", (chunk: string) => {
+      if (taken) return;
+      received += chunk;
+      if (received.length > REQUEST_MAX) {
+        socket.destroy();
+        return;
+      }
+      const end = received.indexOf("\n");
+      if (end < 0) return;
+      taken = true;
+      let request: unknown;
+      try {
+        request = JSON.parse(received.slice(0, end));
+      } catch {
+        request = undefined;
+      }
+      if (!isRecord(request) || typeof request.toolName !== "string") {
+        reply({
+          allow: false,
+          reason: "Sky's runner couldn't read the request",
+        });
+        return;
+      }
+      options
+        .judge(
+          { toolName: request.toolName, toolInput: request.toolInput },
+          gone.signal,
+        )
+        .then(reply, (error: unknown) =>
+          reply({
+            allow: false,
+            reason: `Sky's runner couldn't decide this call (${error instanceof Error ? error.message : String(error)})`,
+          }),
+        );
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(options.socketPath, resolve);
+  });
+  return {
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((done) => server.close(() => done()));
+      rmSync(options.socketPath, { force: true });
+    },
+  };
+}
+
+/** agy's config directory: `$HOME/.gemini/config`, where it reads `hooks.json`. */
+export const agyConfigDirOf = (home: string) => join(home, ".gemini", "config");
+
+const SCRIPT_NAME = "sky-agy-gate.sh";
+const RUNS_DIR = "sky-agy-gate.runs";
+
+/** The decision a hook that can't run at all prints: agy reads a failing hook as no hook. */
+const FALLBACK = JSON.stringify({
+  decision: "deny",
+  reason: "Sky's hook could not run, so the command was not run",
+});
+
+const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The hook's script: the runner's own `agy-hook` on the runner's node, and a denial of its own when that
+ * prints nothing, so a runner that is gone or a node that won't start is never an exit status agy could
+ * read as a failed (and so skipped) hook. The same bytes for every run, so concurrent runs share it.
+ */
+export const hookScriptOf = (
+  runner: { execPath: string; script: string },
+  deadlineMs: number,
+) =>
+  `#!/bin/sh
+# written by Sky's runner for the length of an agy run; see packages/runner/src/agy-gate.ts
+out=$(${shellQuote(runner.execPath)} ${shellQuote(runner.script)} agy-hook --deadline-ms ${deadlineMs} 2>/dev/null)
+case "$out" in
+  *'"decision"'*) printf '%s\\n' "$out" ;;
+  *) printf '%s\\n' ${shellQuote(FALLBACK)} ;;
+esac
+exit 0
+`;
+
+/** What went wrong installing the hook; the caller words it as an `agy_unavailable:` error. */
+export class HookInstallError extends Error {}
+
+const readObject = (path: string): Record<string, unknown> => {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (isRecord(parsed)) return parsed;
+  } catch {
+    // none yet, or unreadable: a fresh one
+  }
+  return {};
+};
+
+const writeAtomic = (path: string, content: string, mode: number) => {
+  const pending = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(pending, content, { mode, flag: "w" });
+    renameSync(pending, path);
+  } catch (error) {
+    rmSync(pending, { force: true });
+    throw error;
+  }
+};
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/** Whether `group` is the PreToolUse group this module installs. */
+const isOurs = (group: unknown, script: string) =>
+  isRecord(group) &&
+  Array.isArray(group.hooks) &&
+  group.hooks.some((h) => isRecord(h) && h.command === script);
+
+/**
+ * Installs the hook for one run: the script, `~/.gemini/config/hooks.json` with a `PreToolUse` group on
+ * `AGY_GATED_TOOLS` (the file's other keys and groups are kept), and a marker saying this run needs
+ * them. `timeoutSeconds` is agy's limit on the hook; the hook answers by `deadlineMs`, sooner than that,
+ * whatever the runner does, because a hook past its limit is skipped and the call runs. Returns what
+ * undoes it, which removes the files only when no other live run of this user still needs them. Throws
+ * `HookInstallError` when any of it can't be written; the caller doesn't start agy then.
+ */
+export function installAgyHook(options: {
+  home: string;
+  runId: string;
+  runner: { execPath: string; script: string | undefined };
+  timeoutSeconds: number;
+  deadlineMs: number;
+}): () => void {
+  const { home, runId, runner } = options;
+  const dir = agyConfigDirOf(home);
+  const script = join(dir, SCRIPT_NAME);
+  const runs = join(dir, RUNS_DIR);
+  const hooksFile = join(dir, "hooks.json");
+  try {
+    if (!isAbsolute(home))
+      throw new Error(`HOME ${JSON.stringify(home)} is not an absolute path`);
+    if (!runner.script || !isAbsolute(runner.script))
+      throw new Error("the runner's own script path is not known");
+    mkdirSync(runs, { recursive: true, mode: 0o700 });
+    writeFileSync(join(runs, runId), String(process.pid));
+    writeAtomic(
+      script,
+      hookScriptOf(
+        { execPath: runner.execPath, script: runner.script },
+        options.deadlineMs,
+      ),
+      0o700,
+    );
+    const file = readObject(hooksFile);
+    const hooks = isRecord(file.hooks) ? file.hooks : {};
+    const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+    writeAtomic(
+      hooksFile,
+      `${JSON.stringify(
+        {
+          ...file,
+          hooks: {
+            ...hooks,
+            PreToolUse: [
+              ...groups.filter((g) => !isOurs(g, script)),
+              {
+                matcher: AGY_HOOK_MATCHER,
+                hooks: [
+                  {
+                    type: "command",
+                    command: script,
+                    timeout: options.timeoutSeconds,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      0o600,
+    );
+  } catch (error) {
+    uninstall();
+    throw new HookInstallError(
+      `${error instanceof Error ? error.message : String(error)} (${hooksFile})`,
+    );
+  }
+  return uninstall;
+
+  function uninstall() {
+    rmSync(join(runs, runId), { force: true });
+    let others = false;
+    try {
+      for (const name of readdirSync(runs)) {
+        const pid = Number(readFileSync(join(runs, name), "utf8"));
+        if (Number.isInteger(pid) && alive(pid)) others = true;
+        else rmSync(join(runs, name), { force: true });
+      }
+    } catch {
+      // no runs directory: nothing else holds the hook
+    }
+    if (others) return;
+    rmSync(script, { force: true });
+    rmSync(runs, { recursive: true, force: true });
+    try {
+      const file = readObject(hooksFile);
+      const hooks = isRecord(file.hooks) ? file.hooks : {};
+      const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+      const kept = groups.filter((g) => !isOurs(g, script));
+      if (kept.length === groups.length) return;
+      const { PreToolUse: _, ...otherEvents } = hooks;
+      const { hooks: __, ...otherKeys } = file;
+      const next = {
+        ...otherKeys,
+        ...(kept.length > 0 || Object.keys(otherEvents).length > 0
+          ? {
+              hooks: {
+                ...otherEvents,
+                ...(kept.length > 0 && { PreToolUse: kept }),
+              },
+            }
+          : {}),
+      };
+      if (Object.keys(next).length === 0) rmSync(hooksFile, { force: true });
+      else writeAtomic(hooksFile, `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    } catch {
+      // the file is left as it is; the script it names is gone, so its hook can't run
+    }
+  }
+}

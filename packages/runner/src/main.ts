@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { runAgySession, withdrawAgyCredentials } from "./agy.js";
+import { agyHookMain } from "./agy-hook.js";
 import {
   brokerFetchMain,
   brokerPublishMain,
@@ -414,6 +415,9 @@ const commands: Record<
   sync: (argv, env) => brokerSyncMain(argv, env, { cwd: process.cwd(), ...io }),
   fetch: (argv, env) =>
     brokerFetchMain(argv, env, { cwd: process.cwd(), ...io }),
+  // the command agy's PreToolUse hook runs, with agy's tool call on stdin; it asks the run's runner
+  // whether the call may run, and prints the decision (see `agy-gate.ts`)
+  "agy-hook": (argv, env) => agyHookMain(argv, env, process.stdin, io),
   // the stdio MCP server a Codex run starts for `sky_publish` and `sky_sync`: it holds no connector,
   // only the run's tools socket and secret that Codex passes it
   "codex-tools": (argv, env) =>

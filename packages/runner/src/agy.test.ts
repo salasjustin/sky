@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   type Decision,
   PendingRequest,
@@ -22,10 +23,10 @@ import {
   agyDirOf,
   agyRefusal,
   agyTokenFileOf,
-  requireCommandApproval,
   runAgySession,
   withdrawAgyCredentials,
 } from "./agy.js";
+import { AGY_HOOK_MATCHER } from "./agy-gate.js";
 import type { BrokerDeps } from "./broker.js";
 import { type Config, loadConfig } from "./config.js";
 import { CONNECTOR_ENV } from "./connector.js";
@@ -123,6 +124,7 @@ log({ argv, cwd: process.cwd(), env: {
   brokerSocket: process.env.SKY_BROKER_SOCKET ?? null,
   tokenFile: process.env.SKY_BROKER_TOKEN_FILE ?? null,
 }, tokenFile: file("antigravity-oauth-token"), settings: file("settings.json"),
+  hooks: (() => { try { return { content: JSON.parse(fs.readFileSync(process.env.HOME + "/.gemini/config/hooks.json", "utf8")), script: fs.statSync(process.env.HOME + "/.gemini/config/sky-agy-gate.sh").mode & 0o777 }; } catch { return null; } })(),
   dirMode: fs.existsSync(dir) ? fs.statSync(dir).mode & 0o777 : null });
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
 const SID = "agy_sess_1";
@@ -138,20 +140,27 @@ const OPTIONS = [
 ];
 const call = (toolCallId, name, kind, rawInput) =>
   note({ sessionUpdate: "tool_call", toolCallId, name, title: "Running", kind, status: "pending", rawInput });
-// stand-in gate: every permission request, command or edit, is sent only when these settings say to ask
-// about every command. agy's own edit gating isn't modelled, so the edit tests check only how the runner answers
-const asks = () => {
-  try {
-    const s = JSON.parse(fs.readFileSync(dir + "/settings.json", "utf8"));
-    return s.agentMode === "" && s.toolPermission === "strict" && (s.permissions?.ask ?? []).includes("command(*)");
-  } catch { return false; }
-};
+// agy 1.5.28 over ACP sends no session/request_permission for its own tools, and runs them itself, so
+// this stand-in does the same. The one thing it honours is a PreToolUse hook from hooks.json: it runs
+// the hook for a tool the matcher names, with the call on stdin and its own env, and stops the call on
+// {"decision":"deny"}. With no hook installed the tool runs, and the log says so
+const HOOKS_FILE = process.env.HOME + "/.gemini/config/hooks.json";
+const hooksFile = () => { try { return JSON.parse(fs.readFileSync(HOOKS_FILE, "utf8")); } catch { return null; } };
+const { spawnSync } = require("node:child_process");
 const permission = async (toolCallId, name, kind, rawInput) => {
-  if (!asks()) { log({ ranUnasked: toolCallId }); return true; }
-  const reply = await ask("session/request_permission", { sessionId: SID, toolCall: { toolCallId, name, title: name, kind, status: "pending", rawInput }, options: OPTIONS });
-  log({ permission: { toolCallId, reply } });
-  return reply.outcome.outcome === "selected" && reply.outcome.optionId === "allow_once";
+  const tool = name === "shell" ? "run_command" : "write_to_file";
+  const input = name === "shell" ? { CommandLine: rawInput.command, Cwd: process.cwd() } : { TargetFile: rawInput.path };
+  const groups = (hooksFile()?.hooks?.PreToolUse ?? []).filter((g) => new RegExp(g.matcher).test(tool));
+  if (groups.length === 0) { log({ ranUnasked: toolCallId }); return true; }
+  for (const group of groups) for (const handler of group.hooks) {
+    const out = spawnSync(handler.command, { input: JSON.stringify({ hook_event_name: "PreToolUse", session_id: SID, cwd: process.cwd(), tool_name: tool, tool_input: input }), encoding: "utf8", env: process.env, timeout: handler.timeout * 1000 });
+    const decision = out.stdout ? JSON.parse(out.stdout) : { decision: "failed", status: out.status, signal: out.signal };
+    log({ hook: { toolCallId, tool, input, decision } });
+    if (decision.decision === "deny") { lastDenial = decision.reason; return false; }
+  }
+  return true;
 };
+let lastDenial;
 const completed = (toolCallId, text) =>
   note({ sessionUpdate: "tool_call_update", toolCallId, status: "completed", content: [{ type: "content", content: { type: "text", text } }], command_result: { kind: "command", exit_code: 0 } });
 const failed = (toolCallId, text = "") =>
@@ -177,7 +186,7 @@ const scenarios = {
     if (await permission("call_1", "shell", "execute", { command })) {
       fs.writeFileSync("made.txt", "");
       completed("call_1", "ok");
-    } else failed("call_1", "rejected");
+    } else failed("call_1", "tool call denied by pre-tool hook: " + lastDenial);
     chunk("agent_message_chunk", "m2", "made it");
     finish("end_turn");
   },
@@ -185,7 +194,7 @@ const scenarios = {
     const rawInput = { path: process.env.FAKE_AGY_PATH ?? "y.txt", content: "alpha" };
     call("call_1", "write_file", "edit", rawInput);
     if (await permission("call_1", "write_file", "edit", rawInput)) completed("call_1", "wrote");
-    else failed("call_1", "rejected");
+    else failed("call_1", "tool call denied by pre-tool hook: " + lastDenial);
     finish("end_turn");
   },
   async publish() {
@@ -197,7 +206,7 @@ const scenarios = {
       const lines = await brokered({ op: process.env.FAKE_AGY_OP, title: "T", branch: "b" });
       log({ brokerReply: lines });
       completed("call_1", "done");
-    } else failed("call_1", "rejected");
+    } else failed("call_1", "tool call denied by pre-tool hook: " + lastDenial);
     await new Promise((r) => setTimeout(r, 100));
     log({ tokenFileAfter: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
     finish("end_turn");
@@ -209,6 +218,17 @@ const scenarios = {
     await permission("call_1", "shell", "execute", { command });
     log({ tokenFileAtRun: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
     completed("call_1", "ok");
+    finish("end_turn");
+  },
+  // the hook is asked before any tool step has been announced; the step arrives, and ends, afterwards
+  async unannounced() {
+    const command = process.env.FAKE_AGY_COMMAND;
+    await permission("call_1", "shell", "execute", { command });
+    log({ tokenFileAtRun: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
+    call("call_1", "shell", "execute", { command });
+    completed("call_1", "ok");
+    await new Promise((r) => setTimeout(r, 100));
+    log({ tokenFileAfter: fs.existsSync(process.env.SKY_BROKER_TOKEN_FILE) });
     finish("end_turn");
   },
   async error() {
@@ -245,6 +265,8 @@ describe("runAgySession", () => {
   let events: RunnerEventPost[];
   let warnings: string[];
   let decide: (request: { toolName?: string }) => "approve" | "deny" | "nobody";
+  let hookRunner: string;
+  let denyReason: string | undefined;
 
   beforeEach(() => {
     vi.stubEnv("GITHUB_CONNECTOR", undefined);
@@ -274,6 +296,15 @@ describe("runAgySession", () => {
       "init",
     );
     execFileSync("git", ["clone", "-q", origin, join(root, "repo")]);
+    // what the installed hook runs as `runner.mjs agy-hook`: the real client, on this node
+    hookRunner = join(root, "hook-runner.mjs");
+    writeFileSync(
+      hookRunner,
+      `import { agyHookMain } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "agy-hook.ts")).href)};
+process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process.stdin, { stdout: (s) => process.stdout.write(s) });
+`,
+    );
+    denyReason = undefined;
     bin = join(root, "fake-agy");
     writeFileSync(bin, FAKE_AGY);
     chmodSync(bin, 0o755);
@@ -313,8 +344,8 @@ describe("runAgySession", () => {
   });
   afterEach(() => {
     try {
-      // a tool call the fake ran without asking means the runner didn't write the settings that make agy
-      // ask; a test that never starts agy (refused first, or calling requireCommandApproval itself) leaves no log
+      // a tool call the fake ran with no hook installed means the runner didn't install the gate before
+      // agy started; a test whose run fails before agy starts leaves no log
       const unasked = existsSync(logFile)
         ? sent().filter((m) => m.ranUnasked)
         : [];
@@ -342,7 +373,11 @@ describe("runAgySession", () => {
     if (verdict === "nobody") return { kind: "expired" };
     const decision: Decision =
       verdict === "deny"
-        ? { requestId, decision: "deny" }
+        ? {
+            requestId,
+            decision: "deny",
+            ...(denyReason && { reason: denyReason }),
+          }
         : { requestId, decision: "approve" };
     return { kind: "decided", decision };
   };
@@ -352,6 +387,8 @@ describe("runAgySession", () => {
       held?: NodeJS.ProcessEnv;
       connector?: NodeJS.ProcessEnv;
       brokerRuns?: Pick<BrokerDeps, "publishRun" | "syncRun">;
+      /** The runner script the hook runs, when a test wants one that isn't there. */
+      hookScript?: string;
     } = {},
   ) => {
     if (scenario) config.sessionEnv.FAKE_AGY_SCENARIO = scenario;
@@ -362,6 +399,10 @@ describe("runAgySession", () => {
       warn: (line) => warnings.push(line),
       gatewayEnv: options.held ?? { AGY_OAUTH_TOKEN: "oauth-secret" },
       bin,
+      hookRunner: {
+        execPath: process.execPath,
+        script: options.hookScript ?? hookRunner,
+      },
       stopGraceMs: 2_000,
       ...(options.connector && { connector: options.connector }),
       ...(options.brokerRuns && { brokerRuns: options.brokerRuns }),
@@ -376,10 +417,13 @@ describe("runAgySession", () => {
     events.filter(
       (e): e is Extract<RunnerEventPost, { type: T }> => e.type === type,
     );
-  const permissionReplies = () =>
+  // what the installed hook answered agy, one per gated tool call
+  const hookDecisions = () =>
     sent()
-      .filter((m) => m.permission)
-      .map((m) => m.permission.reply);
+      .filter((m) => m.hook)
+      .map((m) => m.hook.decision);
+  const requestedPermission = () =>
+    sent().some((m) => m.method === undefined && m.id >= 100);
   const tokenFile = () => agyTokenFileOf({ HOME: home });
 
   describe("AGY_OAUTH_TOKEN", () => {
@@ -401,10 +445,8 @@ describe("runAgySession", () => {
       });
       expect(first.tokenFile).toEqual({ content: "oauth-secret", mode: 0o600 });
       expect(first.dirMode).toBe(0o700);
-      // the OAuth path doesn't pick a model provider; it only makes agy ask
-      expect(JSON.parse(first.settings.content)).not.toHaveProperty(
-        "modelProvider",
-      );
+      // the OAuth path picks no model provider, and Sky writes nothing else to agy's settings
+      expect(first.settings).toBeNull();
       expect(existsSync(tokenFile())).toBe(false);
       expect(JSON.stringify(events)).not.toContain("oauth-secret");
     });
@@ -425,7 +467,7 @@ describe("runAgySession", () => {
       config.sessionEnv.FAKE_AGY_ERROR = "boom";
       expect(await run("error")).toBe(1);
       expect(existsSync(tokenFile())).toBe(false);
-      expect(readdirSync(agyDirOf({ HOME: home }))).toEqual(["settings.json"]);
+      expect(readdirSync(agyDirOf({ HOME: home }))).toEqual([]);
     });
 
     test("wins over a Gemini key, which agy then isn't given", async () => {
@@ -435,9 +477,7 @@ describe("runAgySession", () => {
         }),
       ).toBe(0);
       expect(sent()[0].env.gemini).toBeNull();
-      expect(JSON.parse(sent()[0].settings.content)).not.toHaveProperty(
-        "modelProvider",
-      );
+      expect(sent()[0].settings).toBeNull();
     });
   });
 
@@ -476,110 +516,192 @@ describe("runAgySession", () => {
     });
   });
 
-  describe("command approval", () => {
-    const asking = {
-      agentMode: "",
-      toolPermission: "strict",
-      permissions: { ask: ["command(*)"] },
-    };
+  describe("the command gate", () => {
+    const configDir = () => join(home, ".gemini", "config");
+    const hooksFile = () => join(configDir(), "hooks.json");
+    const script = () => join(configDir(), "sky-agy-gate.sh");
+    const made = () => existsSync(join(root, "worktrees", "agt_1", "made.txt"));
 
-    test("an OAuth run makes agy ask about every command, with no skip flag and no model provider", async () => {
-      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
-        0,
-      );
+    test("the hook is installed before agy starts, with a limit past the approval wait, and removed when the run ends", async () => {
+      expect(await run()).toBe(0);
       const first = sent()[0];
-      expect(JSON.parse(first.settings.content)).toEqual(asking);
-      expect(first.argv.join(" ")).not.toMatch(/skip-permissions/);
-    });
-
-    test("a Gemini key run makes agy ask about every command too, and names the provider", async () => {
-      expect(
-        await run(undefined, { held: { GEMINI_API_KEY: "gem-key" } }),
-      ).toBe(0);
-      const first = sent()[0];
-      expect(JSON.parse(first.settings.content)).toEqual({
-        ...asking,
-        modelProvider: "gemini",
-      });
-      expect(first.argv.join(" ")).not.toMatch(/skip-permissions/);
-    });
-
-    test("a settings file that isn't a JSON object, or has malformed permissions, is rewritten to ask", () => {
-      const dir = agyDirOf({ HOME: home });
-      mkdirSync(dir, { recursive: true });
-      const written = () =>
-        JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
-      for (const junk of ["not json", "[1]", '{"permissions":"x"}']) {
-        writeFileSync(join(dir, "settings.json"), junk);
-        requireCommandApproval(dir);
-        expect(written()).toEqual(asking);
-      }
-      writeFileSync(
-        join(dir, "settings.json"),
-        '{"permissions":{"ask":"command(rm)","deny":["command(sudo)"]}}',
-      );
-      requireCommandApproval(dir);
-      expect(written().permissions).toEqual({
-        ask: ["command(*)"],
-        deny: ["command(sudo)"],
-      });
-      requireCommandApproval(dir);
-      expect(written().permissions.ask).toEqual(["command(*)"]);
-    });
-
-    test("a file's auto mode and always-proceed are overridden, and its allow, deny and ask rules are kept with command(*) added to ask", async () => {
-      mkdirSync(agyDirOf({ HOME: home }), { recursive: true });
-      writeFileSync(
-        join(agyDirOf({ HOME: home }), "settings.json"),
-        JSON.stringify({
-          agentMode: "auto",
-          toolPermission: "always-proceed",
-          permissions: {
-            allow: ["command(*)"],
-            deny: ["command(sudo)"],
-            ask: ["command(git push)"],
-          },
-        }),
-      );
-      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
-        0,
-      );
-      expect(JSON.parse(sent()[0].settings.content)).toEqual({
-        agentMode: "",
-        toolPermission: "strict",
-        permissions: {
-          allow: ["command(*)"],
-          deny: ["command(sudo)"],
-          ask: ["command(git push)", "command(*)"],
+      expect(first.hooks.script).toBe(0o700);
+      expect(first.hooks.content).toEqual({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: AGY_HOOK_MATCHER,
+              // 60 s approval wait + 60 s the hook's own answer is allowed past it + 60 s before agy gives up
+              hooks: [{ type: "command", command: script(), timeout: 180 }],
+            },
+          ],
         },
       });
+      expect(new RegExp(AGY_HOOK_MATCHER).test("run_command")).toBe(true);
+      expect(new RegExp(AGY_HOOK_MATCHER).test("write_to_file")).toBe(true);
+      expect(new RegExp(AGY_HOOK_MATCHER).test("view_file")).toBe(false);
+      expect(first.argv.join(" ")).not.toMatch(/skip-permissions/);
+      expect(readdirSync(configDir())).toEqual([]);
     });
 
-    test("a settings file that can't be written refuses the run before agy starts", async () => {
-      const dir = agyDirOf({ HOME: home });
-      mkdirSync(join(dir, "settings.json"), { recursive: true });
-      expect(await run(undefined, { held: { AGY_OAUTH_TOKEN: "tok" } })).toBe(
-        1,
+    test("a command the policy auto-approves is allowed with no approval request, and noted", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = "git status";
+      expect(await run()).toBe(0);
+      expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+      expect(ofType("run.waiting")).toHaveLength(0);
+      expect(ofType("claude.PreToolUse")[0]?.payload).toMatchObject({
+        toolName: "Bash",
+        autoApproved: { verdict: "approved" },
+      });
+      expect(requestedPermission()).toBe(false);
+    });
+
+    test("a command the policy holds raises the approval a Bash call raises, and runs on approval", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = "curl https://example.com";
+      expect(await run()).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+        expect.objectContaining({
+          toolName: "Bash",
+          toolSummary: "curl https://example.com",
+        }),
+      ]);
+      expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+      expect(made()).toBe(true);
+      expect(requestedPermission()).toBe(false);
+    });
+
+    test("a denial stops the command and hands agy the person's reason", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = "curl https://example.com";
+      decide = () => "deny";
+      denyReason = "not against that host";
+      expect(await run()).toBe(0);
+      expect(hookDecisions()).toEqual([
+        { decision: "deny", reason: "not against that host" },
+      ]);
+      expect(made()).toBe(false);
+      expect(ofType("claude.PostToolUseFailure")[0]?.payload.error).toContain(
+        "tool call denied by pre-tool hook: not against that host",
       );
+    });
+
+    test("a denial with no reason says the user denied the call", async () => {
+      decide = () => "deny";
+      expect(await run()).toBe(0);
+      expect(hookDecisions()).toEqual([
+        { decision: "deny", reason: "The user denied this call." },
+      ]);
+      expect(made()).toBe(false);
+    });
+
+    test("no one answering in time denies the command and fails the run", async () => {
+      decide = () => "nobody";
+      expect(await run()).toBe(1);
+      expect(hookDecisions()).toEqual([
+        { decision: "deny", reason: "no one answered in time" },
+      ]);
+      expect(made()).toBe(false);
+      expect(ofType("run.failed")[0]?.payload.error).toBe("waiting_timeout");
+    });
+
+    test("a command no policy pattern names runs without asking", async () => {
+      config.approvalPolicy = [];
+      expect(await run()).toBe(0);
+      expect(ofType("run.waiting")).toHaveLength(0);
+      expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+    });
+
+    test("a write outside the worktree is held even when the policy would run it", async () => {
+      config.approvalPolicy = [];
+      config.sessionEnv.FAKE_AGY_PATH = "../outside.txt";
+      decide = () => "deny";
+      expect(await run("write")).toBe(0);
+      expect(ofType("run.waiting").map((e) => e.payload.request)).toMatchObject(
+        [
+          {
+            toolName: "Write",
+            toolSummary: join(root, "worktrees", "outside.txt"),
+          },
+        ],
+      );
+      expect(hookDecisions()).toEqual([
+        { decision: "deny", reason: "The user denied this call." },
+      ]);
+    });
+
+    test("a hook that can't reach its runner denies, not fails open", async () => {
+      expect(await run(undefined, { hookScript: "/nowhere/runner.mjs" })).toBe(
+        0,
+      );
+      expect(hookDecisions()).toEqual([
+        {
+          decision: "deny",
+          reason: "Sky's hook could not run, so the command was not run",
+        },
+      ]);
+      expect(made()).toBe(false);
+      expect(ofType("run.waiting")).toHaveLength(0);
+    });
+
+    test("keeps the other keys and hooks hooks.json holds, and puts the file back as it was", async () => {
+      const other = { matcher: "^nothing$", hooks: [{ command: "/bin/true" }] };
+      const before = {
+        theme: "dark",
+        hooks: { PostToolUse: [other], PreToolUse: [other] },
+      };
+      mkdirSync(configDir(), { recursive: true });
+      writeFileSync(hooksFile(), JSON.stringify(before));
+      expect(await run()).toBe(0);
+      const during = sent()[0].hooks.content;
+      expect(during.theme).toBe("dark");
+      expect(during.hooks.PostToolUse).toEqual([other]);
+      expect(during.hooks.PreToolUse).toEqual([
+        other,
+        expect.objectContaining({ matcher: AGY_HOOK_MATCHER }),
+      ]);
+      expect(JSON.parse(readFileSync(hooksFile(), "utf8"))).toEqual(before);
+      expect(existsSync(script())).toBe(false);
+    });
+
+    test("a hook that can't be installed refuses the run before agy starts", async () => {
+      mkdirSync(hooksFile(), { recursive: true });
+      expect(await run()).toBe(1);
       expect(ofType("run.failed")[0]?.payload.error).toMatch(
-        /^agy_unavailable: agy can't be made to ask/,
+        /^agy_unavailable: agy can't be made to ask before it runs commands/,
       );
       expect(existsSync(logFile)).toBe(false);
-      // no temp file is left behind, and the token file the run wrote is gone
-      expect(readdirSync(dir)).toEqual(["settings.json"]);
+      // nothing of the run is left: no script, no marker, no temp file, and the token file is gone
+      expect(readdirSync(configDir())).toEqual(["hooks.json"]);
       expect(existsSync(tokenFile())).toBe(false);
     });
 
-    test("a command the policy holds is answered reject_once on a denial and doesn't run", async () => {
-      config.sessionEnv.FAKE_AGY_COMMAND = "curl https://example.com";
-      decide = () => "deny";
-      expect(await run()).toBe(0);
-      expect(permissionReplies()).toEqual([
-        { outcome: { outcome: "selected", optionId: "reject_once" } },
-      ]);
-      expect(existsSync(join(root, "worktrees", "agt_1", "made.txt"))).toBe(
-        false,
+    test("a settings file that can't be written fails a Gemini key run before agy starts", async () => {
+      mkdirSync(join(agyDirOf({ HOME: home }), "settings.json"), {
+        recursive: true,
+      });
+      expect(await run(undefined, { held: { GEMINI_API_KEY: "k" } })).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toMatch(
+        /^agy_unavailable: agy can't be pointed at the Gemini key/,
       );
+      expect(existsSync(logFile)).toBe(false);
+    });
+
+    test("a brokered publish whose tool step arrives after the hook still releases its token", async () => {
+      config.sessionEnv.FAKE_AGY_COMMAND = `${process.execPath} ${process.argv[1]} sync`;
+      expect(
+        await run("unannounced", {
+          connector: { [CONNECTOR_ENV]: "conn_1" },
+          brokerRuns: {} as never,
+        }),
+      ).toBe(0);
+      const log = sent();
+      expect(hookDecisions()).toEqual([{ decision: "allow" }]);
+      expect(ofType("run.waiting")).toHaveLength(0);
+      expect(
+        log.find((m) => m.tokenFileAtRun !== undefined).tokenFileAtRun,
+      ).toBe(true);
+      expect(
+        log.find((m) => m.tokenFileAfter !== undefined).tokenFileAfter,
+      ).toBe(false);
     });
   });
 
@@ -641,75 +763,6 @@ describe("runAgySession", () => {
     );
   });
 
-  describe("session/request_permission", () => {
-    test("a held call is asked about, and an approval answers allow_once, never allow_always", async () => {
-      expect(await run()).toBe(0);
-      expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
-        expect.objectContaining({
-          toolName: "Bash",
-          toolSummary: "touch made.txt",
-        }),
-      ]);
-      expect(permissionReplies()).toEqual([
-        { outcome: { outcome: "selected", optionId: "allow_once" } },
-      ]);
-    });
-
-    test("a denial answers reject_once and the call is recorded as failed", async () => {
-      decide = () => "deny";
-      expect(await run()).toBe(0);
-      expect(permissionReplies()).toEqual([
-        { outcome: { outcome: "selected", optionId: "reject_once" } },
-      ]);
-      expect(ofType("claude.PostToolUseFailure")).toHaveLength(1);
-    });
-
-    test("no one answering in time cancels the call and fails the run", async () => {
-      decide = () => "nobody";
-      expect(await run()).toBe(1);
-      expect(permissionReplies()).toEqual([
-        { outcome: { outcome: "cancelled" } },
-      ]);
-      expect(ofType("run.failed")[0]?.payload.error).toBe("waiting_timeout");
-    });
-
-    test("a call no policy pattern holds runs without asking", async () => {
-      config.approvalPolicy = [];
-      expect(await run()).toBe(0);
-      expect(ofType("run.waiting")).toHaveLength(0);
-      expect(permissionReplies()).toEqual([
-        { outcome: { outcome: "selected", optionId: "allow_once" } },
-      ]);
-    });
-
-    test("a default read-only command under a bare Bash pattern is auto-approved and noted", async () => {
-      config.sessionEnv.FAKE_AGY_COMMAND = "git status";
-      expect(await run()).toBe(0);
-      expect(ofType("run.waiting")).toHaveLength(0);
-      expect(ofType("claude.PreToolUse")[0]?.payload).toMatchObject({
-        autoApproved: { verdict: "approved" },
-      });
-    });
-
-    test("a write outside the worktree is held even when the policy would run it", async () => {
-      config.approvalPolicy = [];
-      config.sessionEnv.FAKE_AGY_PATH = "../outside.txt";
-      decide = () => "deny";
-      expect(await run("write")).toBe(0);
-      expect(ofType("run.waiting").map((e) => e.payload.request)).toMatchObject(
-        [
-          {
-            toolName: "Write",
-            toolSummary: join(root, "worktrees", "outside.txt"),
-          },
-        ],
-      );
-      expect(permissionReplies()).toEqual([
-        { outcome: { outcome: "selected", optionId: "reject_once" } },
-      ]);
-    });
-  });
-
   describe("brokered publish, sync and fetch", () => {
     const plan = {
       localBranch: "claude/agt_1",
@@ -760,9 +813,8 @@ describe("runAgySession", () => {
         log.find((m) => m.tokenFileAtRun !== undefined).tokenFileAtRun,
       ).toBe(true);
       expect(approvals()).toEqual(["Publish"]);
-      expect(permissionReplies()).toEqual([
-        { outcome: { outcome: "selected", optionId: "allow_once" } },
-      ]);
+      // the hook let the call through, and only the broker's approval was asked
+      expect(hookDecisions()).toEqual([{ decision: "allow" }]);
       expect(publishRun).toHaveBeenCalledOnce();
       expect(
         log
