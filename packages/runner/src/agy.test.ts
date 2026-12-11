@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -250,6 +251,14 @@ const scenarios = {
   async rawcalls() {
     const calls = JSON.parse(process.env.FAKE_AGY_TOOLS);
     for (const [i, [tool, input]] of calls.entries()) await gate("call_" + (i + 1), tool, input);
+    finish("end_turn");
+  },
+  // an `asks` for any call, FAKE_AGY_ASK_CALL as JSON {name, kind, rawInput}
+  async asksCall() {
+    const spec = JSON.parse(process.env.FAKE_AGY_ASK_CALL);
+    call("call_1", spec.name, spec.kind, spec.rawInput);
+    const reply = await ask("session/request_permission", { sessionId: SID, toolCall: { toolCallId: "call_1", name: spec.name, title: spec.name, kind: spec.kind, status: "pending", rawInput: spec.rawInput }, options: OPTIONS });
+    log({ permissionReply: reply });
     finish("end_turn");
   },
   // a future agy that does ask for permission over ACP, before it runs the tool
@@ -739,23 +748,82 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
             EndLine: 20,
           }),
         ).toBe(0);
+        // the file read is there, so the allow is of a real read and not of a path that happens to be inside
+        expect(readFileSync(inWorktree("README"), "utf8")).toBe("hi\n");
         expect(hookDecisions()).toEqual([{ decision: "allow" }]);
         expect(ofType("run.waiting")).toHaveLength(0);
         expect(unknownWarnings()).toEqual([]);
       });
 
-      test("read_file of the OAuth token file is held as a Read of that path, whatever the policy says, and a denial stops it", async () => {
+      // the hold is the gate's, not the policy's: a policy with no rule for Read and one with a Read rule hold it alike
+      test.each([[[]], [["Read"]]])(
+        "read_file of the OAuth token file is held as a Read of that path under policy %j, and a denial stops it",
+        async (policy) => {
+          decide = () => "deny";
+          const path = agyTokenFileOf({ HOME: home });
+          expect(await tool("read_file", policy, { Path: path })).toBe(0);
+          expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
+            expect.objectContaining({ toolName: "Read", toolSummary: path }),
+          ]);
+          expect(hookDecisions()).toEqual([
+            { decision: "deny", reason: "The user denied this call." },
+          ]);
+          expect(unknownWarnings()).toEqual([]);
+        },
+      );
+
+      test("read_file through a link in the worktree that points out is held, and a denial stops it", async () => {
+        // committed, so the worktree the run makes from origin/HEAD has it
+        const secret = join(root, "secret.txt");
+        writeFileSync(secret, "s");
+        const origin = join(root, "origin");
+        symlinkSync(secret, join(origin, "leak"));
+        git(origin, "add", ".");
+        git(
+          origin,
+          "-c",
+          "user.name=t",
+          "-c",
+          "user.email=t@t",
+          "commit",
+          "-qm",
+          "leak",
+        );
+        git(join(root, "repo"), "fetch", "-q", "origin");
         decide = () => "deny";
-        const path = agyTokenFileOf({ HOME: home });
+        const path = inWorktree("leak");
         expect(await tool("read_file", [], { Path: path })).toBe(0);
+        expect(existsSync(path)).toBe(true);
         expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
           expect.objectContaining({ toolName: "Read", toolSummary: path }),
         ]);
         expect(hookDecisions()).toEqual([
           { decision: "deny", reason: "The user denied this call." },
         ]);
-        expect(unknownWarnings()).toEqual([]);
       });
+
+      // a Read that reaches the policy over ACP's request_permission, as fx's does, was never held for
+      // being outside the worktree: only the policy decides it, and that is unchanged
+      test.each([
+        { policy: [] as string[], waits: false, optionId: "allow_once" },
+        { policy: ["read_file"], waits: true, optionId: "reject_once" },
+      ])(
+        "a read_file asked over ACP for a path outside the worktree is the policy's alone (policy $policy)",
+        async ({ policy, waits, optionId }) => {
+          config.approvalPolicy = policy;
+          decide = () => "deny";
+          config.sessionEnv.FAKE_AGY_ASK_CALL = JSON.stringify({
+            name: "read_file",
+            kind: "read",
+            rawInput: { path: join(root, "origin", "README") },
+          });
+          expect(await run("asksCall")).toBe(0);
+          expect(ofType("run.waiting")).toHaveLength(waits ? 1 : 0);
+          expect(sent().find((m) => m.permissionReply)?.permissionReply).toEqual(
+            { outcome: { outcome: "selected", optionId } },
+          );
+        },
+      );
 
       test("read_file of a path outside the worktree runs when the person approves it", async () => {
         expect(

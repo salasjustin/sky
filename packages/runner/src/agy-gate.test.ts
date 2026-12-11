@@ -132,79 +132,160 @@ describe("read_file at the socket", () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  test("is allowed only for a path inside the worktree, links resolved", () => {
-    const reads = (input: unknown) =>
-      readsInsideWorktree("read_file", input, worktree);
-    expect(reads({ Path: join(worktree, "a.md") })).toBe(true);
-    expect(reads({ Path: join(worktree, "sub") })).toBe(true);
-    // a file not made yet: its parent's
-    expect(reads({ Path: join(worktree, "later.md") })).toBe(true);
-    // outside, by path, by `..`, by a link, and for a prefix that merely starts the same
-    expect(reads({ Path: join(dir, "secret") })).toBe(false);
-    expect(reads({ Path: join(worktree, "..", "secret") })).toBe(false);
-    expect(reads({ Path: join(worktree, "link") })).toBe(false);
-    expect(reads({ Path: `${worktree}-other/x` })).toBe(false);
-    expect(
-      reads({
-        Path: "/home/sprite/.gemini/antigravity-cli/antigravity-oauth-token",
-      }),
-    ).toBe(false);
-    // no path, or no object
-    for (const input of [{}, null, "a.md", { Path: "" }, { StartLine: 1 }])
-      expect(reads(input)).toBe(false);
-    // and no other tool, under a name that reads like a read
-    for (const tool of ["view_file", "list_dir", "grep_search", "read_files"])
+  const reads = (input: unknown, cwd = worktree) =>
+    readsInsideWorktree("read_file", input, cwd);
+
+  test.each([
+    ["a file", () => join(worktree, "a.md")],
+    ["a directory", () => join(worktree, "sub")],
+    ["a file not made yet", () => join(worktree, "later.md")],
+    ["the worktree root", () => worktree],
+    ["the worktree root with a trailing slash", () => `${worktree}/`],
+  ])("is allowed for %s inside the worktree", (_name, path) => {
+    expect(reads({ Path: path() })).toBe(true);
+  });
+
+  test.each([
+    ["a path beside the worktree", () => join(dir, "secret")],
+    ["a `..` out of the worktree", () => join(worktree, "..", "secret")],
+    ["a link out of the worktree", () => join(worktree, "link")],
+    ["a prefix that merely starts the same", () => `${worktree}-other/x`],
+    [
+      "the OAuth token file",
+      () => "/home/sprite/.gemini/antigravity-cli/antigravity-oauth-token",
+    ],
+  ])("is not allowed for %s", (_name, path) => {
+    expect(reads({ Path: path() })).toBe(false);
+  });
+
+  test.each([
+    ["an empty object", {}],
+    ["null", null],
+    ["a bare string", "a.md"],
+    ["an empty Path", { Path: "" }],
+    ["no Path", { StartLine: 1 }],
+  ])("is not allowed for input that is %s", (_name, input) => {
+    expect(reads(input)).toBe(false);
+  });
+
+  test.each(["view_file", "list_dir", "grep_search", "read_files"])(
+    "is not allowed for the tool %s, whatever its Path",
+    (tool) => {
       expect(
         readsInsideWorktree(tool, { Path: join(worktree, "a.md") }, worktree),
       ).toBe(false);
+    },
+  );
+
+  describe("past a link", () => {
+    beforeEach(() => {
+      mkdirSync(join(dir, "home", "sub", "deep"), { recursive: true });
+      writeFileSync(join(dir, "home", "outside"), "s");
+      writeFileSync(join(dir, "home", "sub", "x"), "s");
+      writeFileSync(join(dir, "home", "sub", "deep", "x"), "s");
+      symlinkSync(join(dir, "home", "sub"), join(worktree, "dirlink"));
+    });
+
+    test("a `..` after a link climbs out of the link's target, not back up the worktree", () => {
+      // as text this is `wt/outside`; the kernel reads `home/outside`
+      expect(readFileSync(`${worktree}/dirlink/../outside`, "utf8")).toBe("s");
+      expect(reads({ Path: `${worktree}/dirlink/../outside` })).toBe(false);
+    });
+
+    test.each([
+      ["a file in the linked directory", "dirlink/x"],
+      ["a file made later in the linked directory", "dirlink/later.md"],
+      ["a file two directories down the link", "dirlink/deep/x"],
+      ["a file made later two directories down the link", "dirlink/deep/later"],
+      ["a file under a directory not made yet in the link's target", "dirlink/nope/later"],
+      ["a file under a directory not made yet in the worktree", "nope/later.md"],
+    ])("is not allowed for %s", (_name, relative) => {
+      expect(reads({ Path: join(worktree, relative) })).toBe(false);
+    });
+
+    test("a link to a file inside the worktree is allowed, and the link itself is the file's", () => {
+      symlinkSync(join(worktree, "a.md"), join(worktree, "inlink"));
+      expect(reads({ Path: join(worktree, "inlink") })).toBe(true);
+    });
   });
 
-  test("a `..` after a link climbs out of the link's target, not back up the worktree", () => {
-    mkdirSync(join(dir, "home", "sub"), { recursive: true });
-    writeFileSync(join(dir, "home", "outside"), "s");
-    writeFileSync(join(dir, "home", "sub", "x"), "s");
-    symlinkSync(join(dir, "home", "sub"), join(worktree, "dirlink"));
-    const reads = (path: string) =>
-      readsInsideWorktree("read_file", { Path: path }, worktree);
-    // as text this is `wt/outside`; the kernel reads `home/outside`
-    expect(reads(`${worktree}/dirlink/../outside`)).toBe(false);
-    expect(readFileSync(`${worktree}/dirlink/../outside`, "utf8")).toBe("s");
-    // through the link to a file there, and to one not made yet there
-    expect(reads(join(worktree, "dirlink", "x"))).toBe(false);
-    expect(reads(join(worktree, "dirlink", "later.md"))).toBe(false);
-    // a file not made yet under a directory not made yet has no parent to resolve
-    expect(reads(join(worktree, "nope", "later.md"))).toBe(false);
+  describe("a worktree that is itself a link", () => {
+    let via: string;
+    beforeEach(() => {
+      via = join(dir, "via");
+      symlinkSync(worktree, via);
+    });
+
+    // the run's cwd may be the link while agy names the real path, or the other way round: both resolve
+    // to the same directory, so both are inside, and what lies outside it still is not
+    test.each([
+      ["the link's path, the cwd the link", (v: string) => join(v, "a.md"), true],
+      ["the real path, the cwd the link", (_v: string) => join(worktree, "a.md"), true],
+      ["a path beside it, the cwd the link", (_v: string) => join(dir, "secret"), false],
+      ["a link out of it, the cwd the link", (v: string) => join(v, "link"), false],
+    ])("%s", (_name, path, inside) => {
+      expect(reads({ Path: path(via) }, via)).toBe(inside);
+    });
+
+    test("the link's path is inside the real worktree", () => {
+      expect(reads({ Path: join(via, "a.md") }, worktree)).toBe(true);
+    });
   });
 
-  test("only an absolute, untrimmed `Path` with no `..` is allowed; every other shape or key is judged", () => {
-    const reads = (input: unknown) =>
-      readsInsideWorktree("read_file", input, worktree);
-    const inWorktree = join(worktree, "a.md");
-    for (const Path of [
-      "a.md",
-      "./a.md",
-      `${worktree}/sub/../a.md`,
-      `${worktree}/..`,
-      ` ${inWorktree}`,
-      `${inWorktree} `,
-      `${inWorktree}\n`,
-      `${inWorktree}\0`,
-      7,
-      true,
-      [inWorktree],
-      { Path: inWorktree },
-    ])
-      expect(reads({ Path })).toBe(false);
-    for (const key of [
-      "TargetFile",
-      "AbsolutePath",
-      "path",
-      "file_path",
-      "filePath",
-      "file",
-    ])
-      expect(reads({ [key]: inWorktree })).toBe(false);
-    expect(reads({ Path: 7, TargetFile: inWorktree })).toBe(false);
+  test.each([
+    "TargetFile",
+    "AbsolutePath",
+    "path",
+    "file_path",
+    "filePath",
+    "file",
+  ])("a Path outside the worktree is not rescued by an inside %s", (key) => {
+    expect(
+      reads({ Path: join(dir, "secret"), [key]: join(worktree, "a.md") }),
+    ).toBe(false);
+  });
+
+  test.each([
+    ["relative", "a.md"],
+    ["relative with ./", "./a.md"],
+    ["with a `..` segment", "SUB/../a.md"],
+    ["ending in `..`", "WT/.."],
+    ["padded before", " INSIDE"],
+    ["padded after", "INSIDE "],
+    ["ending in a newline", "INSIDE\n"],
+    ["holding a NUL", "INSIDE\0"],
+  ])("is not allowed for a Path that is %s", (_name, shape) => {
+    const path = shape
+      .replace("INSIDE", join(worktree, "a.md"))
+      .replace("SUB", `${worktree}/sub`)
+      .replace("WT", worktree);
+    expect(reads({ Path: path })).toBe(false);
+  });
+
+  test.each([
+    ["a number", 7],
+    ["a boolean", true],
+    ["an array", ["INSIDE"]],
+    ["an object", { Path: "INSIDE" }],
+  ])("is not allowed for a Path that is %s", (_name, value) => {
+    const inside = join(worktree, "a.md");
+    const Path = JSON.parse(JSON.stringify(value).replace("INSIDE", inside));
+    expect(reads({ Path })).toBe(false);
+  });
+
+  test.each([
+    "TargetFile",
+    "AbsolutePath",
+    "path",
+    "file_path",
+    "filePath",
+    "file",
+  ])("is not allowed for an inside path under the key %s alone", (key) => {
+    expect(reads({ [key]: join(worktree, "a.md") })).toBe(false);
+  });
+
+  test("a non-string Path is not rescued by an inside TargetFile", () => {
+    expect(reads({ Path: 7, TargetFile: join(worktree, "a.md") })).toBe(false);
   });
 
   test("a worktree that can't be resolved has nothing inside it", () => {
@@ -369,8 +450,11 @@ describe("unreadableAgyCall", () => {
 
 describe("startAgyGate", () => {
   let dir: string;
+  let worktree: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "agy-gate-"));
+    worktree = join(dir, "wt");
+    mkdirSync(worktree);
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -452,7 +536,7 @@ describe("startAgyGate", () => {
   const judgedGate = async (judged: string[]) =>
     startAgyGate({
       socketPath: join(dir, "g.sock"),
-      cwd: tmpdir(),
+      cwd: worktree,
       judge: async ({ toolName }) => {
         judged.push(toolName);
         return { allow: false, reason: "judged" };
@@ -482,7 +566,7 @@ describe("startAgyGate", () => {
             socketPath,
             JSON.stringify({
               toolName: "read_file",
-              toolInput: { Path: join(tmpdir(), "x") },
+              toolInput: { Path: join(worktree, "x") },
             }),
           ),
         ),
@@ -495,7 +579,7 @@ describe("startAgyGate", () => {
               socketPath,
               JSON.stringify({
                 toolName,
-                toolInput: { Path: join(tmpdir(), "x") },
+                toolInput: { Path: join(worktree, "x") },
               }),
             ),
           ),
