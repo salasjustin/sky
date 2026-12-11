@@ -52,10 +52,11 @@ export const AGY_GATED_TOOLS = [
   "delete_file",
 ] as const;
 /**
- * agy's tools that only read the worktree or the state of a command, named as agy 1.5.28's binary names
- * them. The runner answers these `allow` at the socket without asking the policy or anyone: a read-heavy
- * run makes one of these calls after another, and none may wait behind an approval. Everything else, known
- * or not, goes to the policy under its own name.
+ * agy's tools that neither write nor run anything, named as agy 1.5.28's binary names them. The runner
+ * answers these `allow` at the socket without asking the policy or anyone, so `approvalPolicy` can't hold
+ * them, and no path they name is checked: they can read outside the worktree. A read-heavy run makes one
+ * of these calls after another, and none may wait behind an approval. Everything else, known or not, goes
+ * to the policy under its own name.
  */
 export const AGY_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "view_file",
@@ -274,7 +275,7 @@ const RUNS_DIR = "sky-agy-gate.runs";
 /** The decision a hook that can't run at all prints: agy reads a failing hook as no hook. */
 const FALLBACK = JSON.stringify({
   decision: "deny",
-  reason: "Sky's hook could not run, so the command was not run",
+  reason: "Sky's hook could not run, so the call was not run",
 });
 
 const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;

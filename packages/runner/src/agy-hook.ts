@@ -69,7 +69,7 @@ export const AGY_HOOK_DEFAULT_DEADLINE_MS = 60_000;
 const TIMED_OUT: GateReply = {
   decision: "deny",
   reason:
-    "Sky didn't get an answer before this hook's time limit, so the command was not run",
+    "Sky didn't get an answer before this hook's time limit, so the call was not run",
 };
 
 /** Asks the runner at `socketPath` and resolves to its answer; a closed socket is a denial, and so is `stop`. */
@@ -122,7 +122,7 @@ function ask(
     socket.on("error", (error: NodeJS.ErrnoException) =>
       done({
         decision: "deny",
-        reason: `Sky's runner can't be reached (${error.code ?? error.message}), so the command was not run`,
+        reason: `Sky's runner can't be reached (${error.code ?? error.message}), so the call was not run`,
       }),
     );
     socket.on("close", () =>
@@ -163,13 +163,13 @@ async function decide(
     return {
       decision: "deny",
       reason:
-        "Sky couldn't read the tool call agy sent its hook, so the command was not run",
+        "Sky couldn't read the tool call agy sent its hook, so the call was not run",
     };
   const socketPath = env[AGY_GATE_SOCKET_ENV];
   if (!socketPath)
     return {
       decision: "deny",
-      reason: `${AGY_GATE_SOCKET_ENV} is not in the hook's environment, so there is no runner to ask and the command was not run`,
+      reason: `${AGY_GATE_SOCKET_ENV} is not in the hook's environment, so there is no runner to ask and the call was not run`,
     };
   return ask(socketPath, request, stop);
 }

@@ -671,7 +671,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       expect(hookDecisions()).toEqual([
         {
           decision: "deny",
-          reason: "Sky's hook could not run, so the command was not run",
+          reason: "Sky's hook could not run, so the call was not run",
         },
       ]);
       expect(made()).toBe(false);
