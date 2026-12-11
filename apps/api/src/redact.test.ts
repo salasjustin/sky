@@ -1,6 +1,7 @@
 import { TOOL_INPUT_MAX, TOOL_INPUT_POST_MAX } from "@sky/shared";
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import {
+  escapedForms,
   KnownSecrets,
   REDACTION_MARGIN,
   redact,
@@ -108,6 +109,71 @@ test("values added after boot are scrubbed too", () => {
   expect(redact("connect postgres://u:hunter2@db/x", registry.values())).toBe(
     "connect [redacted]",
   );
+});
+
+describe("JSON escape forms from other encoders", () => {
+  // a JSON `\uXXXX` escape as literal text, as an encoder prints it
+  const u = (...hex: string[]) => hex.map((h) => `${"\\"}u${h}`).join("");
+  const slash = `${"\\"}/`;
+  const url = "postgresql://u:p@h/db?sslmode=require&channel_binding=require";
+  const goUrl = `postgresql://u:p@h/db?sslmode=require${u("0026")}channel_binding=require`;
+
+  test("scrubs a value Go's encoder wrote with & escaped", () => {
+    expect(redact(`{"DB":"${goUrl}"}`, [url])).toBe(`{"DB":"[redacted]"}`);
+  });
+
+  test("scrubs <, > and U+2028 in Go's form", () => {
+    const value = "pw<one>two\u2028three-four";
+    const printed = `{"v":"pw${u("003c")}one${u("003e")}two${u("2028")}three-four"}`;
+    expect(redact(printed, [value])).toBe(`{"v":"[redacted]"}`);
+  });
+
+  test("scrubs U+2029 in Go's form", () => {
+    const value = "para\u2029graph-secret";
+    expect(redact(`x ${"para"}${u("2029")}graph-secret y`, [value])).toBe(
+      "x [redacted] y",
+    );
+  });
+
+  test("scrubs a non-ASCII value in the ASCII-only form", () => {
+    const value = "p\u00e4ssw\u00f6rd-\u65e5\u672c-\u{1F600}-end";
+    const printed = `{"v": "p${u("00e4")}ssw${u("00f6")}rd-${u("65e5", "672c")}-${u("d83d", "de00")}-end"}`;
+    expect(redact(printed, [value])).toBe(`{"v": "[redacted]"}`);
+  });
+
+  test("scrubs a value with / in the slash-escaped form", () => {
+    const value = "https://user:pw@host/path/db";
+    const printed = `{"v":"https:${slash}${slash}user:pw@host${slash}path${slash}db"}`;
+    expect(redact(printed, [value])).toBe(`{"v":"[redacted]"}`);
+  });
+
+  test("scrubs a value with / and a non-ASCII character as PHP writes it", () => {
+    const value = "https://host/p\u00e4th/secret-db";
+    const printed = `{"v":"https:${slash}${slash}host${slash}p${u("00e4")}th${slash}secret-db"}`;
+    expect(redact(printed, [value])).toBe(`{"v":"[redacted]"}`);
+  });
+
+  test("scrubs a value in JSON tool output nested in an event object", () => {
+    const toolOutput = `{"env":{"DB":"${goUrl}","MODE":"prod"}}`;
+    const event = { type: "claude.PostToolUse", data: { output: toolOutput } };
+    expect(redactDeep(event, [url])).toEqual({
+      type: "claude.PostToolUse",
+      data: { output: `{"env":{"DB":"[redacted]","MODE":"prod"}}` },
+    });
+  });
+
+  test("lists each distinct form once, never the raw value", () => {
+    expect(escapedForms("plain-secret-value")).toEqual([]);
+    expect(escapedForms(url)).toEqual([
+      goUrl,
+      `postgresql:${slash}${slash}u:p@h${slash}db?sslmode=require&channel_binding=require`,
+    ]);
+  });
+
+  test("leaves text with no secret unchanged", () => {
+    const text = `{"a":"x${u("0026")}y","b":"https:${slash}${slash}example.test"}`;
+    expect(redact(text, [url])).toBe(text);
+  });
 });
 
 test("values shorter than 8 characters are never registered", () => {
