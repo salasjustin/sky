@@ -427,17 +427,17 @@ describe("unreadableAgyCall", () => {
 
   test("a read_file with no string Path names the keys it did have", () => {
     expect(unreadableAgyCall("read_file", {})).toBe(
-      "Sky couldn't read which file agy's read_file call reads (its input has no keys), so it was not run",
+      "Sky couldn't read a path from agy's read_file call (its input has no keys), so it was not run",
     );
     for (const Path of [7, "", "  ", null, ["/wt/a"]])
       expect(unreadableAgyCall("read_file", { Path })).toBe(
-        `Sky couldn't read which file agy's read_file call reads (its input has "Path"), so it was not run`,
+        `Sky couldn't read a path from agy's read_file call (its input has "Path"), so it was not run`,
       );
     expect(unreadableAgyCall("read_file", { TargetFile: "/wt/a" })).toBe(
-      `Sky couldn't read which file agy's read_file call reads (its input has "TargetFile"), so it was not run`,
+      `Sky couldn't read a path from agy's read_file call (its input has "TargetFile"), so it was not run`,
     );
     expect(unreadableAgyCall("read_file", "/wt/a")).toBe(
-      "Sky couldn't read which file agy's read_file call reads (its input is not an object), so it was not run",
+      "Sky couldn't read a path from agy's read_file call (its input is not an object), so it was not run",
     );
     expect(unreadableAgyCall("read_file", { Path: "a.md" })).toBeUndefined();
   });
@@ -604,7 +604,8 @@ describe("startAgyGate", () => {
           JSON.parse(await ask(join(dir, "g.sock"), JSON.stringify(request))),
         ).toEqual({
           decision: "deny",
-          reason: "Sky's runner couldn't read the request",
+          reason:
+            "Sky's runner couldn't read the hook's request, so the call was not run",
         });
         expect(judged).toEqual([]);
       } finally {

@@ -717,7 +717,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       mkdirSync(hooksFile(), { recursive: true });
       expect(await run()).toBe(1);
       expect(ofType("run.failed")[0]?.payload.error).toMatch(
-        /^agy_unavailable: agy can't be made to ask before it runs commands/,
+        /^agy_unavailable: Sky couldn't install the hook that holds agy's tool calls for approval/,
       );
       expect(existsSync(logFile)).toBe(false);
       // nothing of the run is left: no script, no marker, no temp file, and the token file is gone
@@ -735,7 +735,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       const unknownWarnings = () =>
         ofType("runner.warning")
           .map((e) => e.payload.message)
-          .filter((m) => m.includes("no reading of"));
+          .filter((m) => m.includes("a tool Sky doesn't know"));
 
       const inWorktree = (name: string) =>
         join(root, "worktrees", "agt_1", name);
@@ -975,7 +975,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           expect(hookDecisions()).toEqual([
             {
               decision: "deny",
-              reason: `Sky couldn't read which file agy's read_file call reads (${keys}), so it was not run`,
+              reason: `Sky couldn't read a path from agy's read_file call (${keys}), so it was not run`,
             },
           ]);
           expect(made()).toBe(false);
@@ -1041,7 +1041,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
         writeFileSync(hooksFile(), text);
         expect(await run()).toBe(1);
         expect(ofType("run.failed")[0]?.payload.error).toMatch(
-          /^agy_unavailable: agy can't be made to ask before it runs commands \(agy's hooks\.json isn't a JSON object/,
+          /^agy_unavailable: Sky couldn't install the hook that holds agy's tool calls for approval \(agy's hooks\.json isn't a JSON object/,
         );
         expect(existsSync(logFile)).toBe(false);
         expect(readFileSync(hooksFile(), "utf8")).toBe(text);

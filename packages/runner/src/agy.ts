@@ -96,11 +96,10 @@ function writePrivate(path: string, content: string): void {
 
 /**
  * Adds `extra` (the Gemini model provider) to agy's `settings.json`, keeping its other keys; nothing is
- * written when `extra` is empty. Sky no longer writes `agentMode`, `toolPermission` or `permissions`
- * rules there as a guard: on `agy acp` they are inert (agy sends no permission request for a command
- * whatever they say), and a later agy that honoured them would ask twice, once through ACP and once
- * through the hook that really holds commands (`agy-gate.ts`). A run fails with `agy_unavailable:` when
- * the file can't be written.
+ * written when `extra` is empty. It writes no `agentMode`, `toolPermission` or `permissions` rules:
+ * on `agy acp` they are inert (agy sends no permission request for a command whatever they say), and a
+ * later agy that honoured them would ask twice, once through ACP and once through the hook that really
+ * holds its calls (`agy-gate.ts`). A run fails with `agy_unavailable:` when the file can't be written.
  */
 export function writeAgySettings(
   dir: string,
@@ -185,8 +184,8 @@ const agyRuntime: AcpRuntime = {
       childEnv[GEMINI_API_SECRET] = key;
     }
     writeAgySettings(dir, key && !token ? { modelProvider: "gemini" } : {});
-    // the gate: agy runs its tools without asking over ACP, so every shell command and file change is
-    // held by a PreToolUse hook that asks this runner. No hook, no run
+    // the gate: agy runs its tools without asking over ACP, so every tool call goes first to a
+    // PreToolUse hook that asks this runner. No hook, no run
     const deadlineMs = config.approvalWaitMs + HOOK_SLACK_MS;
     childEnv[AGY_GATE_DEADLINE_ENV] = String(deadlineMs);
     try {
@@ -206,7 +205,7 @@ const agyRuntime: AcpRuntime = {
       );
     } catch (error) {
       throw new Error(
-        `${AGY_UNAVAILABLE} agy can't be made to ask before it runs commands (${error instanceof Error ? error.message : String(error)}), and Sky doesn't run it unguarded`,
+        `${AGY_UNAVAILABLE} Sky couldn't install the hook that holds agy's tool calls for approval (${error instanceof Error ? error.message : String(error)}), so agy was not started`,
       );
     }
     const bin = deps.bin ?? env.SKY_AGY_BIN ?? AGY_BIN;

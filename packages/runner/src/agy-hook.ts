@@ -115,7 +115,8 @@ function ask(
       } catch {
         done({
           decision: "deny",
-          reason: "Sky's runner sent an unreadable answer",
+          reason:
+            "Sky's runner sent an unreadable answer, so the call was not run",
         });
       }
     });
@@ -128,7 +129,8 @@ function ask(
     socket.on("close", () =>
       done({
         decision: "deny",
-        reason: "Sky's runner closed the connection without an answer",
+        reason:
+          "Sky's runner closed the connection without an answer, so the call was not run",
       }),
     );
   });

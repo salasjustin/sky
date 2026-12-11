@@ -820,7 +820,8 @@ export async function runAcpSession(
               ? judgeGate(call, signal)
               : Promise.resolve({
                   allow: false,
-                  reason: "the run's session hasn't started",
+                  reason:
+                    "the run's agy session hasn't started yet, so the call was not run",
                 }),
         }),
       );
@@ -1119,7 +1120,7 @@ export async function runAcpSession(
     /**
      * What the approval policy and the person say of one tool call, whichever way the agent asks:
      * fx's and agy's `session/request_permission` (`answerPermission`) or agy's PreToolUse hook
-     * (`gateCall`). `callId` is the agent's tool call the verdict is for, when it is known.
+     * (`judgeGate`). `callId` is the agent's tool call the verdict is for, when it is known.
      */
     const judge = async (
       merged: FxToolCall,
@@ -1158,7 +1159,12 @@ export async function runAcpSession(
             })
           : undefined;
       if (op && broker) {
-        if (tokenHolder !== undefined) return { verdict: "reject" };
+        if (tokenHolder !== undefined)
+          return {
+            verdict: "reject",
+            reason:
+              "another publish, sync or fetch from this run is still in progress, so this one was not run",
+          };
         // a hook's call that no tool step could be matched to is released when a step with its command ends
         const tokenId = callId ?? `gate_${randomUUID().replaceAll("-", "")}`;
         tokenHolder = tokenId;
@@ -1274,7 +1280,10 @@ export async function runAcpSession(
     // call the verdict is for
     judgeGate = async (call, signal) => {
       if (abortController.signal.aborted || signal.aborted)
-        return { allow: false, reason: "the run is ending" };
+        return {
+          allow: false,
+          reason: "the run is ending, so the call was not run",
+        };
       const unreadable = unreadableAgyCall(call.toolName, call.toolInput);
       if (unreadable) {
         warning(unreadable);
@@ -1285,7 +1294,7 @@ export async function runAcpSession(
       if (!isKnownAgyTool(call.toolName) && !unknownTools.has(call.toolName)) {
         unknownTools.add(call.toolName);
         warning(
-          `agy called a tool Sky has no reading of: ${JSON.stringify(call.toolName)}. It is judged by the approval policy under that name, and runs unless the policy names it.`,
+          `agy called a tool Sky doesn't know, ${JSON.stringify(call.toolName)}: the approval policy judges it under that name, and it runs without asking unless the policy holds it.`,
         );
       }
       const asked = agyCallOf(call.toolName, call.toolInput);

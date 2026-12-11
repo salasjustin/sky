@@ -13,10 +13,11 @@
  *   agy → ~/.gemini/config/hooks.json → the hook script → `runner.mjs agy-hook` (`agy-hook.ts`)
  *       → this run's gate socket → `judge` in `fx.ts` (the environment's approval policy, the person)
  *
- * The hook matches every tool. A `read_file` inside the worktree is allowed at the socket; any other call is judged
- * by the policy under its own name, so what agy adds later is held when the policy names it. What agy runs
- * unasked is the call the policy `run`s or auto-approves, as on a Claude Code run; every other call waits
- * for a person in the inbox, and a denial stops it with the person's reason.
+ * The hook matches every tool. A `read_file` inside the worktree is allowed at the socket. Any other call
+ * is judged by the policy: a tool Sky knows as the Claude Code `Bash`, `Write`, `Edit` or `Read` it
+ * amounts to, any other under its own name, so what agy adds later is held when the policy names it.
+ * What agy runs unasked is the call the policy `run`s or auto-approves, as on a Claude Code run; every
+ * other call waits for a person in the inbox, and a denial stops it with the person's reason.
  *
  * Trust: the hook, the agent's shell and the runner all run as the sprite's user, so this guards against
  * a mistaken agent, not a hostile one. The same holds of the Claude Code path.
@@ -39,7 +40,7 @@ import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { isRecord, textOf } from "./acp.js";
 import type { FxToolCall } from "./fx.js";
 
-/** agy's tools that run a command or change a file, which the hook asks the runner about. */
+/** agy's tools that run a command or change a file, which the policy judges as a shell command or a change to their path. */
 export const AGY_GATED_TOOLS = [
   "run_command",
   "send_command_input",
@@ -128,7 +129,7 @@ export function unreadableAgyCall(
   if (toolName === AGY_READ_TOOL)
     return textOf(raw.Path)?.trim()
       ? undefined
-      : `Sky couldn't read which file agy's read_file call reads (${inputKeysOf(toolInput)}), so it was not run`;
+      : `Sky couldn't read a path from agy's read_file call (${inputKeysOf(toolInput)}), so it was not run`;
   if (
     FILE_TOOLS.includes(toolName) &&
     firstString(raw, PATH_KEYS) === undefined
@@ -303,7 +304,8 @@ export async function startAgyGate(options: {
       if (!isRecord(request) || typeof request.toolName !== "string") {
         reply({
           allow: false,
-          reason: "Sky's runner couldn't read the request",
+          reason:
+            "Sky's runner couldn't read the hook's request, so the call was not run",
         });
         return;
       }
@@ -322,7 +324,7 @@ export async function startAgyGate(options: {
         .then(reply, (error: unknown) =>
           reply({
             allow: false,
-            reason: `Sky's runner couldn't decide this call (${error instanceof Error ? error.message : String(error)})`,
+            reason: `Sky's runner couldn't decide this call (${error instanceof Error ? error.message : String(error)}), so it was not run`,
           }),
         );
     });
