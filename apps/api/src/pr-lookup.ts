@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { agents, type Db } from "@sky/db";
-import { type EnvironmentId, isGithubUrl, PullRequestState } from "@sky/shared";
+import { type EnvironmentId, githubHrefOf, PullRequestState } from "@sky/shared";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -35,7 +35,7 @@ const Output = z.object({
         key: z.string(),
         status: z.literal("found"),
         number: z.int().positive(),
-        url: z.url().max(500),
+        url: z.string().max(500),
         title: z.string(),
         state: PullRequestState,
         mergedAt: Timestamp.nullable(),
@@ -253,9 +253,11 @@ export function createPrLookup({
         );
       }
       // a link to anywhere but GitHub is never stored, so never served
-      const found = output.results.filter(
-        (r): r is Found => r.status === "found" && isGithubUrl(r.url),
-      );
+      const found = output.results.flatMap((r): Found[] => {
+        if (r.status !== "found") return [];
+        const url = githubHrefOf(r.url);
+        return url === null ? [] : [{ ...r, url }];
+      });
       apply(env, asked, found, new Map(facts.map((a) => [a.id, a.createdAt])));
       // exit 0 means at least one result wasn't an error
       return "ok";

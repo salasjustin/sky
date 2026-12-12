@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isGithubUrl } from "./agent.js";
+import { githubHrefOf } from "./agent.js";
 import { AgentId, EnvironmentId, EventId, RequestId, RunId } from "./ids.js";
 import { Usage } from "./run.js";
 
@@ -172,9 +172,12 @@ export const RunRollup = z.object({
       head: GitSha,
       branch: z.string().min(1).max(255),
       pullRequest: z
-        .object({ number: z.int().positive(), url: z.url().max(500) })
+        .object({ number: z.int().positive(), url: z.string().max(500) })
         // dropped rather than failing the rollup, which a run's end would lose with it
-        .transform((pr) => (isGithubUrl(pr.url) ? pr : undefined))
+        .transform((pr) => {
+          const url = githubHrefOf(pr.url);
+          return url === null ? undefined : { ...pr, url };
+        })
         .optional(),
     })
     .optional(),

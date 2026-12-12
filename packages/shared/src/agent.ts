@@ -48,13 +48,32 @@ export const BranchName = z
   });
 export type BranchName = z.infer<typeof BranchName>;
 
-/** A `https://github.com/…` URL: the only kind a pull request or branch link may be, so no other href is served. */
-export const GithubUrl = z.url({
-  protocol: /^https$/,
-  hostname: /^github\.com$/,
-});
+// the authority must be literally `github.com`: no userinfo, no port, no case or trailing-dot variant
+const GITHUB_ORIGIN = /^https:\/\/github\.com(?:[/?#]|$)/;
+// the URL parser drops tabs and newlines, trims edge controls and reads `\` as `/`, so any of them can move the host it reports
+const UNSAFE_IN_URL = /[\s\p{Cc}\\]/u;
 
-export const isGithubUrl = (url: string) => GithubUrl.safeParse(url).success;
+/**
+ * `raw` as the URL parser serializes it (its `href`) when it is a plain `https://github.com/…` link;
+ * null for any other scheme, host, userinfo or port, or one holding whitespace, a control character or `\`.
+ */
+export function githubHrefOf(raw: string): string | null {
+  if (!GITHUB_ORIGIN.test(raw) || UNSAFE_IN_URL.test(raw)) return null;
+  try {
+    return new URL(raw).href;
+  } catch {
+    return null;
+  }
+}
+
+/** A `https://github.com/…` URL, output as its `href`: the only kind a pull request or branch link may be, so no other href is served. */
+export const GithubUrl = z
+  .string()
+  .refine((raw) => githubHrefOf(raw) !== null, {
+    message:
+      "expected a https://github.com/ URL with no userinfo, port, whitespace, control characters or '\\'",
+  })
+  .overwrite((raw) => githubHrefOf(raw) ?? raw);
 
 /** The pull request an agent's publish opened or found, or a lookup found from its branch. */
 export const AgentPullRequest = z.object({

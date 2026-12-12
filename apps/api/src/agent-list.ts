@@ -7,7 +7,7 @@ import {
   AgentState,
   ArchivedFilter,
   type EnvironmentId,
-  isGithubUrl,
+  githubHrefOf,
   type RunId,
   type RunStatus,
 } from "@sky/shared";
@@ -135,10 +135,12 @@ export type ListedAgent = {
 export const pullRequestOf = (row: {
   prNumber: number | null;
   prUrl: string | null;
-}): AgentPullRequest | null =>
-  row.prNumber !== null && row.prUrl !== null && isGithubUrl(row.prUrl)
-    ? { number: row.prNumber, url: row.prUrl }
+}): AgentPullRequest | null => {
+  const url = row.prUrl === null ? null : githubHrefOf(row.prUrl);
+  return row.prNumber !== null && url !== null
+    ? { number: row.prNumber, url }
     : null;
+};
 
 export type AgentPage = { data: ListedAgent[]; nextCursor?: string };
 
