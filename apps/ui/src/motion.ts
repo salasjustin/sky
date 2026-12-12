@@ -49,8 +49,9 @@ export function mark(el: Element, name: string) {
 
 /**
  * Marks `node` as leaving: patching leaves it alone, and it goes when its exit ends. It can't be
- * reached meanwhile, and none of its controls answer to their key. Where no exit animation runs
- * (reduced to nothing, or no animation support) it goes at once.
+ * reached meanwhile, none of its controls answer to their key, and it gives up its ids to whatever
+ * takes its place during the exit. Where no exit animation runs (reduced to nothing, or no animation
+ * support) it goes at once.
  */
 function leave(node: Element) {
   node.setAttribute("data-fx-leave", "");
@@ -58,6 +59,9 @@ function leave(node: Element) {
   node.setAttribute("aria-hidden", "true");
   for (const keyed of node.querySelectorAll("[data-key]"))
     keyed.removeAttribute("data-key");
+  node.removeAttribute("id");
+  for (const named of node.querySelectorAll("[id]"))
+    named.removeAttribute("id");
   if (!(node.getAnimations?.().length ?? 0)) {
     node.remove();
     return;

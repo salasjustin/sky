@@ -236,6 +236,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         return;
       }
       deferred = null;
+      // patching keeps focus where it was; a control the update replaced, or one an action names, gets it by its key
+      const active = document.activeElement as HTMLElement | null;
+      const focusKey = active?.dataset?.key;
       const t = now();
       const clockNow = offlineAt ?? t;
       let tab = tabFromHash();
@@ -383,6 +386,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                       claudeFallback: on ? "api-key" : "none",
                     }),
                   building: panels,
+                  // a chip closed from the keyboard keeps focus, even at zero
+                  focusKey,
                   countOf: (env) => {
                     const last = answered.get(env.id);
                     const base = env.buildingCount ?? 0;
@@ -412,9 +417,6 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                 }),
         });
       }
-      // patching keeps focus where it was; a control the update replaced, or one an action names, gets it by its key
-      const active = document.activeElement as HTMLElement | null;
-      const focusKey = active?.dataset?.key;
       detachDrag?.();
       const before = cause === "data" ? measure(screen) : null;
       const settling = drop;
@@ -699,6 +701,13 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       });
     }
 
+    /**
+     * An environment's building answer, or null when the call failed. A refused key has already
+     * signed out by then (`createApi`'s `onUnauthorized`), and render stops with the dashboard.
+     */
+    const askSky = (id: string, wait: boolean) =>
+      api.building(id, wait).catch(() => null);
+
     /** Opens a panel and reads it. */
     function openBuilding(id: string) {
       const p: Panel = {
@@ -723,7 +732,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       const mine = ++p.asks;
       p.status = "checking";
       render();
-      const first = await api.building(id, false).catch(() => null);
+      const first = await askSky(id, false);
       if (panels.get(id) !== p || p.asks !== mine) return;
       if (!first) {
         p.status = "unloaded";
@@ -741,8 +750,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     }
 
     /**
-     * Asks GitHub through Sky; the panel says how that went: GitHub's failure is an answer whose
-     * lookup failed, a call that errored is Sky's. Only the latest ask lands.
+     * Asks GitHub through Sky, once Sky's own read has answered; the panel says how that went. An
+     * answer whose lookup failed and a call that errored both leave Sky's items showing, so both are
+     * GitHub's failure, with Try again asking GitHub again. Only the latest ask lands.
      */
     async function checkBuilding(id: string) {
       const p = panels.get(id);
@@ -750,17 +760,15 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       const mine = ++p.asks;
       p.status = "checking";
       render();
-      const answer = await api.building(id, true).catch(() => null);
+      const answer = await askSky(id, true);
       if (panels.get(id) !== p || p.asks !== mine) return;
       if (answer) take(p, id, answer);
       p.status =
-        answer === null
-          ? "unloaded"
-          : answer.lookup === "failed"
-            ? "failed"
-            : answer.lookup === "no-connector"
-              ? "no-connector"
-              : "checked";
+        answer === null || answer.lookup === "failed"
+          ? "failed"
+          : answer.lookup === "no-connector"
+            ? "no-connector"
+            : "checked";
       if (p.status === "checked") p.checkedAt = now();
       render("data");
     }
@@ -772,14 +780,11 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         if (count === p.base) continue;
         p.base = count;
         const asks = p.asks;
-        void api
-          .building(id, false)
-          .catch(() => null)
-          .then((answer) => {
-            if (!answer || panels.get(id) !== p || p.asks !== asks) return;
-            take(p, id, answer);
-            render("data");
-          });
+        void askSky(id, false).then((answer) => {
+          if (!answer || panels.get(id) !== p || p.asks !== asks) return;
+          take(p, id, answer);
+          render("data");
+        });
       }
     }
 

@@ -1224,6 +1224,16 @@ test("a count chip follows the name, idle names too; a zero shows nothing", () =
   expect(page.querySelector('[data-key="idle-env_quiet"] .cnt')).toBeNull();
 });
 
+test("a zero chip stays while it holds focus, closed, so closing its panel from the keyboard keeps focus on it", () => {
+  const quiet = [counted("quiet", 0), counted("other", 0)];
+  const page = render(quiet, [], false, { focusKey: "cnt-env_quiet" });
+  const chip = page.querySelector('[data-key="cnt-env_quiet"]');
+  expect(chip?.tagName).toBe("BUTTON");
+  expect(chip?.textContent).toBe("0");
+  expect(chip?.getAttribute("aria-expanded")).toBe("false");
+  expect(page.querySelector('[data-key="cnt-env_other"]')).toBeNull();
+});
+
 test("pressing a chip asks to open or close that environment's panel", () => {
   const toggled: string[] = [];
   const page = render([counted("trail", 2)], [], false, {
@@ -1464,7 +1474,10 @@ test("checking: a turning glyph, branches, run states and numbers at once, skele
     building: opened({ status: "checking" }),
   });
   const panel = panelOf(page);
-  expect(panel?.getAttribute("aria-busy")).toBe("true");
+  // the list is what is busy; the panel's live line sits outside it
+  expect(panel?.querySelector(".bl")?.getAttribute("aria-busy")).toBe("true");
+  expect(panel?.querySelectorAll("[aria-busy]")).toHaveLength(1);
+  expect(panel?.hasAttribute("aria-busy")).toBe(false);
   expect(panel?.querySelector(".pst")?.textContent).toBe("Checking GitHub");
   expect(panel?.querySelector(".pst svg")?.classList.contains("spin")).toBe(
     true,
@@ -1501,6 +1514,44 @@ test("failed: Couldn't reach GitHub, the last good lookup's time, and Try again"
   // the items stay as last known
   expect(panelOf(page)?.querySelectorAll(".bi")).toHaveLength(4);
 });
+
+test.each([
+  [
+    "checking before Sky's first answer",
+    { status: "checking", items: null },
+    "",
+  ],
+  ["checking with Sky's items", { status: "checking" }, "Checking GitHub"],
+  ["GitHub failing", { status: "failed" }, "Couldn't reach GitHub"],
+  [
+    "Sky failing",
+    { status: "unloaded", items: null },
+    "Couldn't load this from Sky",
+  ],
+  ["checked", {}, ""],
+] as const)(
+  "%s: the panel's one live line is first in it, outside anything busy, and says it once",
+  (_, panel, said) => {
+    const page = render([counted("a", 3)], [waiting], false, {
+      building: opened(panel),
+    });
+    const lines = panelOf(page)?.querySelectorAll('[role="status"]');
+    expect(lines).toHaveLength(1);
+    const line = lines?.[0];
+    expect(line).toBe(panelOf(page)?.firstElementChild);
+    expect(line?.getAttribute("aria-live")).toBe("polite");
+    expect(line?.getAttribute("data-key")).toBe("say-env_a");
+    expect(line?.closest("[aria-busy]")).toBeNull();
+    expect(line?.textContent).toBe(said);
+    // the words a reader hears from the live line are hidden where they also show
+    if (said) {
+      const shown = [
+        ...(panelOf(page)?.querySelectorAll(".pst .lbl") ?? []),
+      ].find((lbl) => lbl.textContent === said);
+      expect(shown?.getAttribute("aria-hidden")).toBe("true");
+    }
+  },
+);
 
 test("no connector: the line names it once, and each branch takes the title's place", () => {
   const page = render([counted("a", 1)], [waiting], false, {

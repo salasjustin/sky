@@ -403,6 +403,8 @@ export type EnvView = {
   /** The figure an environment's chip shows: the last answer's count, else the row's own. */
   countOf: (env: EnvironmentRow) => number;
   onToggleBuilding: (envId: string) => void;
+  /** The `data-key` of the control holding focus: a count chip at zero stays while it holds it. */
+  focusKey?: string;
   /** Asks again: the refresh glyph and Try again (GitHub's, or Sky's, which starts over from Sky's own read). */
   onCheckBuilding: (envId: string) => void;
 };
@@ -410,7 +412,8 @@ export type EnvView = {
 /**
  * One open panel. `checking` while a GitHub lookup is out, its items Sky's own until it answers
  * (null before the first answer); then how the lookup went: `failed` is GitHub's failure (an answer
- * whose lookup failed), `unloaded` Sky's own (a call to Sky that errored).
+ * whose lookup failed, or a lookup call that errored after Sky's own read), `unloaded` Sky's own
+ * (Sky's own read errored, so there are no items).
  */
 export type BuildingPanel = {
   status: "checking" | "checked" | "failed" | "unloaded" | "no-connector";
@@ -695,11 +698,15 @@ function envName(env: EnvironmentRow, v: EnvView) {
 /** Environment ids hold only letters, digits and `_`, which an id reference takes as they are. */
 export const panelId = (envId: string) => `bld-${envId}`;
 
-/** The building count after a name: a disclosure for its panel. A zero shows nothing, unless its panel is open. */
+/**
+ * The building count after a name: a disclosure for its panel. A zero shows nothing, unless its panel
+ * is open or the chip holds focus, as it does just after closing that panel.
+ */
 function countChip(env: EnvironmentRow, v: EnvView) {
   const open = v.building.has(env.id);
   const count = v.countOf(env);
-  if (count === 0 && !open) return null;
+  const key = `cnt-${env.id}`;
+  if (count === 0 && !open && v.focusKey !== key) return null;
   return h(
     "button",
     {
@@ -708,7 +715,7 @@ function countChip(env: EnvironmentRow, v: EnvView) {
       "aria-expanded": String(open),
       "aria-controls": panelId(env.id),
       "aria-label": `${count} building`,
-      "data-key": `cnt-${env.id}`,
+      "data-key": key,
       click: () => v.onToggleBuilding(env.id),
     },
     icon("git-branch"),
@@ -826,7 +833,32 @@ function buildingItem(it: BuildingItem, checking: boolean, now: number) {
   );
 }
 
-/** The line at the top of every panel: how fresh its items are, and the way to ask again. */
+const CHECKING = "Checking GitHub";
+const GITHUB_FAILED = "Couldn't reach GitHub";
+const SKY_FAILED = "Couldn't load this from Sky";
+
+/**
+ * What a panel's live line says. A reader speaks a live region's text when it changes, not when the
+ * region arrives already holding it, so the line is empty until Sky's first answer and "Checking
+ * GitHub" comes in as a change. A checked panel's line clears: its time moves with the clock.
+ */
+function spoken(p: BuildingPanel) {
+  switch (p.status) {
+    case "checking":
+      return p.items === null ? "" : CHECKING;
+    case "failed":
+      return GITHUB_FAILED;
+    case "unloaded":
+      return SKY_FAILED;
+    default:
+      return "";
+  }
+}
+
+/**
+ * The line at the top of every panel: how fresh its items are, and the way to ask again. Its
+ * checking and failure words are the live line's to speak, so a reader hears them once.
+ */
 function statusLine(env: EnvironmentRow, p: BuildingPanel, v: EnvView) {
   const again = () => v.onCheckBuilding(env.id);
   if (p.status === "checking")
@@ -835,9 +867,9 @@ function statusLine(env: EnvironmentRow, p: BuildingPanel, v: EnvView) {
       { class: "pst" },
       h(
         "span",
-        { class: "lbl", role: "status" },
+        { class: "lbl", "aria-hidden": "true" },
         icon("refresh", undefined, "spin"),
-        "Checking GitHub",
+        CHECKING,
       ),
     );
   if (p.status === "no-connector")
@@ -862,14 +894,12 @@ function statusLine(env: EnvironmentRow, p: BuildingPanel, v: EnvView) {
       { class: "pst f" },
       h(
         "div",
-        { class: "m", role: "status" },
+        { class: "m" },
         h(
           "span",
-          { class: "lbl" },
+          { class: "lbl", "aria-hidden": "true" },
           icon("alert-triangle"),
-          p.status === "unloaded"
-            ? "Couldn't load this from Sky"
-            : "Couldn't reach GitHub",
+          p.status === "unloaded" ? SKY_FAILED : GITHUB_FAILED,
         ),
         last === null
           ? null
@@ -949,8 +979,18 @@ function buildingPanel(env: EnvironmentRow, v: EnvView, columns?: number) {
           id: panelId(env.id),
           role: "region",
           "aria-label": `Building on ${env.name}`,
-          "aria-busy": checking ? "true" : undefined,
         },
+        // one live line for the panel's life, outside the busy list: its text changes, the node stays
+        h(
+          "span",
+          {
+            class: "sr",
+            role: "status",
+            "aria-live": "polite",
+            "data-key": `say-${env.id}`,
+          },
+          spoken(p),
+        ),
         statusLine(env, p, v),
         p.items !== null && !checking && items.length === 0
           ? h("p", { class: "nil" }, "Nothing building")
@@ -959,7 +999,11 @@ function buildingPanel(env: EnvironmentRow, v: EnvView, columns?: number) {
         items.length > 0
           ? h(
               "ul",
-              { class: "bl", role: "list" },
+              {
+                class: "bl",
+                role: "list",
+                "aria-busy": checking ? "true" : undefined,
+              },
               ...items.map((i) => buildingItem(i, checking, v.now)),
             )
           : null,

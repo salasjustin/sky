@@ -47,7 +47,7 @@ type World = {
   failEnvWrite: boolean;
   streamOn: boolean;
   pipes: Pipe[];
-  /** What `GET /v1/environments/:id/building` answers; a throw is a 500, a `TypeError` the network failing. */
+  /** What `GET /v1/environments/:id/building` answers; a throw is a 500, a `TypeError` the network failing, a thrown `Response` that response. */
   building?: (id: string, wait: boolean) => unknown;
 };
 
@@ -219,6 +219,7 @@ function fakeFetch(w: World) {
             ),
           );
         } catch (e) {
+          if (e instanceof Response) return e;
           if (e instanceof TypeError) throw e;
           return json({ error: { code: "boom", message: "no" } }, 500);
         }
@@ -2251,25 +2252,78 @@ test.each(failures)(
 );
 
 test.each(failures)(
-  "Sky's lookup call failing with %s is Sky's failure, not GitHub's",
+  "the lookup call failing with %s after Sky's own read is GitHub's failure over Sky's items, and Try again asks GitHub again",
   async (_, error) => {
+    let fail = true;
     const w = countedWorld((_id, wait) => {
-      if (wait) throw error();
+      if (fail && wait) throw error();
       return building([prItem(1, "running", {})]);
     });
-    signedIn(w);
+    const calls = signedIn(w);
     await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
     click("cnt-env_a");
     await vi.waitFor(() =>
-      expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toBe(
-        SKY_LINE,
+      expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toContain(
+        "Couldn't reach GitHub",
       ),
     );
-    expect(panel("env_a")?.textContent).not.toContain("Couldn't reach GitHub");
+    expect(panel("env_a")?.textContent).not.toContain(SKY_LINE);
     // what Sky already had stays
     expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(1);
+    fail = false;
+    click("retry-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+        "Checked just now",
+      ),
+    );
+    expect(lookups(calls)).toEqual([
+      "env_a/building?wait=false",
+      "env_a/building?wait=true",
+      "env_a/building?wait=true",
+    ]);
   },
 );
+
+test("a key refused while a panel asks Sky returns to sign-in, not to a panel saying Sky failed", async () => {
+  const w = countedWorld((_id, wait) => {
+    if (wait)
+      throw json({ error: { code: "unauthorized", message: "no" } }, 401);
+    return building([prItem(1, "running", {})]);
+  });
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(text()).toContain("The key was refused. Sign in again."),
+  );
+  expect(q("input[type=password]")).not.toBeNull();
+  expect(text()).not.toContain("Couldn't");
+});
+
+test("the panel's live line is one node from Checking GitHub to its failure, outside the busy list", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const w = countedWorld(async (_id, wait) => {
+    if (wait) await held;
+    return building([prItem(1, "running", {})], wait ? "failed" : "ok");
+  });
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  const line = () => panel("env_a")?.querySelector('[role="status"]');
+  await vi.waitFor(() => expect(line()?.textContent).toBe("Checking GitHub"));
+  const first = line();
+  expect(first?.closest("[aria-busy]")).toBeNull();
+  release();
+  await vi.waitFor(() =>
+    expect(line()?.textContent).toBe("Couldn't reach GitHub"),
+  );
+  expect(line()).toBe(first);
+  expect(panel("env_a")?.querySelectorAll('[role="status"]')).toHaveLength(1);
+});
 
 test("an environment with no connector asks GitHub nothing, and says what it needs", async () => {
   const w = countedWorld(() =>
@@ -2299,6 +2353,46 @@ test("a count that fell to nothing reads 0 while its panel is open, and the row 
   expect(key("cnt-env_a")?.textContent).toBe("0");
   click("cnt-env_a");
   expect(key("cnt-env_a")).toBeNull();
+});
+
+test("a panel reopened while its last one is still fading out is the only element with its id", async () => {
+  // the stylesheet's exit runs, so a closed panel stays a while on its way out
+  vi.spyOn(Element.prototype, "getAnimations").mockReturnValue([
+    {} as Animation,
+  ]);
+  const w = countedWorld(() => building([prItem(1, "running", {})]));
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() => expect(q("#bld-env_a .bi")).not.toBeNull());
+  click("cnt-env_a");
+  expect(root.querySelector(".pnw[data-fx-leave]")).not.toBeNull();
+  click("cnt-env_a");
+  const named = root.querySelectorAll("#bld-env_a");
+  expect(named).toHaveLength(1);
+  expect(named[0]?.closest("[data-fx-leave]")).toBeNull();
+  expect(key("cnt-env_a")?.getAttribute("aria-controls")).toBe("bld-env_a");
+});
+
+test("closing a panel from its zero chip keeps focus on the chip, which goes once focus moves on", async () => {
+  const w = countedWorld(() => building([]));
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() => expect(key("cnt-env_a")?.textContent).toBe("0"));
+  const chip = key("cnt-env_a") as HTMLElement;
+  chip.focus();
+  chip.click();
+  expect(panel("env_a")).toBeNull();
+  expect(key("cnt-env_a")).toBe(chip);
+  expect(document.activeElement).toBe(chip);
+  expect(chip.getAttribute("aria-expanded")).toBe("false");
+  // another chip pressed from the keyboard takes focus; the next render drops the zero one
+  const other = key("cnt-env_c") as HTMLElement;
+  other.focus();
+  other.click();
+  expect(key("cnt-env_a")).toBeNull();
+  expect(document.activeElement).toBe(other);
 });
 
 test("a run ending re-reads the environments, so the chip follows its new count", async () => {
