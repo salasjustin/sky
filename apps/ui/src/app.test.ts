@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import { type AppDeps, mountApp } from "./app.js";
 import { clock } from "./time.js";
 
@@ -846,16 +853,50 @@ test("after Try again in the control the keyboard is on the option it writes, or
   expect(document.activeElement).toBe(key("pool-keys"));
 });
 
-test("at phone width the sheet is modal: the page behind it is inert while it is open, Escape closes it, and focus returns to the name", async () => {
+/**
+ * Stands in for the stylesheet's 907px breakpoint: `phone` says which side of it the window is on,
+ * and `cross` moves the window across it, telling whoever listens as a browser would.
+ */
+function viewport(phone: boolean) {
+  const listeners = new Set<() => void>();
+  const breakpoint = {
+    get matches() {
+      return phone;
+    },
+    media: "(max-width: 907px)",
+    addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+  };
   vi.spyOn(window, "matchMedia").mockImplementation(
     (query: string) =>
-      ({
-        matches: query.includes("max-width: 907px"),
-        media: query,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }) as unknown as MediaQueryList,
+      (query.includes("max-width: 907px")
+        ? breakpoint
+        : {
+            matches: false,
+            media: query,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+          }) as unknown as MediaQueryList,
   );
+  return {
+    listeners,
+    cross(to: boolean) {
+      phone = to;
+      for (const fn of listeners) fn();
+    },
+  };
+}
+
+/** Elements made inert other than a node on its way out, which `leave()` makes inert itself. */
+const held = () => [...root.querySelectorAll("[inert]:not([data-fx-leave])")];
+
+const escape = () =>
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+
+test("at phone width the sheet is modal: the page behind it is inert while it is open, Escape closes it, and focus returns to the name", async () => {
+  viewport(true);
   await openControl();
   const inert = (selector: string) => q(selector)?.hasAttribute("inert");
   // the header, the pill strip and the rows around the sheet's own row are all out of reach
@@ -872,6 +913,74 @@ test("at phone width the sheet is modal: the page behind it is inert while it is
   expect(root.querySelector("[inert]")).toBeNull();
   expect(document.activeElement).toBe(key("env-env_a"));
 });
+
+test("a sheet closing while its exit animation runs leaves the page live and focus on the name", async () => {
+  viewport(true);
+  // as in a browser with the stylesheet, the sheet stays on the page through its exit
+  vi.spyOn(Element.prototype, "getAnimations").mockReturnValue([
+    {} as Animation,
+  ]);
+  await openControl();
+  expect(q(".top")?.hasAttribute("inert")).toBe(true);
+  escape();
+  expect(q(".ctlw[data-fx-leave]")).not.toBeNull();
+  expect(held()).toEqual([]);
+  expect(q("[data-held]")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+test("a pick while the sheet is open keeps the page behind it inert, and Done then lets it all go", async () => {
+  viewport(true);
+  await openControl();
+  pick("proton");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(q(".top")?.hasAttribute("inert")).toBe(true);
+  expect(q('[data-env="env_b"]')?.hasAttribute("inert")).toBe(true);
+  expect(q(".ctl")?.closest("[inert]")).toBeNull();
+  click("control-done");
+  expect(held()).toEqual([]);
+  expect(q("[data-held]")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+test("a press outside the sheet closes it with nothing behind it left inert", async () => {
+  viewport(true);
+  await openControl();
+  document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+  expect(q(".ctl")).toBeNull();
+  expect(held()).toEqual([]);
+  expect(q("[data-held]")).toBeNull();
+});
+
+test("the window widening past the breakpoint with the sheet open lets the page go, and narrowing again holds it", async () => {
+  const width = viewport(true);
+  await openControl();
+  width.cross(false);
+  expect(held()).toEqual([]);
+  expect(q(".ctl")).not.toBeNull();
+  width.cross(true);
+  expect(q(".top")?.hasAttribute("inert")).toBe(true);
+  expect(q(".ctl")?.closest("[inert]")).toBeNull();
+});
+
+test("tearing the page down with the sheet open leaves nothing inert and stops listening for the breakpoint", async () => {
+  const width = viewport(true);
+  await openControl();
+  expect(width.listeners.size).toBe(1);
+  unmount?.();
+  unmount = undefined;
+  expect(root.querySelector("[inert]")).toBeNull();
+  expect(q("[data-held]")).toBeNull();
+  expect(width.listeners.size).toBe(0);
+});
+
+/** The stylesheet's place for the popover against its name, which a slide is added to. */
+function popoverLeft(px: number) {
+  const style = document.createElement("style");
+  style.textContent = `.ctl { position: absolute; left: ${px}px; }`;
+  document.head.append(style);
+  onTestFinished(() => style.remove());
+}
 
 /** Makes `.ctl` and its row's box stand where the test says, whatever the layout engine would do. */
 function placeAt(ctl: DOMRect | object, trigger: DOMRect | object) {
@@ -912,14 +1021,38 @@ test("the desktop popover slides left when its right edge would pass the window'
       height: 30,
     },
   );
+  popoverLeft(-10);
   await openControl();
-  // 12px of margin from the right edge, from `left: -8px`
+  // 12px of margin from the right edge, from where the stylesheet puts it
   const shift = wide - 12 - (wide + 320);
-  expect(q(".ctl")?.style.left).toBe(`${-8 + shift}px`);
+  expect(q(".ctl")?.style.left).toBe(`${-10 + shift}px`);
   expect(q(".ctl")?.style.top).toBe("");
 });
 
-test("the desktop popover opens above its name when its bottom would pass the window's and there is room above, and scrolls into view when there isn't", async () => {
+test("a popover slid on desktop goes back to the sheet's own place when the window narrows past the breakpoint", async () => {
+  const wide = document.documentElement.clientWidth || window.innerWidth;
+  const width = viewport(false);
+  popoverLeft(-8);
+  placeAt(
+    {
+      left: wide - 100,
+      right: wide + 320,
+      width: 420,
+      top: 200,
+      bottom: 400,
+      height: 200,
+    },
+    { top: 150, bottom: 180, left: wide - 108, right: wide - 20 },
+  );
+  await openControl();
+  expect(q(".ctl")?.style.left).not.toBe("");
+  width.cross(true);
+  expect(q(".ctl")?.style.left).toBe("");
+  expect(q(".ctl")?.style.top).toBe("");
+  expect(q(".ctl")?.style.bottom).toBe("");
+});
+
+test("the desktop popover opens above its name when its bottom would pass the window's and there is room above", async () => {
   const high = window.innerHeight;
   placeAt(
     {
@@ -942,9 +1075,30 @@ test("the desktop popover opens above its name when its bottom would pass the wi
   await openControl();
   expect(q(".ctl")?.style.top).toBe("auto");
   expect(q(".ctl")?.style.bottom).toBe("calc(100% + 8px)");
-  unmount?.();
-  vi.restoreAllMocks();
-  // no room above either: the page scrolls the rest of the popover into view
+});
+
+test("with no room above its name, the page scrolls just the rest of the popover into view, 12px clear of the bottom", async () => {
+  const high = window.innerHeight;
+  const scroll = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+  placeAt(
+    {
+      left: 40,
+      right: 460,
+      width: 420,
+      top: high - 100,
+      bottom: high + 50,
+      height: 150,
+    },
+    { top: 20, bottom: 50, left: 48, right: 200, width: 150, height: 30 },
+  );
+  await openControl();
+  expect(q(".ctl")?.style.top).toBe("");
+  // 50px past the bottom edge, plus the 12px margin
+  expect(scroll).toHaveBeenLastCalledWith(0, 62);
+});
+
+test("a popover taller than the window scrolls only as far as its own top, 12px clear of the window's", async () => {
+  const high = window.innerHeight;
   const scroll = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
   placeAt(
     {
@@ -957,21 +1111,13 @@ test("the desktop popover opens above its name when its bottom would pass the wi
     },
     { top: 20, bottom: 50, left: 48, right: 200, width: 150, height: 30 },
   );
-  root.replaceChildren();
   await openControl();
-  expect(scroll).toHaveBeenCalled();
+  // its bottom would need 312px; its heading leaves the window past 48
+  expect(scroll).toHaveBeenLastCalledWith(0, 48);
 });
 
 test("on a wide screen nothing is made inert behind the popover", async () => {
-  vi.spyOn(window, "matchMedia").mockImplementation(
-    (query: string) =>
-      ({
-        matches: false,
-        media: query,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-      }) as unknown as MediaQueryList,
-  );
+  viewport(false);
   await openControl();
   expect(root.querySelector("[inert]")).toBeNull();
 });

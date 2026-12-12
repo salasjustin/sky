@@ -394,6 +394,39 @@ test("ids built from account names stay valid for a name with a space or other c
   expect(safeId("acc", "default (hi@)")).toBe("acc-default_20__28_hi_40__29_");
 });
 
+test("with every row open, ids from names outside ASCII stay valid and distinct, and each open body is the one its toggle controls", () => {
+  const names = ["é😀", "_e9_", "a b", "a_20_b", "default (hi@)"];
+  const page = subs(
+    names.map((n, i) =>
+      sub(n, {
+        limitedUntil: new Date(NOW + (i + 5) * MIN).toISOString(),
+        usage: { fiveHour: win(1, 600), sevenDay: win(0.2, 6000) },
+      }),
+    ),
+    { open: new Set(names) },
+  );
+  const ids = [...page.querySelectorAll("[id]")].map((el) => el.id);
+  for (const id of ids) expect(id).toMatch(/^[A-Za-z][A-Za-z0-9_-]*$/);
+  expect(new Set(ids).size).toBe(ids.length);
+  for (const attr of ["aria-controls", "aria-labelledby", "aria-describedby"])
+    for (const el of page.querySelectorAll(`[${attr}]`))
+      expect(
+        page.querySelectorAll(`[id="${el.getAttribute(attr)}"]`),
+      ).toHaveLength(1);
+  for (const name of names) {
+    const row = [...page.querySelectorAll<HTMLElement>("[data-name]")].find(
+      (r) => r.dataset.name === name,
+    );
+    const body = row?.querySelector(".sbody");
+    expect(body?.id).toBeTruthy();
+    const toggle = row?.querySelector("button.acc");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle?.getAttribute("aria-controls")).toBe(body?.id);
+  }
+  // one escape per code point: the emoji is one, not two halves of a pair
+  expect(safeId("acc", "é😀")).toBe("acc-_e9__1f600_");
+});
+
 test("an open row says so, and its summary leaves with the stylesheet's closed-and-open rule", () => {
   const page = subs(
     [sub("a", { usage: { fiveHour: win(0.5), sevenDay: win(0.2) } })],

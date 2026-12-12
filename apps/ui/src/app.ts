@@ -194,6 +194,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     // the environment whose subscription control is open, and how its last write went
     let controlEnv: string | null = null;
     let controlState: ControlState = "none";
+    // the stylesheet's breakpoint: at or under it the control is a modal sheet, over it a popover
+    const phoneQuery = window.matchMedia("(max-width: 907px)");
     // what a pick has written and the server hasn't yet confirmed: shown at once, dropped on an answer
     const overrides = new Map<string, Partial<EnvironmentRow>>();
     let envSeq = 0;
@@ -572,15 +574,10 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
      * behind it. Marked again after every patch, which drops attributes the new tree lacks.
      */
     function holdPageBehindSheet() {
-      for (const held of screen.querySelectorAll("[data-held]")) {
-        held.removeAttribute("inert");
-        held.removeAttribute("data-held");
-      }
-      const sheet = screen.querySelector(".ctlw");
-      const phone =
-        typeof matchMedia === "function" &&
-        matchMedia("(max-width: 907px)").matches;
-      if (!sheet || !phone) return;
+      releaseHolds();
+      // a sheet on its way out is no longer open: holding the page for it would strand focus
+      const sheet = screen.querySelector(".ctlw:not([data-fx-leave])");
+      if (!sheet || !phoneQuery.matches) return;
       // every sibling along the way from the sheet up to the screen: the sheet's own branch stays live
       for (let at: Element | null = sheet; at && at !== screen; ) {
         const parent: Element | null = at.parentElement;
@@ -593,22 +590,28 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       }
     }
 
+    function releaseHolds() {
+      for (const held of screen.querySelectorAll("[data-held]")) {
+        held.removeAttribute("inert");
+        held.removeAttribute("data-held");
+      }
+    }
+
     /**
      * Keeps the desktop popover inside the window: slid left when its right edge would pass the
      * window's, opened above the name when its bottom would pass the window's and there is room above,
-     * else the page scrolls the rest of it into view. The phone's sheet sits on the bottom edge itself.
+     * else the page scrolls the rest of it into view, never past its top. The phone's sheet sits on
+     * the bottom edge itself.
      */
     function keepPopoverInView() {
-      const ctl = screen.querySelector<HTMLElement>(".ctl");
+      const ctl = screen.querySelector<HTMLElement>(
+        ".ctlw:not([data-fx-leave]) .ctl",
+      );
       if (!ctl) return;
       ctl.style.removeProperty("left");
       ctl.style.removeProperty("top");
       ctl.style.removeProperty("bottom");
-      if (
-        typeof matchMedia === "function" &&
-        matchMedia("(max-width: 907px)").matches
-      )
-        return;
+      if (phoneQuery.matches) return;
       const margin = 12;
       const wide = document.documentElement.clientWidth || window.innerWidth;
       const high = window.innerHeight;
@@ -617,15 +620,21 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       let shift = 0;
       if (box.right > wide - margin) shift = wide - margin - box.right;
       if (box.left + shift < margin) shift = margin - box.left;
-      // the popover sits 8px left of its name, which `left: -8px` in the stylesheet says
-      if (shift !== 0) ctl.style.left = `${-8 + shift}px`;
+      // the shift is on top of where the stylesheet puts the popover against its name
+      if (shift !== 0)
+        ctl.style.left = `${parseFloat(getComputedStyle(ctl).left) + shift}px`;
       if (box.bottom <= high - margin) return;
       const trigger = ctl.closest(".envc")?.getBoundingClientRect();
       const room = trigger ? trigger.top - 8 - margin : 0;
       if (trigger && room >= box.height) {
         ctl.style.top = "auto";
         ctl.style.bottom = "calc(100% + 8px)";
-      } else window.scrollBy(0, box.bottom - high + margin);
+      } else
+        // a popover taller than the window keeps its heading in view rather than its last line
+        window.scrollBy(
+          0,
+          Math.min(box.bottom - high + margin, box.top - margin),
+        );
     }
 
     /** Closes the subscription control and puts focus back on the name that opened it. */
@@ -807,6 +816,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     document.addEventListener("keydown", onControlKey);
     document.addEventListener("pointerdown", onControlPress);
     window.addEventListener("resize", placeChip);
+    // crossing the breakpoint turns the popover into the sheet and back, which holds the page differently
+    const onBreakpoint = () => {
+      holdPageBehindSheet();
+      keepPopoverInView();
+    };
+    phoneQuery.addEventListener("change", onBreakpoint);
     // back in view, the page catches up at once and without motion
     const onShow = () => {
       if (!document.hidden) render("silent");
@@ -907,7 +922,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       document.removeEventListener("keydown", onControlKey);
       document.removeEventListener("pointerdown", onControlPress);
       window.removeEventListener("resize", placeChip);
+      phoneQuery.removeEventListener("change", onBreakpoint);
       document.removeEventListener("visibilitychange", onShow);
+      releaseHolds();
     };
   }
 
