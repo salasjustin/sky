@@ -279,6 +279,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (m.method === undefined) { const resolve = waiting.get(m.id); waiting.delete(m.id); resolve?.(m.result ?? m.error); return; }
   switch (m.method) {
     case "initialize":
+      // the hook asked before agy has answered the handshake, so before the runner has a session to judge for; the reply waits for the hook
+      if (process.env.FAKE_AGY_EARLY_HOOK) {
+        return gate("early", "run_command", { CommandLine: "touch early.txt" }).then(() => send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } }));
+      }
       if (process.env.FAKE_AGY_FAIL === "initialize")
         return send({ id: m.id, error: { code: -32000, message: "Authentication required" } });
       return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } });
@@ -291,6 +295,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 });
 `;
 
+// what the hook hands agy when Sky itself stops a call: a denial that came with no reason, and a wait
+// that ended with no one having answered
+const DENIED_NO_REASON =
+  "Sky's approval request was denied with no reason given, so the call was not run";
+const NOBODY_ANSWERED =
+  "no one answered Sky's approval request in time, so the run is ending and the call was not run";
+
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
@@ -302,7 +313,9 @@ describe("runAgySession", () => {
   let logFile: string;
   let events: RunnerEventPost[];
   let warnings: string[];
-  let decide: (request: { toolName?: string }) => "approve" | "deny" | "nobody";
+  let decide: (request: {
+    toolName?: string;
+  }) => "approve" | "deny" | "nobody" | "ended";
   let hookRunner: string;
   let denyReason: string | undefined;
 
@@ -409,6 +422,8 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       waiting?.type === "run.waiting" ? waiting.payload.request : undefined;
     const verdict = decide(request && "toolName" in request ? request : {});
     if (verdict === "nobody") return { kind: "expired" };
+    // the API ending the run while the person was being asked
+    if (verdict === "ended") return { kind: "run_ended" };
     const decision: Decision =
       verdict === "deny"
         ? {
@@ -622,11 +637,11 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       );
     });
 
-    test("a denial with no reason says the user denied the call", async () => {
+    test("a denial with no reason says Sky's approval request was denied and the call was not run", async () => {
       decide = () => "deny";
       expect(await run()).toBe(0);
       expect(hookDecisions()).toEqual([
-        { decision: "deny", reason: "The user denied this call." },
+        { decision: "deny", reason: DENIED_NO_REASON },
       ]);
       expect(made()).toBe(false);
     });
@@ -635,11 +650,37 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
       decide = () => "nobody";
       expect(await run()).toBe(1);
       expect(hookDecisions()).toEqual([
-        { decision: "deny", reason: "no one answered in time" },
+        { decision: "deny", reason: NOBODY_ANSWERED },
       ]);
       expect(made()).toBe(false);
       expect(ofType("run.failed")[0]?.payload.error).toBe("waiting_timeout");
       expect(readdirSync(configDir())).toEqual([]);
+    });
+
+    test("the run ending while the person is asked denies the command with the run-is-ending reason", async () => {
+      decide = () => "ended";
+      await run();
+      expect(hookDecisions()).toEqual([
+        {
+          decision: "deny",
+          reason: "the run is ending, so the call was not run",
+        },
+      ]);
+      expect(made()).toBe(false);
+    });
+
+    test("a hook asked before the session has started denies that call and judges the next one", async () => {
+      config.sessionEnv.FAKE_AGY_EARLY_HOOK = "1";
+      expect(await run()).toBe(0);
+      expect(hookDecisions()).toEqual([
+        {
+          decision: "deny",
+          reason:
+            "the run's agy session hasn't started yet, so the call was not run",
+        },
+        { decision: "allow" },
+      ]);
+      expect(made()).toBe(true);
     });
 
     test("a failed run takes the hook and its files out of agy's config", async () => {
@@ -675,7 +716,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
         ],
       );
       expect(hookDecisions()).toEqual([
-        { decision: "deny", reason: "The user denied this call." },
+        { decision: "deny", reason: DENIED_NO_REASON },
       ]);
     });
 
@@ -766,7 +807,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
             expect.objectContaining({ toolName: "Read", toolSummary: path }),
           ]);
           expect(hookDecisions()).toEqual([
-            { decision: "deny", reason: "The user denied this call." },
+            { decision: "deny", reason: DENIED_NO_REASON },
           ]);
           expect(unknownWarnings()).toEqual([]);
         },
@@ -798,7 +839,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           expect.objectContaining({ toolName: "Read", toolSummary: path }),
         ]);
         expect(hookDecisions()).toEqual([
-          { decision: "deny", reason: "The user denied this call." },
+          { decision: "deny", reason: DENIED_NO_REASON },
         ]);
       });
 
@@ -842,7 +883,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           expect.objectContaining({ toolName: "search_web" }),
         ]);
         expect(hookDecisions()).toEqual([
-          { decision: "deny", reason: "The user denied this call." },
+          { decision: "deny", reason: DENIED_NO_REASON },
         ]);
         expect(unknownWarnings()).toEqual([]);
       });
@@ -871,7 +912,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           expect.objectContaining({ toolName: "call_mcp_tool" }),
         ]);
         expect(hookDecisions()).toEqual([
-          { decision: "deny", reason: "The user denied this call." },
+          { decision: "deny", reason: DENIED_NO_REASON },
         ]);
         expect(made()).toBe(false);
       });
@@ -920,7 +961,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           await tool("call_mcp_tool", ["call_mcp_tool"], { server: "s" }),
         ).toBe(1);
         expect(hookDecisions()).toEqual([
-          { decision: "deny", reason: "no one answered in time" },
+          { decision: "deny", reason: NOBODY_ANSWERED },
         ]);
         expect(made()).toBe(false);
         expect(ofType("run.failed")[0]?.payload.error).toBe("waiting_timeout");
@@ -1004,7 +1045,7 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
             expect.objectContaining({ toolName: "Read" }),
           ]);
           expect(hookDecisions()).toEqual([
-            { decision: "deny", reason: "The user denied this call." },
+            { decision: "deny", reason: DENIED_NO_REASON },
           ]);
           expect(made()).toBe(false);
         },
@@ -1262,6 +1303,24 @@ process.exitCode = await agyHookMain(process.argv.slice(3), process.env, process
           .find((m) => m.brokerReply)
           .brokerReply.at(-1).code,
       ).not.toBe(0);
+    });
+
+    test("a second publish, sync or fetch while one is in progress is denied with the reason, and the first still runs", async () => {
+      const call = { CommandLine: command("sync") };
+      config.sessionEnv.FAKE_AGY_TOOLS = JSON.stringify([
+        ["run_command", call],
+        ["run_command", call],
+      ]);
+      expect(await brokering("rawcalls")).toBe(0);
+      expect(hookDecisions()).toEqual([
+        { decision: "allow" },
+        {
+          decision: "deny",
+          reason:
+            "another publish, sync or fetch from this run is still in progress, so this one was not run",
+        },
+      ]);
+      expect(approvals()).toEqual([]);
     });
 
     test("fetch runs through the broker with no approval at all", async () => {

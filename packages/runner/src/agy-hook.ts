@@ -110,7 +110,7 @@ function ask(
             typeof reply.reason === "string" &&
             reply.reason !== ""
               ? reply.reason
-              : "The user denied this call.",
+              : "Sky's runner sent an answer it couldn't use, so the call was not run",
         });
       } catch {
         done({

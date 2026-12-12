@@ -511,8 +511,16 @@ describe("startAgyGate", () => {
         decision: "deny",
         reason: "no",
       });
-      expect(JSON.parse(await call("boom")).reason).toMatch(/broke/);
-      expect(JSON.parse(await ask(socketPath, "{nope")).decision).toBe("deny");
+      expect(JSON.parse(await call("boom"))).toEqual({
+        decision: "deny",
+        reason:
+          "Sky's runner couldn't decide this call (broke), so it was not run",
+      });
+      expect(JSON.parse(await ask(socketPath, "{nope"))).toEqual({
+        decision: "deny",
+        reason:
+          "Sky's runner couldn't read the hook's request, so the call was not run",
+      });
     } finally {
       await gate.close();
     }

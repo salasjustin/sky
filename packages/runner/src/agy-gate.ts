@@ -14,10 +14,11 @@
  *       → this run's gate socket → `judge` in `fx.ts` (the environment's approval policy, the person)
  *
  * The hook matches every tool. A `read_file` inside the worktree is allowed at the socket. Any other call
- * is judged by the policy: a tool Sky knows as the Claude Code `Bash`, `Write`, `Edit` or `Read` it
- * amounts to, any other under its own name, so what agy adds later is held when the policy names it.
- * What agy runs unasked is the call the policy `run`s or auto-approves, as on a Claude Code run; every
- * other call waits for a person in the inbox, and a denial stops it with the person's reason.
+ * is judged by the policy: a gated tool or a `read_file` as the Claude Code `Bash`, `Write`, `Edit` or
+ * `Read` it amounts to, any other under its own name, so what agy adds later is held when the policy
+ * names it. What agy runs unasked is the call the policy `run`s or auto-approves, as on a Claude Code
+ * run; every other call waits for a person in the inbox. A denial stops the call with the reason given
+ * to `sky deny`, or with Sky's own when Sky stopped it.
  *
  * Trust: the hook, the agent's shell and the runner all run as the sprite's user, so this guards against
  * a mistaken agent, not a hostile one. The same holds of the Claude Code path.
@@ -40,7 +41,7 @@ import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { isRecord, textOf } from "./acp.js";
 import type { FxToolCall } from "./fx.js";
 
-/** agy's tools that run a command or change a file, which the policy judges as a shell command or a change to their path. */
+/** agy's tools that run a command or change a file, judged as a shell command, input to a running one (always held), or a change to their path. */
 export const AGY_GATED_TOOLS = [
   "run_command",
   "send_command_input",
