@@ -176,16 +176,13 @@ test("an order that leaves credentials out ranks the ones it names first, and th
   });
 });
 
-test("a subscription a partial order left out gets a weight below the named rows and above every unranked key, so a named one at low room can't beat it by weight alone", async () => {
+test("a subscription a partial order left out gets a stored weight below the named row and above every unranked key, and the keys stay unstored", async () => {
   expect((await putOrder(["personal"])).status).toBe(200);
   const data = await listed();
   const weight = (name: string) => data.find((c) => c.name === name)?.weight;
-  const named = weight("personal") ?? 0;
-  expect(named).toBe(100);
-  for (const left of ["default", "work"]) {
-    expect(weight(left)).toBeLessThan(named);
-    expect(weight(left)).toBeGreaterThan(1);
-  }
+  expect(weight("personal")).toBe(100);
+  expect(weight("default")).toBe(80);
+  expect(weight("work")).toBe(60);
   // the left-out subscriptions keep their relative order after the named one, and the keys sit below them
   const byPosition = [...data].sort(
     (a, b) => (a.position ?? 0) - (b.position ?? 0),
@@ -571,6 +568,15 @@ test("the Google rows take the order and weights like any other, and an order th
   expect(partial.status).toBe(200);
   expect(await partial.json()).toEqual({
     order: [...ALL, "google", "gemini-api-key"],
+  });
+  // weights come from the place in all 7 rows; google is a subscription so it is stored, the unranked Gemini key is not
+  expect(storedWeightsByName()).toEqual({
+    default: 100,
+    personal: 86,
+    work: 71,
+    "api-key": 57,
+    "api-key:backup": 43,
+    google: 29,
   });
   const order = [
     "gemini-api-key",
