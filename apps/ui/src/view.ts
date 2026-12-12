@@ -1,14 +1,33 @@
+import {
+  markOf,
+  type Option,
+  optionsFor,
+  POOL,
+  pinnedOf,
+  poolUsesKeys,
+  providerFor,
+  ranOn,
+  runtimeMark,
+  selectedValue,
+} from "./accounts.js";
+import type { EnvironmentRow } from "./model.js";
 import type { Item, Mark, Overview, Segment } from "./overview.js";
 import { WINDOW_MS } from "./overview.js";
 import { listen } from "./patch.js";
 import {
   accountName,
   type Credential,
-  grouped,
+  isLimited,
+  percentOf,
+  providerOf,
+  rowName,
   statusOf,
-  switchNote,
+  summaryLabel,
+  type UsageWindow,
+  usageTone,
+  windowsOf,
 } from "./subscriptions.js";
-import { clock, timeLeft, when } from "./time.js";
+import { clock, renewal, resetsIn, when } from "./time.js";
 
 type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | boolean | EventListener | undefined>;
@@ -45,6 +64,7 @@ const ICONS = {
     "M4.012 16.737A2 2 0 0 1 3 15V5c0-1.1.9-2 2-2h10c.75 0 1.158.385 1.5 1",
   ],
   check: ["m5 12l5 5L20 7"],
+  chevron: ["m6 9l6 6l6-6"],
   grip: [
     "M8 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m6-14a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0",
   ],
@@ -321,6 +341,9 @@ export type CopyState = "idle" | "copied" | "select";
 /** A pill of the strip: the one group the page shows alone while it is pressed. */
 export type Filter = "blocked" | "running" | "idle";
 
+/** How the subscription control last wrote: nothing yet, saved, or not saved. */
+export type ControlState = "none" | "saved" | "failed";
+
 export type EnvView = {
   overview: Overview;
   now: number;
@@ -330,7 +353,256 @@ export type EnvView = {
   onCopy: (item: Item) => void;
   filter: Filter | null;
   onFilter: (filter: Filter) => void;
+  /** Every account, for the names and marks the rows and the control show. */
+  creds: Credential[];
+  /** The environment whose subscription control is open, and how its last write went. */
+  control: { envId: string; state: ControlState } | null;
+  onOpenControl: (envId: string) => void;
+  onCloseControl: () => void;
+  /** A pick writes at once: `pool`, `default` or an account's name. */
+  onPick: (env: EnvironmentRow, value: string) => void;
+  onPoolKeys: (env: EnvironmentRow, on: boolean) => void;
+  onRetryControl: () => void;
 };
+
+/** A provider's mark: its own file, in its own colours, named for a screen reader. */
+const logo = (
+  mark: { src: string; name: string },
+  size: number,
+  cls = "lg",
+  decorative = false,
+) =>
+  h("img", {
+    class: cls,
+    src: mark.src,
+    alt: decorative ? "" : mark.name,
+    width: String(size),
+    height: String(size),
+  });
+
+/** An account's line under an environment name: its mark, its name, and a clock when it is limited. */
+function accountLine(c: Credential, now: number, cls = "sub") {
+  return h(
+    "div",
+    { class: cls },
+    logo(markOf(providerOf(c)), 14, "lm"),
+    h("span", { class: "an" }, accountName(c)),
+    isLimited(c, now)
+      ? h(
+          "span",
+          { class: "lim", role: "img", "aria-label": "Limited" },
+          icon("clock", 14),
+        )
+      : null,
+  );
+}
+
+/** The figure beside an option: a clock for a limited account, the percent used otherwise, coloured as the page colours use. */
+function optionDetail(c: Credential, now: number) {
+  const status = statusOf(c, now);
+  if (status.kind === "limited")
+    return h(
+      "span",
+      { class: "dt wait", role: "img", "aria-label": "Limited" },
+      icon("clock"),
+    );
+  if (status.kind === "no-credit")
+    return h(
+      "span",
+      { class: "dt fail", role: "img", "aria-label": "Out of credit" },
+      icon("circle-x"),
+    );
+  const used = windowsOf(c).map((w) => percentOf(w.window, now));
+  if (used.length === 0) return null;
+  const top = Math.max(...used);
+  const tone = usageTone(top);
+  return h(
+    "span",
+    {
+      class: `dt fig${tone === "near" ? " wait" : tone === "used" ? " fail" : ""}`,
+    },
+    `${top}%`,
+  );
+}
+
+function optionRow(
+  env: EnvironmentRow,
+  option: Option,
+  checked: boolean,
+  v: EnvView,
+) {
+  const key = option.kind === "pool" ? POOL : option.credential.name;
+  const input = h("input", {
+    type: "radio",
+    name: `sub-${env.id}`,
+    value: option.value,
+    checked,
+    "data-key": `opt-${key}`,
+    change: () => v.onPick(env, option.value),
+  }) as HTMLInputElement;
+  // the attribute alone doesn't move a radio the user has since picked
+  input.checked = checked;
+  const c = option.kind === "account" ? option.credential : null;
+  return h(
+    "label",
+    { class: checked ? "opt on" : "opt" },
+    input,
+    h("i", { class: "rd", "aria-hidden": "true" }),
+    c ? logo(markOf(providerOf(c)), 16, "lm") : null,
+    h(
+      "span",
+      { class: "nm" },
+      c ? rowName(c) : "Pool",
+      c?.kind === "api-key" ? h("span", { class: "tag" }, "API key") : null,
+    ),
+    c ? optionDetail(c, v.now) : null,
+  );
+}
+
+/**
+ * The control for an environment's subscription: Pool, then every account that fits its runtime in
+ * weight order. A popover under the name at desktop width, a bottom sheet on a phone. Each pick
+ * writes at once; Done closes.
+ */
+function control(env: EnvironmentRow, v: EnvView) {
+  const options = optionsFor(env, v.creds);
+  const selected = selectedValue(env);
+  const pinned =
+    selected === null || selected === POOL
+      ? null
+      : (v.creds.find((c) => c.name === selected) ?? null);
+  const state = v.control?.state ?? "none";
+  const keys = poolUsesKeys(env);
+  return h(
+    "div",
+    { class: "ctlw" },
+    h("div", {
+      class: "scrim",
+      "data-key": "scrim",
+      "aria-hidden": "true",
+      click: v.onCloseControl,
+    }),
+    h(
+      "div",
+      {
+        class: "ctl",
+        role: "dialog",
+        "aria-label": `Subscription for ${env.name}`,
+        "data-key": "control",
+      },
+      h("h2", {}, `Subscription for ${env.name}`),
+      h(
+        "div",
+        { role: "radiogroup", "aria-label": "Subscription", class: "opts" },
+        ...options.map((o) =>
+          optionRow(
+            env,
+            o,
+            o.kind === "pool" ? selected === POOL : o.value === selected,
+            v,
+          ),
+        ),
+      ),
+      pinned
+        ? h(
+            "div",
+            { class: "chain", role: "group", "aria-label": "Order of use" },
+            h(
+              "span",
+              { class: "it" },
+              logo(markOf(providerOf(pinned)), 14, "lm", true),
+              accountName(pinned),
+            ),
+            icon("chevron", 14),
+            h("span", { class: "it" }, "Pool"),
+          )
+        : null,
+      h(
+        "div",
+        { class: "sw" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "swr",
+            role: "switch",
+            "aria-checked": String(keys),
+            "data-key": "pool-keys",
+            click: () => v.onPoolKeys(env, !keys),
+          },
+          h("span", { class: "tg" }, h("i", {})),
+          h("span", { class: "swl" }, "Pool may use API keys"),
+        ),
+      ),
+      h(
+        "div",
+        { class: "pf" },
+        state === "saved"
+          ? h(
+              "span",
+              { class: "sd", "data-fx-fade": "" },
+              icon("check"),
+              "Saved",
+            )
+          : state === "failed"
+            ? h(
+                "span",
+                { class: "cs" },
+                h("span", { class: "sd f" }, "Couldn't save"),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn",
+                    "data-key": "retry-control",
+                    click: v.onRetryControl,
+                  },
+                  "Try again",
+                ),
+              )
+            : null,
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn pri",
+            "data-key": "control-done",
+            click: v.onCloseControl,
+          },
+          "Done",
+        ),
+      ),
+    ),
+  );
+}
+
+/** An environment's name: a button that opens its subscription control when its runtime takes an account, with its runtime's mark after it. */
+function envName(env: EnvironmentRow, v: EnvView) {
+  const open = v.control?.envId === env.id;
+  const name = h("span", { class: "envn" }, env.name);
+  const mark = runtimeMark(env);
+  return h(
+    "span",
+    { class: "en" },
+    providerFor(env)
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: open ? "nb open" : "nb",
+            "aria-expanded": String(open),
+            "aria-haspopup": "dialog",
+            "aria-label": `${env.name}, subscription`,
+            "data-key": `env-${env.id}`,
+            click: () => (open ? v.onCloseControl() : v.onOpenControl(env.id)),
+          },
+          name,
+          icon("chevron", 14),
+        )
+      : name,
+    mark ? logo(mark, 16, "rtm") : null,
+  );
+}
 
 function strip(v: EnvView) {
   const counts: Record<Filter, number> = {
@@ -364,8 +636,25 @@ function strip(v: EnvView) {
   );
 }
 
+/** The environment column: its name (a control when its runtime takes an account), the account it is pinned to, and its open control. */
+function envCell(env: EnvironmentRow, v: EnvView) {
+  const pinned = pinnedOf(env, v.creds);
+  return h(
+    "div",
+    { class: "env", role: "cell" },
+    h(
+      "div",
+      { class: "envc" },
+      envName(env, v),
+      pinned ? accountLine(pinned, v.now) : null,
+      v.control?.envId === env.id ? control(env, v) : null,
+    ),
+  );
+}
+
 function itemRow(item: Item, v: EnvView) {
   const owner = item.owner;
+  const ranAccount = ranOn(item.env, item.credential, v.creds);
   const state = v.copy(item.env.id);
   const copied = state === "copied";
   const button = item.blocked
@@ -388,7 +677,7 @@ function itemRow(item: Item, v: EnvView) {
       "data-env": item.env.id,
       role: "row",
     },
-    h("div", { class: "env", role: "cell" }, item.env.name),
+    envCell(item.env, v),
     h(
       "div",
       { class: owner ? "pm" : "pm none", role: "cell" },
@@ -403,6 +692,10 @@ function itemRow(item: Item, v: EnvView) {
         {},
         h("b", {}, item.state),
         item.detail ? h("small", {}, item.detail) : null,
+        // the account the run is on, when it isn't the one the environment is pinned to
+        item.kind === "running" && ranAccount
+          ? accountLine(ranAccount, v.now, "small acct")
+          : null,
         item.blocked && state === "select"
           ? h(
               "p",
@@ -505,7 +798,18 @@ export function environmentsView(v: EnvView) {
           h(
             "div",
             { class: "names" },
-            ...overview.idle.map((e) => h("span", {}, e.name)),
+            ...overview.idle.map((e) =>
+              h(
+                "span",
+                { class: "idl", "data-key": `idle-${e.id}` },
+                h(
+                  "span",
+                  { class: "envc" },
+                  envName(e, v),
+                  v.control?.envId === e.id ? control(e, v) : null,
+                ),
+              ),
+            ),
           ),
         )
       : null,
@@ -525,6 +829,9 @@ export type SubsView = {
   rows: Credential[];
   exhaustFirst: boolean;
   now: number;
+  /** The rows whose details are open; every row starts closed, and none is remembered across a reload. */
+  open: ReadonlySet<string>;
+  onToggleRow: (name: string) => void;
   /** The row the order feedback belongs to, and what it says. */
   rowFeedback: { name: string; feedback: Feedback } | null;
   switchFeedback: Feedback;
@@ -534,80 +841,134 @@ export type SubsView = {
   onRetrySwitch: () => void;
 };
 
-const percent = (n: number) => Math.round(n * 100);
+/** A time that shows its exact day and clock on hover or focus: the text, and the tooltip a reader gets too. */
+const timed = (cls: string, text: string, exact: string) =>
+  h(
+    "span",
+    { class: `${cls} tt fig`, tabindex: "0" },
+    h("span", { class: "lt" }, text),
+    h("span", { class: "tip", role: "tooltip" }, exact),
+  );
 
-function meter(
-  label: string,
-  cls: string,
-  window: { utilization: number; resetsAt: string | null } | null,
-  now: number,
-) {
-  const reset = window?.resetsAt ? Date.parse(window.resetsAt) : null;
-  const over = reset !== null && reset <= now;
-  const value = !window ? null : over ? 0 : percent(window.utilization);
-  const fill = h("i", {});
-  // one ink fill across the whole track, clipped back to the share used
+/** One usage window: its label, when it resets, a meter coloured by how full it is, and the percent. */
+function meter(w: UsageWindow, now: number) {
+  const reset = w.window.resetsAt ? Date.parse(w.window.resetsAt) : null;
+  const running = reset !== null && reset > now;
+  const value = percentOf(w.window, now);
+  const tone = usageTone(value);
+  const fill = h("i", {
+    class: tone === "near" ? "n" : tone === "used" ? "o" : undefined,
+  });
+  // one fill across the whole track, clipped back to the share used
   fill.style.setProperty(
     "clip-path",
-    `inset(0 ${100 - Math.min(100, value ?? 0)}% 0 0 round 4px)`,
+    `inset(0 ${100 - Math.min(100, value)}% 0 0 round 4px)`,
   );
-  const running = reset !== null && !over;
   return h(
     "div",
-    { class: `use ${cls}` },
-    h("span", { class: "lab" }, label),
-    h("span", { class: "left fig" }, running ? timeLeft(reset - now) : ""),
-    h(
-      "span",
-      { class: "pc fig" },
-      value === null ? "No reading yet" : `${value}% used`,
-    ),
+    { class: `use ${w.key}` },
+    h("span", { class: "lab" }, w.label),
+    running
+      ? timed("left", resetsIn(reset - now), when(reset, now))
+      : h("span", { class: "left" }),
     h(
       "div",
       {
         class: "meter",
         role: "meter",
-        "aria-label": `${label} use`,
+        "aria-label": `${w.label} use`,
         "aria-valuemin": "0",
         "aria-valuemax": "100",
-        "aria-valuenow": value === null ? undefined : String(value),
-        "aria-valuetext": value === null ? "No reading yet" : undefined,
+        "aria-valuenow": String(value),
       },
       fill,
     ),
-    running
-      ? h("span", { class: "rs fig" }, `Resets ${when(reset, now)}`)
-      : null,
+    h("span", { class: "pc fig" }, `${value}%`),
   );
 }
 
-function statusEl(c: Credential, now: number, cls = "") {
-  const s = statusOf(c, now);
-  if (s.kind === "limited")
-    return h(
-      "div",
-      { class: `stt wait ${cls}` },
-      icon("clock"),
-      h(
-        "div",
-        { class: "sw" },
-        h("b", {}, "Limited"),
-        h("span", { class: "rem fig" }, timeLeft(s.until - now)),
-        h("small", { class: "fig" }, `Back at ${when(s.until, now)}`),
-      ),
-    );
-  if (s.kind === "no-credit")
-    return h(
-      "div",
-      { class: `stt fail ${cls}` },
-      icon("circle-x"),
-      h("div", { class: "sw" }, h("b", {}, "Out of credit")),
-    );
+/** The empty dashed track of an account that reports no usage; its title and name say so. */
+const notReported = () =>
+  h(
+    "div",
+    {
+      class: "use none",
+      role: "img",
+      "aria-label": "Usage not reported",
+      title: "Usage not reported",
+    },
+    h("div", { class: "meter dash" }),
+  );
+
+/** The small summary of a closed row: one short bar per window, coloured as the open meters are, and no text. */
+function summary(c: Credential, now: number) {
+  const windows = windowsOf(c);
   return h(
     "div",
-    { class: `stt ok ${cls}` },
-    h("div", { class: "sw" }, h("b", {}, "Available")),
+    { class: "sumw" },
+    // the inner box is what clips as the row opens, so the padding of the summary can close with it
+    h(
+      "div",
+      { class: "sumi" },
+      h(
+        "div",
+        { class: "sum", role: "img", "aria-label": summaryLabel(c, now) },
+        ...(windows.length === 0
+          ? [h("i", { class: "sb none" })]
+          : windows.map((w) => {
+              const value = percentOf(w.window, now);
+              const tone = usageTone(value);
+              const fill = h("i", {});
+              fill.style.setProperty("width", `${Math.min(100, value)}%`);
+              return h(
+                "i",
+                {
+                  class:
+                    tone === "near" ? "sb n" : tone === "used" ? "sb o" : "sb",
+                },
+                fill,
+              );
+            })),
+      ),
+    ),
   );
+}
+
+/** "Limited" with its glyph, "Out of credit" likewise; nothing for an account that is available. */
+function statusEl(c: Credential, now: number) {
+  const s = statusOf(c, now);
+  if (s.kind === "limited") {
+    // "Back in" is added only when the limit lifts at none of the resets the row already shows
+    const shown = windowsOf(c).flatMap((w) =>
+      w.window.resetsAt ? [Date.parse(w.window.resetsAt)] : [],
+    );
+    const apart = shown.every((at) => Math.abs(at - s.until) > 60_000);
+    return h(
+      "span",
+      { class: "stt wait" },
+      icon("clock"),
+      h(
+        "span",
+        { class: "sw" },
+        h("b", {}, "Limited"),
+        apart
+          ? timed(
+              "rem",
+              resetsIn(s.until - now).replace(/^Resets/, "Back"),
+              when(s.until, now),
+            )
+          : null,
+      ),
+    );
+  }
+  if (s.kind === "no-credit")
+    return h(
+      "span",
+      { class: "stt fail" },
+      icon("circle-x"),
+      h("span", { class: "sw" }, h("b", {}, "Out of credit")),
+    );
+  return null;
 }
 
 function feedbackEl(
@@ -656,128 +1017,160 @@ function feedbackEl(
 const moveName = (c: Credential) =>
   c.kind === "api-key" && c.email ? `API key ${c.email}` : accountName(c);
 
-/** The name on a row: an API key with no email shows its own name ("Default" for the plain key), since the tag beside it already says "API key". */
-const rowName = (c: Credential) =>
-  c.kind === "api-key" && !c.email
-    ? (/^api-key:(.+)$/.exec(c.name)?.[1] ?? "Default")
-    : accountName(c);
-
 function subRow(
   c: Credential,
   index: number,
-  group: Credential[],
+  total: number,
   top: boolean,
   v: SubsView,
 ) {
   const isKey = c.kind === "api-key";
   const fb = v.rowFeedback?.name === c.name ? v.rowFeedback.feedback : null;
+  const windows = windowsOf(c);
+  const day = c.renewalDay ?? null;
+  const chips = c.environments ?? [];
+  // an API key with no renewal day, no environment and no switch has no details to open
+  const detailed = !isKey || day !== null || chips.length > 0 || top;
+  const open = detailed && v.open.has(c.name);
+  const bodyId = `body-${c.name}`;
+  const title = h(
+    "span",
+    { class: "ttl" },
+    h(
+      "span",
+      { class: "nm" },
+      rowName(c),
+      isKey ? h("span", { class: "tag" }, "API key") : null,
+    ),
+    detailed ? icon("chevron", 16) : null,
+  );
+  const status = statusEl(c, v.now);
+  const headParts = [title, isKey ? null : summary(c, v.now), status];
+  const head = detailed
+    ? h(
+        "button",
+        {
+          type: "button",
+          class: "acc",
+          id: `acc-${c.name}`,
+          "aria-expanded": String(open),
+          "aria-controls": bodyId,
+          "data-key": `acc-${c.name}`,
+          click: () => v.onToggleRow(c.name),
+        },
+        ...headParts,
+      )
+    : h("div", { class: "acc plain" }, ...headParts);
+  const renews = day === null ? null : renewal(day, v.now);
   return h(
     "li",
     {
-      class: `srow sgrid${isKey ? " k" : ""}`,
+      class: open ? "srow open" : "srow",
       "data-name": c.name,
       "data-label": moveName(c),
     },
     h(
-      "button",
-      {
-        type: "button",
-        class: "grip",
-        "data-key": `grip-${c.name}`,
-        "aria-label": `Move ${moveName(c)}, position ${index + 1} of ${group.length}`,
-      },
-      icon("grip"),
-    ),
-    h(
       "div",
-      { class: "nmc" },
+      { class: "shd sgrid", "data-key": "head" },
       h(
-        "div",
-        { class: "nm" },
-        rowName(c),
-        isKey ? h("span", { class: "tag" }, "API key") : null,
+        "button",
+        {
+          type: "button",
+          class: "grip",
+          "data-key": `grip-${c.name}`,
+          "aria-label": `Move ${moveName(c)}, position ${index + 1} of ${total}`,
+        },
+        icon("grip"),
       ),
-      statusEl(c, v.now, "in-name"),
-      // the wrapper's one grid row is what opens Saved and Undo under the name
-      fb && fb.kind !== "none"
-        ? h(
-            "div",
-            { class: "cfw" },
-            feedbackEl(fb, { undo: v.onUndo, retry: v.onRetry }),
-          )
-        : null,
+      logo(markOf(providerOf(c)), 16),
+      head,
     ),
-    isKey ? null : meter("5-hour", "m5", c.usage?.fiveHour ?? null, v.now),
-    isKey ? null : meter("7-day", "m7", c.usage?.sevenDay ?? null, v.now),
-    statusEl(c, v.now),
-    h(
-      "div",
-      { class: "swc" },
-      top
-        ? h(
+    // the wrapper's one grid row is what opens Saved and Undo under the name
+    fb && fb.kind !== "none"
+      ? h(
+          "div",
+          { class: "cfw", "data-key": "feedback" },
+          feedbackEl(fb, { undo: v.onUndo, retry: v.onRetry }),
+        )
+      : null,
+    detailed
+      ? h(
+          "div",
+          {
+            class: "sbody",
+            "data-key": "body",
+            id: bodyId,
+            role: "group",
+            "aria-labelledby": `acc-${c.name}`,
+          },
+          h(
             "div",
-            { class: "ex" },
+            { class: "sbin sgrid" },
             h(
               "div",
-              { class: "swline" },
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "swr",
-                  role: "switch",
-                  "aria-checked": String(v.exhaustFirst),
-                  "data-key": "switch",
-                  click: v.onToggle,
-                },
-                h("span", { class: "tg" }, h("i", {})),
-                h("span", { class: "swl" }, "Use up before the others"),
-              ),
-              feedbackEl(
-                v.switchFeedback,
-                { retry: v.onRetrySwitch },
-                "cf bare",
-                "retry-switch",
-              ),
+              { class: "sinfo" },
+              renews ? timed("rn", renews.text, renews.exact) : null,
+              chips.length > 0
+                ? h(
+                    "div",
+                    { class: "chips" },
+                    ...chips.map((e) => h("span", { class: "tag c" }, e.name)),
+                  )
+                : null,
             ),
-            h("p", { class: "sx" }, switchNote(c, v.exhaustFirst)),
-          )
-        : null,
-    ),
+            ...(isKey
+              ? []
+              : windows.length === 0
+                ? [notReported()]
+                : windows.map((w) => meter(w, v.now))),
+            h(
+              "div",
+              { class: "swc" },
+              top
+                ? h(
+                    "div",
+                    { class: "ex" },
+                    h(
+                      "div",
+                      { class: "swline" },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "swr",
+                          role: "switch",
+                          "aria-checked": String(v.exhaustFirst),
+                          "data-key": "switch",
+                          click: v.onToggle,
+                        },
+                        h("span", { class: "tg" }, h("i", {})),
+                        h("span", { class: "swl" }, "Use up before the others"),
+                      ),
+                      feedbackEl(
+                        v.switchFeedback,
+                        { retry: v.onRetrySwitch },
+                        "cf bare",
+                        "retry-switch",
+                      ),
+                    ),
+                  )
+                : null,
+            ),
+          ),
+        )
+      : null,
   );
 }
 
 export function subscriptionsView(v: SubsView) {
-  const { subscriptions, apiKeys } = grouped(v.rows);
   const first = v.rows[0];
-  const list = (key: string, rows: Credential[]) =>
-    h(
-      "ul",
-      { class: "slist", "data-key": key },
-      ...rows.map((c, i) => subRow(c, i, rows, c === first, v)),
-    );
   return h(
     "main",
     { class: "subsmain" },
     h(
-      "div",
-      { class: "sgrid scols", "aria-hidden": "true" },
-      h("div", {}),
-      h("div", {}, "Account"),
-      h("div", {}, "5-hour use"),
-      h("div", {}, "7-day use"),
-      h("div", {}, "Status"),
-      h("div", {}),
+      "ul",
+      { class: "slist", "data-key": "accounts" },
+      ...v.rows.map((c, i) => subRow(c, i, v.rows.length, c === first, v)),
     ),
-    subscriptions.length > 0 ? list("subscriptions", subscriptions) : null,
-    apiKeys.length > 0
-      ? h(
-          "h2",
-          { class: "grp" },
-          "API keys",
-          h("span", {}, "Used only when every subscription is out"),
-        )
-      : null,
-    apiKeys.length > 0 ? list("api-keys", apiKeys) : null,
   );
 }

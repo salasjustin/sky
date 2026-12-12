@@ -582,6 +582,20 @@ export const claudeWeights = sqliteTable(
   ],
 );
 
+// the day of the month an account renews on; no row means none is on file. Set through the API or the CLI only
+export const credentialRenewals = sqliteTable(
+  "credential_renewals",
+  {
+    credential: text().primaryKey(),
+    day: integer().notNull(),
+    updatedAt: stampedAt("updated_at"),
+  },
+  (t) => [
+    check("credential_renewals_day", sql`${c(t.day)} between 1 and 31`),
+    check("credential_renewals_updated_at", isoUtc(t.updatedAt)),
+  ],
+);
+
 // the pool's own settings, one row at most; no row means every setting is off
 export const claudePool = sqliteTable(
   "claude_pool",

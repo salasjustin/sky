@@ -123,6 +123,8 @@ export type ListedAgent = {
     openRequests: number;
     /** The code leading a failed run's error (`runner_lost` of "runner_lost: …"); null when the run hasn't failed or its error leads with none. */
     errorCode: string | null;
+    /** The Claude credential the run is on (a name, never a value), which can differ from the environment's own when it fell through to the Pool; null before the launch picks one. */
+    claudeCredential: string | null;
   } | null;
 };
 
@@ -186,6 +188,7 @@ export function listAgents(
       runCreatedAt: runs.createdAt,
       lastEventAt,
       openRequests,
+      claudeCredential: runs.claudeCredential,
     })
     .from(agents)
     .innerJoin(environments, sql`${environments.id} = ${agents.envId}`)
@@ -238,6 +241,7 @@ export function listAgents(
                 : null,
               openRequests: Number(r.openRequests),
               errorCode: codes.get(r.runId) ?? null,
+              claudeCredential: r.claudeCredential,
             },
     })),
     ...(rows.length > query.limit && last

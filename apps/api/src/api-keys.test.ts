@@ -9,14 +9,16 @@ import {
   type RunId,
 } from "@sky/shared";
 import { and, eq } from "drizzle-orm";
+import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import {
   apiKeyAuth,
   apiKeyCredentials,
+  credentialWeights,
   markLimited,
   nextApiKey,
-  resolveClaudeAuth,
 } from "./claude-credentials.js";
 import type { Config } from "./config.js";
 import { KnownSecrets } from "./redact.js";
@@ -72,6 +74,12 @@ beforeEach(() => {
   migrate(db);
   wire = stubSprites();
   logs = [];
+  // a launch the Pool places probes the subscriptions it may use; Anthropic answers none of them
+  server.use(
+    http.post("https://api.anthropic.com/v1/messages", () =>
+      HttpResponse.json({ error: "overloaded" }, { status: 529 }),
+    ),
+  );
   buildApp();
 });
 afterEach(() => {
@@ -518,13 +526,15 @@ const session = (index: number) =>
 
 const keyOf = (index: number) => session(index).file.SKY_CLAUDE_API_KEY;
 
-test("a limited subscription's launch falls back on the keys in the saved order, skipping one out of credit; with no order, the fixed one", async () => {
-  markLimited(db, "default", new Date(Date.now() + 3_600_000));
-  const env = { claudeCredential: null, claudeFallback: "api-key" as const };
+test("the keys a Pool reaches come in the saved order, skipping one out of credit; with no order, the fixed one", async () => {
   const pick = (out: string[] = []) =>
-    resolveClaudeAuth(db, config, env, new Date(), {
-      outOfCredit: (c) => out.includes(c),
-    }).credential;
+    nextApiKey(
+      config,
+      { outOfCredit: (c) => out.includes(c) },
+      [],
+      undefined,
+      credentialWeights(db),
+    );
   expect(pick()).toBe("api-key");
   expect(pick(["api-key"])).toBe("api-key:backup");
   await putOrder(["default", "api-key:spare", "api-key", "api-key:backup"]);
@@ -548,12 +558,15 @@ test("a credit failure retries on the next key in the saved order, skipping one 
   expect(keyOf(3)).toBe(BACKUP_KEY);
 });
 
-test("a run that hits its limit retries on the keys in the saved order, skipping one out of credit; with no order, the fixed one", async () => {
+test("a run that hits its limit retries on the next account with room, then on the keys in the saved order, skipping one out of credit", async () => {
   buildApp({ claudeOauthTokens: { work: "work-subscription-opaque-5" } });
   const first = await launchedRun(readyEnv());
   await failWith(first, fiveHourLimit().text);
   await sessionOpened(2);
-  expect(keyOf(1)).toBe(PLAIN_KEY);
+  // the other subscription has room, and outranks the keys
+  expect(session(1).file.CLAUDE_CODE_OAUTH_TOKEN).toBe(
+    "work-subscription-opaque-5",
+  );
   await putOrder([
     "default",
     "work",

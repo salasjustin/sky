@@ -7,7 +7,10 @@
       "!**/dist",
       "!.claude",
       "!**/*.tsbuildinfo",
-      "!lint/fixtures"
+      "!lint/fixtures",
+      "!apps/ui/public/claude.svg",
+      "!apps/ui/public/gemini.svg",
+      "!apps/ui/public/openai.svg"
     ]
   },
   "formatter": { "indentStyle": "space", "indentWidth": 2 },

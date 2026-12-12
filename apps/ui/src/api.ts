@@ -1,7 +1,7 @@
 import type { AgentRow, EnvironmentRow, LaneEnv } from "./model.js";
 import type { CredentialList } from "./subscriptions.js";
 
-/** The page's calls to `/v1`: every one carries the key as a bearer. The only writes are the credential order and the pool switch. */
+/** The page's calls to `/v1`: every one carries the key as a bearer. The only writes are the credential order, the pool switch and an environment's account. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -64,6 +64,17 @@ export function createApi(
       call<{ order: string[] }>("/v1/claude-credentials/order", {
         method: "PUT",
         body: JSON.stringify({ order }),
+      }),
+    /** Sets the account an environment's runs use (`pool`, `default` or a name) or whether its pool may reach API keys; each write is its own call. */
+    setEnvironment: (
+      id: string,
+      body:
+        | { claudeCredential: string }
+        | { claudeFallback: "api-key" | "none" },
+    ) =>
+      call<EnvironmentRow>(`/v1/environments/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
       }),
     setExhaustFirst: (exhaustFirst: boolean) =>
       call<{ exhaustFirst: boolean }>("/v1/claude-credentials/pool", {

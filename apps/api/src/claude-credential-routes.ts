@@ -7,9 +7,12 @@ import {
   type ClaudeOrderSet,
   ClaudePoolInput,
   type ClaudePoolSet,
+  ClaudeRenewalInput,
+  type ClaudeRenewalSet,
   ClaudeWeightInput,
   type ClaudeWeightSet,
-  isApiKeyCredential,
+  GOOGLE_CREDENTIAL,
+  isGeminiCredential,
   POOL_CREDENTIAL,
 } from "@sky/shared";
 import { asc, gte, sql } from "drizzle-orm";
@@ -19,13 +22,18 @@ import {
   type ApiKeyCredit,
   apiKeyCredentials,
   byRank,
+  clearRenewalDay,
   clearWeight,
-  credentialNameOf,
   DEFAULT_WEIGHT,
+  geminiCredentials,
+  geminiHolders,
+  heldCredentials,
   limitedUntil,
   orderProblem,
   rankOf,
+  renewalDays,
   setOrder,
+  setRenewalDay,
   setWeight,
   storedWeights,
   subscriptionNames,
@@ -40,13 +48,13 @@ import type { Launcher } from "./launch.js";
 import { liveEvents } from "./live-events.js";
 import { body, jsonBody } from "./validation.js";
 
-/** The refusal for a weight on a name that isn't a subscription this server holds (an API key's included). */
-const noSubscription = (c: Context<AppEnv>, name: string) =>
+/** The refusal for a weight or a renewal day on a name that isn't a credential this server holds. */
+const noCredential = (c: Context<AppEnv>, name: string) =>
   apiError(
     c,
     404,
     "not_found",
-    `this server holds no subscription token named ${JSON.stringify(name)}; weights are for subscriptions, and it has: ${subscriptionNames(c.var.config).join(", ") || "none"}`,
+    `this server holds no credential named ${JSON.stringify(name)}; it has: ${heldCredentials(c.var.config, c.var.db).join(", ") || "none"}`,
   );
 
 /**
@@ -58,7 +66,7 @@ const ranksEveryCredential = factory.createMiddleware(async (c, next) => {
   const { order } = ((await c.req.json()) ?? {}) as { order?: unknown };
   const problem =
     Array.isArray(order) && order.every((name) => typeof name === "string")
-      ? orderProblem(c.var.config, order)
+      ? orderProblem(c.var.config, order, geminiCredentials(c.var.db))
       : undefined;
   if (problem) return apiError(c, 400, "invalid_order", problem);
   await next();
@@ -81,6 +89,7 @@ export function credentialList(
       name: environments.name,
       credential: environments.claudeCredential,
       pool: environments.claudePool,
+      runtime: environments.runtime,
     })
     .from(environments)
     .orderBy(asc(environments.createdAt), asc(sql`rowid`))
@@ -107,7 +116,16 @@ export function credentialList(
       name,
       kind: "api-key" as const,
     })),
+    ...[...geminiHolders(db).keys()].map((name) => ({
+      name,
+      kind:
+        name === GOOGLE_CREDENTIAL
+          ? ("subscription" as const)
+          : ("api-key" as const),
+    })),
   ];
+  const holders = geminiHolders(db);
+  const renewals = renewalDays(db);
   const weightByName = new Map(
     [...weights].map(([name, { weight }]) => [name, weight]),
   );
@@ -121,24 +139,43 @@ export function credentialList(
   ): ClaudeCredentialSummary => ({
     name,
     kind,
+    provider: isGeminiCredential(name) ? "gemini" : "claude",
+    renewalDay: renewals.get(name) ?? null,
     email: emails.emailOf(name),
-    environments: assigned
-      .filter((e) => credentialNameOf(e.credential) === name)
-      .map(({ id, name }) => ({ id, name })),
+    // only the environments pinned to it: one on the default subscription chose nothing, so it
+    // shows under none; a Google row also shows the agy environments holding its secret that are pinned to no Google row
+    environments: isGeminiCredential(name)
+      ? (holders.get(name) ?? [])
+          .filter((h) => {
+            const env = assigned.find((e) => e.id === h.id);
+            return (
+              env !== undefined &&
+              (env.credential === name ||
+                (!isGeminiCredential(env.credential ?? "") &&
+                  env.runtime === "agy"))
+            );
+          })
+          .map(({ id, name }) => ({ id, name }))
+      : assigned
+          .filter((e) => e.credential !== null && e.credential === name)
+          .map(({ id, name }) => ({ id, name })),
     outOfCredit: kind === "api-key" && credit.outOfCredit(name),
     limitedUntil:
-      kind === "subscription"
+      kind === "subscription" && !isGeminiCredential(name)
         ? (limitedUntil(db, name, now)?.toISOString() ?? null)
         : null,
     runsToday: todays.get(name) ?? 0,
-    usage: kind === "subscription" ? (storedUsage(db, name) ?? null) : null,
+    usage:
+      kind === "subscription" && !isGeminiCredential(name)
+        ? (storedUsage(db, name) ?? null)
+        : null,
     weight:
       weights.get(name)?.weight ??
       (kind === "subscription" ? DEFAULT_WEIGHT : null),
     position: ranked.indexOf(name) + 1,
     weightChangedAt: weights.get(name)?.updatedAt ?? null,
     poolEnvironments:
-      kind === "subscription"
+      kind === "subscription" && !isGeminiCredential(name)
         ? assigned
             .filter(
               (e) =>
@@ -207,12 +244,12 @@ export function claudeCredentialRoutes(
     })
     .put("/:name/weight", adminOnly, jsonBody, body(ClaudeWeightInput), (c) => {
       const name = c.req.param("name");
-      if (!subscriptionNames(c.var.config).includes(name)) {
-        return noSubscription(c, name);
+      if (!heldCredentials(c.var.config, c.var.db).includes(name)) {
+        return noCredential(c, name);
       }
       const { weight } = c.req.valid("json");
       setWeight(c.var.db, name, weight);
-      // a weight moves the subscription in the order
+      // a weight moves the credential in the order
       liveEvents.credentialsChanged("order");
       return c.json(
         { name, weight, wasSet: true } satisfies ClaudeWeightSet,
@@ -221,18 +258,44 @@ export function claudeCredentialRoutes(
     })
     .delete("/:name/weight", adminOnly, (c) => {
       const name = c.req.param("name");
-      // an API key's weight comes from the order alone
-      if (isApiKeyCredential(name)) return noSubscription(c, name);
-      // a weight stored for a subscription the server no longer holds can still be cleared
+      // a weight stored for a credential the server no longer holds can still be cleared
       const wasSet = clearWeight(c.var.db, name);
-      if (!wasSet && !subscriptionNames(c.var.config).includes(name)) {
-        return noSubscription(c, name);
+      if (!wasSet && !heldCredentials(c.var.config, c.var.db).includes(name)) {
+        return noCredential(c, name);
       }
       if (wasSet) liveEvents.credentialsChanged("order");
       return c.json(
         { name, weight: DEFAULT_WEIGHT, wasSet } satisfies ClaudeWeightSet,
         200,
       );
+    })
+    .put(
+      "/:name/renewal",
+      adminOnly,
+      jsonBody,
+      body(ClaudeRenewalInput),
+      (c) => {
+        const name = c.req.param("name");
+        if (!heldCredentials(c.var.config, c.var.db).includes(name)) {
+          return noCredential(c, name);
+        }
+        const { day } = c.req.valid("json");
+        setRenewalDay(c.var.db, name, day);
+        liveEvents.credentialsChanged("order");
+        return c.json(
+          { name, renewalDay: day } satisfies ClaudeRenewalSet,
+          200,
+        );
+      },
+    )
+    .delete("/:name/renewal", adminOnly, (c) => {
+      const name = c.req.param("name");
+      const wasSet = clearRenewalDay(c.var.db, name);
+      if (!wasSet && !heldCredentials(c.var.config, c.var.db).includes(name)) {
+        return noCredential(c, name);
+      }
+      if (wasSet) liveEvents.credentialsChanged("order");
+      return c.json({ name, renewalDay: null } satisfies ClaudeRenewalSet, 200);
     })
     .get("/", adminOnly, (c) =>
       c.json(credentialList(c.var.db, c.var.config, launcher, emails), 200),

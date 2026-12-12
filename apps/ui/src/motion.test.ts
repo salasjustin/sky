@@ -60,15 +60,15 @@ test("the minute tick slides in a new time left, flashes no row, and a limit tha
     h(
       "li",
       { class: "srow", "data-name": "a" },
-      h("span", { class: "left" }, left),
+      h("span", { class: "left" }, h("span", { class: "lt" }, left)),
       h("div", { class: "stt" }, h("b", {}, status)),
     );
-  root.append(envRow("42 min"), sub("42m left", "Limited"));
-  update([envRow("43 min"), sub("41m left", "Limited")], "tick");
-  expect(has(".left", "tick")).toBe(true);
+  root.append(envRow("42 min"), sub("Resets in 42m", "Limited"));
+  update([envRow("43 min"), sub("Resets in 41m", "Limited")], "tick");
+  expect(has(".lt", "tick")).toBe(true);
   expect(has('[data-env="env_a"]', "flash")).toBe(false);
   expect(has(".srow", "flash")).toBe(false);
-  root.replaceChildren(sub("1m left", "Limited"));
+  root.replaceChildren(sub("Resets in 1m", "Limited"));
   update(sub("", "Available"), "tick");
   expect(has(".stt", "fade")).toBe(true);
   expect(has(".srow", "flash")).toBe(true);
@@ -121,6 +121,25 @@ test("a changed percentage cross-fades", () => {
   expect(has(".pc", "fade")).toBe(true);
 });
 
+test("the account line under a name cross-fades when it changes, as the person's own pick or from elsewhere", () => {
+  const line = (name: string) =>
+    h(
+      "li",
+      { class: "row", "data-env": "env_a" },
+      h("div", { class: "sub" }, h("span", { class: "an" }, name)),
+    );
+  for (const cause of ["user", "data"] as const) {
+    root.replaceChildren(line("work"));
+    update(line("proton"), cause);
+    expect(has(".an", "fade")).toBe(true);
+  }
+  // a change from elsewhere flashes the row too; the person's own pick doesn't
+  expect(has('[data-env="env_a"]', "flash")).toBe(true);
+  root.replaceChildren(line("work"));
+  update(line("proton"), "user");
+  expect(has('[data-env="env_a"]', "flash")).toBe(false);
+});
+
 /** Lets an exit animation run on every element, as a browser with the stylesheet would. */
 const animating = () =>
   vi
@@ -134,6 +153,23 @@ test("the offline banner enters, and on its way out stays until its exit animati
   expect(has(".lostwrap", "enter")).toBe(true);
   const node = root.querySelector(".lostwrap") as HTMLElement;
   update([h("h1")], "data");
+  expect(node.isConnected).toBe(true);
+  expect(node.hasAttribute("data-fx-leave")).toBe(true);
+  endFx(
+    Object.assign(new Event("animationend"), {
+      animationName: "fx-leave",
+    }) as AnimationEvent,
+    node,
+  );
+  expect(node.isConnected).toBe(false);
+});
+
+test("the subscription control stays through its exit animation, then goes; the person's own close is not silent", () => {
+  animating();
+  const control = () => h("div", { class: "ctlw" }, h("div", { class: "ctl" }));
+  update([control(), h("h1")], "user");
+  const node = root.querySelector(".ctlw") as HTMLElement;
+  update([h("h1")], "user");
   expect(node.isConnected).toBe(true);
   expect(node.hasAttribute("data-fx-leave")).toBe(true);
   endFx(

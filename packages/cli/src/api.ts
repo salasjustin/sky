@@ -5,6 +5,7 @@ import {
   ClaudeCreditCleared,
   ClaudeOrderSet,
   ClaudePoolSet,
+  ClaudeRenewalSet,
   ClaudeWeightSet,
   CreatedApiKey,
   DrainStatus,
@@ -651,7 +652,7 @@ export function createApi(config: Config) {
         `/v1/claude-credentials/${encodeURIComponent(name)}/weight`,
         { weight },
       );
-      return parseKey(ClaudeWeightSet, status, json, "a subscription weight");
+      return parseKey(ClaudeWeightSet, status, json, "a credential weight");
     },
     /** Admin only: takes a subscription back to weight 1. */
     async clearWeight(name: string) {
@@ -659,7 +660,24 @@ export function createApi(config: Config) {
         "DELETE",
         `/v1/claude-credentials/${encodeURIComponent(name)}/weight`,
       );
-      return parseKey(ClaudeWeightSet, status, json, "a subscription weight");
+      return parseKey(ClaudeWeightSet, status, json, "a credential weight");
+    },
+    /** Admin only: stores the day of the month (1 to 31) an account renews on; 404 for a credential the server doesn't hold. */
+    async setRenewalDay(name: string, day: number) {
+      const { status, json } = await request(
+        "PUT",
+        `/v1/claude-credentials/${encodeURIComponent(name)}/renewal`,
+        { day },
+      );
+      return parseKey(ClaudeRenewalSet, status, json, "a renewal day");
+    },
+    /** Admin only: takes an account's renewal day away. */
+    async clearRenewalDay(name: string) {
+      const { status, json } = await request(
+        "DELETE",
+        `/v1/claude-credentials/${encodeURIComponent(name)}/renewal`,
+      );
+      return parseKey(ClaudeRenewalSet, status, json, "a renewal day");
     },
     /** Admin only: whether a pool spends each ranked credential to its limit before the next one down. */
     async setExhaustFirst(exhaustFirst: boolean) {

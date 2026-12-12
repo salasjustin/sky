@@ -36,6 +36,8 @@ type World = {
   envs: unknown[];
   lanes: unknown[];
   failCreds: boolean;
+  /** Environment writes answer 500 while set. */
+  failEnvWrite: boolean;
   streamOn: boolean;
   pipes: Pipe[];
 };
@@ -78,6 +80,7 @@ function makeWorld(): World {
     envs,
     lanes: [],
     failCreds: false,
+    failEnvWrite: false,
     streamOn: false,
     pipes: [],
     agents: [
@@ -126,6 +129,12 @@ const INFO: Record<string, object> = {
         resetsAt: new Date(NOW + 3 * 24 * 60 * MIN).toISOString(),
       },
     },
+  },
+  default: {
+    kind: "subscription",
+    email: "hi@justinsalas.dev",
+    limitedUntil: null,
+    usage: null,
   },
   proton: { kind: "subscription", limitedUntil: null, usage: null },
   work: {
@@ -179,6 +188,17 @@ function fakeFetch(w: World) {
       if (w.deny.has(path.split("?")[0] ?? path))
         return json({ error: { code: "forbidden", message: "no" } }, 403);
       if (path === "/v1/environments") return json({ data: w.envs });
+      if (path.startsWith("/v1/environments/") && method === "PATCH") {
+        if (w.failEnvWrite)
+          return json({ error: { code: "boom", message: "no" } }, 500);
+        const id = decodeURIComponent(path.slice("/v1/environments/".length));
+        const patch = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (patch.claudeCredential === "default") patch.claudeCredential = null;
+        const at = (w.envs as { id: string }[]).findIndex((e) => e.id === id);
+        const row = { ...(w.envs[at] as object), ...patch };
+        w.envs = w.envs.map((e, i) => (i === at ? row : e));
+        return json(row);
+      }
       if (path.startsWith("/v1/agents?")) return json({ data: w.agents });
       if (path === "/v1/lanes") return json({ data: w.lanes });
       if (path === "/v1/claude-credentials")
@@ -562,17 +582,227 @@ test("the Subscriptions tab lists every credential in the order Sky uses them, t
   click("tab-subscriptions");
   await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
   expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
-  expect(q("h1 span")?.textContent).toBe("justin@better.giving");
+  // the first row says which is used first, so the heading is for a reader only
+  expect(q("h1")?.textContent).toBe("Subscriptions");
+  expect(q("h1")?.className).toBe("sr");
   expect(q('[data-name="default (hi@)"] .nm')?.textContent).toBe(
     "justin@better.giving",
   );
-  expect(q('[data-name="work"] > .stt b')?.textContent).toBe("Limited");
+  expect(q('[data-name="work"] .stt b')?.textContent).toBe("Limited");
   expect(q('[data-name="api-key"]')?.textContent).toContain("Out of credit");
   expect(text()).not.toMatch(/Weight|1st|2nd|Save weights|Use first/);
   expect(grip("proton").getAttribute("aria-label")).toBe(
-    "Move proton, position 2 of 3",
+    "Move proton, position 2 of 4",
   );
+});
+
+test("every row starts closed, opens on its toggle with aria-expanded, shows its details, and closes again; nothing is remembered across a reload", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("tab-subscriptions")).not.toBeNull());
+  click("tab-subscriptions");
+  await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
+  const toggle = () => key("acc-default (hi@)") as HTMLElement;
+  expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  expect(q('[data-name="default (hi@)"]')?.className).toBe("srow");
+  // closed, the row shows its summary: one bar per window, named by its windows and percents
+  expect(
+    q('[data-name="default (hi@)"] .sum')?.getAttribute("aria-label"),
+  ).toBe("5-hour 63%, 7-day 41%");
+  toggle().click();
+  expect(toggle().getAttribute("aria-expanded")).toBe("true");
+  expect(q('[data-name="default (hi@)"]')?.className).toBe("srow open");
+  expect(q('[data-name="default (hi@)"] .use.m5 .lab')?.textContent).toBe(
+    "5-hour",
+  );
+  // one row opening leaves the others as they were
+  expect((key("acc-proton") as HTMLElement).getAttribute("aria-expanded")).toBe(
+    "false",
+  );
+  toggle().click();
+  expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  toggle().click();
+  expect(toggle().getAttribute("aria-expanded")).toBe("true");
+  // a reload starts closed again
+  unmount?.();
+  root.replaceChildren();
+  location.hash = "#/subscriptions";
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("acc-default (hi@)")).not.toBeNull());
+  expect(
+    (key("acc-default (hi@)") as HTMLElement).getAttribute("aria-expanded"),
+  ).toBe("false");
+  expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(
+    "acc-",
+  );
+});
+
+// the environment's subscription control -----------------------------------------
+
+const envWrites = (calls: Call[]) =>
+  calls
+    .filter(
+      (c) => c.path.startsWith("/v1/environments/") && c.method === "PATCH",
+    )
+    .map((c) => ({ path: c.path, body: JSON.parse(String(c.body)) }));
+const radio = (value: string) =>
+  q(`.ctl input[value="${value}"]`) as HTMLInputElement;
+const pick = (value: string) => {
+  const input = radio(value);
+  input.checked = true;
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+};
+
+async function openControl(w = makeWorld()) {
+  w.order = ["default", "proton", "work", "api-key"];
+  const calls = signedIn(w);
+  await vi.waitFor(() => expect(key("env-env_a")).not.toBeNull());
+  click("env-env_a");
+  await vi.waitFor(() => expect(q(".ctl")).not.toBeNull());
+  return { w, calls };
+}
+
+test("an environment's name opens its subscription control, with the default subscription checked when none is set, and Escape closes it and returns focus to the name", async () => {
+  await openControl();
+  expect(key("env-env_a")?.getAttribute("aria-expanded")).toBe("true");
+  expect(q(".ctl")?.getAttribute("aria-label")).toBe(
+    "Subscription for design-system",
+  );
+  expect(
+    [...root.querySelectorAll(".ctl .opt .nm")].map((n) => n.textContent),
+  ).toEqual(["Pool", "hi@justinsalas.dev", "proton", "work", "DefaultAPI key"]);
+  // null is the default subscription, not the pool
+  expect(radio("default").checked).toBe(true);
+  expect(radio("pool").checked).toBe(false);
+  // no pinned line: nothing was chosen
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+  expect(document.activeElement).toBe(radio("default"));
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+  expect(q(".ctl")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+test("each pick writes at once with no Save: the account shows under the name, the control says Saved, and Done closes it", async () => {
+  const { calls } = await openControl();
+  pick("proton");
+  // shown before the answer lands
+  expect(q('[data-env="env_a"] .sub')?.textContent).toBe("proton");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls)).toEqual([
+    { path: "/v1/environments/env_a", body: { claudeCredential: "proton" } },
+  ]);
+  expect(text()).not.toContain("Save ");
+  expect(radio("proton").checked).toBe(true);
+  expect(radio("default").checked).toBe(false);
+  click("control-done");
+  expect(q(".ctl")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+  // the pin stays after the control closes
+  expect(q('[data-env="env_a"] .sub')?.textContent).toBe("proton");
+});
+
+test("Pool and the default subscription are their own writes: pool, and default, which the server stores as null and the control reads back as checked", async () => {
+  const { w, calls } = await openControl();
+  pick("pool");
+  await vi.waitFor(() => expect(envWrites(calls)).toHaveLength(1));
+  expect(radio("pool").checked).toBe(true);
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+  pick("default");
+  await vi.waitFor(() => expect(envWrites(calls)).toHaveLength(2));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeCredential: "pool" },
+    { claudeCredential: "default" },
+  ]);
+  await vi.waitFor(() =>
+    expect((w.envs[0] as { claudeCredential: unknown }).claudeCredential).toBe(
+      null,
+    ),
+  );
+  expect(radio("default").checked).toBe(true);
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+});
+
+test("Pool may use API keys writes the fallback at once: off is none, on is api-key", async () => {
+  const { calls } = await openControl();
+  const sw = () => q('.ctl [role="switch"]');
+  expect(sw()?.getAttribute("aria-checked")).toBe("true");
+  click("pool-keys");
+  expect(sw()?.getAttribute("aria-checked")).toBe("false");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  click("pool-keys");
+  await vi.waitFor(() => expect(envWrites(calls)).toHaveLength(2));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeFallback: "none" },
+    { claudeFallback: "api-key" },
+  ]);
+  expect(sw()?.getAttribute("aria-checked")).toBe("true");
+});
+
+test("a pick that fails goes back to what was checked, says Couldn't save, and Try again writes it once more", async () => {
+  const { w, calls } = await openControl();
+  w.failEnvWrite = true;
+  pick("work");
+  await vi.waitFor(() =>
+    expect(q(".ctl .pf .sd.f")?.textContent).toBe("Couldn't save"),
+  );
+  expect(radio("default").checked).toBe(true);
+  expect(radio("work").checked).toBe(false);
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+  w.failEnvWrite = false;
+  click("retry-control");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeCredential: "work" },
+    { claudeCredential: "work" },
+  ]);
+  expect(radio("work").checked).toBe(true);
+});
+
+test("a press outside the control closes it, and a press on the name closes it too", async () => {
+  await openControl();
+  document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+  expect(q(".ctl")).toBeNull();
+  click("env-env_a");
+  await vi.waitFor(() => expect(q(".ctl")).not.toBeNull());
+  click("env-env_a");
+  expect(q(".ctl")).toBeNull();
+});
+
+test("a run that fell through to another account shows it under Running beside the pinned account", async () => {
+  const w = makeWorld();
+  w.order = ["default", "proton", "work", "api-key"];
+  w.envs = [
+    { ...(envs[1] as object), claudeCredential: "work" },
+    ...envs.slice(0, 1),
+    ...envs.slice(2),
+  ];
+  const run = (w.agents[1] as { run: Record<string, unknown> }).run;
+  run.claudeCredential = "proton";
+  // making progress, so the row is a running one and not a stalled one
+  run.lastEventAt = ago(1);
+  signedIn(w);
+  await vi.waitFor(() => expect(q('[data-env="env_b"]')).not.toBeNull());
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_b"] .env .sub')?.textContent).toBe("work"),
+  );
+  expect(q('[data-env="env_b"] .st .acct')?.textContent).toBe("proton");
+  // the pinned account is limited: its line carries the clock
+  expect(
+    q('[data-env="env_b"] .env .sub .lim')?.getAttribute("aria-label"),
+  ).toBe("Limited");
+});
+
+test("a toggle keeps keyboard focus on itself, and the drag handle is a different control", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("tab-subscriptions")).not.toBeNull());
+  click("tab-subscriptions");
+  await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
+  const toggle = key("acc-proton") as HTMLElement;
+  toggle.focus();
+  toggle.click();
+  expect(document.activeElement).toBe(key("acc-proton"));
+  expect(toggle.contains(grip("proton"))).toBe(false);
 });
 
 test("a keyboard drop writes the whole order in one request, shows Saved with Undo, and Undo writes the previous order back", async () => {
@@ -584,7 +814,6 @@ test("a keyboard drop writes the whole order in one request, shows Saved with Un
     ["proton", "default (hi@)", "work", "api-key"],
   ]);
   expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]);
-  expect(q("h1")?.textContent).toBe("proton is used first");
   expect(q('[data-name="proton"] [data-key="undo"]')?.textContent).toBe("Undo");
   expect(q('[data-name="proton"] .cf')?.textContent).toContain("Saved");
   expect(w.order[0]).toBe("proton");
@@ -596,7 +825,6 @@ test("a keyboard drop writes the whole order in one request, shows Saved with Un
     ["default (hi@)", "proton", "work", "api-key"],
   ]);
   expect(text()).toContain("Saved");
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
 });
 
 test("a failed write says Couldn't save, puts the list back, and Try again writes the move once more", async () => {
@@ -609,7 +837,6 @@ test("a failed write says Couldn't save, puts the list back, and Try again write
   expect(q('[data-name="proton"] [data-key="retry-save"]')?.textContent).toBe(
     "Try again",
   );
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
   w.failWrites = false;
   click("retry-save");
   await vi.waitFor(() => expect(text()).toContain("Saved"));
@@ -703,12 +930,12 @@ test("two writes that cross: the page keeps the newer move's answer, and shows w
   await vi.waitFor(() => expect(rowNames()).toEqual(w.order));
 });
 
-test("the switch applies at once: the heading follows it, Saved shows beside it, and the write is one pool request", async () => {
+test("the switch applies at once, Saved shows beside it, and the write is one pool request", async () => {
   const w = makeWorld();
   const calls = await onSubscriptions(w);
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
   click("switch");
-  expect(q("h1")?.textContent).toBe("justin@better.giving is preferred");
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
   await vi.waitFor(() =>
     expect(q('[data-name="default (hi@)"] .cf')?.textContent).toContain(
       "Saved",
@@ -721,9 +948,6 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
       .map((c) => c.body),
   ).toEqual([JSON.stringify({ exhaustFirst: false })]);
   expect(w.exhaustFirst).toBe(false);
-  expect(text()).toContain(
-    "Use is spread by what each has left, and API keys are used only once every subscription is out",
-  );
 });
 
 test("a failed switch goes back, says Couldn't save beside it, and Try again writes it once more", async () => {
@@ -733,7 +957,6 @@ test("a failed switch goes back, says Couldn't save beside it, and Try again wri
   click("switch");
   await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
   w.failWrites = false;
   click("retry-switch");
   await vi.waitFor(() =>
@@ -1104,7 +1327,7 @@ test("a credentials frame replaces the list: names, order and the switch follow 
   expect(q('[data-name="proton"] .nm')?.textContent).toBe(
     "salasjustin@proton.me",
   );
-  expect(q("h1")?.textContent).toBe("salasjustin@proton.me is preferred");
+  expect(q('[data-name="proton"] [role="switch"]')).not.toBeNull();
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
 });
 
@@ -1168,13 +1391,13 @@ test("on each wall-clock minute the durations move in place: the same nodes, new
 test("a subscription's time left counts down on the minute, in place", async () => {
   let t = NOW;
   await onSubscriptions(makeWorld(), { now: () => t });
-  const left = q('[data-name="default (hi@)"] .m5 .left');
-  expect(left?.textContent).toBe("2h 40m left");
+  const left = q('[data-name="default (hi@)"] .m5 .left .lt');
+  expect(left?.textContent).toBe("Resets in 2h 40m");
   t += 60_000;
-  await vi.waitFor(() => expect(left?.textContent).toBe("2h 39m left"), {
+  await vi.waitFor(() => expect(left?.textContent).toBe("Resets in 2h 39m"), {
     timeout: 3_000,
   });
-  expect(q('[data-name="default (hi@)"] .m5 .left')).toBe(left);
+  expect(q('[data-name="default (hi@)"] .m5 .left .lt')).toBe(left);
 });
 
 test("a stream update keeps the focused control and the rows it didn't change as the same nodes", async () => {

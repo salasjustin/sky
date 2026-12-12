@@ -9,7 +9,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import { PROFILE_URL } from "./claude-email.js";
-import type { Config } from "./config.js";
+import { type Config, loadConfig } from "./config.js";
 import { spritesToken, stubSprites, testConfig } from "./testing/sprites.js";
 
 let dir: string;
@@ -257,6 +257,8 @@ test("the pool spends credentials by headroom until exhaustFirst is set, and the
 
 type Listed = {
   name: string;
+  provider?: string;
+  renewalDay?: number | null;
   weight: number | null;
   position: number | null;
   weightChangedAt: string | null;
@@ -325,24 +327,301 @@ test("a weight set on one subscription moves it up the positions; equal weights 
   });
 });
 
-test("an API key's weight is set only through the order: its own weight route is a 404 and leaves the ranked weight alone", async () => {
+test("an API key is an ordinary row: its weight route sets and clears a weight like a subscription's", async () => {
   await putOrder(ALL);
   const put = await call(
     admin,
     "PUT",
     "/v1/claude-credentials/api-key/weight",
-    {
-      weight: 7,
-    },
+    { weight: 7 },
   );
-  expect(put.status).toBe(404);
+  expect(put.status).toBe(200);
+  expect(await put.json()).toEqual({
+    name: "api-key",
+    weight: 7,
+    wasSet: true,
+  });
+  expect(storedWeightsByName()["api-key"]).toBe(7);
+  const listedKey = (await listed()).find((c) => c.name === "api-key");
+  expect(listedKey).toMatchObject({ weight: 7, kind: "api-key" });
   const del = await call(
     admin,
     "DELETE",
     "/v1/claude-credentials/api-key/weight",
   );
-  expect(del.status).toBe(404);
-  expect(storedWeightsByName()["api-key"]).toBe(40);
+  expect(del.status).toBe(200);
+  expect(await del.json()).toMatchObject({ name: "api-key", wasSet: true });
+  expect(storedWeightsByName()["api-key"]).toBeUndefined();
+  // a key the server doesn't hold is still a 404
+  const none = await call(
+    admin,
+    "PUT",
+    "/v1/claude-credentials/api-key:ghost/weight",
+    { weight: 7 },
+  );
+  expect(none.status).toBe(404);
+});
+
+// --- the Google credentials, as rows of the same list ---------------------------------------------------------
+
+const readyEnv = (over: Partial<typeof environments.$inferInsert> = {}) => {
+  const id = `env_${Math.random().toString(36).slice(2)}` as EnvironmentId;
+  db.insert(environments)
+    .values({
+      id,
+      name: id,
+      repo: "acme/kru",
+      setup: "",
+      status: "ready",
+      spriteName: `sky-${id}`,
+      checkpointId: "v1",
+      ...over,
+    })
+    .run();
+  return id;
+};
+
+const putSecret = (envId: string, name: string, value = "opaque-google") =>
+  call(admin, "PUT", `/v1/environments/${envId}/secrets/${name}`, { value });
+
+test("the Google account and the Gemini key are rows once an environment holds their secret, with the environments using them", async () => {
+  const none = await listed();
+  expect(none.map((c) => c.name)).toEqual(ALL);
+  expect(none.every((c) => c.provider === "claude")).toBe(true);
+
+  const kru = readyEnv({ name: "kru", runtime: "agy" });
+  const other = readyEnv({ name: "other", runtime: "agy" });
+  const plain = readyEnv({ name: "plain" });
+  expect((await putSecret(kru, "AGY_OAUTH_TOKEN")).status).toBe(200);
+  expect((await putSecret(other, "GEMINI_API_KEY")).status).toBe(200);
+  // a Claude Code environment holding the secret is not an agy one
+  expect((await putSecret(plain, "AGY_OAUTH_TOKEN")).status).toBe(200);
+
+  const data = await listed();
+  const google = data.find((c) => c.name === "google");
+  const key = data.find((c) => c.name === "gemini-api-key");
+  expect(google).toMatchObject({
+    kind: "subscription",
+    provider: "gemini",
+    environments: [{ id: kru, name: "kru" }],
+    usage: null,
+    limitedUntil: null,
+    weight: 1,
+    email: null,
+  });
+  expect(key).toMatchObject({
+    kind: "api-key",
+    provider: "gemini",
+    environments: [{ id: other, name: "other" }],
+    usage: null,
+    weight: null,
+  });
+  // after the Claude ones, in the one weighted list
+  expect(data.map((c) => c.name)).toEqual([...ALL, "google", "gemini-api-key"]);
+  // the account is a subscription by weight, so it sits among them, and the key below every account
+  expect(positions(data)).toEqual({
+    default: 1,
+    google: 2,
+    personal: 3,
+    work: 4,
+    "api-key": 5,
+    "api-key:backup": 6,
+    "gemini-api-key": 7,
+  });
+});
+
+test("the Google rows take the order and weights like any other, and the order must name them", async () => {
+  const kru = readyEnv({ name: "kru", runtime: "agy" });
+  await putSecret(kru, "AGY_OAUTH_TOKEN");
+  await putSecret(kru, "GEMINI_API_KEY");
+  const missing = await putOrder(ALL);
+  expect(missing.status).toBe(400);
+  expect(
+    ((await missing.json()) as { error: { message: string } }).error.message,
+  ).toContain('leaves out "google", "gemini-api-key"');
+  const order = [
+    "gemini-api-key",
+    "google",
+    "work",
+    "default",
+    "personal",
+    "api-key",
+    "api-key:backup",
+  ];
+  expect((await putOrder(order)).status).toBe(200);
+  expect(positions(await listed())).toEqual(
+    Object.fromEntries(order.map((name, i) => [name, i + 1])),
+  );
+  const put = await call(admin, "PUT", "/v1/claude-credentials/google/weight", {
+    weight: 100,
+  });
+  expect(put.status).toBe(200);
+  expect(positions(await listed()).google).toBe(1);
+});
+
+test("a Google row shows the email set for it, and the environments pinned to it", async () => {
+  buildApp({ accountEmails: { google: "me@gmail.com" } });
+  const kru = readyEnv({ name: "kru", runtime: "agy" });
+  await putSecret(kru, "AGY_OAUTH_TOKEN");
+  await putSecret(kru, "GEMINI_API_KEY");
+  const pin = await call(admin, "PATCH", `/v1/environments/${kru}`, {
+    claudeCredential: "gemini-api-key",
+  });
+  expect(pin.status).toBe(200);
+  const data = await listed();
+  expect(data.find((c) => c.name === "google")).toMatchObject({
+    email: "me@gmail.com",
+    environments: [],
+  });
+  expect(data.find((c) => c.name === "gemini-api-key")).toMatchObject({
+    environments: [{ id: kru, name: "kru" }],
+  });
+});
+
+test("only an environment on the agy runtime can be pinned to a Google credential", async () => {
+  const claude = readyEnv({ name: "claude" });
+  const res = await call(admin, "PATCH", `/v1/environments/${claude}`, {
+    claudeCredential: "google",
+  });
+  expect(res.status).toBe(400);
+  expect(await res.json()).toMatchObject({
+    error: { code: "unknown_credential" },
+  });
+  const created = await call(admin, "POST", "/v1/environments", {
+    name: "fresh",
+    repo: "acme/kru",
+    setup: "true",
+    claudeCredential: "gemini-api-key",
+  });
+  expect(created.status).toBe(400);
+  const agy = readyEnv({ name: "agy", runtime: "agy" });
+  const ok = await call(admin, "PATCH", `/v1/environments/${agy}`, {
+    claudeCredential: "google",
+  });
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toMatchObject({ claudeCredential: "google" });
+});
+
+test("a variable named google can't be a subscription token, while an API key may still be called google", () => {
+  const base = {
+    SKY_API_KEY: "k".repeat(40),
+    SPRITES_TOKEN: "t",
+    DATA_DIR: "/d",
+    CLAUDE_CODE_OAUTH_TOKEN: "x",
+    PUBLIC_BASE_URL: "https://sky.example.com",
+    WEBHOOK_SIGNING_KEY: "w".repeat(32),
+    SECRET_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
+  };
+  expect(loadConfig({ ...base, CLAUDE_OAUTH_TOKEN_GOOGLE: "t" })).toEqual({
+    ok: false,
+    message: expect.stringContaining("CLAUDE_OAUTH_TOKEN_GOOGLE is invalid"),
+  });
+  expect(
+    loadConfig({
+      ...base,
+      SKY_ANTHROPIC_API_KEY_GOOGLE: "k",
+      SKY_GOOGLE_EMAIL: "me@gmail.com",
+      SKY_GEMINI_API_KEY_EMAIL: "key@gmail.com",
+    }),
+  ).toMatchObject({
+    ok: true,
+    config: {
+      anthropicApiKeys: { google: "k" },
+      accountEmails: {
+        google: "me@gmail.com",
+        "gemini-api-key": "key@gmail.com",
+      },
+    },
+  });
+});
+
+// --- the renewal day -----------------------------------------------------------------------------------------
+
+test("a renewal day is stored per credential, listed, replaced and cleared; admin only", async () => {
+  const put = await call(
+    admin,
+    "PUT",
+    "/v1/claude-credentials/personal/renewal",
+    { day: 18 },
+  );
+  expect(put.status).toBe(200);
+  expect(await put.json()).toEqual({ name: "personal", renewalDay: 18 });
+  expect((await listed()).find((c) => c.name === "personal")).toMatchObject({
+    renewalDay: 18,
+  });
+  expect(
+    (await listed()).filter((c) => c.renewalDay !== null).map((c) => c.name),
+  ).toEqual(["personal"]);
+  // an API key and a Google account renew too
+  await call(admin, "PUT", "/v1/claude-credentials/api-key%3Abackup/renewal", {
+    day: 31,
+  });
+  expect(
+    (await listed()).find((c) => c.name === "api-key:backup")?.renewalDay,
+  ).toBe(31);
+  const again = await call(
+    admin,
+    "PUT",
+    "/v1/claude-credentials/personal/renewal",
+    { day: 3 },
+  );
+  expect(await again.json()).toEqual({ name: "personal", renewalDay: 3 });
+  const del = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/personal/renewal",
+  );
+  expect(del.status).toBe(200);
+  expect(await del.json()).toEqual({ name: "personal", renewalDay: null });
+  expect(
+    (await listed()).find((c) => c.name === "personal")?.renewalDay,
+  ).toBeNull();
+  // clearing none on file is fine for a credential the server holds
+  const none = await call(
+    admin,
+    "DELETE",
+    "/v1/claude-credentials/personal/renewal",
+  );
+  expect(none.status).toBe(200);
+});
+
+test("a renewal day outside 1 to 31, a stray field, or a credential the server doesn't hold is refused", async () => {
+  for (const body of [
+    { day: 0 },
+    { day: 32 },
+    { day: 1.5 },
+    { day: "5" },
+    {},
+  ]) {
+    const res = await call(
+      admin,
+      "PUT",
+      "/v1/claude-credentials/personal/renewal",
+      body,
+    );
+    expect(res.status).toBe(400);
+  }
+  const ghost = await call(
+    admin,
+    "PUT",
+    "/v1/claude-credentials/ghost/renewal",
+    { day: 5 },
+  );
+  expect(ghost.status).toBe(404);
+  expect(
+    (await call(admin, "DELETE", "/v1/claude-credentials/ghost/renewal"))
+      .status,
+  ).toBe(404);
+  const keyed = await call(
+    "",
+    "PUT",
+    "/v1/claude-credentials/personal/renewal",
+    { day: 5 },
+  );
+  expect(keyed.status).toBe(401);
+  expect(
+    db.$client.prepare("select count(*) as n from credential_renewals").get(),
+  ).toEqual({ n: 0 });
 });
 
 test("each credential carries its account email: one set in the env, else a subscription's looked-up profile email, else null", async () => {

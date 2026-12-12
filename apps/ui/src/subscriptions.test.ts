@@ -3,14 +3,16 @@ import {
   accountName,
   type Credential,
   displayName,
-  grouped,
-  heading,
   inOrder,
   isLimited,
   move,
+  percentOf,
+  rowName,
   sameOrder,
   statusOf,
-  switchNote,
+  summaryLabel,
+  usageTone,
+  windowsOf,
 } from "./subscriptions.js";
 
 const NOW = new Date(2026, 11, 6, 10, 44, 12).getTime();
@@ -26,18 +28,24 @@ const cred = (name: string, over: Partial<Credential> = {}): Credential => ({
 });
 const key = (name: string, over: Partial<Credential> = {}) =>
   cred(name, { kind: "api-key", ...over });
+const window = (utilization: number, resetsAt: string | null = null) => ({
+  utilization,
+  resetsAt,
+});
 
-test("credentials come in the order the server gives them, API keys included, as listed when it gives none", () => {
+test("credentials come in the order the server gives them, every provider's included, as listed when it gives none", () => {
   const ranked = [
-    key("api-key", { position: 4 }),
+    key("api-key", { position: 5 }),
     cred("work", { position: 3 }),
     cred("default (hi@)", { position: 1 }),
-    cred("proton", { position: 2 }),
+    cred("google", { position: 2, provider: "gemini" }),
+    key("gemini-api-key", { position: 4, provider: "gemini" }),
   ];
   expect(inOrder(ranked).map((c) => c.name)).toEqual([
     "default (hi@)",
-    "proton",
+    "google",
     "work",
+    "gemini-api-key",
     "api-key",
   ]);
   const unranked = [cred("a"), cred("b"), key("api-key")];
@@ -55,10 +63,16 @@ test("move takes one item out and puts it at a place, and stays within the list"
   expect(sameOrder(names, ["b", "a", "c", "d"])).toBe(false);
 });
 
-test("an API key reads as API key, or API key with its name", () => {
+test("an API key reads as API key, or API key with its name; the Google rows have their own names", () => {
   expect(displayName(key("api-key"))).toBe("API key");
   expect(displayName(key("api-key:backup"))).toBe("API key backup");
   expect(displayName(cred("default (hi@)"))).toBe("default (hi@)");
+  expect(displayName(cred("google", { provider: "gemini" }))).toBe(
+    "Google account",
+  );
+  expect(displayName(key("gemini-api-key", { provider: "gemini" }))).toBe(
+    "Gemini API key",
+  );
 });
 
 test("a credential is shown by its account's email, and by its name while the email is unknown", () => {
@@ -72,48 +86,16 @@ test("a credential is shown by its account's email, and by its name while the em
   expect(accountName(key("api-key:backup"))).toBe("API key backup");
 });
 
-test("the heading names the top row as it is shown: used first with the switch on, preferred with it off", () => {
-  const rows = [
-    cred("default", { email: "justin@better.giving" }),
-    cred("proton"),
-  ];
-  expect(heading(rows, true)).toEqual({
-    name: "justin@better.giving",
-    rest: " is used first",
-  });
-  expect(heading(rows, false)).toEqual({
-    name: "justin@better.giving",
-    rest: " is preferred",
-  });
-  // no address is cut from a name the server has no email for
-  expect(heading([cred("default (hi@)")], true)).toEqual({
-    name: "default (hi@)",
-    rest: " is used first",
-  });
-  // with the switch off an API key is the last resort, so it is never named the preferred one
-  expect(heading([key("api-key")], false)).toEqual({
-    name: null,
-    rest: "Subscriptions are preferred",
-  });
-  expect(heading([], true)).toEqual({ name: null, rest: "No credentials" });
-});
-
-test("the line under the switch follows the switch and names nobody", () => {
-  const top = cred("proton", { email: "salasjustin@proton.me" });
-  expect(switchNote(top, true)).toBe("Used until it's limited, then the next");
-  expect(switchNote(top, false)).toBe(
-    "Use is spread by what each has left, and API keys are used only once every subscription is out",
+test("a row's name never says API key twice: its tag already does", () => {
+  expect(rowName(key("api-key"))).toBe("Default");
+  expect(rowName(key("api-key:backup"))).toBe("backup");
+  expect(rowName(key("gemini-api-key"))).toBe("Gemini");
+  expect(rowName(key("api-key", { email: "hi@justinsalas.dev" }))).toBe(
+    "hi@justinsalas.dev",
   );
-  expect(switchNote(key("api-key"), false)).toContain(
-    "only once every subscription is out",
+  expect(rowName(cred("proton", { email: "salasjustin@proton.me" }))).toBe(
+    "salasjustin@proton.me",
   );
-});
-
-test("the order splits into subscriptions, then API keys, each keeping its order", () => {
-  const order = [key("api-key:b"), cred("a"), key("api-key"), cred("c")];
-  const { subscriptions, apiKeys } = grouped(order);
-  expect(subscriptions.map((c) => c.name)).toEqual(["a", "c"]);
-  expect(apiKeys.map((c) => c.name)).toEqual(["api-key:b", "api-key"]);
 });
 
 test("a status is available, limited until a moment, or out of credit", () => {
@@ -136,4 +118,49 @@ test("a status is available, limited until a moment, or out of credit", () => {
     kind: "no-credit",
   });
   expect(isLimited(cred("a", { limitedUntil: until }), NOW)).toBe(true);
+});
+
+test("usage colour: under 80% is normal, 80 to 99% is near, 100% is used up, by the rounded whole percent", () => {
+  expect(usageTone(0)).toBe("normal");
+  expect(usageTone(79)).toBe("normal");
+  expect(usageTone(80)).toBe("near");
+  expect(usageTone(99)).toBe("near");
+  expect(usageTone(100)).toBe("used");
+  expect(usageTone(140)).toBe("used");
+  // 79.6% rounds to 80, which is near
+  expect(usageTone(percentOf(window(0.796), NOW))).toBe("near");
+  expect(usageTone(percentOf(window(0.994), NOW))).toBe("near");
+  expect(usageTone(percentOf(window(0.996), NOW))).toBe("used");
+});
+
+test("a window whose reset has passed reads empty", () => {
+  const past = new Date(NOW - 60_000).toISOString();
+  expect(percentOf(window(0.9, past), NOW)).toBe(0);
+  expect(
+    percentOf(window(0.9, new Date(NOW + 60_000).toISOString()), NOW),
+  ).toBe(90);
+});
+
+test("an account's windows read as its provider labels them, and an API key or an unreported usage has none", () => {
+  const claude = cred("a", {
+    usage: { fiveHour: window(1), sevenDay: window(0.61), daily: null },
+  });
+  expect(windowsOf(claude).map((w) => w.label)).toEqual(["5-hour", "7-day"]);
+  const google = cred("google", {
+    provider: "gemini",
+    usage: { fiveHour: null, sevenDay: null, daily: window(0.47) },
+  });
+  expect(windowsOf(google).map((w) => w.label)).toEqual(["Daily"]);
+  expect(windowsOf(cred("b"))).toEqual([]);
+  expect(windowsOf(key("api-key"))).toEqual([]);
+});
+
+test("the small summary names each window and its percent, or says the usage isn't reported", () => {
+  const claude = cred("a", {
+    usage: { fiveHour: window(1), sevenDay: window(0.61), daily: null },
+  });
+  expect(summaryLabel(claude, NOW)).toBe("5-hour 100%, 7-day 61%");
+  expect(summaryLabel(cred("google", { provider: "gemini" }), NOW)).toBe(
+    "Usage not reported",
+  );
 });

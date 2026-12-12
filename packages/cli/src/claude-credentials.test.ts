@@ -7,6 +7,8 @@ const data = [
   {
     name: "default",
     kind: "subscription",
+    provider: "claude",
+    renewalDay: 17,
     outOfCredit: false,
     environments: [{ id: "env_1", name: "web" }],
     limitedUntil: null,
@@ -24,6 +26,8 @@ const data = [
   {
     name: "personal",
     kind: "subscription",
+    provider: "claude",
+    renewalDay: null,
     outOfCredit: false,
     environments: [
       { id: "env_2", name: "api" },
@@ -40,6 +44,8 @@ const data = [
   {
     name: "api-key",
     kind: "api-key",
+    provider: "claude",
+    renewalDay: null,
     environments: [],
     outOfCredit: false,
     limitedUntil: null,
@@ -53,6 +59,8 @@ const data = [
   {
     name: "api-key:backup",
     kind: "api-key",
+    provider: "claude",
+    renewalDay: null,
     environments: [],
     outOfCredit: true,
     limitedUntil: null,
@@ -76,10 +84,10 @@ test("claude-credentials prints the pool's exhaust-first state, then each creden
   expect(r.stdout).toBe(
     [
       "exhaust-first=on",
-      "1 default subscription - 4 env_1 5h=42% 7d=10% env_4 weight=4",
-      "2 api-key:backup api-key out-of-credit 3 - - - - weight=30",
-      "3 personal subscription limited-until=2026-11-12T10:20:00.000Z 2 env_2,env_3 - - - weight=1",
-      "unranked api-key api-key - 1 - - - - -",
+      "1 default subscription - 4 env_1 5h=42% 7d=10% env_4 weight=4 renews=17",
+      "2 api-key:backup api-key out-of-credit 3 - - - - weight=30 -",
+      "3 personal subscription limited-until=2026-11-12T10:20:00.000Z 2 env_2,env_3 - - - weight=1 -",
+      "unranked api-key api-key - 1 - - - - - -",
       "",
     ].join("\n"),
   );
@@ -215,6 +223,74 @@ test("set-weight puts the weight and prints it; a weight outside 1 to 100 or not
     (await runCli(["claude-credentials", "set-weight", "work"])).code,
   ).toBe(2);
   expect(sent).toHaveLength(1);
+});
+
+test("renewal puts the day, --clear deletes it, and a day outside 1 to 31, a missing name or a stray --clear is a usage error", async () => {
+  const sent: { method: string; path: string; body: unknown }[] = [];
+  server.use(
+    http.put(
+      `${apiUrl}/v1/claude-credentials/:name/renewal`,
+      async ({ request }) => {
+        sent.push({
+          method: "PUT",
+          path: new URL(request.url).pathname,
+          body: await request.json(),
+        });
+        return HttpResponse.json({ name: "api-key:backup", renewalDay: 18 });
+      },
+    ),
+    http.delete(
+      `${apiUrl}/v1/claude-credentials/:name/renewal`,
+      ({ request }) => {
+        sent.push({
+          method: "DELETE",
+          path: new URL(request.url).pathname,
+          body: null,
+        });
+        return HttpResponse.json({ name: "api-key:backup", renewalDay: null });
+      },
+    ),
+  );
+  const set = await runCli([
+    "claude-credentials",
+    "renewal",
+    "api-key:backup",
+    "18",
+  ]);
+  expect(set.code).toBe(0);
+  expect(set.stdout).toBe("api-key:backup: renews on day 18 of the month\n");
+  const cleared = await runCli([
+    "claude-credentials",
+    "renewal",
+    "api-key:backup",
+    "--clear",
+  ]);
+  expect(cleared.code).toBe(0);
+  expect(cleared.stdout).toBe("api-key:backup: renewal day cleared\n");
+  expect(sent).toEqual([
+    {
+      method: "PUT",
+      path: "/v1/claude-credentials/api-key%3Abackup/renewal",
+      body: { day: 18 },
+    },
+    {
+      method: "DELETE",
+      path: "/v1/claude-credentials/api-key%3Abackup/renewal",
+      body: null,
+    },
+  ]);
+  for (const bad of [
+    ["renewal", "work", "0"],
+    ["renewal", "work", "32"],
+    ["renewal", "work", "x"],
+    ["renewal", "work"],
+    ["renewal"],
+    ["renewal", "work", "5", "--clear"],
+    ["set-weight", "work", "5", "--clear"],
+  ]) {
+    expect((await runCli(["claude-credentials", ...bad])).code).toBe(2);
+  }
+  expect(sent).toHaveLength(2);
 });
 
 test("set-weight accepts the bounds 1 and 100, and extra arguments are a usage error for set-weight and clear-weight", async () => {
