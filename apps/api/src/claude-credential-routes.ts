@@ -13,6 +13,7 @@ import {
   type ClaudeWeightSet,
   GOOGLE_CREDENTIAL,
   isGeminiCredential,
+  isKeyCredential,
   POOL_CREDENTIAL,
 } from "@sky/shared";
 import { asc, gte, sql } from "drizzle-orm";
@@ -245,11 +246,17 @@ export function claudeCredentialRoutes(
           .map(({ name }) => name);
         const named = c.req.valid("json").order;
         const order = completeOrder(named, current);
-        // a row left out that nobody ranked stays unranked; one already ranked is moved to keep its place after the named
+        // every subscription gets a weight from its place in the whole order, so one left out ranks below the
+        // named ones whatever room it has; only an API key nobody ever ranked stays unstored
         setOrder(
           c.var.db,
           order,
-          new Set([...named, ...order.filter((name) => weights.has(name))]),
+          new Set([
+            ...named,
+            ...order.filter(
+              (name) => !isKeyCredential(name) || weights.has(name),
+            ),
+          ]),
         );
         liveEvents.credentialsChanged("order");
         return c.json({ order } satisfies ClaudeOrderSet, 200);

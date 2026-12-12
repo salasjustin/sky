@@ -146,19 +146,23 @@ test("an order that leaves credentials out ranks the ones it names first, and th
   expect(positions(await listed())).toEqual(
     Object.fromEntries(firstOrder.map((name, i) => [name, i + 1])),
   );
-  // only the rows it named are stored: a key nobody ranked stays unranked, below every subscription
-  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
-    "api-key",
-    "work",
-  ]);
+  // every subscription is stored from its place; the one key nobody ranked stays unranked, below them all
+  expect(storedWeightsByName()).toEqual({
+    work: 100,
+    "api-key": 80,
+    default: 60,
+    personal: 40,
+  });
   // a later partial order moves one row to the top and leaves the others where they stood
   const second = await putOrder(["api-key:backup"]);
   expect(second.status).toBe(200);
-  // the named row, and the rows already ranked, which keep their place after it; the unranked stay unranked
+  // the named row, then every subscription and the ranked key in their place after it
   expect(storedWeightsByName()).toEqual({
     "api-key:backup": 100,
     work: 80,
     "api-key": 60,
+    default: 40,
+    personal: 20,
   });
   expect(await second.json()).toEqual({
     order: ["api-key:backup", "work", "api-key", "default", "personal"],
@@ -172,9 +176,44 @@ test("an order that leaves credentials out ranks the ones it names first, and th
   });
 });
 
+test("a subscription a partial order left out gets a weight below the named rows and above every unranked key, so a named one at low room can't beat it by weight alone", async () => {
+  expect((await putOrder(["personal"])).status).toBe(200);
+  const data = await listed();
+  const weight = (name: string) => data.find((c) => c.name === name)?.weight;
+  const named = weight("personal") ?? 0;
+  expect(named).toBe(100);
+  for (const left of ["default", "work"]) {
+    expect(weight(left)).toBeLessThan(named);
+    expect(weight(left)).toBeGreaterThan(1);
+  }
+  // the left-out subscriptions keep their relative order after the named one, and the keys sit below them
+  const byPosition = [...data].sort(
+    (a, b) => (a.position ?? 0) - (b.position ?? 0),
+  );
+  expect(byPosition.map((c) => c.name)).toEqual([
+    "personal",
+    "default",
+    "work",
+    "api-key",
+    "api-key:backup",
+  ]);
+  // no key was ranked, so none has a stored weight
+  expect(weight("api-key")).toBeNull();
+  expect(weight("api-key:backup")).toBeNull();
+  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
+    "default",
+    "personal",
+    "work",
+  ]);
+});
+
 test("a key a partial order left out stays unranked, so a subscription added later still sits above it", async () => {
   expect((await putOrder(["work"])).status).toBe(200);
-  expect(storedWeightsByName()).toEqual({ work: 100 });
+  expect(storedWeightsByName()).toEqual({
+    work: 100,
+    default: 80,
+    personal: 60,
+  });
   buildApp({
     claudeOauthTokens: {
       personal: "personal-subscription-opaque-2",
