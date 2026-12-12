@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentState, BuildingItem } from "@sky/shared";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type { AgentRow, AgentRun, EnvironmentRow } from "./model.js";
 import { overview } from "./overview.js";
 import type { Credential } from "./subscriptions.js";
@@ -11,6 +11,7 @@ import {
   type EnvView,
   environmentsView,
   h,
+  icon,
   loginView,
   safeId,
   shell,
@@ -1295,6 +1296,55 @@ test("an open panel sits right under its row, the width of the table, and its ch
   );
 });
 
+/** The panel a screen reader meets: a region named for its environment, the chip pointing at it, its items its own list. */
+function expectRegion(page: HTMLElement, name: string, items: number) {
+  const region = page.querySelector<HTMLElement>(`#bld-env_${name}`);
+  expect(region?.getAttribute("role")).toBe("region");
+  expect(region?.getAttribute("aria-label")).toBe(`Building on ${name}`);
+  const chip = page.querySelector(`[data-key="cnt-env_${name}"]`);
+  expect(chip?.getAttribute("aria-expanded")).toBe("true");
+  expect(chip?.getAttribute("aria-label")).toMatch(/^\d+ building$/);
+  expect(page.querySelector(`#${chip?.getAttribute("aria-controls")}`)).toBe(
+    region,
+  );
+  const lists = region?.querySelectorAll('[role="list"]');
+  expect(lists).toHaveLength(1);
+  const list = lists?.[0];
+  expect(list?.tagName).toBe("UL");
+  expect([...(list?.children ?? [])].map((i) => i.tagName)).toEqual(
+    Array(items).fill("LI"),
+  );
+  expect(region?.querySelectorAll(".bi")).toHaveLength(items);
+  expect(region?.querySelector('[role="row"], [role="cell"]')).toBeNull();
+}
+
+test("under a table row the panel is one row whose one cell spans every column, holding a labelled region with its own list", () => {
+  const page = render([counted("a", 3), counted("b", 1)], [waiting], false, {
+    building: opened({}),
+  });
+  const columns = page.querySelectorAll('[role="columnheader"]').length;
+  expect(columns).toBe(5);
+  const wrap = page.querySelector('[data-env="env_a"]')?.nextElementSibling;
+  expect(wrap?.getAttribute("role")).toBe("row");
+  const cells = wrap?.querySelectorAll('[role="cell"]');
+  expect(cells).toHaveLength(1);
+  expect(cells?.[0]?.getAttribute("aria-colspan")).toBe(String(columns));
+  expect(cells?.[0]?.firstElementChild).toBe(panelOf(page));
+  expectRegion(page, "a", 4);
+});
+
+test("an idle name's panel is the same region and list, with no table row or cell around it", () => {
+  const page = render([counted("a", 2), counted("b", 0)], [], false, {
+    building: opened({}),
+  });
+  const wrap = page.querySelector(
+    '[data-key="idle-env_a"]',
+  )?.nextElementSibling;
+  expect(wrap?.hasAttribute("role")).toBe(false);
+  expect(wrap?.querySelector("[role]")).toBe(panelOf(page));
+  expectRegion(page, "a", 4);
+});
+
 test("an idle name's panel follows its name in the names list, breaking the flow", () => {
   const page = render([counted("a", 2), counted("b", 0)], [], false, {
     building: opened({}),
@@ -1547,7 +1597,7 @@ test("the State column: the status is the primary line beside its glyph, the acc
     /\.sub,\n\.st \.acct \{[^}]*font-size: 12px;[^}]*line-height: 16px;[^}]*color: var\(--color-ink-3\);/,
   );
   expect(css).toMatch(
-    /\.sub \.lm,\n\.st \.acct \.lm \{[^}]*width: 11px;[^}]*height: 11px;[^}]*opacity: 0\.55;/,
+    /\.sub \.lm,\n\.acct \.lm \{[^}]*width: 11px;[^}]*height: 11px;[^}]*opacity: 0\.55;/,
   );
   // a failure's reason stays 13px ink-2
   expect(css).toMatch(
@@ -1585,6 +1635,35 @@ test("live glyphs breathe, the lookup's glyph turns and skeletons pulse, each fr
   expect(reduced).toMatch(
     /@keyframes fx-leave--panel \{\s*to \{\s*opacity: 0;\s*\}/,
   );
+});
+
+test("live glyphs keep one beat per state: a glyph made later starts where one made earlier already is", () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  try {
+    for (const [live, period] of [
+      ["running", 2_000],
+      ["waiting", 3_600],
+    ] as const) {
+      // where a glyph is in its cycle `ran` ms after it was made
+      const phase = (el: SVGElement, ran: number) => {
+        const delay = Number.parseFloat(el.style.animationDelay);
+        expect(delay).toBeLessThanOrEqual(0);
+        expect(delay).toBeGreaterThan(-period);
+        return (-delay + ran) % period;
+      };
+      const first = icon("play", undefined, live);
+      vi.advanceTimersByTime(5_300);
+      const later = icon("clock", undefined, live);
+      expect(phase(later, 0)).toBeCloseTo(phase(first, 5_300));
+    }
+    // only the run states share a beat
+    expect(icon("refresh", undefined, "spin").style.animationDelay).toBe("");
+    expect(icon("check").style.animationDelay).toBe("");
+    // a paused glyph would fall off the beat a glyph made later joins
+    expect(css).not.toMatch(/\[data-hidden\] \.ic\.(running|waiting)/);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("the panel opens in 200ms and closes in 150ms on its height and opacity, and the chip's hover is gated to a pointer that hovers", () => {

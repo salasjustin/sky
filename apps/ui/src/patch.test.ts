@@ -133,3 +133,24 @@ test("an animation attribute the page set survives a patch", () => {
   patch(root, h("div", {}, h("p", { class: "for" }, "2")));
   expect(p.hasAttribute("data-fx-flash")).toBe(true);
 });
+
+test("an element keeps the animation delay it started with while its class stays, and takes the new one when its class changes", () => {
+  const glyph = (cls: string, delay: string, left: string) => {
+    // an SVG glyph, as the live run glyphs are
+    const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    el.setAttribute("class", cls);
+    el.style.animationDelay = delay;
+    el.style.left = left;
+    return h("div", {}, el);
+  };
+  root.append(glyph("ic running", "-400ms", "1%").firstChild as Node);
+  const i = root.firstElementChild as SVGElement;
+  // a later render computes a later delay: applying it would put a running animation off its beat
+  patch(root, glyph("ic running", "-900ms", "2%"));
+  expect(root.firstElementChild).toBe(i);
+  expect(i.style.animationDelay).toBe("-400ms");
+  expect(i.style.left).toBe("2%");
+  // a new class starts a new animation, which the new delay times
+  patch(root, glyph("ic waiting", "-1500ms", "2%"));
+  expect(i.style.animationDelay).toBe("-1500ms");
+});

@@ -12,6 +12,7 @@ import {
   selectedValue,
 } from "./accounts.js";
 import type { EnvironmentRow } from "./model.js";
+import { livePhase } from "./motion.js";
 import type { Item, Mark, Overview, Segment } from "./overview.js";
 import { WINDOW_MS } from "./overview.js";
 import { listen } from "./patch.js";
@@ -108,6 +109,8 @@ export function icon(name: IconName, size?: number, live?: Live) {
   el.setAttribute("viewBox", "0 0 24 24");
   el.setAttribute("class", `ic i-${name}${live ? ` ${live}` : ""}`);
   el.setAttribute("aria-hidden", "true");
+  if (live === "running" || live === "waiting")
+    el.style.animationDelay = livePhase(live);
   if (size) {
     el.setAttribute("width", String(size));
     el.setAttribute("height", String(size));
@@ -400,16 +403,17 @@ export type EnvView = {
   /** The figure an environment's chip shows: the last answer's count, else the row's own. */
   countOf: (env: EnvironmentRow) => number;
   onToggleBuilding: (envId: string) => void;
-  /** Asks GitHub again: the refresh glyph and Try again. */
+  /** Asks again: the refresh glyph and Try again (GitHub's, or Sky's, which starts over from Sky's own read). */
   onCheckBuilding: (envId: string) => void;
 };
 
 /**
  * One open panel. `checking` while a GitHub lookup is out, its items Sky's own until it answers
- * (null before the first answer); then how the lookup went.
+ * (null before the first answer); then how the lookup went: `failed` is GitHub's failure (an answer
+ * whose lookup failed), `unloaded` Sky's own (a call to Sky that errored).
  */
 export type BuildingPanel = {
-  status: "checking" | "checked" | "failed" | "no-connector";
+  status: "checking" | "checked" | "failed" | "unloaded" | "no-connector";
   items: BuildingItem[] | null;
   /** The last good lookup's time, for "Last known". */
   lookedUpAt: string | null;
@@ -775,7 +779,7 @@ function buildingItem(it: BuildingItem, checking: boolean, now: number) {
   );
   const prState = pr?.state ? PR_STATE[pr.state] : null;
   return h(
-    "div",
+    "li",
     {
       class: `bi${it.landed ? " ld" : ""}${pr ? "" : " np"}`,
       "data-key": `it-${it.agentId}`,
@@ -847,8 +851,12 @@ function statusLine(env: EnvironmentRow, p: BuildingPanel, v: EnvView) {
         "PR details need the GitHub connector",
       ),
     );
-  if (p.status === "failed") {
-    const last = p.lookedUpAt === null ? null : Date.parse(p.lookedUpAt);
+  if (p.status === "failed" || p.status === "unloaded") {
+    // only GitHub's failure has a last good lookup to show
+    const last =
+      p.status === "unloaded" || p.lookedUpAt === null
+        ? null
+        : Date.parse(p.lookedUpAt);
     return h(
       "div",
       { class: "pst f" },
@@ -859,7 +867,9 @@ function statusLine(env: EnvironmentRow, p: BuildingPanel, v: EnvView) {
           "span",
           { class: "lbl" },
           icon("alert-triangle"),
-          "Couldn't reach GitHub",
+          p.status === "unloaded"
+            ? "Couldn't load this from Sky"
+            : "Couldn't reach GitHub",
         ),
         last === null
           ? null
@@ -906,18 +916,20 @@ function statusLine(env: EnvironmentRow, p: BuildingPanel, v: EnvView) {
 }
 
 /**
- * An environment's open panel: the status line, then its items as the API orders them. Landed ones
- * wait for GitHub's answer; an answer with nothing says so. `tag` is `li` under a table row, `div`
- * in the idle names; the wrapper's one grid row is what opens and closes its height.
+ * An environment's open panel: a region named for it, its status line, then its items as the API
+ * orders them, as a list of their own. Landed ones wait for GitHub's answer; an answer with nothing
+ * says so. Under a table row (`columns` given) it is a row whose one cell spans every column, so it
+ * reads as its own content rather than as table data; in the idle names it is a plain block. The
+ * wrapper's one grid row is what opens and closes its height.
  */
-function buildingPanel(env: EnvironmentRow, v: EnvView, tag: "li" | "div") {
+function buildingPanel(env: EnvironmentRow, v: EnvView, columns?: number) {
   const p = v.building.get(env.id);
   if (!p) return null;
   const checking = p.status === "checking";
   const items = (p.items ?? []).filter((i) => !(checking && i.landed));
-  const inRow = tag === "li";
+  const inRow = columns !== undefined;
   return h(
-    tag,
+    inRow ? "li" : "div",
     {
       class: "pnw",
       role: inRow ? "row" : undefined,
@@ -925,12 +937,17 @@ function buildingPanel(env: EnvironmentRow, v: EnvView, tag: "li" | "div") {
     },
     h(
       "div",
-      { class: "pni", role: inRow ? "cell" : undefined },
+      {
+        class: "pni",
+        role: inRow ? "cell" : undefined,
+        "aria-colspan": inRow ? String(columns) : undefined,
+      },
       h(
         "section",
         {
           class: "pn",
           id: panelId(env.id),
+          role: "region",
           "aria-label": `Building on ${env.name}`,
           "aria-busy": checking ? "true" : undefined,
         },
@@ -938,7 +955,14 @@ function buildingPanel(env: EnvironmentRow, v: EnvView, tag: "li" | "div") {
         p.items !== null && !checking && items.length === 0
           ? h("p", { class: "nil" }, "Nothing building")
           : null,
-        ...items.map((i) => buildingItem(i, checking, v.now)),
+        // role="list" kept explicit: Safari drops list semantics from a list styled without markers
+        items.length > 0
+          ? h(
+              "ul",
+              { class: "bl", role: "list" },
+              ...items.map((i) => buildingItem(i, checking, v.now)),
+            )
+          : null,
       ),
     ),
   );
@@ -1086,21 +1110,24 @@ export function environmentsView(v: EnvView) {
   // and the lane (a drawing) stays out of it, its header too
   const head = (text: string, cls = "") =>
     h("div", { class: cls, role: "columnheader" }, text);
+  const heads = [
+    head("Environment"),
+    head("PM"),
+    head("State"),
+    head("For", "r"),
+    h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
+    head("Actions", "sr"),
+  ];
+  // what an open panel's one cell spans
+  const columns = heads.filter(
+    (e) => e.getAttribute("role") === "columnheader",
+  ).length;
   const table =
     showBlocked || showRunning
       ? h(
           "div",
           { role: "table", "aria-label": "Environments", "data-key": "table" },
-          h(
-            "div",
-            { class: "grid cols", role: "row" },
-            head("Environment"),
-            head("PM"),
-            head("State"),
-            head("For", "r"),
-            h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
-            head("Actions", "sr"),
-          ),
+          h("div", { class: "grid cols", role: "row" }, ...heads),
           showBlocked
             ? h(
                 "ul",
@@ -1112,7 +1139,7 @@ export function environmentsView(v: EnvView) {
                 },
                 ...overview.blocked.flatMap((i) => [
                   itemRow(i, v),
-                  buildingPanel(i.env, v, "li"),
+                  buildingPanel(i.env, v, columns),
                 ]),
               )
             : null,
@@ -1130,7 +1157,7 @@ export function environmentsView(v: EnvView) {
                   { class: "rows", role: "presentation" },
                   ...overview.running.flatMap((i) => [
                     itemRow(i, v),
-                    buildingPanel(i.env, v, "li"),
+                    buildingPanel(i.env, v, columns),
                   ]),
                 ),
               )
@@ -1164,7 +1191,7 @@ export function environmentsView(v: EnvView) {
                   v.control?.envId === e.id ? control(e, v) : null,
                 ),
               ),
-              buildingPanel(e, v, "div"),
+              buildingPanel(e, v),
             ]),
           ),
         )

@@ -393,9 +393,11 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                     else void openBuilding(id);
                   },
                   onCheckBuilding: (id) => {
-                    // the press takes its own button away while GitHub is asked
+                    // the press takes its own button away while Sky and GitHub are asked
                     pendingFocus = `cnt-${id}`;
-                    void checkBuilding(id);
+                    const p = panels.get(id);
+                    if (p?.status === "unloaded") void readBuilding(id, p);
+                    else void checkBuilding(id);
                   },
                   onRetryControl: () => {
                     if (!retryEnv) return;
@@ -697,11 +699,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       });
     }
 
-    /**
-     * Opens a panel: Sky's own answer first, so the branches, run states and numbers show at once,
-     * then GitHub's. An environment with no connector is never sent to GitHub.
-     */
-    async function openBuilding(id: string) {
+    /** Opens a panel and reads it. */
+    function openBuilding(id: string) {
       const p: Panel = {
         status: "checking",
         items: null,
@@ -712,23 +711,39 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       };
       panels.set(id, p);
       scrollTo = id;
+      return readBuilding(id, p);
+    }
+
+    /**
+     * Sky's own answer first, so the branches, run states and numbers show at once, then GitHub's.
+     * An environment with no connector is never sent to GitHub, and a panel Sky couldn't answer
+     * waits for nothing more.
+     */
+    async function readBuilding(id: string, p: Panel) {
+      const mine = ++p.asks;
+      p.status = "checking";
       render();
-      // a failed first read leaves GitHub's answer to fill the panel
       const first = await api.building(id, false).catch(() => null);
-      if (panels.get(id) !== p) return;
-      if (first) {
-        take(p, id, first);
-        if (first.lookup === "no-connector") {
-          p.status = "no-connector";
-          render("data");
-          return;
-        }
+      if (panels.get(id) !== p || p.asks !== mine) return;
+      if (!first) {
+        p.status = "unloaded";
         render("data");
+        return;
       }
+      take(p, id, first);
+      if (first.lookup === "no-connector") {
+        p.status = "no-connector";
+        render("data");
+        return;
+      }
+      render("data");
       await checkBuilding(id);
     }
 
-    /** Asks GitHub through Sky; the panel says how that went. Only the latest ask lands. */
+    /**
+     * Asks GitHub through Sky; the panel says how that went: GitHub's failure is an answer whose
+     * lookup failed, a call that errored is Sky's. Only the latest ask lands.
+     */
     async function checkBuilding(id: string) {
       const p = panels.get(id);
       if (!p) return;
@@ -739,11 +754,13 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       if (panels.get(id) !== p || p.asks !== mine) return;
       if (answer) take(p, id, answer);
       p.status =
-        answer === null || answer.lookup === "failed"
-          ? "failed"
-          : answer.lookup === "no-connector"
-            ? "no-connector"
-            : "checked";
+        answer === null
+          ? "unloaded"
+          : answer.lookup === "failed"
+            ? "failed"
+            : answer.lookup === "no-connector"
+              ? "no-connector"
+              : "checked";
       if (p.status === "checked") p.checkedAt = now();
       render("data");
     }

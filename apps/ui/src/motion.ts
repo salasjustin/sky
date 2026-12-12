@@ -16,6 +16,22 @@ export type Cause = "user" | "data" | "link" | "tick" | "silent";
 /** A node on its way out is removed after this, should its exit animation never end. */
 const LEAVE_MS = 1_000;
 
+/** A live run glyph's cycle: `--duration-run` and `--duration-wait` in the stylesheet. */
+const LIVE_PERIOD = { running: 2_000, waiting: 3_600 } as const;
+
+// the one clock every live glyph keeps time by, started once when the page loads
+const LIVE_ORIGIN = performance.now();
+
+/**
+ * The `animation-delay` for a live glyph made now: negative, so it starts at the point in its cycle
+ * every glyph of its state made earlier has reached, and all of them pulse as one.
+ */
+export function livePhase(state: keyof typeof LIVE_PERIOD) {
+  const period = LIVE_PERIOD[state];
+  const into = (((performance.now() - LIVE_ORIGIN) % period) + period) % period;
+  return `${-into}ms`;
+}
+
 export const reducedMotion = () =>
   typeof matchMedia === "function" &&
   matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -157,10 +173,10 @@ export function motionHooks(
       }
       if (node.matches(".lostwrap, .pnw")) mark(node, "enter");
       else if (cause === "data" && node.matches(".cnt")) mark(node, "flash");
-      // what an answer brings into a panel (an item, a title or a state where a skeleton was) fades in
+      // what an answer brings into a panel (its first items, an item, a title or a state where a skeleton was) fades in
       else if (
         cause === "data" &&
-        node.matches(".bi, .pr, .bps") &&
+        node.matches(".bl, .bi, .pr, .bps") &&
         parent instanceof Element &&
         parent.closest(".pn")
       )

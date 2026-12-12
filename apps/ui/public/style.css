@@ -694,6 +694,43 @@ section[data-fx-enter] {
 .envn {
   overflow-wrap: anywhere;
 }
+/* what an environment is building: the count after its name, a disclosure for the panel under its row */
+.cnt {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  margin: -1px 0 0 2px;
+  border-radius: var(--radius);
+  background: var(--color-tint);
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  flex: none;
+  transition: background-color var(--duration-out) ease;
+}
+.cnt .ic {
+  width: 14px;
+  height: 14px;
+  color: var(--color-ink-2);
+}
+.cnt[aria-expanded="true"] {
+  background: var(--color-line);
+}
+@media (hover: hover) {
+  .cnt:hover {
+    background: var(--color-line);
+  }
+}
+.cnt[data-fx-flash] {
+  animation: fx-flash var(--duration-flash) var(--ease-out);
+}
+.idl .cnt {
+  margin: 0;
+}
 .nb {
   display: inline-flex;
   align-items: center;
@@ -766,13 +803,13 @@ section[data-fx-enter] {
   height: 14px;
 }
 .sub .lm,
-.st .acct .lm {
+.acct .lm {
   width: 11px;
   height: 11px;
   opacity: 0.55;
 }
 .sub .lim .ic,
-.st .acct .lim .ic {
+.acct .lim .ic {
   width: 12px;
   height: 12px;
 }
@@ -821,43 +858,6 @@ svg.i-play path {
   }
 }
 
-/* what an environment is building: the count after its name, a disclosure for the panel under its row */
-.cnt {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 8px;
-  margin: -1px 0 0 2px;
-  border-radius: var(--radius);
-  background: var(--color-tint);
-  color: var(--color-ink);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 18px;
-  flex: none;
-  transition: background-color var(--duration-out) ease;
-}
-.cnt .ic {
-  width: 14px;
-  height: 14px;
-  color: var(--color-ink-2);
-}
-.cnt[aria-expanded="true"] {
-  background: var(--color-line);
-}
-@media (hover: hover) {
-  .cnt:hover {
-    background: var(--color-line);
-  }
-}
-.cnt[data-fx-flash] {
-  animation: fx-flash var(--duration-flash) var(--ease-out);
-}
-.idl .cnt {
-  margin: 0;
-}
 /* the wrapper's one grid row is what opens and closes the panel's height */
 .pnw {
   display: grid;
@@ -937,10 +937,6 @@ svg.i-play path {
 .pst .btn {
   height: 32px;
 }
-.at .tip {
-  left: 0;
-  transform-origin: bottom left;
-}
 /* the refresh glyph is bare; its tap area is an invisible 44px square */
 .gb {
   position: relative;
@@ -972,9 +968,6 @@ svg.i-play path {
   min-height: 40px;
   font-size: 13px;
   color: var(--color-ink-2);
-}
-.bi:not(.ld) + .ld {
-  margin-top: 8px;
 }
 .tx {
   min-width: 0;
@@ -1067,10 +1060,6 @@ svg.i-play path {
   justify-self: end;
   white-space: nowrap;
 }
-.when .tip {
-  right: 0;
-  transform-origin: bottom right;
-}
 /* a landed item reads one step lighter on every cell; size and weight stay */
 .ld,
 .ld .br,
@@ -1086,6 +1075,9 @@ svg.i-play path {
 .ld .pr:focus-visible {
   text-decoration-color: var(--color-ink-3);
 }
+.bi:not(.ld) + .ld {
+  margin-top: 8px;
+}
 .sk {
   display: block;
   height: 12px;
@@ -1096,17 +1088,16 @@ svg.i-play path {
 .sk-t {
   width: 60%;
 }
-/* a hidden tab pauses them, as it does the Live ring */
-[data-hidden] .ic.running,
-[data-hidden] .ic.waiting,
+/* a hidden tab pauses them, as it does the Live ring; not the run glyphs, which a pause would put off
+   the page's one beat that a glyph made later joins */
 [data-hidden] .ic.spin,
 [data-hidden] .sk {
   animation-play-state: paused;
 }
-.bi:nth-child(3n) .sk-t {
+.bi:nth-child(3n + 2) .sk-t {
   width: 44%;
 }
-.bi:nth-child(3n + 1) .sk-t {
+.bi:nth-child(3n) .sk-t {
   width: 30%;
 }
 .sk-s {
@@ -1618,6 +1609,14 @@ svg.i-play path {
 .rem .tip {
   left: 0;
   transform-origin: bottom left;
+}
+.at .tip {
+  left: 0;
+  transform-origin: bottom left;
+}
+.when .tip {
+  right: 0;
+  transform-origin: bottom right;
 }
 .tt:hover .tip,
 .tt:focus .tip,

@@ -62,7 +62,22 @@ function place(parent: Movable, node: Node, ref: Node | null) {
   else parent.insertBefore(node, ref);
 }
 
+/**
+ * A running CSS animation's delay is read once, when the animation starts (the node went in, or its
+ * class changed): a later render's delay would only move it off the beat it started on.
+ */
+function keepDelay(el: Element, next: Element) {
+  if (!(el instanceof HTMLElement || el instanceof SVGElement)) return;
+  if (!(next instanceof HTMLElement || next instanceof SVGElement)) return;
+  const started = el.style.animationDelay;
+  // the attribute, not className: an SVG element's className is an object
+  const same = el.getAttribute("class") === next.getAttribute("class");
+  if (started && next.style.animationDelay && same)
+    next.style.animationDelay = started;
+}
+
 function attributes(el: Element, next: Element, hooks: Hooks) {
+  keepDelay(el, next);
   let changed = false;
   for (const { name } of [...el.attributes])
     if (!next.hasAttribute(name) && !name.startsWith(FX)) {

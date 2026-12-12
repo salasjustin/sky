@@ -47,7 +47,7 @@ type World = {
   failEnvWrite: boolean;
   streamOn: boolean;
   pipes: Pipe[];
-  /** What `GET /v1/environments/:id/building` answers; a throw is a 500. */
+  /** What `GET /v1/environments/:id/building` answers; a throw is a 500, a `TypeError` the network failing. */
   building?: (id: string, wait: boolean) => unknown;
 };
 
@@ -218,7 +218,8 @@ function fakeFetch(w: World) {
               building[2] === "true",
             ),
           );
-        } catch {
+        } catch (e) {
+          if (e instanceof TypeError) throw e;
           return json({ error: { code: "boom", message: "no" } }, 500);
         }
       }
@@ -2141,6 +2142,39 @@ test("panels open one or several at a time, as the person chooses", async () => 
   );
 });
 
+test.each([
+  ["wide", false],
+  ["phone", true],
+])(
+  "at %s width a panel is a region holding its own list, spanning the table under a row",
+  async (_, phone) => {
+    viewport(phone);
+    const w = countedWorld(() =>
+      building([prItem(1, "running", {}), prItem(2, "finished", {})]),
+    );
+    signedIn(w);
+    await vi.waitFor(() => expect(key("cnt-env_c")).not.toBeNull());
+    click("cnt-env_a");
+    click("cnt-env_c");
+    await vi.waitFor(() =>
+      expect(panel("env_c")?.querySelectorAll(".bi")).toHaveLength(2),
+    );
+    for (const id of ["env_a", "env_c"]) {
+      const region = panel(id);
+      expect(region?.getAttribute("role")).toBe("region");
+      expect(region?.getAttribute("aria-label")).toMatch(/^Building on /);
+      expect(key(`cnt-${id}`)?.getAttribute("aria-controls")).toBe(region?.id);
+      expect(region?.querySelectorAll('[role="list"] > li.bi')).toHaveLength(2);
+    }
+    const cell = panel("env_a")?.parentElement;
+    expect(cell?.getAttribute("role")).toBe("cell");
+    expect(cell?.getAttribute("aria-colspan")).toBe(
+      String(document.querySelectorAll('[role="columnheader"]').length),
+    );
+    expect(panel("env_c")?.closest('[role="row"], [role="cell"]')).toBeNull();
+  },
+);
+
 test("GitHub unreachable keeps the last known items with their time, and Try again asks again", async () => {
   let fail = true;
   const w = countedWorld((_id, wait) =>
@@ -2161,6 +2195,7 @@ test("GitHub unreachable keeps the last known items with their time, and Try aga
   expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toContain(
     "Last known 15 min ago",
   );
+  expect(panel("env_a")?.textContent).not.toContain("from Sky");
   fail = false;
   click("retry-env_a");
   await vi.waitFor(() =>
@@ -2173,18 +2208,68 @@ test("GitHub unreachable keeps the last known items with their time, and Try aga
   expect(document.activeElement).toBe(key("cnt-env_a"));
 });
 
-test("a lookup that errors reads as GitHub unreachable", async () => {
-  const w = countedWorld((_id, wait) => {
-    if (wait) throw new Error("down");
-    return building([prItem(1, "running", {})]);
-  });
-  signedIn(w);
-  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
-  click("cnt-env_a");
-  await vi.waitFor(() =>
-    expect(key("retry-env_a")?.textContent).toBe("Try again"),
-  );
-});
+const failures = [
+  ["an HTTP error", () => new Error("down")],
+  ["a network error", () => new TypeError("fetch failed")],
+] as const;
+
+const SKY_LINE = "Couldn't load this from Sky";
+
+test.each(failures)(
+  "Sky's own read failing with %s says Sky couldn't load it, waits for nothing from GitHub, and Try again starts over from Sky's read",
+  async (_, error) => {
+    let fail = true;
+    const w = countedWorld((_id, wait) => {
+      if (fail && !wait) throw error();
+      return building([prItem(1, "running", {})]);
+    });
+    const calls = signedIn(w);
+    await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+    click("cnt-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toBe(
+        SKY_LINE,
+      ),
+    );
+    expect(panel("env_a")?.textContent).not.toContain("GitHub");
+    expect(key("retry-env_a")?.textContent).toBe("Try again");
+    expect(lookups(calls)).toEqual(["env_a/building?wait=false"]);
+    fail = false;
+    click("retry-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+        "Checked just now",
+      ),
+    );
+    expect(lookups(calls)).toEqual([
+      "env_a/building?wait=false",
+      "env_a/building?wait=false",
+      "env_a/building?wait=true",
+    ]);
+    expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(1);
+  },
+);
+
+test.each(failures)(
+  "Sky's lookup call failing with %s is Sky's failure, not GitHub's",
+  async (_, error) => {
+    const w = countedWorld((_id, wait) => {
+      if (wait) throw error();
+      return building([prItem(1, "running", {})]);
+    });
+    signedIn(w);
+    await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+    click("cnt-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toBe(
+        SKY_LINE,
+      ),
+    );
+    expect(panel("env_a")?.textContent).not.toContain("Couldn't reach GitHub");
+    // what Sky already had stays
+    expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(1);
+  },
+);
 
 test("an environment with no connector asks GitHub nothing, and says what it needs", async () => {
   const w = countedWorld(() =>

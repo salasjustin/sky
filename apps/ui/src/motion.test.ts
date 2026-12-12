@@ -337,14 +337,16 @@ test("a panel enters on its own grid row and leaves the same way; what an answer
   update(chipRow("3"), "data");
   update(chipRow("3", panelOf()), "user");
   expect(has(".pnw", "enter")).toBe(true);
+  const item = (n: number) =>
+    h("li", { class: "bi", "data-key": `it-agt_${n}` }, "item");
+  // the first answer brings the list itself; a later one, an item into it
+  update(chipRow("3", panelOf(h("ul", { class: "bl" }, item(1)))), "data");
+  expect(has(".bl", "fade")).toBe(true);
   update(
-    chipRow(
-      "3",
-      panelOf(h("div", { class: "bi", "data-key": "it-agt_1" }, "item")),
-    ),
+    chipRow("3", panelOf(h("ul", { class: "bl" }, item(1), item(2)))),
     "data",
   );
-  expect(has(".bi", "fade")).toBe(true);
+  expect(has('[data-key="it-agt_2"]', "fade")).toBe(true);
   // the closing panel stays for its exit, out of reach
   vi.spyOn(Element.prototype, "getAnimations").mockReturnValue([
     {} as Animation,
