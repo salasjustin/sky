@@ -71,7 +71,7 @@ export const GithubUrl = z
   .string()
   .refine((raw) => githubHrefOf(raw) !== null, {
     message:
-      "expected a https://github.com/ URL with no userinfo, port, whitespace, control characters or '\\'",
+      "expected an https://github.com/ URL with no userinfo, port, whitespace, control characters or '\\'",
   })
   .overwrite((raw) => githubHrefOf(raw) ?? raw);
 
