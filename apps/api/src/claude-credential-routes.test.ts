@@ -151,25 +151,15 @@ test("an order that leaves credentials out ranks the ones it names first, and th
     "api-key",
     "work",
   ]);
-  // only the rows it named are stored: a key nobody ranked stays unranked, below every subscription
-  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
-    "api-key",
-    "work",
-  ]);
   // a later partial order moves one row to the top and leaves the others where they stood
   const second = await putOrder(["api-key:backup"]);
   // the named row, and the rows already ranked, which keep their place after it; the unranked stay unranked
-  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
-    "api-key",
-    "api-key:backup",
-    "work",
-  ]);
-  // the named row, and the rows already ranked, which keep their place after it; the unranked stay unranked
-  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
-    "api-key",
-    "api-key:backup",
-    "work",
-  ]);
+  expect(second.status).toBe(200);
+  expect(storedWeightsByName()).toEqual({
+    "api-key:backup": 100,
+    work: 80,
+    "api-key": 60,
+  });
   expect(await second.json()).toEqual({
     order: ["api-key:backup", "work", "api-key", "default", "personal"],
   });
