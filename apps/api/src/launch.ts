@@ -1242,18 +1242,29 @@ export function createLauncher({
           ),
         );
       }
-      // an environment pinned to the Google account or the Gemini key signs agy in with that one, which
-      // the runner would otherwise pick by its own order (the token first) when both are held
+      // an environment pinned to the Google account or the Gemini key signs agy in with that one only,
+      // never the other (the Gemini key is pay-per-use); unpinned, the runner picks by its own order
       const pin = assignmentOf(launch.envId)?.claudeCredential;
-      const [wanted, other] =
-        pin === GOOGLE_CREDENTIAL
-          ? [AGY_OAUTH_SECRET, GEMINI_API_SECRET]
-          : pin === GEMINI_KEY_CREDENTIAL
-            ? [GEMINI_API_SECRET, AGY_OAUTH_SECRET]
-            : [undefined, undefined];
-      if (wanted && other && (envVars.has(wanted) || envSecrets.has(wanted))) {
+      if (pin === GOOGLE_CREDENTIAL || pin === GEMINI_KEY_CREDENTIAL) {
+        const [wanted, other] =
+          pin === GOOGLE_CREDENTIAL
+            ? [AGY_OAUTH_SECRET, GEMINI_API_SECRET]
+            : [GEMINI_API_SECRET, AGY_OAUTH_SECRET];
+        if (!envVars.has(wanted) && !envSecrets.has(wanted)) {
+          throw new CodexLaunchError(
+            withSwitch(
+              `agy_unavailable: this environment is assigned ${pin}, which needs the ${wanted} secret it doesn't have; set it with sky secret set ${env.name} ${wanted}, or assign the environment another credential`,
+              env.name,
+              "claude-code",
+            ),
+          );
+        }
         envVars.delete(other);
         envSecrets.delete(other);
+        db.update(runs)
+          .set({ claudeCredential: pin })
+          .where(eq(runs.id, launch.runId))
+          .run();
       }
       log(`launching ${launch.runId}: runtime ${runtime}`);
     } else {

@@ -280,7 +280,7 @@ export function loadConfig(
   problems.push(
     ...named.invalid.map(
       (variable) =>
-        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is CLAUDE_CODE_OAUTH_TOKEN) or "pool"`,
+        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is CLAUDE_CODE_OAUTH_TOKEN), "pool" or "google" (the Google account's)`,
     ),
   );
   problems.push(
@@ -292,7 +292,7 @@ export function loadConfig(
   problems.push(
     ...emails.invalid.map(
       (variable) =>
-        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is the variable without a name) or "pool"`,
+        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is the variable without a name) or "pool", nor "google" (the Google account's) for a subscription`,
     ),
   );
   return { ok: false, message: `invalid config: ${problems.join("; ")}` };

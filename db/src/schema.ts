@@ -289,7 +289,7 @@ export const runs = sqliteTable(
     rollup: text({ mode: "json" }).$type<RunRollup>(),
     // names of the env secrets and envVars injected into the run; no CHECK, for the same reason as rollup
     secretNames: text("secret_names", { mode: "json" }).$type<string[]>(),
-    // the Claude credential the launch used, by name ("default", a subscription's name or "api-key"); null before it picks one. No CHECK, for the same reason as rollup
+    // the credential the launch used, by name ("default", a subscription's name or "api-key"; "google" or "gemini-api-key" for an agy run whose environment is assigned one); null before it picks one. No CHECK, for the same reason as rollup
     claudeCredential: text("claude_credential"),
     // the runtime ("claude-code", "codex", "fx" or "agy") the launch ran it on; null before it is resolved. No CHECK, for the same reason as rollup
     runtime: text({ enum: ["claude-code", "codex", "fx", "agy"] }),
