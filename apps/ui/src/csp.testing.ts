@@ -26,11 +26,28 @@ export function watchStyleAttribute() {
       record(name);
       remove.call(this, name);
     });
+  const setNode = Element.prototype.setAttributeNode;
+  const spyNode = vi
+    .spyOn(Element.prototype, "setAttributeNode")
+    .mockImplementation(function (this: Element, attr) {
+      record(attr.name, attr.value);
+      return setNode.call(this, attr);
+    });
+  const toggle = Element.prototype.toggleAttribute;
+  const spyToggle = vi
+    .spyOn(Element.prototype, "toggleAttribute")
+    .mockImplementation(function (this: Element, name, force) {
+      const adds = force ?? !this.hasAttribute(name);
+      record(name, adds ? "" : undefined);
+      return toggle.call(this, name, force);
+    });
   return {
     writes,
     stop() {
       spySet.mockRestore();
       spyRemove.mockRestore();
+      spyNode.mockRestore();
+      spyToggle.mockRestore();
     },
   };
 }

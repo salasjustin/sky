@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { expect, test } from "vitest";
-import { Agent, agentBranch, BranchName } from "./agent.js";
+import { Agent, agentBranch, BranchName, githubHrefOf } from "./agent.js";
 
 const agent = {
   id: "agt_7",
@@ -77,6 +77,53 @@ test("a pull request's url is a https://github.com one, so no other href is ever
       Agent.safeParse({ ...agent, pullRequest: { number: 42, url } }).success,
     ).toBe(false);
   }
+});
+
+// each one reads as github.com to a lax parser or a human, and none is a plain https://github.com link
+const NOT_PLAIN_GITHUB_URLS = [
+  "https://github.com\\@evil.com/x",
+  "https:github.com/x",
+  "https://evil.com@github.com/x",
+  "https://u@github.com/x",
+  "https://@github.com/x",
+  "https://github.com:8443/x",
+  "https://github.com:443/x",
+  " https://github.com/x",
+  "https://github.com/x ",
+  "\thttps://github.com/x",
+  "https://github.com/x\n",
+  "https://git\thub.com/x",
+  "https://github.com/\nx",
+  "https://github.com/a b",
+  "HTTPS://github.com/x",
+  "https://GitHub.com/x",
+  "https://github.com./x",
+];
+
+test.each(NOT_PLAIN_GITHUB_URLS)("githubHrefOf refuses %j", (raw) => {
+  expect(githubHrefOf(raw)).toBeNull();
+});
+
+test.each(NOT_PLAIN_GITHUB_URLS)(
+  "a pull request url of %j fails the Agent schema",
+  (url) => {
+    expect(
+      Agent.safeParse({ ...agent, pullRequest: { number: 7, url } }).success,
+    ).toBe(false);
+  },
+);
+
+test.each([
+  ["https://github.com/org/repo/pull/7", "https://github.com/org/repo/pull/7"],
+  ["https://github.com", "https://github.com/"],
+  ["https://github.com/o/r/../x", "https://github.com/o/x"],
+  ["https://github.com?q=1", "https://github.com/?q=1"],
+])("githubHrefOf serves %j as %j", (raw, href) => {
+  expect(githubHrefOf(raw)).toBe(href);
+  expect(
+    Agent.parse({ ...agent, pullRequest: { number: 7, url: raw } })
+      .pullRequest,
+  ).toEqual({ number: 7, url: href });
 });
 
 // git is the oracle: outside any repo, so `@{-1}`-style names can't expand to a real branch

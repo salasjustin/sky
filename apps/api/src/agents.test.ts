@@ -2224,6 +2224,26 @@ test("a run that ends with a pull request whose url isn't a https://github.com o
   expect((await getAgent(agent.id)).body.pullRequest).toBeNull();
 });
 
+test("a stored pull request whose url isn't a https://github.com one is served by neither GET nor the list", async () => {
+  const { agent } = await endedWith("run.finished", publishedTo(7));
+  // control: the stored GitHub one is served, so a null below is the url rule and not a broken read
+  expect((await getAgent(agent.id)).body.pullRequest).toEqual({
+    number: 7,
+    url: "https://github.com/acme/kru/pull/7",
+  });
+  for (const url of ["javascript:alert(1)", "https://evil.io/acme/kru/pull/7"]) {
+    db.$client
+      .prepare("update agents set pr_url = ? where id = ?")
+      .run(url, agent.id);
+    expect((await getAgent(agent.id)).body.pullRequest).toBeNull();
+    const list = await app.request("/v1/agents", { headers: auth });
+    const listed = ((await list.json()) as { data: { id: string }[] }).data;
+    expect(listed.find((a) => a.id === agent.id)).toMatchObject({
+      pullRequest: null,
+    });
+  }
+});
+
 test("an agent with no pull request shows pullRequest null", async () => {
   const { agent } = await endedWith("run.finished", rollupWith("x"));
   expect((await getAgent(agent.id)).body.pullRequest).toBeNull();

@@ -427,6 +427,57 @@ test("a live glyph put in 200ms after it was made pulses with one put in as it w
   expect(phase(lateWaiting, 3_600)).toBeCloseTo(phase(waiting, 3_600));
 });
 
+/** A live glyph in `root` whose `getAnimations` answers `anims`. */
+function glyphAnimating(anims: unknown[]) {
+  const glyph = icon("play", undefined, "running");
+  root.append(glyph);
+  vi.spyOn(glyph, "getAnimations").mockReturnValue(anims as Animation[]);
+  return glyph;
+}
+
+const anim = (animationName: string, startTime: number | null) => ({
+  animationName,
+  startTime,
+  effect: { getTiming: () => ({ delay: 0 }) },
+});
+
+test("alignLive retimes only the live-* pulse, not another animation on the same glyph", () => {
+  const far = -1e6;
+  const entering = anim("fx-enter", far);
+  const pulse = anim("live-run", far);
+  glyphAnimating([entering, pulse]);
+  alignLive(root);
+  expect(entering.startTime).toBe(far);
+  expect(pulse.startTime).not.toBe(far);
+  expect(Number.isFinite(pulse.startTime)).toBe(true);
+});
+
+test("alignLive leaves a pulse within 1ms of the clock alone, and moves one 1ms or more off it", () => {
+  const pulse = anim("live-run", null);
+  glyphAnimating([pulse]);
+  alignLive(root);
+  const onClock = Number(pulse.startTime);
+  expect(Number.isFinite(onClock)).toBe(true);
+  for (const near of [onClock + 0.5, onClock - 0.5]) {
+    pulse.startTime = near;
+    alignLive(root);
+    expect(pulse.startTime).toBe(near);
+  }
+  for (const off of [onClock + 1.5, onClock - 1.5]) {
+    pulse.startTime = off;
+    alignLive(root);
+    expect(pulse.startTime).toBe(onClock);
+  }
+});
+
+test("alignLive puts a pending pulse, which has no start time yet, on the clock", () => {
+  const pending = anim("live-wait", null);
+  glyphAnimating([pending]);
+  alignLive(root);
+  expect(typeof pending.startTime).toBe("number");
+  expect(Number.isFinite(pending.startTime)).toBe(true);
+});
+
 test("a row moved where the browser has no moveBefore starts its pulse over, and goes back on the beat", () => {
   vi.useFakeTimers({ toFake: ["performance"] });
   const phase = fakeLiveAnimations();

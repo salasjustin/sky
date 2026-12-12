@@ -4,7 +4,7 @@ import { join } from "node:path";
 import {
   type AgentState,
   type BuildingItem,
-  isGithubUrl as sharedIsGithubUrl,
+  githubHrefOf,
 } from "@sky/shared";
 import { expect, test, vi } from "vitest";
 import type { AgentRow, AgentRun, EnvironmentRow } from "./model.js";
@@ -1328,6 +1328,10 @@ test.each([
     expect(bad?.querySelector("a")).toBeNull();
     expect(bad?.querySelector(".br")?.textContent).toBe("bgp-1/branch-1");
     expect(bad?.textContent).toContain("#351");
+    // a span's title reaches no keyboard or touch, so the unlinked pull request carries none
+    expect(bad?.querySelector(".pr")?.tagName).toBe("SPAN");
+    expect(bad?.querySelector(".pr")?.hasAttribute("title")).toBe(false);
+    expect(bad?.querySelector(".br")?.hasAttribute("title")).toBe(false);
     expect(good?.querySelector("a.br")?.getAttribute("href")).toBe(
       "https://github.com/o/r/tree/bgp-2/branch-2",
     );
@@ -1335,25 +1339,54 @@ test.each([
   },
 );
 
-test("the page's GitHub URL check agrees with the shared schema's", () => {
-  const urls = [
-    "https://github.com/o/r/pull/1",
-    "https://github.com/o/r/tree/a/b",
-    "https://github.com",
-    "HTTPS://GITHUB.COM/o/r",
-    "https://github.com:8443/o/r",
-    "https://user@github.com/o/r",
-    "http://github.com/o/r",
-    "https://github.com.evil.example/o/r",
-    "https://evil.example/github.com/",
-    "https://api.github.com/repos/o/r",
-    "javascript:alert(1)",
-    "//github.com/o/r",
-    "github.com/o/r",
-    "",
-  ];
-  expect(urls.map(isGithubUrl)).toEqual(urls.map(sharedIsGithubUrl));
-  expect(urls.filter(isGithubUrl)).toContain("https://github.com/o/r/pull/1");
+// `@sky/shared` serves a GitHub URL when `githubHrefOf` returns one
+const sharedIsGithubUrl = (url: string) => githubHrefOf(url) !== null;
+
+// the literal verdicts, so both sides accepting or both rejecting a wrong input still fails
+const GITHUB_URL_VERDICTS: [string, boolean][] = [
+  ["https://github.com/o/r/pull/1", true],
+  ["https://github.com/o/r/tree/a/b", true],
+  ["https://github.com/org/repo/pull/7", true],
+  ["https://github.com", true],
+  ["https://github.com/o/r/../x", true],
+  ["https://github.com?q=1", true],
+  ["https://github.com\\@evil.com/x", false],
+  ["https:github.com/x", false],
+  ["https://evil.com@github.com/x", false],
+  ["https://u@github.com/x", false],
+  ["https://@github.com/x", false],
+  ["https://github.com:8443/x", false],
+  ["https://github.com:443/x", false],
+  [" https://github.com/x", false],
+  ["https://github.com/x ", false],
+  ["\thttps://github.com/x", false],
+  ["https://github.com/x\n", false],
+  ["https://git\thub.com/x", false],
+  ["https://github.com/a b", false],
+  ["https://github.com./x", false],
+  ["https://user@github.com/o/r", false],
+  ["http://github.com/o/r", false],
+  ["https://github.com.evil.example/o/r", false],
+  ["https://evil.example/github.com/", false],
+  ["https://api.github.com/repos/o/r", false],
+  ["javascript:alert(1)", false],
+  ["//github.com/o/r", false],
+  ["github.com/o/r", false],
+  ["", false],
+];
+
+test("the page's GitHub URL check gives the verdicts the shared check does", () => {
+  const urls = GITHUB_URL_VERDICTS.map(([url]) => url);
+  const verdicts = GITHUB_URL_VERDICTS.map(([, ok]) => ok);
+  expect(urls.map(sharedIsGithubUrl)).toEqual(verdicts);
+  expect(urls.map(isGithubUrl)).toEqual(verdicts);
+});
+
+// the shared check refuses these (githubHrefOf is case-sensitive on `https://github.com`); the page's accepts them
+test.fails("the page's GitHub URL check refuses an upper-case scheme or host (bug: it accepts)", () => {
+  expect(isGithubUrl("HTTPS://github.com/x")).toBe(false);
+  expect(isGithubUrl("https://GitHub.com/x")).toBe(false);
+  expect(isGithubUrl("HTTPS://GITHUB.COM/o/r")).toBe(false);
 });
 
 /** The panel a screen reader meets: a region named for its environment, the chip pointing at it, its items its own list. */

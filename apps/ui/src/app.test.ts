@@ -2568,5 +2568,6 @@ test("after every render each live glyph's pulse, a panel's too, is set on the p
     return Number(anim?.startTime) + Number(anim?.effect?.getTiming().delay);
   });
   expect(origins.every(Number.isFinite)).toBe(true);
-  expect(new Set(origins).size).toBe(1);
+  // alignLive leaves a pulse within 1ms of the clock where it is, and `start + delay` rounds as a float, so equal means within 2ms
+  expect(Math.max(...origins) - Math.min(...origins)).toBeLessThan(2);
 });

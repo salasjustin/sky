@@ -673,6 +673,33 @@ test("a found pull request whose url isn't a https://github.com one is neither a
   expect(byId.get(stored)?.pr).toBeNull();
   expect(JSON.stringify(body)).not.toContain("javascript:");
   expect(JSON.stringify(body)).not.toContain("evil.io");
+
+  // the rows themselves, since the served side filters again and would hide a stored one
+  const columns = (id: string) =>
+    db.$client
+      .prepare(
+        "select pr_number, pr_url, pr_title, pr_state from agents where id = ?",
+      )
+      .get(id);
+  expect(columns(byBranch)).toEqual({
+    pr_number: null,
+    pr_url: null,
+    pr_title: null,
+    pr_state: null,
+  });
+  expect(columns(byNumber)).toEqual({
+    pr_number: 21,
+    pr_url: "https://github.com/acme/kru/pull/21",
+    pr_title: "known",
+    pr_state: "open",
+  });
+  // the lookup applied none of its answer to it: the seeded state and title are still absent
+  expect(columns(stored)).toEqual({
+    pr_number: 5,
+    pr_url: "javascript:alert(1)",
+    pr_title: null,
+    pr_state: null,
+  });
 });
 
 test("an environment with nothing to look up refreshes without waking its sprite", async () => {
