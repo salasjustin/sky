@@ -376,7 +376,10 @@ const buildingQuery = zValidator(
       .enum(["true", "false"])
       .default("false")
       .transform((wait) => wait === "true"),
-    /** Asks GitHub even when a lookup answered in the last 60 s; implies `wait`. */
+    /**
+     * Asks GitHub even when an ok lookup answered in the last 60 s; implies
+     * `wait`.
+     */
     refresh: z
       .enum(["true", "false"])
       .default("false")
