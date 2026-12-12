@@ -59,6 +59,7 @@ export function agentFactsIn(db: Db | Tx, envIds: EnvironmentId[]) {
       envId: agents.envId,
       branch: agents.branch,
       remoteBranch: agents.remoteBranch,
+      createdAt: agents.createdAt,
       prNumber: agents.prNumber,
       prUrl: agents.prUrl,
       prTitle: agents.prTitle,

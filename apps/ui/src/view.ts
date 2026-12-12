@@ -41,6 +41,8 @@ export function h(tag: string, attrs: Attrs = {}, ...children: Child[]) {
     if (value === undefined || value === false) continue;
     if (typeof value === "function") listen(el, name, value);
     else if (value === true) el.setAttribute(name, "");
+    // through the CSSOM: the page's `style-src 'self'` refuses a written style attribute
+    else if (name === "style") el.style.cssText = value;
     else el.setAttribute(name, value);
   }
   for (const child of children) {
@@ -714,7 +716,7 @@ function countChip(env: EnvironmentRow, v: EnvView) {
       class: "cnt fig",
       "aria-expanded": String(open),
       "aria-controls": panelId(env.id),
-      "aria-label": `${count} building`,
+      "aria-label": `${count} building on ${env.name}`,
       "data-key": key,
       click: () => v.onToggleBuilding(env.id),
     },
@@ -756,18 +758,33 @@ const PR_STATE: Record<PullRequestState, Glyphed> = {
   closed: { label: "Closed", glyph: "git-pull-request-closed" },
 };
 
-/** A link to GitHub, opened in a new tab. */
+/** `isGithubUrl` in `@sky/shared`, which the page can't bundle: that package also holds Node-only code. */
+export function isGithubUrl(url: string) {
+  if (!URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" && hostname === "github.com";
+}
+
+/** A link to GitHub, opened in a new tab; any other URL leaves the same text unlinked. */
 const gitHubLink = (
   cls: string,
   href: string,
   title: string | undefined,
   ...children: Child[]
 ) =>
-  h(
-    "a",
-    { class: cls, href, title, target: "_blank", rel: "noopener noreferrer" },
-    ...children,
-  );
+  isGithubUrl(href)
+    ? h(
+        "a",
+        {
+          class: cls,
+          href,
+          title,
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        ...children,
+      )
+    : h("span", { class: cls, title }, ...children);
 
 const skeleton = (cls: string) =>
   h("i", { class: `sk ${cls}`, "aria-hidden": "true" });

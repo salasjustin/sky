@@ -376,6 +376,11 @@ const buildingQuery = zValidator(
       .enum(["true", "false"])
       .default("false")
       .transform((wait) => wait === "true"),
+    /** Asks GitHub even when a lookup answered in the last 60 s; implies `wait`. */
+    refresh: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((refresh) => refresh === "true"),
   }),
   (result, c) => {
     if (!result.success) {
@@ -560,7 +565,7 @@ export function environmentRoutes(
       })
       .get("/:id/building", envParam, buildingQuery, async (c) => {
         const { id } = c.req.valid("param");
-        const { wait } = c.req.valid("query");
+        const { wait, refresh } = c.req.valid("query");
         const { db } = c.var;
         const row = canUseEnv(c.var.principal, id)
           ? findEnv(db, id)
@@ -568,9 +573,11 @@ export function environmentRoutes(
         if (!row) return apiError(c, 404, "not_found", notFound);
         const lookup = !hasConnectorSecret(db, id, "GITHUB_CONNECTOR")
           ? "no-connector"
-          : wait
-            ? await prLookup.refresh(row)
-            : prLookup.lastOutcome(id);
+          : !wait && !refresh
+            ? prLookup.lastOutcome(id)
+            : row.status !== "ready"
+              ? "failed"
+              : await prLookup.refresh(row, { force: refresh });
         return c.json(
           {
             ...buildingItems(agentFactsIn(db, [id]), row.repo),

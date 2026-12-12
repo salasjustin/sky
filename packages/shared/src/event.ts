@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isGithubUrl } from "./agent.js";
 import { AgentId, EnvironmentId, EventId, RequestId, RunId } from "./ids.js";
 import { Usage } from "./run.js";
 
@@ -163,7 +164,8 @@ export const RunRollup = z.object({
    * The last commit of this worktree a `publish` sent, and the GitHub branch it went to, as the
    * sprite recorded it; absent when none was, and from an older runner. A branch started from an
    * existing GitHub branch counts as published up to where it started. `pullRequest` is the one
-   * that publish opened or found open; absent for a start-branch record and from an older runner.
+   * that publish opened or found open; absent for a start-branch record and from an older runner,
+   * and dropped when its url isn't a `https://github.com/…` one.
    */
   published: z
     .object({
@@ -171,6 +173,8 @@ export const RunRollup = z.object({
       branch: z.string().min(1).max(255),
       pullRequest: z
         .object({ number: z.int().positive(), url: z.url().max(500) })
+        // dropped rather than failing the rollup, which a run's end would lose with it
+        .transform((pr) => (isGithubUrl(pr.url) ? pr : undefined))
         .optional(),
     })
     .optional(),

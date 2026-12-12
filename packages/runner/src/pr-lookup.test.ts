@@ -156,6 +156,29 @@ test("an item without a number is looked up by its head branch, newest first; a 
   ]);
 });
 
+test("a found pull request carries GitHub's creation time when GitHub sends one, so the API can tell an older one on a reused branch", async () => {
+  github([
+    {
+      head: "feature/c",
+      body: pull(4, { created_at: "2026-11-02T08:00:00Z" }),
+    },
+  ]);
+  const { code, out } = await lookup({
+    items: [
+      { key: "agt_1", number: null, branch: "feature/c" },
+      { key: "agt_2", number: 4, branch: "feature/c" },
+    ],
+  });
+  expect(code).toBe(0);
+  for (const result of resultsOf(out).results) {
+    expect(result).toMatchObject({
+      status: "found",
+      number: 4,
+      createdAt: "2026-11-02T08:00:00Z",
+    });
+  }
+});
+
 test("an open draft reads draft, a merged one merged with both times, and a closed one closed", async () => {
   github([
     { head: "a", body: pull(1, { draft: true }) },

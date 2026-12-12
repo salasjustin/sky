@@ -62,13 +62,16 @@ function place(parent: Movable, node: Node, ref: Node | null) {
   else parent.insertBefore(node, ref);
 }
 
+type Styled = HTMLElement | SVGElement;
+const styled = (el: Element): el is Styled =>
+  el instanceof HTMLElement || el instanceof SVGElement;
+
 /**
  * A running CSS animation's delay is read once, when the animation starts (the node went in, or its
  * class changed): a later render's delay would only move it off the beat it started on.
  */
 function keepDelay(el: Element, next: Element) {
-  if (!(el instanceof HTMLElement || el instanceof SVGElement)) return;
-  if (!(next instanceof HTMLElement || next instanceof SVGElement)) return;
+  if (!styled(el) || !styled(next)) return;
   const started = el.style.animationDelay;
   // the attribute, not className: an SVG element's className is an object
   const same = el.getAttribute("class") === next.getAttribute("class");
@@ -76,16 +79,47 @@ function keepDelay(el: Element, next: Element) {
     next.style.animationDelay = started;
 }
 
+/**
+ * Brings `el`'s inline style in line with `next`'s one property at a time, through the CSSOM: a page
+ * under `style-src 'self'` refuses a written `style` attribute, which would leave the old values in
+ * place. Returns whether anything changed.
+ */
+function style(el: Styled, next: Styled) {
+  const from = el.style;
+  const to = next.style;
+  let changed = false;
+  for (let i = from.length - 1; i >= 0; i--) {
+    const name = from.item(i);
+    if (to.getPropertyValue(name) === "") {
+      from.removeProperty(name);
+      changed = true;
+    }
+  }
+  for (let i = 0; i < to.length; i++) {
+    const name = to.item(i);
+    const value = to.getPropertyValue(name);
+    const priority = to.getPropertyPriority(name);
+    if (
+      from.getPropertyValue(name) !== value ||
+      from.getPropertyPriority(name) !== priority
+    ) {
+      from.setProperty(name, value, priority);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function attributes(el: Element, next: Element, hooks: Hooks) {
   keepDelay(el, next);
-  let changed = false;
+  let changed = styled(el) && styled(next) && style(el, next);
   for (const { name } of [...el.attributes])
-    if (!next.hasAttribute(name) && !name.startsWith(FX)) {
+    if (!next.hasAttribute(name) && !name.startsWith(FX) && name !== "style") {
       el.removeAttribute(name);
       changed = true;
     }
   for (const { name, value } of next.attributes)
-    if (el.getAttribute(name) !== value) {
+    if (name !== "style" && el.getAttribute(name) !== value) {
       el.setAttribute(name, value);
       changed = true;
     }

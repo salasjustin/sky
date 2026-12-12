@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -51,6 +52,7 @@ beforeEach(() => {
   app = buildApp();
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await wire.cleanedUp();
   if (db.$client.open) db.$client.close();
   rmSync(dir, { recursive: true, force: true });
@@ -106,6 +108,8 @@ type Seed = {
   remoteBranch?: string;
   publishedBranch?: string;
   archived?: boolean;
+  /** When the agent was created, in minutes ago; now when absent. */
+  createdAt?: number;
 };
 
 let seq = 0;
@@ -129,6 +133,13 @@ function seedAgent(envId: EnvironmentId, seed: Seed) {
     seed.pr?.closedAt ?? null,
     seed.pr?.lookedUpAt ?? null,
   );
+  if (seed.createdAt !== undefined) {
+    run(
+      "update agents set created_at = ? where id = ?",
+      ago(seed.createdAt),
+      agentId,
+    );
+  }
   const at = ago(seed.at ?? 5);
   const rollup = seed.publishedBranch
     ? JSON.stringify({
@@ -400,6 +411,7 @@ test("building answers 404 for an unknown environment and one the key may not us
   expect((await building("env_nope")).status).toBe(404);
   expect((await building("not an id")).status).toBe(404);
   expect((await building(mine, "?wait=soon")).status).toBe(400);
+  expect((await building(mine, "?wait=true&refresh=yes")).status).toBe(400);
   expect((await app.request(`/v1/environments/${mine}/building`)).status).toBe(
     401,
   );
@@ -546,12 +558,121 @@ test("wait=true asks about every agent in ONE exec, writes what it found, and an
   );
   expect(calls[0]?.envFile).toContain(CONNECTOR);
   expect(calls[0]?.argv[2]).toContain(' pr-lookup --deadline-ms "$3" "$2"');
+  // sourced, then removed, before the runner starts
+  expect(calls[0]?.argv[2]).toMatch(/^\. "\$1" && rm -f "\$1" && exec node /);
 
   // a later read answers from what was stored, with no call
   const after = wire.calls.length;
   const cached = await building(envId);
   expect(cached.body).toEqual(body);
   expect(wire.calls).toHaveLength(after);
+});
+
+test("a pull request found by head branch is adopted only when open or draft, or created after the agent; one with no creation time from an older runner only when open or draft", async () => {
+  const envId = readyEnv();
+  await connect(envId);
+  const seed = (at: number) =>
+    seedAgent(envId, { status: "running", at, createdAt: 60 });
+  const olderClosed = seed(1);
+  const newerMerged = seed(2);
+  const closedNoTime = seed(3);
+  const olderOpen = seed(4);
+  const draftNoTime = seed(5);
+  lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({
+      results: [
+        { ...found(olderClosed, 41, "closed", ago(90)), createdAt: ago(120) },
+        { ...found(newerMerged, 42, "merged", ago(10)), createdAt: ago(30) },
+        found(closedNoTime, 43, "closed", ago(10)),
+        { ...found(olderOpen, 44, "open"), createdAt: ago(120) },
+        found(draftNoTime, 45, "draft"),
+      ],
+    })}\n`,
+  }));
+
+  const { body } = await building(envId, "?wait=true");
+
+  expect(body.lookup).toBe("ok");
+  const prOf = new Map(body.items.map((i) => [i.agentId, i.pr?.number]));
+  expect(Object.fromEntries(prOf)).toEqual({
+    [olderClosed]: undefined,
+    [newerMerged]: 42,
+    [closedNoTime]: undefined,
+    [olderOpen]: 44,
+    [draftNoTime]: 45,
+  });
+});
+
+test("the sprite's shell removes the env file as soon as it has read it, before the runner starts, so a lost API leaves no secret behind", async () => {
+  const envId = readyEnv();
+  await connect(envId);
+  seedAgent(envId, { status: "running" });
+  const calls = lookupAnswers(() => ({ exitCode: 1, stderr: "down\n" }));
+  await building(envId, "?wait=true");
+  const argv = calls[0]?.argv ?? [];
+  const [sh, flag, script = "", name] = argv;
+  expect([sh, flag, name]).toEqual(["sh", "-c", "sh"]);
+  const envFilePath = join(dir, "lookup.env");
+  const inputPath = join(dir, "lookup.json");
+  writeFileSync(envFilePath, "export GITHUB_CONNECTOR='x'\n");
+  writeFileSync(inputPath, "{}");
+
+  const ran = spawnSync(
+    "sh",
+    ["-c", script, "sh", envFilePath, inputPath, "1000"],
+    { encoding: "utf8" },
+  );
+
+  expect(existsSync(envFilePath)).toBe(false);
+  // past the removal: the runner itself was started (and isn't in this test's filesystem)
+  expect(ran.stderr).toContain("runner.mjs");
+  // the input file is the API's to remove, with the env file again as a fallback
+  expect(existsSync(inputPath)).toBe(true);
+  expect(wire.calls).toContain(removeCall(envId, argv[4], argv[5]));
+});
+
+test("a found pull request whose url isn't a https://github.com one is neither adopted nor stored, and a stored one is never served", async () => {
+  const envId = readyEnv();
+  await connect(envId);
+  const byBranch = seedAgent(envId, { status: "running", at: 1 });
+  const byNumber = seedAgent(envId, {
+    status: "finished",
+    at: 2,
+    pr: { number: 21, state: "open", title: "known" },
+  });
+  const stored = seedAgent(envId, { status: "running", at: 3 });
+  run(
+    "update agents set pr_number = 5, pr_url = 'javascript:alert(1)' where id = ?",
+    stored,
+  );
+  lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({
+      results: [
+        { ...found(byBranch, 30, "open"), url: "javascript:alert(1)" },
+        {
+          ...found(byNumber, 21, "merged", ago(1)),
+          url: "https://evil.io/acme/kru/pull/21",
+        },
+        { ...found(stored, 5, "open"), url: "javascript:alert(1)" },
+      ],
+    })}\n`,
+  }));
+
+  const { body } = await building(envId, "?wait=true");
+
+  expect(body.lookup).toBe("ok");
+  const byId = new Map(body.items.map((i) => [i.agentId, i]));
+  expect(byId.get(byBranch)?.pr).toBeNull();
+  expect(byId.get(byNumber)?.pr).toMatchObject({
+    url: "https://github.com/acme/kru/pull/21",
+    title: "known",
+    state: "open",
+  });
+  expect(byId.get(stored)?.pr).toBeNull();
+  expect(JSON.stringify(body)).not.toContain("javascript:");
+  expect(JSON.stringify(body)).not.toContain("evil.io");
 });
 
 test("an environment with nothing to look up refreshes without waking its sprite", async () => {
@@ -582,7 +703,7 @@ test("a lookup whose every item errored, or whose exec fails, answers the last k
     { exitCode: 0, stdout: "not json\n" },
   ]) {
     const calls = lookupAnswers(() => outcome);
-    const { status, body } = await building(envId, "?wait=true");
+    const { status, body } = await building(envId, "?wait=true&refresh=true");
     expect(status).toBe(200);
     expect(body).toEqual({ ...known.body, lookup: "failed" });
     // the files carry the connector, so a failed lookup removes them too
@@ -598,7 +719,9 @@ test("a lookup whose every item errored, or whose exec fails, answers the last k
     exitCode: 0,
     stdout: `${JSON.stringify({ results: [found(agentId, 4, "open")] })}\n`,
   }));
-  expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+  expect((await building(envId, "?wait=true&refresh=true")).body.lookup).toBe(
+    "ok",
+  );
   expect((await building(envId)).body.lookup).toBe("ok");
 });
 
@@ -694,7 +817,7 @@ test("a lookup abandoned at its time box keeps its slot until it ends: a caller 
   expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
   await vi.waitFor(() => expect(cleaningUp()).toBe(true));
   const started = Date.now();
-  const meanwhile = await building(envId, "?wait=true");
+  const meanwhile = await building(envId, "?wait=true&refresh=true");
   expect(Date.now() - started).toBeLessThan(1000);
   expect(meanwhile.body.lookup).toBe("failed");
   expect(lookups()).toBe(1);
@@ -706,9 +829,78 @@ test("a lookup abandoned at its time box keeps its slot until it ends: a caller 
     stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
   }));
   await vi.waitFor(async () => {
-    expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+    expect((await building(envId, "?wait=true&refresh=true")).body.lookup).toBe(
+      "ok",
+    );
   });
   expect(lookups()).toBe(2);
+});
+
+test("a wait=true read within 60 s of the last lookup answers from stored state with that lookup's outcome, without the sprite; past 60 s it looks up again", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, { status: "running" });
+  let answer = { exitCode: 1, stderr: "down\n" } as {
+    exitCode: number;
+    stdout?: string;
+    stderr?: string;
+  };
+  const calls = lookupAnswers(() => answer);
+  const first = await building(envId, "?wait=true");
+  expect(first.body.lookup).toBe("failed");
+  const after = wire.calls.length;
+
+  vi.setSystemTime(Date.now() + 59_000);
+  expect((await building(envId, "?wait=true")).body).toEqual(first.body);
+  expect(wire.calls).toHaveLength(after);
+
+  answer = {
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
+  };
+  vi.setSystemTime(Date.now() + 2_000);
+  const later = await building(envId, "?wait=true");
+  expect(calls).toHaveLength(2);
+  expect(later.body.lookup).toBe("ok");
+  expect(later.body.items[0]?.pr?.number).toBe(8);
+});
+
+test("refresh=true asks GitHub again however recent the last lookup, and concurrent ones still share one", async () => {
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, { status: "running" });
+  const calls = lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
+  }));
+  await building(envId, "?wait=true");
+  expect(calls).toHaveLength(1);
+  const [a, b] = await Promise.all([
+    building(envId, "?wait=true&refresh=true"),
+    building(envId, "?wait=true&refresh=true"),
+  ]);
+  expect(calls).toHaveLength(2);
+  expect(a.body).toEqual(b.body);
+  expect(a.body.lookup).toBe("ok");
+});
+
+test("an environment that isn't ready answers wait=true from stored state as failed, without touching its sprite", async () => {
+  const envId = readyEnv();
+  await connect(envId);
+  seedAgent(envId, {
+    status: "finished",
+    pr: { number: 4, state: "open", title: "known", lookedUpAt: ago(60) },
+  });
+  const known = await building(envId);
+  run("update environments set status = 'provisioning' where id = ?", envId);
+  const calls = wire.calls.length;
+  for (const query of ["?wait=true", "?wait=true&refresh=true"]) {
+    const { status, body } = await building(envId, query);
+    expect(status).toBe(200);
+    expect(body).toEqual({ ...known.body, lookup: "failed" });
+  }
+  expect(wire.calls).toHaveLength(calls);
 });
 
 test("concurrent wait=true callers share one lookup", async () => {
@@ -727,7 +919,7 @@ test("concurrent wait=true callers share one lookup", async () => {
   expect(a.body).toEqual(b.body);
   // once it has ended the slot is free: the next caller looks up afresh
   await vi.waitFor(async () => {
-    await building(envId, "?wait=true");
+    await building(envId, "?wait=true&refresh=true");
     expect(calls).toHaveLength(2);
   });
 });
@@ -757,7 +949,7 @@ test("neither the connector nor the gateway's credentials reach a response, a lo
     exitCode: 0,
     stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
   }));
-  const ok = await building(envId, "?wait=true");
+  const ok = await building(envId, "?wait=true&refresh=true");
   expect(ok.body.lookup).toBe("ok");
   const listed = await app.request("/v1/environments", { headers: auth });
 
@@ -813,7 +1005,7 @@ test("a refresh that changes the count wakes the environment's live stream", asy
       { kind: "environment", environmentId: envId, change: "updated" },
     ]);
     // the same answer again changes no count
-    await building(envId, "?wait=true");
+    await building(envId, "?wait=true&refresh=true");
     expect(signals).toHaveLength(1);
   } finally {
     stop();

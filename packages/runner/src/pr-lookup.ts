@@ -50,6 +50,7 @@ const Pull = z.object({
   draft: z.boolean().optional(),
   merged_at: z.string().nullable(),
   closed_at: z.string().nullable(),
+  created_at: z.string().optional(),
 });
 type Pull = z.infer<typeof Pull>;
 
@@ -89,6 +90,8 @@ const found = (key: string, pull: Pull) => ({
       : pull.state,
   mergedAt: pull.merged_at,
   closedAt: pull.closed_at,
+  // the API adopts an older closed pull request found on a reused branch only by this
+  ...(pull.created_at === undefined ? {} : { createdAt: pull.created_at }),
 });
 
 /**

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { agents, type Db } from "@sky/db";
-import { type EnvironmentId, PullRequestState } from "@sky/shared";
+import { type EnvironmentId, isGithubUrl, PullRequestState } from "@sky/shared";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -16,13 +16,16 @@ import type { BundleInstaller } from "./runner-bundle.js";
 import { openEnvSecrets } from "./secrets.js";
 import { execInSprite, type SpriteOps, writeSpriteFile } from "./sprites.js";
 
-// the connector and gateway ride in a file, as branch-check's do: an exec's argv reaches the sprite as URL query params
-const LOOK_UP = `. "$1" && exec node ${RUNNER} pr-lookup --deadline-ms "$3" "$2"`;
+// the connector and gateway ride in a file, as branch-check's do: an exec's argv reaches the sprite as URL query params;
+// the shell removes it once read, so an API lost mid-lookup leaves no secret behind
+const LOOK_UP = `. "$1" && rm -f "$1" && exec node ${RUNNER} pr-lookup --deadline-ms "$3" "$2"`;
 // what the runner's GitHub calls leave of the refresh's budget: node's start, its output, the exec's round trip
 const RUNNER_OVERHEAD_MS = 3_000;
 // the runner's own cap on items
 const MAX_ITEMS = 50;
 const TAIL_CHARS = 2000;
+// a panel opened again within this answers from the last lookup rather than waking the sprite
+const FRESH_FOR_MS = 60_000;
 
 const Timestamp = z.iso.datetime({ offset: true });
 const Output = z.object({
@@ -37,6 +40,8 @@ const Output = z.object({
         state: PullRequestState,
         mergedAt: Timestamp.nullable(),
         closedAt: Timestamp.nullable(),
+        // absent from an older runner
+        createdAt: Timestamp.optional(),
       }),
       z.object({ key: z.string(), status: z.enum(["none", "error"]) }),
     ]),
@@ -100,6 +105,15 @@ const parseOutput = (stdout: string) => {
 const isoOf = (at: string | null) =>
   at === null ? null : new Date(at).toISOString();
 
+/**
+ * Whether a pull request found by head branch is the agent's: a branch name can be reused, so a
+ * merged or closed one counts only if it was opened after the agent was created.
+ */
+const isAdoptable = (found: Found, agentCreatedAt: string) =>
+  !isFinalPr(found.state) ||
+  (found.createdAt !== undefined &&
+    Date.parse(found.createdAt) > Date.parse(agentCreatedAt));
+
 const cacheOf = (found: Found, at: string) => ({
   prUrl: found.url,
   prTitle: found.title,
@@ -126,11 +140,13 @@ export function createPrLookup({
 }: Deps) {
   const inflight = new Map<EnvironmentId, Promise<LookupOutcome>>();
   const outcomes = new Map<EnvironmentId, LookupOutcome>();
+  const answeredAt = new Map<EnvironmentId, number>();
 
   function apply(
     env: Env,
     asked: ReturnType<typeof lookupItems>,
     results: Found[],
+    createdAtOf: Map<string, string>,
   ) {
     const before = buildingSummaryOf(db, env.id).buildingCount;
     const at = new Date().toISOString();
@@ -149,6 +165,10 @@ export function createPrLookup({
             .where(and(eq(agents.id, id), eq(agents.prNumber, number)))
             .run();
         } else {
+          const createdAt = createdAtOf.get(id);
+          if (createdAt === undefined || !isAdoptable(found, createdAt)) {
+            continue;
+          }
           tx.update(agents)
             .set({ prNumber: found.number, ...cacheOf(found, at) })
             .where(and(eq(agents.id, id), isNull(agents.prNumber)))
@@ -166,7 +186,8 @@ export function createPrLookup({
     signal: AbortSignal,
     deadline: number,
   ): Promise<LookupOutcome> {
-    const asked = lookupItems(agentFactsIn(db, [env.id]));
+    const facts = agentFactsIn(db, [env.id]);
+    const asked = lookupItems(facts);
     if (asked.length === 0) return "ok";
     let known: string[] = [];
     const scrub = (text: string) =>
@@ -231,16 +252,17 @@ export function createPrLookup({
             : out.stderr.trim() || `exited with code ${out.exitCode}`,
         );
       }
+      // a link to anywhere but GitHub is never stored, so never served
       const found = output.results.filter(
-        (r): r is Found => r.status === "found",
+        (r): r is Found => r.status === "found" && isGithubUrl(r.url),
       );
-      apply(env, asked, found);
+      apply(env, asked, found, new Map(facts.map((a) => [a.id, a.createdAt])));
       // exit 0 means at least one result wasn't an error
       return "ok";
     } catch (err) {
       return failed(err instanceof Error ? err.message : String(err));
     } finally {
-      // the lookup's outcome stands; a file left behind is only logged
+      // the env file too, for a shell that never ran; the lookup's outcome stands, a file left behind is only logged
       await execInSprite(
         sprites,
         env.spriteName,
@@ -253,7 +275,7 @@ export function createPrLookup({
         .catch((err: unknown) => {
           const detail = err instanceof Error ? err.message : String(err);
           log(
-            `sprite ${env.spriteName} kept ${envFilePath} after a pr lookup: ${scrub(detail)}`,
+            `sprite ${env.spriteName} may have kept ${inputPath} or ${envFilePath} after a pr lookup: ${scrub(detail)}`,
           );
         });
     }
@@ -291,14 +313,20 @@ export function createPrLookup({
       outcomes.get(envId) ?? "ok",
     /**
      * A caller arriving while a lookup is in flight shares its answer, and while one abandoned at
-     * the time box is still ending, gets that `failed` at once rather than starting a second.
+     * the time box is still ending, gets that `failed` at once rather than starting a second. Within
+     * 60 s of the last lookup's answer, a caller gets that answer again without one, unless `force`.
      */
-    refresh(env: Env): Promise<LookupOutcome> {
+    refresh(env: Env, { force = false } = {}): Promise<LookupOutcome> {
       const running = inflight.get(env.id);
       if (running) return running;
+      const last = answeredAt.get(env.id);
+      if (!force && last !== undefined && Date.now() - last < FRESH_FOR_MS) {
+        return Promise.resolve(outcomes.get(env.id) ?? "ok");
+      }
       const { answer, settled } = timeBoxed(env);
       const refreshed = answer.then((outcome) => {
         outcomes.set(env.id, outcome);
+        answeredAt.set(env.id, Date.now());
         return outcome;
       });
       inflight.set(env.id, refreshed);

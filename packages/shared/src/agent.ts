@@ -48,10 +48,18 @@ export const BranchName = z
   });
 export type BranchName = z.infer<typeof BranchName>;
 
+/** A `https://github.com/…` URL: the only kind a pull request or branch link may be, so no other href is served. */
+export const GithubUrl = z.url({
+  protocol: /^https$/,
+  hostname: /^github\.com$/,
+});
+
+export const isGithubUrl = (url: string) => GithubUrl.safeParse(url).success;
+
 /** The pull request an agent's publish opened or found, or a lookup found from its branch. */
 export const AgentPullRequest = z.object({
   number: z.int().positive(),
-  url: z.url(),
+  url: GithubUrl,
 });
 export type AgentPullRequest = z.infer<typeof AgentPullRequest>;
 

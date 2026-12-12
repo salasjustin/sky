@@ -12,6 +12,7 @@ import {
   type StreamEvent,
 } from "./model.js";
 import {
+  alignLive,
   type Cause,
   endFx,
   flip,
@@ -401,8 +402,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                     // the press takes its own button away while Sky and GitHub are asked
                     pendingFocus = `cnt-${id}`;
                     const p = panels.get(id);
+                    // after Sky's own failure it starts over as an open does; otherwise GitHub is asked even within a minute of the last lookup
                     if (p?.status === "unloaded") void readBuilding(id, p);
-                    else void checkBuilding(id);
+                    else void checkBuilding(id, true);
                   },
                   onRetryControl: () => {
                     if (!retryEnv) return;
@@ -432,6 +434,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         );
       else screen.replaceChildren(page);
       painted = true;
+      alignLive(screen);
       if (before) flip(screen, before);
       if (settling?.via === "pointer") {
         const row = [...screen.querySelectorAll<HTMLElement>(".srow")].find(
@@ -705,8 +708,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
      * An environment's building answer, or null when the call failed. A refused key has already
      * signed out by then (`createApi`'s `onUnauthorized`), and render stops with the dashboard.
      */
-    const askSky = (id: string, wait: boolean) =>
-      api.building(id, wait).catch(() => null);
+    const askSky = (id: string, wait: boolean, refresh = false) =>
+      api.building(id, wait, refresh).catch(() => null);
 
     /** Opens a panel and reads it. */
     function openBuilding(id: string) {
@@ -752,15 +755,16 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     /**
      * Asks GitHub through Sky, once Sky's own read has answered; the panel says how that went. An
      * answer whose lookup failed and a call that errored both leave Sky's items showing, so both are
-     * GitHub's failure, with Try again asking GitHub again. Only the latest ask lands.
+     * GitHub's failure, with Try again asking GitHub again. Only the latest ask lands. With `refresh`,
+     * GitHub is asked even when Sky looked it up within the last minute.
      */
-    async function checkBuilding(id: string) {
+    async function checkBuilding(id: string, refresh = false) {
       const p = panels.get(id);
       if (!p) return;
       const mine = ++p.asks;
       p.status = "checking";
       render();
-      const answer = await askSky(id, true);
+      const answer = await askSky(id, true, refresh);
       if (panels.get(id) !== p || p.asks !== mine) return;
       if (answer) take(p, id, answer);
       p.status =

@@ -735,7 +735,7 @@ section[data-fx-enter] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin: -2px 0 0 -8px;
+  margin: -2px -6px 0 -8px;
   padding: 2px 6px 2px 8px;
   border-radius: var(--radius);
   font: inherit;
@@ -758,15 +758,20 @@ section[data-fx-enter] {
 .nb.open .ic {
   transform: rotate(180deg);
 }
-/* 25 names should not carry 25 glyphs: shown on hover or focus; a touch screen has no hover and always shows it */
+/* 25 names should not carry 25 glyphs: shown on hover or focus; a touch screen has no hover and always shows it.
+   Hidden, it takes no room, so the count chip sits right after the name; shown, it pushes the chip along */
 @media (hover: hover) and (pointer: fine) {
   .nb .ic {
     opacity: 0;
+    width: 0;
+    margin-left: -6px;
   }
   .nb:hover .ic,
   .nb:focus-visible .ic,
   .nb.open .ic {
     opacity: 1;
+    width: 14px;
+    margin-left: 0;
   }
 }
 .rtm {
@@ -992,8 +997,8 @@ svg.i-play path {
 .np .br .ic {
   color: var(--color-ink-2);
 }
-.br:hover .tx,
-.br:focus-visible .tx {
+a.br:hover .tx,
+a.br:focus-visible .tx {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -1035,6 +1040,11 @@ svg.i-play path {
 .pr.wt .n:hover,
 .pr.wt .n:focus-visible {
   text-decoration-color: var(--color-ink);
+}
+/* a pull request whose URL isn't GitHub's is shown unlinked, so it doesn't read as a link */
+span.pr:not(.wt),
+.pr.wt span.n {
+  text-decoration: none;
 }
 .bps,
 .brs {
@@ -2065,6 +2075,8 @@ svg.i-play path {
   }
   .nb .ic {
     opacity: 1;
+    width: 14px;
+    margin-left: 0;
   }
   /* the chip's tap area grows to 44px past its drawn box */
   .cnt::after {

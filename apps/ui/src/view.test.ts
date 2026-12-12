@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentState, BuildingItem } from "@sky/shared";
+import {
+  type AgentState,
+  type BuildingItem,
+  isGithubUrl as sharedIsGithubUrl,
+} from "@sky/shared";
 import { expect, test, vi } from "vitest";
 import type { AgentRow, AgentRun, EnvironmentRow } from "./model.js";
 import { overview } from "./overview.js";
@@ -12,6 +16,7 @@ import {
   environmentsView,
   h,
   icon,
+  isGithubUrl,
   loginView,
   safeId,
   shell,
@@ -1214,13 +1219,13 @@ test("a count chip follows the name, idle names too; a zero shows nothing", () =
   expect(chip?.tagName).toBe("BUTTON");
   expect(chip?.getAttribute("type")).toBe("button");
   expect(chip?.textContent).toBe("3");
-  expect(chip?.getAttribute("aria-label")).toBe("3 building");
+  expect(chip?.getAttribute("aria-label")).toBe("3 building on a");
   expect(chip?.getAttribute("aria-expanded")).toBe("false");
   expect(chip?.getAttribute("aria-controls")).toBe("bld-env_a");
   // the branch glyph is decoration beside the figure
   expect(chip?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
   const idle = page.querySelector('[data-key="idle-env_trail"] .cnt');
-  expect(idle?.getAttribute("aria-label")).toBe("2 building");
+  expect(idle?.getAttribute("aria-label")).toBe("2 building on trail");
   expect(page.querySelector('[data-key="idle-env_quiet"] .cnt')).toBeNull();
 });
 
@@ -1306,6 +1311,51 @@ test("an open panel sits right under its row, the width of the table, and its ch
   );
 });
 
+test.each([
+  ["checked", "checked"],
+  ["checking", "checking"],
+] as const)(
+  "a branch or pull request whose URL isn't GitHub's shows its text unlinked, %s",
+  (_, status) => {
+    const unsafe = {
+      ...item(1, "running", { url: "javascript:alert(1)" }),
+      branchUrl: "javascript:alert(2)",
+    };
+    const page = render([counted("a", 2)], [waiting], false, {
+      building: opened({ status, items: [unsafe, item(2, "running", {})] }),
+    });
+    const [bad, good] = panelOf(page)?.querySelectorAll(".bi") ?? [];
+    expect(bad?.querySelector("a")).toBeNull();
+    expect(bad?.querySelector(".br")?.textContent).toBe("bgp-1/branch-1");
+    expect(bad?.textContent).toContain("#351");
+    expect(good?.querySelector("a.br")?.getAttribute("href")).toBe(
+      "https://github.com/o/r/tree/bgp-2/branch-2",
+    );
+    expect(good?.querySelector("a[href$='/pull/352']")).not.toBeNull();
+  },
+);
+
+test("the page's GitHub URL check agrees with the shared schema's", () => {
+  const urls = [
+    "https://github.com/o/r/pull/1",
+    "https://github.com/o/r/tree/a/b",
+    "https://github.com",
+    "HTTPS://GITHUB.COM/o/r",
+    "https://github.com:8443/o/r",
+    "https://user@github.com/o/r",
+    "http://github.com/o/r",
+    "https://github.com.evil.example/o/r",
+    "https://evil.example/github.com/",
+    "https://api.github.com/repos/o/r",
+    "javascript:alert(1)",
+    "//github.com/o/r",
+    "github.com/o/r",
+    "",
+  ];
+  expect(urls.map(isGithubUrl)).toEqual(urls.map(sharedIsGithubUrl));
+  expect(urls.filter(isGithubUrl)).toContain("https://github.com/o/r/pull/1");
+});
+
 /** The panel a screen reader meets: a region named for its environment, the chip pointing at it, its items its own list. */
 function expectRegion(page: HTMLElement, name: string, items: number) {
   const region = page.querySelector<HTMLElement>(`#bld-env_${name}`);
@@ -1313,7 +1363,9 @@ function expectRegion(page: HTMLElement, name: string, items: number) {
   expect(region?.getAttribute("aria-label")).toBe(`Building on ${name}`);
   const chip = page.querySelector(`[data-key="cnt-env_${name}"]`);
   expect(chip?.getAttribute("aria-expanded")).toBe("true");
-  expect(chip?.getAttribute("aria-label")).toMatch(/^\d+ building$/);
+  expect(chip?.getAttribute("aria-label")).toMatch(
+    new RegExp(`^\\d+ building on ${name}$`),
+  );
   expect(page.querySelector(`#${chip?.getAttribute("aria-controls")}`)).toBe(
     region,
   );
@@ -1686,6 +1738,42 @@ test("live glyphs breathe, the lookup's glyph turns and skeletons pulse, each fr
   expect(reduced).toMatch(
     /@keyframes fx-leave--panel \{\s*to \{\s*opacity: 0;\s*\}/,
   );
+});
+
+test("a name's hover chevron takes no room at rest, so the chip sits as close after the name as on a phone, and makes room when shown", () => {
+  /** The declarations of `selector`'s rule in `text`, as one string. */
+  const rule = (text: string, selector: string) =>
+    new RegExp(
+      `(?:^|\\n)\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`,
+    ).exec(text)?.[1] ?? "";
+  const block = (query: string) => {
+    const at = css.indexOf(`@media ${query} {`);
+    expect(at).toBeGreaterThan(-1);
+    const end = css.indexOf("\n}\n", at);
+    return css.slice(at, end);
+  };
+  // the button's own padding past the name is drawn, not spaced: the chip's gap starts at the name
+  const nb = rule(css, ".nb");
+  expect(nb).toContain("padding: 2px 6px 2px 8px;");
+  expect(nb).toContain("margin: -2px -6px 0 -8px;");
+  // with a pointer that hovers, the hidden chevron has no width and gives back the gap before it
+  const fine = block("(hover: hover) and (pointer: fine)");
+  const rest = rule(fine, ".nb .ic");
+  expect(rest).toContain("opacity: 0;");
+  expect(rest).toContain("width: 0;");
+  expect(rest).toContain("margin-left: -6px;");
+  const shown =
+    /\.nb:hover \.ic,\s*\.nb:focus-visible \.ic,\s*\.nb\.open \.ic \{([^}]*)\}/.exec(
+      fine,
+    )?.[1];
+  expect(shown).toContain("opacity: 1;");
+  expect(shown).toContain("width: 14px;");
+  expect(shown).toContain("margin-left: 0;");
+  // a phone, which has no hover, always shows it in its own room
+  const phone = rule(block("(max-width: 907px)"), ".nb .ic");
+  expect(phone).toContain("opacity: 1;");
+  expect(phone).toContain("width: 14px;");
+  expect(phone).toContain("margin-left: 0;");
 });
 
 test("live glyphs keep one beat per state: a glyph made later starts where one made earlier already is", () => {

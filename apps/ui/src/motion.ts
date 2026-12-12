@@ -32,6 +32,29 @@ export function livePhase(state: keyof typeof LIVE_PERIOD) {
   return `${-into}ms`;
 }
 
+/**
+ * Puts every live glyph's pulse in `scope` on the page's one clock. The delay `livePhase` gives times
+ * a glyph from when it was built, but its animation starts when it goes into the page (a panel's
+ * glyphs later than the render that built them), and starts over when it is moved where the browser
+ * has no `moveBefore`; so after each render the animation itself is set on the clock. Under reduced
+ * motion a glyph has no animation, and nothing is done.
+ */
+export function alignLive(scope: ParentNode) {
+  for (const el of scope.querySelectorAll(".ic.running, .ic.waiting"))
+    for (const anim of el.getAnimations?.() ?? []) {
+      if (!(anim as CSSAnimation).animationName?.startsWith("live-")) continue;
+      const delay = Number(anim.effect?.getTiming().delay ?? 0);
+      // its active time, `now - startTime - delay`, becomes `now - LIVE_ORIGIN`: the clock's own
+      const start = LIVE_ORIGIN - delay;
+      // one already on the clock is left alone: a write re-times a running animation
+      if (
+        anim.startTime === null ||
+        Math.abs(Number(anim.startTime) - start) >= 1
+      )
+        anim.startTime = start;
+    }
+}
+
 export const reducedMotion = () =>
   typeof matchMedia === "function" &&
   matchMedia("(prefers-reduced-motion: reduce)").matches;

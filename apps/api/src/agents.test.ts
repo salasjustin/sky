@@ -2210,6 +2210,20 @@ test("a run with no published pull request leaves the agent's stored one; a new 
   });
 });
 
+test("a run that ends with a pull request whose url isn't a https://github.com one lands but stores none", async () => {
+  const { agent, res } = await endedWith("run.finished", {
+    ...publishedTo(7),
+    published: {
+      head: sha("1"),
+      branch: "claude/x",
+      pullRequest: { number: 7, url: "javascript:alert(1)" },
+    },
+  });
+  expect(res.status).toBe(201);
+  expect(prColumns(agent.id)).toMatchObject({ pr_number: null, pr_url: null });
+  expect((await getAgent(agent.id)).body.pullRequest).toBeNull();
+});
+
 test("an agent with no pull request shows pullRequest null", async () => {
   const { agent } = await endedWith("run.finished", rollupWith("x"));
   expect((await getAgent(agent.id)).body.pullRequest).toBeNull();

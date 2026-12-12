@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { beforeEach, expect, test } from "vitest";
+import { watchStyleAttribute } from "./csp.testing.js";
 import { patch } from "./patch.js";
 import { h } from "./view.js";
 
@@ -43,6 +44,24 @@ test("attributes follow the new tree: changed, added and removed", () => {
   expect(i.getAttribute("aria-hidden")).toBe("true");
   expect(i.hasAttribute("title")).toBe(false);
   expect(i.style.left).toBe("12.50%");
+});
+
+test("a style is brought in line property by property, never through the style attribute a strict CSP blocks", () => {
+  const tick = (left: string, width?: string) => {
+    const i = h("i", { class: "t" });
+    i.style.left = left;
+    if (width) i.style.width = width;
+    return i;
+  };
+  root.append(tick("7.08%", "2.5%"));
+  const i = root.firstElementChild as HTMLElement;
+  const style = watchStyleAttribute();
+  patch(root, h("div", {}, tick("7.45%")));
+  style.stop();
+  expect(style.writes).toEqual([]);
+  expect(root.firstElementChild).toBe(i);
+  expect(i.style.left).toBe("7.45%");
+  expect(i.style.width).toBe("");
 });
 
 test("keyed children are matched by key, so a reorder moves the same nodes and a focused one keeps focus", () => {

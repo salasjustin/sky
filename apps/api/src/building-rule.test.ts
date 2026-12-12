@@ -64,9 +64,7 @@ test("a pull request landed exactly 24 h ago is still landed, and 1 ms more is n
   const exactly = new Date(now - 24 * 3_600_000).toISOString();
   const justOver = new Date(now - 24 * 3_600_000 - 1).toISOString();
   for (const state of ["merged", "closed"] as const) {
-    expect(buildingKind(facts({ pr: pr(state, exactly) }), now)).toBe(
-      "landed",
-    );
+    expect(buildingKind(facts({ pr: pr(state, exactly) }), now)).toBe("landed");
     expect(
       buildingKind(facts({ pr: pr(state, justOver) }), now),
     ).toBeUndefined();

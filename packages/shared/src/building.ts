@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentState } from "./agent.js";
+import { AgentState, GithubUrl } from "./agent.js";
 import { AgentId } from "./ids.js";
 
 /** A pull request's state as GitHub last showed it; a merged one is `merged`, never `closed`. */
@@ -14,7 +14,7 @@ export const BuildingItem = z.object({
   agentId: AgentId,
   /** The GitHub branch: the one the agent started from, else its own. */
   branch: z.string().min(1),
-  branchUrl: z.url(),
+  branchUrl: GithubUrl,
   run: z.object({
     state: AgentState,
     /** When the latest run last changed state: its last event, else its creation. */
@@ -24,7 +24,7 @@ export const BuildingItem = z.object({
   pr: z
     .object({
       number: z.int().positive(),
-      url: z.url(),
+      url: GithubUrl,
       /** Null until a lookup has seen the pull request. */
       title: z.string().nullable(),
       state: PullRequestState.nullable(),

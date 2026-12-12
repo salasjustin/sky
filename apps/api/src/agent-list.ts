@@ -7,6 +7,7 @@ import {
   AgentState,
   ArchivedFilter,
   type EnvironmentId,
+  isGithubUrl,
   type RunId,
   type RunStatus,
 } from "@sky/shared";
@@ -130,12 +131,12 @@ export type ListedAgent = {
   } | null;
 };
 
-/** The agent's pull request as its payload shows it; null when none is stored. */
+/** The agent's pull request as its payload shows it; null when none is stored, or its url isn't GitHub's. */
 export const pullRequestOf = (row: {
   prNumber: number | null;
   prUrl: string | null;
 }): AgentPullRequest | null =>
-  row.prNumber !== null && row.prUrl !== null
+  row.prNumber !== null && row.prUrl !== null && isGithubUrl(row.prUrl)
     ? { number: row.prNumber, url: row.prUrl }
     : null;
 

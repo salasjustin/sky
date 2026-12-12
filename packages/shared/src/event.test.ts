@@ -316,6 +316,22 @@ test("a rollup's published record may name the pull request the publish opened, 
   }
 });
 
+test("a rollup's pull request whose url isn't a https://github.com one is dropped, and the rollup still parses", () => {
+  const published = { head: sha("c"), branch: "feature/x" };
+  for (const url of [
+    "javascript:alert(1)",
+    "http://github.com/acme/app/pull/12",
+    "https://github.com.evil.io/acme/app/pull/12",
+  ]) {
+    expect(
+      RunRollup.parse({
+        ...rollup,
+        published: { ...published, pullRequest: { number: 12, url } },
+      }),
+    ).toEqual({ ...rollup, published });
+  }
+});
+
 test("a stored event names its agent, so a run.waiting can be answered from the event alone", () => {
   const waiting = {
     ...meta,

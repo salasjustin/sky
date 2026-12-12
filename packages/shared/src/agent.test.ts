@@ -65,6 +65,20 @@ test("pullRequest is null or the number and url of the agent's pull request", ()
   expect(Agent.safeParse(withoutField).success).toBe(false);
 });
 
+test("a pull request's url is a https://github.com one, so no other href is ever served", () => {
+  for (const url of [
+    "javascript:alert(1)",
+    "http://github.com/o/r/pull/42",
+    "https://github.com.evil.io/o/r/pull/42",
+    "https://evil.io/github.com/o/r/pull/42",
+    "data:text/html,hi",
+  ]) {
+    expect(
+      Agent.safeParse({ ...agent, pullRequest: { number: 42, url } }).success,
+    ).toBe(false);
+  }
+});
+
 // git is the oracle: outside any repo, so `@{-1}`-style names can't expand to a real branch
 const gitAccepts = (name: string) =>
   spawnSync("git", ["check-ref-format", "--branch", name], {
