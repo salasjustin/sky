@@ -19,7 +19,9 @@ import {
   type Runtime,
 } from "@sky/shared";
 import { and, eq } from "drizzle-orm";
+import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import { limitedUntil, markLimited } from "./claude-credentials.js";
 import type { Config } from "./config.js";
@@ -75,6 +77,12 @@ beforeEach(() => {
   migrate(db);
   wire = stubSprites();
   logs = [];
+  // a launch the Pool places probes the subscriptions it may use; Anthropic answers none of them
+  server.use(
+    http.post("https://api.anthropic.com/v1/messages", () =>
+      HttpResponse.json({ error: "overloaded" }, { status: 529 }),
+    ),
+  );
   buildApp();
 });
 afterEach(() => {
@@ -252,9 +260,6 @@ test("the switch command quotes an environment name a shell would split", () => 
 
 // --- named failures ------------------------------------------------------------------------------
 
-const RECOVERY =
-  "top the key up, then clear its mark with sky claude-credentials clear-credit default (or restart the API, which a new key secret does)";
-
 test("a run whose only API key is out of credit fails claude_unavailable with the switch command, and the next launch fails fast", async () => {
   const envId = readyEnv({ claudeCredential: "api-key" });
   const r = await launched(envId);
@@ -262,22 +267,21 @@ test("a run whose only API key is out of credit fails claude_unavailable with th
   await start(r);
   await fail(r, CREDIT_LOW);
   const error = failureOf(r.run.id);
-  expect(error).toMatch(/^claude_unavailable: /);
-  expect(error).toContain("all Anthropic API keys are out of credit");
-  expect(error).toContain(
-    `${RECOVERY}; to run this environment on Codex instead: sky env set-runtime ${envId} codex`,
+  expect(error).toBe(
+    `claude_unavailable: this environment is pinned to the Anthropic API key "api-key", which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit default; to run this environment on Codex instead: sky env set-runtime ${envId} codex`,
   );
 
   // no runner is started for a launch that would die the same way
   const next = await refused(envId);
   expect(next).toMatch(/^claude_unavailable: /);
-  expect(next).toContain("all Anthropic API keys are out of credit");
+  expect(next).toContain("pinned to the Anthropic API key");
   expect(next.endsWith(`sky env set-runtime ${envId} codex`)).toBe(true);
   expect(wire.sessions).toHaveLength(1);
 
-  // nor for one whose subscription is limited and would fall back on the key
+  // nor for one whose subscription is limited, with no other left, and would fall through to the key
   const other = readyEnv({ claudeCredential: "personal" });
   markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
   const fallback = await refused(other);
   expect(fallback).toMatch(/^claude_unavailable: /);
   expect(fallback).toContain("falls back on are out of credit");
@@ -376,6 +380,7 @@ test("a run on the API key failing for another reason does not mark the key out 
 
 test("a run that hits its limit with nothing left to retry on fails claude_unavailable, naming the reset and the switch command", async () => {
   buildApp({ anthropicApiKey: undefined });
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
   const envId = readyEnv({ claudeCredential: "personal" });
   const r = await launched(envId);
   await start(r);
@@ -1151,6 +1156,90 @@ test("an agy launch installs agy before the runner starts, hands it its credenti
   expect(r.file.SKY_CLAUDE_AUTH).toBeUndefined();
   expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
   expect(r.file.SKY_CLAUDE_API_KEY).toBeUndefined();
+});
+
+test("an agy environment holding both credentials signs in with the one it is pinned to, and with the token when pinned to none", async () => {
+  const withBoth = async (claudeCredential: string | null) => {
+    const envId = readyEnv({ runtime: "agy", claudeCredential });
+    await setSecret(envId, "AGY_OAUTH_TOKEN", "agy-oauth-token-value");
+    await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+    return (await launched(envId)).file;
+  };
+  const key = await withBoth("gemini-api-key");
+  expect(key.GEMINI_API_KEY).toBe("gem-key-value");
+  expect(key.AGY_OAUTH_TOKEN).toBeUndefined();
+  const account = await withBoth("google");
+  expect(account.AGY_OAUTH_TOKEN).toBe("agy-oauth-token-value");
+  expect(account.GEMINI_API_KEY).toBeUndefined();
+  // no pin: both go to the runner, which prefers the token as before
+  const unpinned = await withBoth(null);
+  expect(unpinned.AGY_OAUTH_TOKEN).toBe("agy-oauth-token-value");
+  expect(unpinned.GEMINI_API_KEY).toBe("gem-key-value");
+});
+
+test.each([
+  ["google", "GEMINI_API_KEY", "gem-key-value", "AGY_OAUTH_TOKEN"],
+  [
+    "gemini-api-key",
+    "AGY_OAUTH_TOKEN",
+    "agy-oauth-token-value",
+    "GEMINI_API_KEY",
+  ],
+])(
+  "an agy environment pinned to %s that holds only %s fails agy_unavailable naming %s, and never signs in with the other",
+  async (pin, held, value, missing) => {
+    const envId = readyEnv({ runtime: "agy", claudeCredential: pin });
+    await setSecret(envId, held, value);
+    const error = await refused(envId);
+    expect(error).toMatch(/^agy_unavailable: /);
+    expect(error).toContain(`assigned ${pin}`);
+    expect(error).toContain(`sky secret set ${envId} ${missing}`);
+    expect(error).not.toContain(value);
+    expect(wire.sessions).toHaveLength(0);
+  },
+);
+
+test("a pinned agy run is recorded on the credential it signed in with, which runs today and the agent list show, and an unpinned one stays null", async () => {
+  const withBoth = async (claudeCredential: string | null) => {
+    const envId = readyEnv({ runtime: "agy", claudeCredential });
+    await setSecret(envId, "AGY_OAUTH_TOKEN", "agy-oauth-token-value");
+    await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+    return launched(envId);
+  };
+  const google = await withBoth("google");
+  const key = await withBoth("gemini-api-key");
+  const unpinned = await withBoth(null);
+  expect(runRow(google.run.id)?.claudeCredential).toBe("google");
+  expect(runRow(key.run.id)?.claudeCredential).toBe("gemini-api-key");
+  expect(runRow(unpinned.run.id)?.claudeCredential).toBeNull();
+
+  const credentials = (
+    (await (await call("GET", "/v1/claude-credentials")).json()) as {
+      data: { name: string; runsToday: number }[];
+    }
+  ).data;
+  const todays = (name: string) =>
+    credentials.find((c) => c.name === name)?.runsToday;
+  expect(todays("google")).toBe(1);
+  expect(todays("gemini-api-key")).toBe(1);
+  expect(todays("default")).toBe(0);
+
+  const agents = (
+    (await (await call("GET", "/v1/agents")).json()) as {
+      data: { id: string; run: { claudeCredential: string | null } | null }[];
+    }
+  ).data;
+  const credentialOf = (id: AgentId) =>
+    agents.find((a) => a.id === id)?.run?.claudeCredential;
+  expect(credentialOf(google.agent.id)).toBe("google");
+  expect(credentialOf(key.agent.id)).toBe("gemini-api-key");
+  expect(credentialOf(unpinned.agent.id)).toBeNull();
+});
+
+test("a Claude Code environment still pinned to a Google credential runs on the default subscription", async () => {
+  const envId = readyEnv({ claudeCredential: "google" });
+  const r = await launched(envId);
+  expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(DEFAULT_TOKEN);
 });
 
 test("an agy launch whose install fails fails the run agy_unavailable, naming the way back to Claude Code", async () => {

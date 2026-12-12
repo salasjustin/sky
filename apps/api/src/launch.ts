@@ -12,6 +12,8 @@ import {
   FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
   GEMINI_API_SECRET,
+  GEMINI_KEY_CREDENTIAL,
+  GOOGLE_CREDENTIAL,
   isApiKeyCredential,
   type MemoryCap,
   POOL_CREDENTIAL,
@@ -56,6 +58,9 @@ import {
   markLimited,
   nextApiKey,
   parseUsageLimit,
+  pinnedKeyAuth,
+  pinnedKeyOutOfCredit,
+  placedByPool,
   resolveClaudeAuth,
   subscriptionAuth,
   UNKNOWN_RESET_MS,
@@ -977,9 +982,10 @@ export function createLauncher({
 
   /**
    * Whether a credential chosen before a wait (a retry's, before the failed runner exits; a pool's
-   * pick, before its usage probes answer) is still one the environment allows: the key while its
-   * fallback is on, a subscription while the environment is still a pool holding it and it isn't
-   * limited.
+   * pick, before its usage probes answer) is still one the environment allows: a key while its
+   * fallback is on (or it is the key the environment is pinned to), a subscription while it isn't
+   * limited and the environment is a pool holding it, or is pinned to an account, whose Pool it falls
+   * through to.
    */
   function stillAllowed(
     credential: string,
@@ -987,20 +993,38 @@ export function createLauncher({
   ): boolean {
     if (isApiKeyCredential(credential)) {
       return (
-        env.claudeFallback !== "none" &&
+        (env.claudeFallback !== "none" ||
+          env.claudeCredential === credential) &&
         apiKeyValue(config, credential) !== undefined &&
         !credit.outOfCredit(credential)
       );
     }
     return (
-      env.claudeCredential === POOL_CREDENTIAL &&
-      poolMembers(config, env.claudePool).includes(credential) &&
-      limitedUntil(db, credential) === undefined
+      !pinnedToKey(env) &&
+      poolMembers(
+        config,
+        env.claudeCredential === POOL_CREDENTIAL ? env.claudePool : null,
+      ).includes(credential) &&
+      limitedUntil(db, credential) === undefined &&
+      // an environment pinned to a subscription with room stays on it
+      (credentialNameOf(env.claudeCredential) === credential ||
+        placedByPool(db, env))
     );
   }
 
+  /** Whether the environment is pinned to one API key, which no run of it leaves. */
+  const pinnedToKey = <T extends { claudeCredential: string | null }>(
+    env: T,
+  ): env is T & { claudeCredential: string } =>
+    env.claudeCredential !== null && isApiKeyCredential(env.claudeCredential);
+
   /** The credential the launch runs on, by its environment's assignment; throws a `ClaudeCredentialError` when none is usable. */
   async function claudeAuthFor(launch: Launch): Promise<ClaudeAuth> {
+    // a pinned key is the only credential its runs take, whatever a retry forces: unset or out of credit, the launch fails
+    const env = assignmentOf(launch.envId);
+    if (env && pinnedToKey(env)) {
+      return pinnedKeyAuth(config, credit, env.claudeCredential);
+    }
     const forced = launch.forceCredential;
     if (forced && launch.keepCredential) {
       return isApiKeyCredential(forced)
@@ -1016,19 +1040,22 @@ export function createLauncher({
     // that waits probes a subscription that is then fresh or held for USAGE_STALE_MS, so the rounds end
     for (;;) {
       const assignment = currentAssignment(launch.envId);
-      // only a pool environment's launch may land on a subscription it isn't assigned
-      if (assignment.claudeCredential !== POOL_CREDENTIAL) {
+      // an environment pinned to an account stays on it while it has room; at its limit the Pool places the run
+      if (!placedByPool(db, assignment)) {
         return resolveClaudeAuth(db, config, assignment, new Date(), credit);
       }
       const auth = await resolvePoolAuth(
         { db, config, usage, credit },
-        assignment,
+        {
+          ...assignment,
+          claudePool:
+            assignment.claudeCredential === POOL_CREDENTIAL
+              ? assignment.claudePool
+              : null,
+        },
       );
       const after = currentAssignment(launch.envId);
-      if (
-        after.claudeCredential === POOL_CREDENTIAL &&
-        stillAllowed(auth.credential, after)
-      ) {
+      if (placedByPool(db, after) && stillAllowed(auth.credential, after)) {
         return auth;
       }
     }
@@ -1048,16 +1075,21 @@ export function createLauncher({
     const env = assignmentOf(envId);
     if (env?.status !== "ready") return false;
     if (isApiKeyCredential(credential)) {
-      return (
-        (env.claudeCredential !== null &&
-          isApiKeyCredential(env.claudeCredential)) ||
-        env.claudeFallback !== "none"
-      );
+      // a pinned key is the only key such an environment runs on
+      return pinnedToKey(env)
+        ? env.claudeCredential === credential
+        : env.claudeFallback !== "none";
     }
     if (env.claudeCredential === POOL_CREDENTIAL) {
       return poolMembers(config, env.claudePool).includes(credential);
     }
-    return credentialNameOf(env.claudeCredential) === credential;
+    // a pinned account's runs fall through to every subscription the server holds, once it has no room
+    return (
+      credentialNameOf(env.claudeCredential) === credential ||
+      (!pinnedToKey(env) &&
+        placedByPool(db, env) &&
+        poolMembers(config, null).includes(credential))
+    );
   }
 
   const assignmentOf = (envId: EnvironmentId) =>
@@ -1221,6 +1253,30 @@ export function createLauncher({
             "claude-code",
           ),
         );
+      }
+      // an environment pinned to the Google account or the Gemini key signs agy in with that one only,
+      // never the other (the Gemini key is pay-per-use); unpinned, the runner picks by its own order
+      const pin = assignmentOf(launch.envId)?.claudeCredential;
+      if (pin === GOOGLE_CREDENTIAL || pin === GEMINI_KEY_CREDENTIAL) {
+        const [wanted, other] =
+          pin === GOOGLE_CREDENTIAL
+            ? [AGY_OAUTH_SECRET, GEMINI_API_SECRET]
+            : [GEMINI_API_SECRET, AGY_OAUTH_SECRET];
+        if (!envVars.has(wanted) && !envSecrets.has(wanted)) {
+          throw new CodexLaunchError(
+            withSwitch(
+              `agy_unavailable: this environment is assigned ${pin}, which needs the ${wanted} secret it doesn't have; set it with sky secret set ${env.name} ${wanted}, or assign the environment another credential`,
+              env.name,
+              "claude-code",
+            ),
+          );
+        }
+        envVars.delete(other);
+        envSecrets.delete(other);
+        db.update(runs)
+          .set({ claudeCredential: pin })
+          .where(eq(runs.id, launch.runId))
+          .run();
       }
       log(`launching ${launch.runId}: runtime ${runtime}`);
     } else {
@@ -1657,9 +1713,20 @@ export function createLauncher({
           : key === undefined
             ? "the Anthropic API keys it falls back on are out of credit"
             : undefined;
-    const fallback = noKey === undefined ? key : undefined;
+    // the Pool's candidates, the pinned account's environment included: one weighted list, keys per the switch
+    const next = pinnedToKey(env)
+      ? undefined
+      : nextInPool(
+          { db, config, usage, credit },
+          {
+            ...env,
+            claudePool:
+              env.claudeCredential === POOL_CREDENTIAL ? env.claudePool : null,
+          },
+          credentialsTried(db, failedId),
+        );
+    if (next) return { target: next };
     if (env.claudeCredential !== POOL_CREDENTIAL) {
-      if (fallback) return { target: fallback };
       const tried = [...credentialsTried(db, failedId)].filter(
         (name) => !isApiKeyCredential(name),
       );
@@ -1670,16 +1737,9 @@ export function createLauncher({
           : "this environment's Claude credential";
       return {
         skip: "not retried: its environment has no other credential to use (the API-key fallback is off, the server has no key, or every key is out of credit)",
-        unavailable: `${CLAUDE_UNAVAILABLE} ${which} is at its usage limit${reset ? ` and resets ${reset.toISOString()} (UTC)` : ""}; ${noKey}, so launch again after the reset`,
+        unavailable: `${CLAUDE_UNAVAILABLE} ${which} is at its usage limit${reset ? ` and resets ${reset.toISOString()} (UTC)` : ""}; ${noKey ?? "no other credential is left"}, so launch again after the reset`,
       };
     }
-    const next = nextInPool(
-      { db, config, usage, credit },
-      env,
-      credentialsTried(db, failedId),
-    );
-    if (next) return { target: next };
-    if (fallback) return { target: fallback };
     // nothing is left to try: say when the pool is next available
     const members = poolMembers(config, env.claudePool);
     return {
@@ -1689,7 +1749,7 @@ export function createLauncher({
         db,
         members,
         new Date(),
-        `${noKey}, so launch again after the reset`,
+        `${noKey ?? "no other credential is left"}, so launch again after the reset`,
       ).message,
     };
   }
@@ -1774,9 +1834,26 @@ export function createLauncher({
     // in a pool the order runs on past the key: the next credential down may be a subscription
     const env = assignmentOf(envId);
     const inPool =
-      env?.status === "ready" && env.claudeCredential === POOL_CREDENTIAL
-        ? nextInPool({ db, config, usage, credit }, env, tried)
+      env?.status === "ready" && !pinnedToKey(env)
+        ? nextInPool(
+            { db, config, usage, credit },
+            {
+              ...env,
+              claudePool:
+                env.claudeCredential === POOL_CREDENTIAL
+                  ? env.claudePool
+                  : null,
+            },
+            tried,
+          )
         : undefined;
+    // an environment pinned to a key stays on it: when it runs out of credit the run fails, it doesn't move to another key
+    if (env?.status === "ready" && pinnedToKey(env)) {
+      return {
+        skip: "not retried: its environment is pinned to an API key that is out of credit",
+        unavailable: `${CLAUDE_UNAVAILABLE} ${pinnedKeyOutOfCredit(env.claudeCredential)}`,
+      };
+    }
     const next =
       inPool ??
       nextApiKey(config, credit, tried, undefined, credentialWeights(db));

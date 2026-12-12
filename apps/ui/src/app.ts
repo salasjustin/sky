@@ -1,4 +1,5 @@
 import type { LiveEvent } from "@sky/shared";
+import { POOL, selectedValue } from "./accounts.js";
 import { type Api, ApiError, createApi } from "./api.js";
 import { keyStore } from "./auth.js";
 import { attachDrag, type Drop } from "./drag.js";
@@ -21,15 +22,10 @@ import {
 import { type Item, overview } from "./overview.js";
 import { patch } from "./patch.js";
 import { followStream } from "./sse.js";
-import {
-  type Credential,
-  grouped,
-  heading,
-  inOrder,
-  sameOrder,
-} from "./subscriptions.js";
+import { type Credential, inOrder, sameOrder } from "./subscriptions.js";
 import { clock } from "./time.js";
 import {
+  type ControlState,
   type CopyState,
   deniedView,
   environmentsView,
@@ -56,14 +52,16 @@ export type AppDeps = {
   baseDelayMs?: number;
 };
 
+/** One write of the subscription control: an account for the environment's runs, or whether its pool may reach API keys. */
+type EnvWrite =
+  | { claudeCredential: string }
+  | { claudeFallback: "api-key" | "none" };
+
 const COPIED_MS = 2_000;
 const MINUTE_MS = 60_000;
 
-/** The names in the order the page shows them: subscriptions, then API keys, each in Sky's order. */
-const shownOrder = (list: Credential[]) => {
-  const { subscriptions, apiKeys } = grouped(inOrder(list));
-  return [...subscriptions, ...apiKeys].map((c) => c.name);
-};
+/** The names in the order the page shows them: one list across providers, in Sky's order. */
+const shownOrder = (list: Credential[]) => inOrder(list).map((c) => c.name);
 const SELECT_MS = 10_000;
 
 /** Mounts the dashboard in `root`; returns a function that tears it down. */
@@ -191,6 +189,18 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let reveal = true;
     // the control to put keyboard focus on after the next render, when the one pressed is gone
     let pendingFocus: string | null = null;
+    // the account rows whose details are open: every row starts closed and none outlives a reload
+    const openRows = new Set<string>();
+    // the environment whose subscription control is open, and how its last write went
+    let controlEnv: string | null = null;
+    let controlState: ControlState = "none";
+    // the stylesheet's breakpoint: at or under it the control is a modal sheet, over it a popover
+    const phoneQuery = window.matchMedia("(max-width: 907px)");
+    // what a pick has written and the server hasn't yet confirmed: shown at once, dropped on an answer
+    const overrides = new Map<string, Partial<EnvironmentRow>>();
+    let envSeq = 0;
+    // what Try again in the control writes
+    let retryEnv: { id: string; body: EnvWrite } | null = null;
 
     const tabFromHash = (): Tab =>
       location.hash === "#/subscriptions" ? "subscriptions" : "environments";
@@ -223,7 +233,13 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         tab = "environments";
         history.replaceState(null, "", location.pathname + location.search);
       }
-      const view = overview(envs, agents, lanes, {
+      const shownEnvs = envs.map((e) => ({ ...e, ...overrides.get(e.id) }));
+      // an environment that has since gone takes its control with it
+      if (controlEnv && !envs.some((e) => e.id === controlEnv)) {
+        controlEnv = null;
+        controlState = "none";
+      }
+      const view = overview(shownEnvs, agents, lanes, {
         now: clockNow,
         offlineAt: offlineAt ?? undefined,
       });
@@ -265,18 +281,10 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       if (tab === "subscriptions") {
         const byName = new Map(creds.map((c) => [c.name, c]));
         const rows = orderedNames().flatMap((n) => byName.get(n) ?? []);
-        const title = heading(rows, exhaustNow());
         page = shell({
           ...base,
-          heading:
-            credsState === "ok"
-              ? h(
-                  "h1",
-                  {},
-                  title.name ? h("span", {}, title.name) : null,
-                  title.rest,
-                )
-              : h("h1", {}, "Subscriptions"),
+          // the first row says which account is used first, so the heading is for a reader only
+          heading: h("h1", { class: "sr" }, "Subscriptions"),
           body:
             credsState === "denied"
               ? deniedView()
@@ -291,6 +299,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                       rows,
                       exhaustFirst: exhaustNow(),
                       now: clockNow,
+                      open: openRows,
+                      onToggleRow: (name) => {
+                        if (!openRows.delete(name)) openRows.add(name);
+                        pendingFocus = `acc-${name}`;
+                        render();
+                      },
                       rowFeedback,
                       switchFeedback,
                       onToggle: () => void toggle(),
@@ -338,6 +352,35 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                     filter = filter === next ? null : next;
                     render();
                   },
+                  creds,
+                  control: controlEnv
+                    ? { envId: controlEnv, state: controlState }
+                    : null,
+                  onOpenControl: (id) => {
+                    const env = shownEnvs.find((e) => e.id === id);
+                    controlEnv = id;
+                    controlState = "none";
+                    retryEnv = null;
+                    pendingFocus = `opt-${(env && selectedValue(env)) ?? POOL}`;
+                    render();
+                  },
+                  onCloseControl: closeControl,
+                  onPick: (env, value) =>
+                    void writeEnv(env.id, { claudeCredential: value }),
+                  onPoolKeys: (env, on) =>
+                    void writeEnv(env.id, {
+                      claudeFallback: on ? "api-key" : "none",
+                    }),
+                  onRetryControl: () => {
+                    if (!retryEnv) return;
+                    // the retry's render removes Try again; focus moves to the choice it writes
+                    const { body } = retryEnv;
+                    pendingFocus =
+                      "claudeCredential" in body
+                        ? `opt-${body.claudeCredential}`
+                        : "pool-keys";
+                    void writeEnv(retryEnv.id, body);
+                  },
                 }),
         });
       }
@@ -367,6 +410,13 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         if (row) settle(row, settling.from);
       }
       placeChip();
+      // a radio the person has picked keeps its own checked state through a patch; the tree says which is right
+      for (const radio of screen.querySelectorAll<HTMLInputElement>(
+        'input[type="radio"]',
+      ))
+        radio.checked = radio.hasAttribute("checked");
+      holdPageBehindSheet();
+      keepPopoverInView();
       const drags = [...screen.querySelectorAll<HTMLElement>(".slist")].map(
         (list) =>
           attachDrag({
@@ -379,19 +429,11 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                 switchFeedback = { kind: "none" };
               } else if (deferred) render(deferred);
             },
-            // a move stays within its group: the other group keeps its place in the whole order
-            onDrop: (groupOrder, moved, how) => {
+            // one list across providers: a row moves among all of them
+            onDrop: (order, moved, how) => {
               drop = { ...how, name: moved };
               reveal = how.via === "pointer";
-              const was = orderedNames();
-              const keys = new Set(
-                creds.filter((c) => c.kind === "api-key").map((c) => c.name),
-              );
-              const order =
-                list.dataset.key === "api-keys"
-                  ? [...was.filter((n) => !keys.has(n)), ...groupOrder]
-                  : [...groupOrder, ...was.filter((n) => keys.has(n))];
-              void writeOrder(order, was, moved, true);
+              void writeOrder(order, orderedNames(), moved, true);
             },
           }),
       );
@@ -526,6 +568,122 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       }
     }
 
+    /**
+     * At phone width the control is a modal bottom sheet: everything else on the page, which the
+     * scrim covers, is inert while it is open, so neither a keyboard nor a screen reader reaches
+     * behind it. Marked again after every patch, which drops attributes the new tree lacks.
+     */
+    function holdPageBehindSheet() {
+      releaseHolds();
+      // a sheet on its way out is no longer open: holding the page for it would strand focus
+      const sheet = screen.querySelector(".ctlw:not([data-fx-leave])");
+      if (!sheet || !phoneQuery.matches) return;
+      // every sibling along the way from the sheet up to the screen: the sheet's own branch stays live
+      for (let at: Element | null = sheet; at && at !== screen; ) {
+        const parent: Element | null = at.parentElement;
+        for (const other of parent?.children ?? []) {
+          if (other === at) continue;
+          other.setAttribute("inert", "");
+          other.setAttribute("data-held", "");
+        }
+        at = parent;
+      }
+    }
+
+    function releaseHolds() {
+      for (const held of screen.querySelectorAll("[data-held]")) {
+        held.removeAttribute("inert");
+        held.removeAttribute("data-held");
+      }
+    }
+
+    /**
+     * Keeps the desktop popover inside the window: slid left when its right edge would pass the
+     * window's, opened above the name when its bottom would pass the window's and there is room above,
+     * else the page scrolls the rest of it into view, never past its top. The phone's sheet sits on
+     * the bottom edge itself.
+     */
+    function keepPopoverInView() {
+      const ctl = screen.querySelector<HTMLElement>(
+        ".ctlw:not([data-fx-leave]) .ctl",
+      );
+      if (!ctl) return;
+      ctl.style.removeProperty("left");
+      ctl.style.removeProperty("top");
+      ctl.style.removeProperty("bottom");
+      if (phoneQuery.matches) return;
+      const margin = 12;
+      const wide = document.documentElement.clientWidth || window.innerWidth;
+      const high = window.innerHeight;
+      const box = ctl.getBoundingClientRect();
+      if (box.width === 0 && box.height === 0) return;
+      let shift = 0;
+      if (box.right > wide - margin) shift = wide - margin - box.right;
+      if (box.left + shift < margin) shift = margin - box.left;
+      // the shift is on top of where the stylesheet puts the popover against its name
+      if (shift !== 0)
+        ctl.style.left = `${parseFloat(getComputedStyle(ctl).left) + shift}px`;
+      if (box.bottom <= high - margin) return;
+      const trigger = ctl.closest(".envc")?.getBoundingClientRect();
+      const room = trigger ? trigger.top - 8 - margin : 0;
+      if (trigger && room >= box.height) {
+        ctl.style.top = "auto";
+        ctl.style.bottom = "calc(100% + 8px)";
+      }
+      // a popover taller than the window keeps its heading in view rather than its last line
+      else
+        window.scrollBy(
+          0,
+          Math.min(box.bottom - high + margin, box.top - margin),
+        );
+    }
+
+    /** Closes the subscription control and puts focus back on the name that opened it. */
+    function closeControl() {
+      if (!controlEnv) return;
+      pendingFocus = `env-${controlEnv}`;
+      controlEnv = null;
+      controlState = "none";
+      retryEnv = null;
+      render();
+    }
+
+    /**
+     * One pick in the control: shown at once, written at once, and reported in the control. A write that
+     * fails puts the choice back, unless a newer one has been made since.
+     */
+    async function writeEnv(id: string, body: EnvWrite) {
+      const mine = ++envSeq;
+      const shown: Partial<EnvironmentRow> =
+        "claudeCredential" in body
+          ? {
+              claudeCredential:
+                body.claudeCredential === "default"
+                  ? null
+                  : body.claudeCredential,
+            }
+          : { claudeFallback: body.claudeFallback };
+      overrides.set(id, { ...overrides.get(id), ...shown });
+      controlState = "none";
+      retryEnv = null;
+      render();
+      try {
+        const row = await api.setEnvironment(id, body);
+        if (mine !== envSeq) return;
+        envs = envs.map((e) => (e.id === id ? { ...e, ...row } : e));
+        overrides.delete(id);
+        controlState = "saved";
+        announce("Saved");
+      } catch {
+        if (mine !== envSeq) return;
+        overrides.delete(id);
+        retryEnv = { id, body };
+        controlState = "failed";
+        announce("Couldn't save, the choice is back where it was");
+      }
+      render();
+    }
+
     /** Switches "use up before the others" to `want` (the opposite of what shows, unless retrying a failed change). */
     async function toggle(want = !exhaustNow()) {
       const mine = ++switchSeq;
@@ -643,7 +801,28 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     }, 1_000);
     const onHash = () => render();
     window.addEventListener("hashchange", onHash);
+    // the control closes on Escape, and on a press outside it that isn't on the name that opened it
+    const onControlKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && controlEnv) {
+        event.preventDefault();
+        closeControl();
+      }
+    };
+    const onControlPress = (event: PointerEvent) => {
+      if (!controlEnv) return;
+      const at = event.target as Element | null;
+      if (at?.closest(".ctl, .nb")) return;
+      closeControl();
+    };
+    document.addEventListener("keydown", onControlKey);
+    document.addEventListener("pointerdown", onControlPress);
     window.addEventListener("resize", placeChip);
+    // crossing the breakpoint turns the popover into the sheet and back, which holds the page differently
+    const onBreakpoint = () => {
+      holdPageBehindSheet();
+      keepPopoverInView();
+    };
+    phoneQuery.addEventListener("change", onBreakpoint);
     // back in view, the page catches up at once and without motion
     const onShow = () => {
       if (!document.hidden) render("silent");
@@ -741,8 +920,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       clearTimeout(refreshTimer);
       for (const timer of copyTimers.values()) clearTimeout(timer);
       window.removeEventListener("hashchange", onHash);
+      document.removeEventListener("keydown", onControlKey);
+      document.removeEventListener("pointerdown", onControlPress);
       window.removeEventListener("resize", placeChip);
+      phoneQuery.removeEventListener("change", onBreakpoint);
       document.removeEventListener("visibilitychange", onShow);
+      releaseHolds();
     };
   }
 

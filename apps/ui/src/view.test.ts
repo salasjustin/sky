@@ -10,6 +10,7 @@ import {
   environmentsView,
   h,
   loginView,
+  safeId,
   shell,
   subscriptionsView,
 } from "./view.js";
@@ -45,6 +46,13 @@ function render(
     onCopy: () => {},
     filter: null,
     onFilter: () => {},
+    creds: [],
+    control: null,
+    onOpenControl: () => {},
+    onCloseControl: () => {},
+    onPick: () => {},
+    onPoolKeys: () => {},
+    onRetryControl: () => {},
     ...more,
   });
 }
@@ -73,7 +81,7 @@ test("a blocked row has its name, PM, state with an icon, how long, a lane and o
   expect(row?.querySelector(".for")?.textContent).toBe("42 min");
   expect(row?.querySelector(".lane")).not.toBeNull();
   expect(
-    [...(row?.querySelectorAll("button") ?? [])].map((b) => b.textContent),
+    [...(row?.querySelectorAll(".act button") ?? [])].map((b) => b.textContent),
   ).toEqual(["Copy message"]);
   // the message is not on the page until the clipboard refuses
   expect(page.querySelector(".msg")).toBeNull();
@@ -94,7 +102,7 @@ test("a PM that is not set reads Not set; running rows carry no button; the grou
   const page = render([env("r"), env("i1"), env("i2")], [running]);
   const row = page.querySelector('[data-env="env_r"]');
   expect(row?.querySelector(".pm")?.textContent).toBe("Not set");
-  expect(row?.querySelector("button")).toBeNull();
+  expect(row?.querySelector(".act button")).toBeNull();
   const labels = [...page.querySelectorAll(".gl")].map((g) => g.textContent);
   expect(labels).toEqual(["Running", "Idle"]);
   expect(page.querySelector(".names")?.textContent).toBe("i1i2");
@@ -235,25 +243,36 @@ const sub = (name: string, over: Partial<Credential> = {}): Credential => ({
 });
 const apiKey = (name: string, over: Partial<Credential> = {}) =>
   sub(name, { kind: "api-key", ...over });
+const win = (utilization: number, minutes: number | null = 60) => ({
+  utilization,
+  resetsAt:
+    minutes === null ? null : new Date(NOW + minutes * MIN).toISOString(),
+});
 
-function subs(rows: Credential[], exhaustFirst = true) {
+function subs(
+  rows: Credential[],
+  more: Partial<Parameters<typeof subscriptionsView>[0]> = {},
+) {
   return subscriptionsView({
     rows,
-    exhaustFirst,
+    exhaustFirst: true,
     now: NOW,
+    open: new Set(),
+    onToggleRow: () => {},
     rowFeedback: null,
     switchFeedback: { kind: "none" },
     onToggle: () => {},
     onUndo: () => {},
     onRetry: () => {},
     onRetrySwitch: () => {},
+    ...more,
   });
 }
 
-test("each row has a handle named with its name and its place in its group, and nothing shows a weight, a rank word or a stepper", () => {
+test("each row has a handle named with its name and its place in the one list, and nothing shows a weight, a rank word or a stepper", () => {
   const page = subs([
     sub("default (hi@)"),
-    sub("proton", { email: "salasjustin@proton.me" }),
+    sub("google", { provider: "gemini", email: "salasjustin@gmail.com" }),
     apiKey("api-key"),
     apiKey("api-key:work", { email: "justin@better.giving" }),
   ]);
@@ -262,166 +281,738 @@ test("each row has a handle named with its name and its place in its group, and 
       g.getAttribute("aria-label"),
     ),
   ).toEqual([
-    "Move default (hi@), position 1 of 2",
-    "Move salasjustin@proton.me, position 2 of 2",
-    "Move API key, position 1 of 2",
-    "Move API key justin@better.giving, position 2 of 2",
+    "Move default (hi@), position 1 of 4",
+    "Move salasjustin@gmail.com, position 2 of 4",
+    "Move API key, position 3 of 4",
+    "Move API key justin@better.giving, position 4 of 4",
   ]);
   const text = page.textContent ?? "";
-  for (const gone of [
-    "Weight",
-    "1st",
-    "2nd",
-    "Last",
-    "Save weights",
-    "Use first",
-    "Cancel",
-  ])
+  for (const gone of ["Weight", "1st", "2nd", "Last", "Use first", "Cancel"])
     expect(text).not.toContain(gone);
   expect(page.querySelector(".step, .sv")).toBeNull();
 });
 
-test("a row is named by its account's email, else by its name", () => {
+test("every account is one row of one list: no provider group, no API keys section, no column header, no rule", () => {
+  const page = subs([
+    sub("a"),
+    sub("google", { provider: "gemini" }),
+    apiKey("api-key"),
+  ]);
+  expect(page.querySelectorAll(".slist")).toHaveLength(1);
+  expect(page.querySelectorAll(".srow")).toHaveLength(3);
+  expect(page.querySelector(".grp, h2, .scols")).toBeNull();
+  const text = page.textContent ?? "";
+  for (const gone of [
+    "Used only when every subscription is out",
+    "Runs Claude Code",
+    "5-hour use",
+    "Account",
+    "Available",
+    "Used until it's limited",
+  ])
+    expect(text).not.toContain(gone);
+  expect(css).not.toMatch(/\.srow \{[^}]*border/);
+  expect(css).not.toMatch(/\.sgrid\.scols|\.scols \{/);
+});
+
+test("a row is named by its account's email, else by its name, and an API key carries its tag", () => {
   const page = subs([
     sub("default", { email: "justin@better.giving" }),
     sub("proton"),
+    apiKey("api-key", { email: "hi@justinsalas.dev" }),
+    apiKey("api-key:backup"),
   ]);
-  expect(page.querySelector('[data-name="default"] .nm')?.textContent).toBe(
-    "justin@better.giving",
-  );
-  expect(page.querySelector('[data-name="proton"] .nm')?.textContent).toBe(
-    "proton",
-  );
+  const name = (n: string) =>
+    page.querySelector(`[data-name="${n}"] .nm`)?.textContent;
+  expect(name("default")).toBe("justin@better.giving");
+  expect(name("proton")).toBe("proton");
+  // a key with no email shows its own name beside the tag, never API key twice
+  expect(name("api-key")).toBe("hi@justinsalas.devAPI key");
+  expect(name("api-key:backup")).toBe("backupAPI key");
+  expect(page.querySelectorAll(".tag:not(.c)")).toHaveLength(2);
 });
 
-test("API keys sit in their own list under an API keys header that says when they are used, each tagged API key, with no meters", () => {
+test("each row carries its provider's own mark at 16px, named Claude or Gemini", () => {
   const page = subs([
     sub("a"),
-    apiKey("api-key", { email: "hi@justinsalas.dev", outOfCredit: true }),
-    apiKey("api-key:b", { email: "justin@better.giving" }),
+    sub("google", { provider: "gemini" }),
+    apiKey("gemini-api-key", { provider: "gemini" }),
   ]);
-  const lists = [...page.querySelectorAll(".slist")];
-  expect(lists).toHaveLength(2);
+  const mark = (n: string) =>
+    page.querySelector<HTMLImageElement>(`[data-name="${n}"] .shd > img`);
+  expect(mark("a")?.getAttribute("src")).toBe("/ui/claude.svg");
+  expect(mark("a")?.getAttribute("alt")).toBe("Claude");
+  expect(mark("a")?.getAttribute("width")).toBe("16");
+  expect(mark("google")?.getAttribute("src")).toBe("/ui/gemini.svg");
+  expect(mark("google")?.getAttribute("alt")).toBe("Gemini");
+  expect(mark("gemini-api-key")?.getAttribute("alt")).toBe("Gemini");
+});
+
+test("a row is an accordion, closed by default: a real button with aria-expanded and aria-controls, apart from the handle", () => {
+  const toggled: string[] = [];
+  const page = subs([sub("a"), sub("b")], {
+    onToggleRow: (name) => toggled.push(name),
+  });
+  const button = page.querySelector<HTMLButtonElement>(
+    '[data-name="a"] button.acc',
+  );
+  expect(button?.tagName).toBe("BUTTON");
+  expect(button?.getAttribute("aria-expanded")).toBe("false");
+  const body = page.querySelector('[data-name="a"] .sbody');
+  expect(body?.id).toBeTruthy();
+  expect(button?.getAttribute("aria-controls")).toBe(body?.id);
   expect(
-    [...(lists[1]?.querySelectorAll(".srow") ?? [])].map((r) =>
-      r.getAttribute("data-name"),
+    page.querySelector('[data-name="a"]')?.classList.contains("open"),
+  ).toBe(false);
+  // the handle is its own button, outside the toggle
+  const grip = page.querySelector('[data-name="a"] .grip');
+  expect(button?.contains(grip)).toBe(false);
+  button?.click();
+  expect(toggled).toEqual(["a"]);
+});
+
+test("ids built from account names stay valid for a name with a space or other characters an id can't hold, and no two names share one", () => {
+  const names = ["default (hi@)", "api-key:work", "a b", "a_b", "a_20_b"];
+  const page = subs(
+    names.map((n, i) =>
+      sub(n, {
+        limitedUntil: new Date(NOW + (i + 5) * MIN).toISOString(),
+        usage: { fiveHour: win(1, 600), sevenDay: win(0.2, 6000) },
+      }),
     ),
-  ).toEqual(["api-key", "api-key:b"]);
-  const header = page.querySelector(".grp");
-  expect(header?.textContent).toBe(
-    "API keysUsed only when every subscription is out",
   );
-  // the header sits between the two lists
-  expect(header?.previousElementSibling).toBe(lists[0]);
-  const row = page.querySelector('[data-name="api-key"]');
-  expect(row?.querySelector(".nm")?.textContent).toBe(
-    "hi@justinsalas.devAPI key",
+  const ids = [...page.querySelectorAll("[id]")].map((el) => el.id);
+  for (const id of ids) expect(id).toMatch(/^[A-Za-z][A-Za-z0-9_-]*$/);
+  expect(new Set(ids).size).toBe(ids.length);
+  // every reference resolves to exactly one element
+  for (const attr of ["aria-controls", "aria-labelledby", "aria-describedby"])
+    for (const el of page.querySelectorAll(`[${attr}]`)) {
+      const target = el.getAttribute(attr) ?? "";
+      expect(target).toMatch(/^[A-Za-z][A-Za-z0-9_-]*$/);
+      expect(page.querySelectorAll(`[id="${target}"]`)).toHaveLength(1);
+    }
+  expect(safeId("acc", "default (hi@)")).toBe("acc-default_20__28_hi_40__29_");
+});
+
+test("with every row open, ids from names outside ASCII stay valid and distinct, and each open body is the one its toggle controls", () => {
+  const names = ["é😀", "_e9_", "a b", "a_20_b", "default (hi@)"];
+  const page = subs(
+    names.map((n, i) =>
+      sub(n, {
+        limitedUntil: new Date(NOW + (i + 5) * MIN).toISOString(),
+        usage: { fiveHour: win(1, 600), sevenDay: win(0.2, 6000) },
+      }),
+    ),
+    { open: new Set(names) },
   );
-  expect(row?.querySelector(".tag")?.textContent).toBe("API key");
-  expect(row?.querySelector('[role="meter"]')).toBeNull();
-  expect(row?.querySelector(":scope > .stt")?.textContent).toBe(
-    "Out of credit",
+  const ids = [...page.querySelectorAll("[id]")].map((el) => el.id);
+  for (const id of ids) expect(id).toMatch(/^[A-Za-z][A-Za-z0-9_-]*$/);
+  expect(new Set(ids).size).toBe(ids.length);
+  for (const attr of ["aria-controls", "aria-labelledby", "aria-describedby"])
+    for (const el of page.querySelectorAll(`[${attr}]`))
+      expect(
+        page.querySelectorAll(`[id="${el.getAttribute(attr)}"]`),
+      ).toHaveLength(1);
+  for (const name of names) {
+    const row = [...page.querySelectorAll<HTMLElement>("[data-name]")].find(
+      (r) => r.dataset.name === name,
+    );
+    const body = row?.querySelector(".sbody");
+    expect(body?.id).toBeTruthy();
+    const toggle = row?.querySelector("button.acc");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle?.getAttribute("aria-controls")).toBe(body?.id);
+  }
+  // one escape per code point: the emoji is one, not two halves of a pair
+  expect(safeId("acc", "é😀")).toBe("acc-_e9__1f600_");
+});
+
+test("an open row says so, and its summary leaves with the stylesheet's closed-and-open rule", () => {
+  const page = subs(
+    [sub("a", { usage: { fiveHour: win(0.5), sevenDay: win(0.2) } })],
+    {
+      open: new Set(["a"]),
+    },
   );
   expect(
-    page.querySelector('[data-name="api-key:b"] > .stt')?.textContent,
-  ).toBe("Available");
-  expect(page.textContent).not.toMatch(/balance/i);
-});
-
-test("an API key with no email shows its own name beside the tag, never API key twice", () => {
-  const page = subs([sub("a"), apiKey("api-key"), apiKey("api-key:backup")]);
-  expect(page.querySelector('[data-name="api-key"] .nm')?.textContent).toBe(
-    "DefaultAPI key",
-  );
+    page
+      .querySelector('[data-name="a"] button.acc')
+      ?.getAttribute("aria-expanded"),
+  ).toBe("true");
   expect(
-    page.querySelector('[data-name="api-key:backup"] .nm')?.textContent,
-  ).toBe("backupAPI key");
+    page.querySelector('[data-name="a"]')?.classList.contains("open"),
+  ).toBe(true);
+  // the summary is hidden once the row is open, and the details are shown
+  expect(css).toMatch(/\.srow\.open \.sumw \{[^}]*visibility: hidden/);
+  expect(css).toMatch(/\.srow\.open \.sbody \{[^}]*visibility: visible/);
+  expect(css).toMatch(/\.sbody \{[^}]*visibility: hidden/);
 });
 
-test("with no API keys there is no API keys header", () => {
-  expect(subs([sub("a")]).querySelector(".grp")).toBeNull();
+test("a row asks for nothing it can't show: an API key with no renewal day, no environment and no switch is no accordion", () => {
+  const page = subs([
+    sub("a"),
+    apiKey("api-key:one"),
+    apiKey("api-key:two", { renewalDay: 9 }),
+  ]);
+  expect(page.querySelector('[data-name="api-key:one"] button.acc')).toBeNull();
+  expect(page.querySelector('[data-name="api-key:one"] .sbody')).toBeNull();
+  expect(
+    page.querySelector('[data-name="api-key:two"] button.acc'),
+  ).not.toBeNull();
 });
 
-test("the switch sits on the top row only, as a labelled switch that says whether it is on", () => {
-  const on = subs([sub("a"), sub("b"), apiKey("api-key")], true);
+test("a closed row's summary is one short bar per window, coloured by the usage rule, with no text, and its name says the windows and percents", () => {
+  const page = subs([
+    sub("a", {
+      usage: { fiveHour: win(1), sevenDay: win(0.88), daily: win(0.2) },
+    }),
+  ]);
+  const summary = page.querySelector('[data-name="a"] .sum');
+  expect(summary?.getAttribute("role")).toBe("img");
+  expect(summary?.getAttribute("aria-label")).toBe(
+    "5-hour 100%, 7-day 88%, Daily 20%",
+  );
+  expect(summary?.textContent).toBe("");
+  const bars = [...(summary?.querySelectorAll(".sb") ?? [])];
+  expect(bars.map((b) => b.className)).toEqual(["sb o", "sb n", "sb"]);
+  expect(
+    bars.map((b) => b.querySelector<HTMLElement>("i")?.style.width),
+  ).toEqual(["100%", "88%", "20%"]);
+});
+
+test("a row with no usage data shows the empty dashed track in its summary and its details, named Usage not reported", () => {
+  const page = subs([sub("google", { provider: "gemini" })], {
+    open: new Set(["google"]),
+  });
+  expect(
+    page.querySelector('[data-name="google"] .sum')?.getAttribute("aria-label"),
+  ).toBe("Usage not reported");
+  expect(
+    page.querySelector('[data-name="google"] .sum .sb.none'),
+  ).not.toBeNull();
+  const track = page.querySelector('[data-name="google"] .use.none');
+  expect(track?.getAttribute("role")).toBe("img");
+  expect(track?.getAttribute("aria-label")).toBe("Usage not reported");
+  expect(track?.getAttribute("title")).toBe("Usage not reported");
+  expect(track?.textContent).toBe("");
+  expect(page.querySelector('[role="meter"]')).toBeNull();
+});
+
+test("an API key has no windows to summarise", () => {
+  const page = subs([apiKey("api-key", { renewalDay: 3 })]);
+  expect(page.querySelector(".sum, .sumw")).toBeNull();
+});
+
+test("the switch sits on the top row only, inside its details, as a labelled switch that says whether it is on", () => {
+  const on = subs([sub("a"), sub("b"), apiKey("api-key")]);
   const switches = on.querySelectorAll('[role="switch"]');
   expect(switches).toHaveLength(1);
+  const top = on.querySelector('[data-name="a"] [role="switch"]');
+  expect(top?.getAttribute("aria-checked")).toBe("true");
+  expect(top?.closest(".sbody")).not.toBeNull();
+  expect(top?.textContent).toBe("Use up before the others");
+  expect(on.querySelector(".sx")).toBeNull();
   expect(
-    on
-      .querySelector('[data-name="a"] [role="switch"]')
-      ?.getAttribute("aria-checked"),
-  ).toBe("true");
-  expect(on.querySelector('[role="switch"]')?.textContent).toBe(
-    "Use up before the others",
-  );
-  expect(on.querySelector(".sx")?.textContent).toBe(
-    "Used until it's limited, then the next",
-  );
-  expect(
-    subs([sub("a")], false)
+    subs([sub("a")], { exhaustFirst: false })
       .querySelector('[role="switch"]')
       ?.getAttribute("aria-checked"),
   ).toBe("false");
 });
 
-test("a meter reads the time left and the share used above a single-ink bar drawn by a clip, then when it resets", () => {
+test("a meter reads its label, when it resets, the share used and a bar drawn by a clip, with the exact time on a tooltip", () => {
   const page = subs([
     sub("a", {
       usage: {
-        fiveHour: {
-          utilization: 0.74,
-          resetsAt: new Date(NOW + 72 * MIN).toISOString(),
-        },
-        sevenDay: {
-          utilization: 0.38,
-          resetsAt: new Date(
-            NOW + (5 * 24 * 60 + 3 * 60 + 10) * MIN,
-          ).toISOString(),
-        },
+        fiveHour: win(0.74, 72),
+        sevenDay: win(0.38, 5 * 24 * 60 + 3 * 60 + 10),
       },
     }),
   ]);
-  const five = page.querySelector(".m5");
-  expect(five?.querySelector(".left")?.textContent).toBe("1h 12m left");
-  expect(five?.querySelector(".pc")?.textContent).toBe("74% used");
-  expect(five?.querySelector(".rs")?.textContent).toBe(
-    `Resets ${new Date(NOW + 72 * MIN).getHours().toString().padStart(2, "0")}:${new Date(NOW + 72 * MIN).getMinutes().toString().padStart(2, "0")}`,
+  const five = page.querySelector(".use.m5");
+  expect(five?.querySelector(".lab")?.textContent).toBe("5-hour");
+  expect(five?.querySelector(".left .lt")?.textContent).toBe(
+    "Resets in 1h 12m",
   );
+  // a time later today reads as the clock alone
+  const at = new Date(NOW + 72 * MIN);
+  expect(five?.querySelector(".left .tip")?.textContent).toBe(
+    `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`,
+  );
+  expect(five?.querySelector(".left")?.getAttribute("tabindex")).toBe("0");
+  expect(five?.querySelector(".pc")?.textContent).toBe("74%");
   const fill = five?.querySelector<HTMLElement>(".meter i");
   expect(fill?.style.getPropertyValue("clip-path")).toBe(
     "inset(0 26% 0 0 round 4px)",
   );
-  expect(fill?.style.width).toBe("");
   expect(
     five?.querySelector('[role="meter"]')?.getAttribute("aria-valuenow"),
   ).toBe("74");
-  expect(page.querySelector(".m7 .left")?.textContent).toBe("5d 3h left");
-});
-
-test("a meter with no reading has no value, and says so in words", () => {
-  const page = subs([sub("work")]);
-  const meters = [...page.querySelectorAll('[role="meter"]')];
-  expect(meters).toHaveLength(2);
-  for (const meter of meters) {
-    expect(meter.hasAttribute("aria-valuenow")).toBe(false);
-    expect(meter.getAttribute("aria-valuetext")).toBe("No reading yet");
-  }
-});
-
-test("a limited subscription shows Limited, the time left and when it is back as separate pieces, with no dot between them", () => {
-  const until = NOW + 42 * MIN;
-  const page = subs([
-    sub("work", { limitedUntil: new Date(until).toISOString() }),
-  ]);
-  const status = page.querySelector('[data-name="work"] > .stt');
-  expect(status?.className).toContain("wait");
-  expect(status?.querySelector("b")?.textContent).toBe("Limited");
-  expect(status?.querySelector(".rem")?.textContent).toBe("42m left");
-  const back = new Date(until);
-  expect(status?.querySelector("small")?.textContent).toBe(
-    `Back at ${String(back.getHours()).padStart(2, "0")}:${String(back.getMinutes()).padStart(2, "0")}`,
+  expect(page.querySelector(".use.m7 .left .lt")?.textContent).toBe(
+    "Resets in 5d 3h",
   );
+  // a later day names the day and the clock
+  expect(page.querySelector(".use.m7 .left .tip")?.textContent).toMatch(
+    /^\w{3} \d{1,2} \w{3} \d{2}:\d{2}$/,
+  );
+});
+
+test("a meter is coloured by its own percent: ink under 80, wait to 99, fail at 100, and only the bar takes it", () => {
+  const page = subs([
+    sub("a", { usage: { fiveHour: win(1), sevenDay: win(0.88) } }),
+    sub("b", { usage: { fiveHour: win(0.79), sevenDay: win(0.8) } }),
+  ]);
+  const fills = (n: string) =>
+    [...page.querySelectorAll(`[data-name="${n}"] .meter i`)].map(
+      (i) => i.className,
+    );
+  expect(fills("a")).toEqual(["o", "n"]);
+  expect(fills("b")).toEqual(["", "n"]);
+  // the headline and the percent keep ink and ink-2
+  expect(page.querySelector(".left.o, .left.n, .pc.o, .pc.n")).toBeNull();
+  expect(css).toMatch(
+    /\.meter i\.n \{[^}]*background: var\(--color-wait\);[^}]*inset 0 0 0 1px var\(--color-wait-text\)/,
+  );
+  expect(css).toMatch(
+    /\.meter i\.o \{[^}]*background: var\(--color-fail\);[^}]*inset 0 0 0 1px var\(--color-fail-text\)/,
+  );
+});
+
+test("a window whose reset has passed shows no time and an empty bar", () => {
+  const page = subs([
+    sub("a", { usage: { fiveHour: win(0.9, -5), sevenDay: win(0.1) } }),
+  ]);
+  const five = page.querySelector(".use.m5");
+  expect(five?.querySelector(".left")?.textContent).toBe("");
+  expect(five?.querySelector(".pc")?.textContent).toBe("0%");
+});
+
+test("a limited account shows Limited with its glyph, and Back in only when the limit lifts at none of the resets shown", () => {
+  const until = NOW + 42 * MIN;
+  const lifts = (shown: number) =>
+    subs([
+      sub("work", {
+        limitedUntil: new Date(until).toISOString(),
+        usage: { fiveHour: win(1, shown), sevenDay: win(0.4, 4 * 24 * 60) },
+      }),
+    ]);
+  const same = lifts(42).querySelector('[data-name="work"] .stt');
+  expect(same?.className).toContain("wait");
+  expect(same?.querySelector("b")?.textContent).toBe("Limited");
+  expect(same?.querySelector("svg")).not.toBeNull();
+  expect(same?.querySelector(".rem")).toBeNull();
+  const apart = lifts(300).querySelector('[data-name="work"] .stt');
+  expect(apart?.querySelector(".rem .lt")?.textContent).toBe("Back in 42m");
+  expect(apart?.querySelector(".rem .tip")?.textContent).toMatch(/\d{2}:\d{2}/);
+});
+
+test("a limited row's button is described by the exact Back in time, and the time inside it is no tab stop", () => {
+  const until = NOW + 42 * MIN;
+  const row = (shown: number) =>
+    subs([
+      sub("work", {
+        limitedUntil: new Date(until).toISOString(),
+        usage: { fiveHour: win(1, shown), sevenDay: win(0.4, 4 * 24 * 60) },
+      }),
+    ]);
+  const button = row(300).querySelector('[data-key="acc-work"]');
+  expect(button?.getAttribute("aria-describedby")).toBe("back-work");
+  const tip = button?.querySelector("#back-work");
+  expect(tip?.textContent).toMatch(/\d{2}:\d{2}/);
+  expect(tip?.getAttribute("aria-hidden")).toBe("true");
+  expect(button?.querySelector(".rem .lt")?.textContent).toBe("Back in 42m");
+  expect(button?.querySelector("[tabindex]")).toBeNull();
+  // no Back in to describe it by when the limit lifts at a reset the row shows
+  const same = row(42).querySelector('[data-key="acc-work"]');
+  expect(same?.hasAttribute("aria-describedby")).toBe(false);
+  expect(same?.querySelector(".rem")).toBeNull();
+});
+
+test("an account that is out of credit says so, and an available one says nothing", () => {
+  const page = subs([apiKey("api-key", { outOfCredit: true }), sub("a")]);
+  expect(page.querySelector('[data-name="api-key"] .stt')?.textContent).toBe(
+    "Out of credit",
+  );
+  expect(page.querySelector('[data-name="api-key"] .stt')?.className).toContain(
+    "fail",
+  );
+  expect(page.querySelector('[data-name="a"] .stt')).toBeNull();
+});
+
+test("the renewal line reads in days with its exact date on hover or focus, and a row with no renewal day has none", () => {
+  const day = new Date(NOW + 6 * 24 * 3_600_000).getDate();
+  const page = subs([sub("a", { renewalDay: day }), sub("b")]);
+  const line = page.querySelector('[data-name="a"] .rn');
+  expect(line?.querySelector(".lt")?.textContent).toBe("Renews in 6 days");
+  expect(line?.getAttribute("tabindex")).toBe("0");
+  expect(line?.querySelector(".tip")?.textContent).toMatch(
+    /^\w{3} \d{1,2} \w{3}, renews on the \d{1,2}(st|nd|rd|th) each month$/,
+  );
+  expect(page.querySelector('[data-name="b"] .rn')).toBeNull();
+});
+
+test("the environments assigned an account show as chips under it", () => {
+  const page = subs([
+    sub("a", {
+      environments: [
+        { id: "env_1", name: "sky-dogfood4" },
+        { id: "env_2", name: "kru" },
+      ],
+    }),
+  ]);
+  expect(
+    [...page.querySelectorAll('[data-name="a"] .chips .tag')].map(
+      (c) => c.textContent,
+    ),
+  ).toEqual(["sky-dogfood4", "kru"]);
+});
+
+test("the default account shows no environment chips: the ones listed under it chose nothing", () => {
+  const page = subs([
+    sub("default", {
+      environments: [
+        { id: "env_1", name: "sky" },
+        { id: "env_2", name: "kru" },
+      ],
+    }),
+  ]);
+  expect(page.querySelector('[data-name="default"] .chips')).toBeNull();
+});
+
+test("no text on the page is joined by a dot", () => {
+  const page = subs([
+    sub("work", {
+      limitedUntil: new Date(NOW + 42 * MIN).toISOString(),
+      renewalDay: 20,
+      usage: { fiveHour: win(1), sevenDay: win(0.5) },
+    }),
+  ]);
   expect(page.textContent).not.toMatch(/[·•]/);
+});
+
+const claude = (name: string, over: Partial<Credential> = {}) =>
+  sub(name, { email: `${name}@x.dev`, ...over });
+const accounts: Credential[] = [
+  claude("default", { position: 1, email: "hi@justinsalas.dev" }),
+  claude("work", {
+    position: 2,
+    limitedUntil: new Date(NOW + 42 * MIN).toISOString(),
+    usage: { fiveHour: win(1), sevenDay: win(0.4) },
+  }),
+  claude("proton", {
+    position: 3,
+    usage: { fiveHour: win(0.33), sevenDay: win(0.21) },
+  }),
+  claude("near", {
+    position: 4,
+    usage: { fiveHour: win(0.99), sevenDay: win(0.5) },
+  }),
+  sub("google", {
+    position: 5,
+    provider: "gemini",
+    email: "salasjustin@gmail.com",
+  }),
+  apiKey("api-key", { position: 6, email: "justin@better.giving" }),
+  apiKey("api-key:gone", {
+    position: 7,
+    email: "hi@justinsalas.dev",
+    outOfCredit: true,
+  }),
+  apiKey("gemini-api-key", { position: 8, provider: "gemini" }),
+];
+
+function withControl(
+  env: EnvironmentRow,
+  running: boolean,
+  more: Partial<EnvView> = {},
+) {
+  const agent: AgentRow = {
+    id: "agt_c",
+    envId: env.id,
+    archivedAt: null,
+    run: {
+      id: "run_c",
+      status: "running",
+      state: "running",
+      createdAt: ago(58),
+      lastEventAt: ago(1),
+      endedAt: null,
+      claudeCredential: "proton",
+    },
+  };
+  return render([env], running ? [agent] : [], false, {
+    creds: accounts,
+    control: { envId: env.id, state: "none" },
+    ...more,
+  });
+}
+
+test("the control offers Pool, then every account that fits the runtime in weight order, each with its mark, keys tagged", () => {
+  const page = withControl(
+    { ...env("sky-dogfood4"), claudeCredential: "work" },
+    true,
+  );
+  const dialog = page.querySelector('[role="dialog"]');
+  expect(dialog?.getAttribute("aria-label")).toBe(
+    "Subscription for sky-dogfood4",
+  );
+  const options = [...(dialog?.querySelectorAll(".opt") ?? [])];
+  expect(options.map((o) => o.querySelector(".nm")?.textContent)).toEqual([
+    "Pool",
+    "hi@justinsalas.dev",
+    "work@x.dev",
+    "proton@x.dev",
+    "near@x.dev",
+    "justin@better.givingAPI key",
+    "hi@justinsalas.devAPI key",
+  ]);
+  // no Google row for a Claude Code environment
+  expect(dialog?.textContent).not.toContain("salasjustin@gmail.com");
+  expect(
+    [...(dialog?.querySelectorAll(".opt img") ?? [])].map((i) =>
+      i.getAttribute("alt"),
+    ),
+  ).toEqual(Array(6).fill("Claude"));
+  expect(dialog?.querySelector('[role="radiogroup"]')).not.toBeNull();
+});
+
+test("an agy environment is offered the Google account and the Gemini key, with the Gemini mark", () => {
+  const page = withControl({ ...env("kru"), runtime: "agy" }, false);
+  const options = [...page.querySelectorAll(".ctl .opt")];
+  expect(options.map((o) => o.querySelector(".nm")?.textContent)).toEqual([
+    "Pool",
+    "salasjustin@gmail.com",
+    "GeminiAPI key",
+  ]);
+  expect(
+    [...page.querySelectorAll(".ctl .opt img")].map((i) =>
+      i.getAttribute("alt"),
+    ),
+  ).toEqual(["Gemini", "Gemini"]);
+});
+
+test("the option for the pinned account is checked; with none set the default subscription is, not Pool", () => {
+  const checked = (e: EnvironmentRow) =>
+    withControl(e, false)
+      .querySelector<HTMLInputElement>(
+        ".ctl input:checked, .ctl input[checked]",
+      )
+      ?.getAttribute("value");
+  expect(checked({ ...env("a"), claudeCredential: "proton" })).toBe("proton");
+  expect(checked({ ...env("a"), claudeCredential: null })).toBe("default");
+  expect(checked({ ...env("a") })).toBe("default");
+  expect(checked({ ...env("a"), claudeCredential: "pool" })).toBe("pool");
+});
+
+test("a limited account shows a clock, a near one its percent in wait-text, a used-up key a failure glyph, and the rest their percent in ink-2", () => {
+  const page = withControl({ ...env("a"), claudeCredential: "work" }, false);
+  const detail = (n: string) =>
+    page
+      .querySelector(`.ctl input[value="${n}"]`)
+      ?.closest(".opt")
+      ?.querySelector(".dt");
+  expect(detail("work")?.className).toBe("dt wait");
+  expect(detail("work")?.getAttribute("aria-label")).toBe("Limited");
+  expect(detail("work")?.textContent).toBe("");
+  expect(detail("proton")?.textContent).toBe("33%");
+  expect(detail("proton")?.className).toBe("dt fig");
+  expect(detail("near")?.textContent).toBe("99%");
+  expect(detail("near")?.className).toBe("dt fig wait");
+  expect(detail("api-key:gone")?.className).toBe("dt fail");
+  expect(detail("api-key:gone")?.getAttribute("aria-label")).toBe(
+    "Out of credit",
+  );
+  expect(detail("api-key")).toBeNull();
+});
+
+test("the order of use is the pinned account, then Pool, with the pinned mark decorative; a pool pin has no chain", () => {
+  const pinned = withControl(
+    { ...env("a"), claudeCredential: "proton" },
+    false,
+  );
+  const chain = pinned.querySelector(".chain");
+  expect(chain?.getAttribute("aria-label")).toBe("Order of use");
+  expect(chain?.textContent).toBe("proton@x.devPool");
+  expect(chain?.querySelector("img")?.getAttribute("alt")).toBe("");
+  expect(
+    withControl({ ...env("a"), claudeCredential: "pool" }, false).querySelector(
+      ".chain",
+    ),
+  ).toBeNull();
+});
+
+test("Pool may use API keys is a labelled switch that follows the environment's fallback", () => {
+  const sw = (e: EnvironmentRow) =>
+    withControl(e, false).querySelector('.ctl [role="switch"]');
+  expect(
+    sw({ ...env("a"), claudeFallback: "api-key" })?.getAttribute(
+      "aria-checked",
+    ),
+  ).toBe("true");
+  expect(
+    sw({ ...env("a"), claudeFallback: "none" })?.getAttribute("aria-checked"),
+  ).toBe("false");
+  expect(sw(env("a"))?.textContent).toBe("Pool may use API keys");
+});
+
+test("a pick writes at once with its value, the switch writes the fallback, and Done closes: there is no Save", () => {
+  const writes: string[] = [];
+  const page = withControl({ ...env("a"), claudeCredential: "proton" }, false, {
+    onPick: (e, value) => writes.push(`${e.name}:${value}`),
+    onPoolKeys: (e, on) => writes.push(`${e.name}:keys:${on}`),
+    onCloseControl: () => writes.push("close"),
+  });
+  const radio = page.querySelector<HTMLInputElement>(
+    '.ctl input[value="work"]',
+  );
+  radio?.dispatchEvent(new Event("change", { bubbles: true }));
+  page.querySelector<HTMLElement>('.ctl [role="switch"]')?.click();
+  page.querySelector<HTMLElement>('[data-key="control-done"]')?.click();
+  expect(writes).toEqual(["a:work", "a:keys:false", "close"]);
+  expect(page.textContent).not.toContain("Save");
+  expect(page.querySelector('[data-key="control-done"]')?.textContent).toBe(
+    "Done",
+  );
+});
+
+test("Pool and the default subscription are written as pool and default", () => {
+  const writes: string[] = [];
+  const page = withControl({ ...env("a"), claudeCredential: "proton" }, false, {
+    onPick: (_, value) => writes.push(value),
+  });
+  for (const value of ["pool", "default"])
+    page
+      .querySelector(`.ctl input[value="${value}"]`)
+      ?.dispatchEvent(new Event("change", { bubbles: true }));
+  expect(writes).toEqual(["pool", "default"]);
+});
+
+test("a write's outcome shows in the control: Saved, or Couldn't save with Try again", () => {
+  const saved = withControl(env("a"), false, {
+    control: { envId: "env_a", state: "saved" },
+  });
+  expect(saved.querySelector(".pf .sd")?.textContent).toBe("Saved");
+  const failed = withControl(env("a"), false, {
+    control: { envId: "env_a", state: "failed" },
+  });
+  expect(failed.querySelector(".pf .sd.f")?.textContent).toBe("Couldn't save");
+  expect(failed.querySelector('[data-key="retry-control"]')?.textContent).toBe(
+    "Try again",
+  );
+});
+
+test("an environment name opens the control as a button that says whether it is open; Codex and fx names open nothing", () => {
+  const opened: string[] = [];
+  const page = render(
+    [env("a"), { ...env("codex"), runtime: "codex" }],
+    [],
+    false,
+    {
+      onOpenControl: (id) => opened.push(id),
+      creds: accounts,
+    },
+  );
+  const name = page.querySelector<HTMLButtonElement>('[data-key="env-env_a"]');
+  expect(name?.getAttribute("aria-expanded")).toBe("false");
+  expect(name?.getAttribute("aria-haspopup")).toBe("dialog");
+  name?.click();
+  expect(opened).toEqual(["env_a"]);
+  expect(page.querySelector('[data-key="env-env_codex"]')).toBeNull();
+  const open = withControl(env("a"), false);
+  expect(
+    open.querySelector('[data-key="env-env_a"]')?.getAttribute("aria-expanded"),
+  ).toBe("true");
+});
+
+test("the runtime shows as its provider's mark alone: Gemini for agy, OpenAI for Codex, nothing for Claude Code", () => {
+  const page = render(
+    [
+      { ...env("kru"), runtime: "agy" },
+      { ...env("kru-codex"), runtime: "codex" },
+      env("plain"),
+    ],
+    [],
+    false,
+    { creds: accounts },
+  );
+  const marks = (n: string) =>
+    [...page.querySelectorAll(`[data-key="idle-env_${n}"] img`)].map((i) => [
+      i.getAttribute("src"),
+      i.getAttribute("alt"),
+      i.getAttribute("width"),
+    ]);
+  expect(marks("kru")).toEqual([["/ui/gemini.svg", "agy", "16"]]);
+  expect(marks("kru-codex")).toEqual([["/ui/openai.svg", "Codex", "16"]]);
+  expect(marks("plain")).toEqual([]);
+});
+
+test("a pinned account shows under the environment's name with its mark, and a clock when it is limited; none for the default or the pool", () => {
+  const rows = [
+    { ...env("pinned"), claudeCredential: "work" },
+    { ...env("free"), claudeCredential: "proton" },
+    { ...env("plain"), claudeCredential: null },
+    { ...env("pooled"), claudeCredential: "pool" },
+  ];
+  const agents: AgentRow[] = rows.map((e) => ({
+    id: `agt_${e.name}`,
+    envId: e.id,
+    archivedAt: null,
+    run: {
+      id: `run_${e.name}`,
+      status: "running",
+      state: "running",
+      createdAt: ago(10),
+      lastEventAt: ago(1),
+      endedAt: null,
+    },
+  }));
+  const page = render(rows, agents, false, { creds: accounts });
+  const line = (n: string) =>
+    page.querySelector(`[data-env="env_${n}"] .env .sub`);
+  expect(line("pinned")?.textContent).toBe("work@x.dev");
+  expect(line("pinned")?.querySelector("img")?.getAttribute("alt")).toBe(
+    "Claude",
+  );
+  expect(
+    line("pinned")?.querySelector(".lim")?.getAttribute("aria-label"),
+  ).toBe("Limited");
+  expect(line("free")?.querySelector(".lim")).toBeNull();
+  expect(line("plain")).toBeNull();
+  expect(line("pooled")).toBeNull();
+});
+
+test("a running row shows the account its run is on only when that isn't the pinned one", () => {
+  const pinnedWork = { ...env("a"), claudeCredential: "work" };
+  const run = (credential: string): AgentRow => ({
+    id: "agt_a",
+    envId: "env_a",
+    archivedAt: null,
+    run: {
+      id: "run_a",
+      status: "running",
+      state: "running",
+      createdAt: ago(58),
+      lastEventAt: ago(1),
+      endedAt: null,
+      claudeCredential: credential,
+    },
+  });
+  const line = (credential: string) =>
+    render([pinnedWork], [run(credential)], false, {
+      creds: accounts,
+    }).querySelector('[data-env="env_a"] .st .acct');
+  expect(line("work")).toBeNull();
+  expect(line("proton")?.textContent).toBe("proton@x.dev");
+  expect(line("proton")?.querySelector("img")?.getAttribute("alt")).toBe(
+    "Claude",
+  );
+});
+
+test("the Environments table keeps one rule, under its column names", () => {
+  expect(css).toMatch(
+    /\.cols \{[^}]*border-bottom: 1px solid var\(--color-line\)/,
+  );
+  expect(css).not.toMatch(/\.row \{[^}]*border-bottom/);
+  expect(css).not.toMatch(/\.gl \{[^}]*border-bottom/);
 });
 
 test("the top bar says Live beside Sign out, and Reconnecting with the stream down; there is no Updated stamp", () => {
@@ -529,7 +1120,6 @@ test("the mid-width layout keeps the switch column from overflowing", () => {
       css,
     )?.[0] ?? "";
   expect(block).toContain("minmax(190px, 1fr)");
-  expect(block).toContain("white-space: normal");
 });
 
 /** The text of each `@keyframes` block, nested ones included. */
@@ -563,11 +1153,15 @@ test("motion moves only transform, opacity, clip-path and background-color, and 
         "opacity",
         "clip-path",
         "background-color",
+        // an account row opens on a grid row; its content shows once the row has room, and hides after it closes
+        "grid-template-rows",
+        "visibility",
+        "overflow",
         "none",
       ]).toContain(part.trim().split(/\s+/)[0]);
   const frames = keyframes(css);
   expect(frames.length).toBeGreaterThan(0);
-  // the two heights the spec opens (banner, Saved and Undo) ride a grid row; the icon morph unblurs
+  // the heights the spec opens (banner, Saved and Undo, an account row) ride a grid row; the icon morph unblurs
   for (const block of frames)
     for (const decl of block.matchAll(/([a-z-]+)\s*:/g))
       expect([

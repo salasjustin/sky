@@ -49,6 +49,8 @@ export type Item = {
   forText: string;
   /** What to send the PM; null for an item that needs no attention. */
   message: string | null;
+  /** For a running item: the account its run is on, when the run has picked one. */
+  credential?: string | null;
   since: number;
   /** Within the blocked rows: waiting, then failed, then stalled, then provisioning. */
   order: number;
@@ -251,6 +253,7 @@ function stateOf(
         detail: null,
         forText: forText(r.created),
         message: null,
+        credential: r.run.claudeCredential ?? null,
       });
     }
   }

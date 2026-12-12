@@ -132,34 +132,42 @@ const help = (io: Io) => `Usage:
       Print "exhaust-first=<on|off>", then "<position|unranked> <name>
       <subscription|api-key> <limited-until=<time>|out-of-credit|->
       <runs today> <env ids|-> <5h=N%|-> <7d=N%|-> <pool env ids|->
-      <weight=N|->" per credential, in the order Sky uses them: its place
-      (unranked for an API key no order has ranked), its limit or, for an
-      API key (api-key, or api-key:<name> for a named one), whether it is
-      marked out of credit, its environments, its last-seen usage, the pool
-      environments that may use it and its weight. Values are never
-      printed. Needs the admin key.
+      <weight=N|-> <renews=<day>|->" per credential, in the order Sky uses
+      them: its place (unranked for an API key no order has ranked), its
+      limit or, for an API key (api-key, or api-key:<name> for a named one),
+      whether it is marked out of credit, its environments (the ones pinned
+      to it), its last-seen usage, the pool environments that may use it, its
+      weight and the day of the month it renews on. The Google account
+      (google) and the Gemini key (gemini-api-key) are listed once an
+      environment holds their secret. Values are never printed. Needs the
+      admin key.
   sky claude-credentials order <name>... [options]
-      Rank every credential, top first: each subscription and API key the
-      server holds, once, by the name the list prints. Sets their weights
-      from the order. Needs the admin key.
+      Rank credentials, top first, each once, by the name the list prints.
+      The ones named take the top places in that order; any left out keep
+      their relative order after them. Sets the weights from the order.
+      Needs the admin key.
   sky claude-credentials exhaust-first <on|off> [options]
       The dashboard's "Use up before the others". On: a pool uses its
       top-ranked credential, an API key included where it is ranked, until it
-      is limited before moving down. Off: it scores each subscription by its
-      weight times the room it has left (one never read counts as full room)
-      and uses an API key only once every subscription is out, the top-ranked
-      one in credit first. Needs the admin key.
+      is limited before moving down. Off: it scores each credential by its
+      weight times the room it has left (one never read counts as full room,
+      and an API key with credit has all of it). Needs the admin key.
   sky claude-credentials set-weight <name> <weight> [options]
-      Set a subscription's weight, a whole number from 1 to 100. With
-      exhaust-first on a pool uses the highest-ranked credential that isn't
-      limited, refused or out of credit, an API key included where it is
-      ranked; off, each subscription scores its weight times the room it has
-      left, and an API key is used only once every subscription is out. Ties
+      Set a credential's weight, a whole number from 1 to 100; subscriptions
+      and API keys alike. With exhaust-first on a pool uses the
+      highest-ranked credential that isn't limited, refused or out of
+      credit; off, each scores its weight times the room it has left. Ties
       go by weight, then a stored weight before none, then a subscription
-      before an API key, then name. One with no weight counts as 1.
-      Subscriptions only, not API keys. Needs the admin key.
+      before an API key, then name. A subscription with no weight counts as
+      1, an API key with none as 0. Needs the admin key.
   sky claude-credentials clear-weight <name> [options]
-      Take a subscription back to weight 1. Needs the admin key.
+      Take a credential back to its default weight. Needs the admin key.
+  sky claude-credentials renewal <name> <day> [options]
+  sky claude-credentials renewal <name> --clear [options]
+      Set the day of the month, 1 to 31, an account renews on, or take it
+      away. The dashboard shows "Renews in 6 days" from it and has no
+      control for it. A month without that day renews on its last day.
+      Needs the admin key.
   sky claude-credentials clear-credit <name> [options]
       Clear an API key's out-of-credit mark once it is topped up; <name> is
       as the list prints it (api-key:backup) or the bare name (backup,
@@ -596,6 +604,7 @@ async function runCommand(
     ttl: text(values.ttl),
     stop: values.stop === true,
     yaml: values.yaml === true,
+    clear: values.clear === true,
   });
   return await withApi(values, io, (api, out) => action(api, io, out));
 }

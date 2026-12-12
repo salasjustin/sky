@@ -13,8 +13,11 @@ import {
 } from "@sky/db";
 import type { EnvironmentId, RunId } from "@sky/shared";
 import { and, eq } from "drizzle-orm";
+import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
+import { markLimited } from "./claude-credentials.js";
 import type { Config } from "./config.js";
 import { open, runLaunchAad, seal } from "./crypto.js";
 import { failUnlaunchedRuns } from "./runs.js";
@@ -79,6 +82,12 @@ beforeEach(() => {
   migrate(db);
   wire = stubSprites();
   logs = [];
+  // a launch the Pool places probes the subscriptions it may use; Anthropic answers none of them
+  server.use(
+    http.post("https://api.anthropic.com/v1/messages", () =>
+      HttpResponse.json({ error: "overloaded" }, { status: 529 }),
+    ),
+  );
   buildApp();
 });
 afterEach(() => {
@@ -323,6 +332,8 @@ test("a limit failure of a run launched past the remembered window is not retrie
 });
 
 test("a limit failure after an API restart is retried once on the next credential", async () => {
+  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
   const r = await launchedRun(readyEnv());
   expect(launchKept(r.run.id)).toBe(true);
   // no secret is stored with the launch, even opened
@@ -437,6 +448,8 @@ test("a limit failure whose environment is no longer ready is not retried and sa
 });
 
 test("a limit failure with the API-key fallback off is not retried and says so in its error", async () => {
+  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
   const envId = readyEnv({ claudeFallback: "none" });
   const r = await launchedRun(envId);
   await failWith(r, FIVE_HOUR);
@@ -846,7 +859,8 @@ test("a stored launch with every optional field set opens after a restart and is
   expect(keptLaunch(String(retry?.id)).launch).toMatchObject({
     remoteBranch: "feature/retry-me",
     sessionId: "sess-1",
-    forceCredential: "api-key",
+    // the environment is pinned to personal, which hit its limit: the Pool's next account by the tie rule
+    forceCredential: "default",
     keepCredential: false,
   });
 });

@@ -48,8 +48,8 @@ export const ClaudeSubscriptionName = z
     "expected a subscription name: lowercase letters, digits and _",
   )
   .refine(
-    (name) => name !== POOL_CREDENTIAL,
-    "pool is reserved and can't be a subscription name",
+    (name) => name !== POOL_CREDENTIAL && name !== GOOGLE_CREDENTIAL,
+    "pool and google are reserved and can't be a subscription name",
   );
 
 /**
@@ -60,8 +60,8 @@ export const ClaudeSubscriptionName = z
 export const ClaudeCredentialName = z
   .string()
   .regex(
-    /^(?:[a-z0-9_]{1,64}|api-key(?::[a-z0-9_]{1,64})?)$/,
-    "expected a credential name: a subscription (lowercase letters, digits, _), default, pool, api-key or api-key:<name>",
+    /^(?:[a-z0-9_]{1,64}|api-key(?::[a-z0-9_]{1,64})?|gemini-api-key)$/,
+    "expected a credential name: a subscription (lowercase letters, digits, _), default, pool, api-key, api-key:<name>, google or gemini-api-key",
   );
 
 /** Whether a limited subscription's environment may spend the API keys until the reset. */
@@ -75,10 +75,12 @@ export const ClaudeUsageWindow = z.object({
 });
 export type ClaudeUsageWindow = z.infer<typeof ClaudeUsageWindow>;
 
-/** A subscription's last-seen 5-hour and 7-day usage, from its latest probe. */
+/** An account's last-seen usage by window, from its latest probe: Claude's 5-hour and 7-day, Google's daily when it reports one. */
 export const ClaudeUsage = z.object({
   fiveHour: ClaudeUsageWindow.nullable(),
   sevenDay: ClaudeUsageWindow.nullable(),
+  /** Google's daily window; null for Claude, and for Google while it reports none. */
+  daily: ClaudeUsageWindow.nullable().optional(),
   probedAt: z.iso.datetime(),
 });
 export type ClaudeUsage = z.infer<typeof ClaudeUsage>;
@@ -103,11 +105,46 @@ export const weightForPosition = (index: number, total: number): number => {
   return Math.max(1, Math.round((100 * (total - index)) / total));
 };
 
+/**
+ * The Google AI Ultra account agy signs in with (an environment's `AGY_OAUTH_TOKEN` secret), as a
+ * credential in the one weighted list. Held by environments, not by the server.
+ */
+export const GOOGLE_CREDENTIAL = "google";
+
+/** The Gemini API key agy (or fx) uses (an environment's `GEMINI_API_KEY` secret), as a credential in the one weighted list. */
+export const GEMINI_KEY_CREDENTIAL = "gemini-api-key";
+
+/** Whether a credential is one of the two Google ones, an account or the key. */
+export const isGeminiCredential = (credential: string): boolean =>
+  credential === GOOGLE_CREDENTIAL || credential === GEMINI_KEY_CREDENTIAL;
+
+/** The provider whose runs a credential serves: Claude Code's, or agy's. */
+export const CredentialProvider = z.enum(["claude", "gemini"]);
+export type CredentialProvider = z.infer<typeof CredentialProvider>;
+
+/** A day of the month an account renews on. A month without it renews on its last day. */
+export const RenewalDay = z.int().min(1).max(31);
+
+/** The body of `PUT /v1/claude-credentials/:name/renewal`. */
+export const ClaudeRenewalInput = z.strictObject({ day: RenewalDay });
+export type ClaudeRenewalInput = z.infer<typeof ClaudeRenewalInput>;
+
+/** What `PUT` and `DELETE /v1/claude-credentials/:name/renewal` answer: the day now stored, null once cleared. */
+export const ClaudeRenewalSet = z.object({
+  name: z.string(),
+  renewalDay: RenewalDay.nullable(),
+});
+export type ClaudeRenewalSet = z.infer<typeof ClaudeRenewalSet>;
+
 /** One credential as `GET /v1/claude-credentials` lists it. */
 export const ClaudeCredentialSummary = z.object({
-  /** A subscription's name, or an API key's credential: `api-key`, or `api-key:<name>` for a named one. */
+  /** A subscription's name, an API key's credential (`api-key`, or `api-key:<name>` for a named one), or a Google one (`google`, `gemini-api-key`). */
   name: z.string(),
   kind: z.enum(["subscription", "api-key"]),
+  /** Whose runs it serves: Claude Code's, or agy's. */
+  provider: CredentialProvider.default("claude"),
+  /** The day of the month it renews on, set through the API or the CLI; null when none is on file. */
+  renewalDay: RenewalDay.nullable().default(null),
   /**
    * The account's email: one set in the server's env, else a subscription's profile email once looked
    * up; null when neither is known, and the name is all there is to show.
@@ -121,7 +158,7 @@ export const ClaudeCredentialSummary = z.object({
   outOfCredit: z.boolean().default(false),
   /** Runs started on it since midnight UTC. */
   runsToday: z.int().nonnegative(),
-  /** A subscription's last-seen usage; null before it has been probed, and for an API key. */
+  /** An account's last-seen usage; null before it has been probed, for an API key, and for a Google account while Google reports none. */
   usage: ClaudeUsage.nullable().default(null),
   /**
    * Its weight: a subscription's is 1 when none is set; an API key's is a number once one was
@@ -172,8 +209,9 @@ const firstRepeat = (names: readonly string[]) =>
   names.find((name, index) => names.indexOf(name) !== index);
 
 /**
- * The body that ranks the credentials: every credential Sky may use, top first, by its
- * {@link ClaudeCredentialSummary} `name` (a subscription, `api-key` or `api-key:<name>`); each once.
+ * The body that ranks the credentials: the ones it names, top first, by their
+ * {@link ClaudeCredentialSummary} `name` (a subscription, `api-key` or `api-key:<name>`); each once. Any it
+ * leaves out keep their relative order after them.
  */
 export const ClaudeOrderInput = z.strictObject({
   order: z
@@ -197,3 +235,7 @@ export type ClaudePoolInput = z.infer<typeof ClaudePoolInput>;
 /** What setting the pool answers: the setting now recorded. */
 export const ClaudePoolSet = z.object({ exhaustFirst: z.boolean() });
 export type ClaudePoolSet = z.infer<typeof ClaudePoolSet>;
+
+/** Whether a credential is a pay-per-use key rather than a signed-in account: an Anthropic API key or the Gemini key. */
+export const isKeyCredential = (credential: string): boolean =>
+  isApiKeyCredential(credential) || credential === GEMINI_KEY_CREDENTIAL;

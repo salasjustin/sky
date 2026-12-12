@@ -26,6 +26,7 @@ import {
   FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
   GEMINI_API_SECRET,
+  isGeminiCredential,
   POOL_CREDENTIAL,
   RebuildInput,
   Runtime,
@@ -134,8 +135,20 @@ const EnvironmentPatch = z.strictObject({
   webhook: webhookInput.optional(),
 });
 
-/** What a request changes by itself without reprovisioning, so one may land while a run is active: a run reads `refresh` as it launches, and the webhook as each event is delivered; no run reads `owner`. */
-const liveFields = new Set(["refresh", "webhook", "owner"]);
+/**
+ * What a request changes by itself without reprovisioning, so one may land while a run is active: a run
+ * reads `refresh` as it launches, and the webhook as each event is delivered; no run reads `owner`; and
+ * a launch reads the Claude assignment (`claudeCredential`, `claudePool`, `claudeFallback`) fresh, so
+ * one change reaches the next launch or retry and leaves a run already going on the account it has.
+ */
+const liveFields = new Set([
+  "refresh",
+  "webhook",
+  "owner",
+  "claudeCredential",
+  "claudePool",
+  "claudeFallback",
+]);
 
 const FIXED_AT_CREATE = ["sprites", "memoryGb", "cpus"] as const;
 
@@ -420,6 +433,17 @@ export function environmentRoutes(
         if (credentialProblem) {
           return apiError(c, 400, "unknown_credential", credentialProblem);
         }
+        if (
+          input.claudeCredential !== null &&
+          isGeminiCredential(input.claudeCredential)
+        ) {
+          return apiError(
+            c,
+            400,
+            "unknown_credential",
+            `${input.claudeCredential} is a Google credential, which only an environment on the agy runtime can be assigned; create the environment, set its runtime to agy, then assign it`,
+          );
+        }
         const poolIssue = poolProblem(
           c.var.config,
           input.claudeCredential,
@@ -580,6 +604,17 @@ export function environmentRoutes(
               );
               if (poolIssue)
                 return { kind: "invalid_pool", poolIssue } as const;
+              // the Google account and the Gemini key are for agy runs only
+              if (
+                credential !== null &&
+                isGeminiCredential(credential) &&
+                env.runtime !== "agy"
+              ) {
+                return {
+                  kind: "unknown_credential",
+                  problem: `${credential} is a Google credential, which only an environment on the agy runtime can be assigned; set one with sky env set-runtime <env> agy first`,
+                } as const;
+              }
               // checked before anything is written: a refusal leaves the whole patch unapplied
               const webhook =
                 sentWebhook === undefined
@@ -643,6 +678,8 @@ export function environmentRoutes(
             return apiError(c, 409, "name_taken", nameTakenMessage);
           case "invalid_pool":
             return apiError(c, 400, "invalid_pool", outcome.poolIssue);
+          case "unknown_credential":
+            return apiError(c, 400, "unknown_credential", outcome.problem);
           case "webhook":
             return apiError(
               c,

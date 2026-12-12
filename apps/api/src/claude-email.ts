@@ -1,5 +1,9 @@
 import { claudeAccountEmails, type Db } from "@sky/db";
-import { isApiKeyCredential } from "@sky/shared";
+import {
+  isApiKeyCredential,
+  isGeminiCredential,
+  isKeyCredential,
+} from "@sky/shared";
 import { eq } from "drizzle-orm";
 import { tokenOf } from "./claude-credentials.js";
 import type { Config } from "./config.js";
@@ -114,7 +118,11 @@ export function createAccountEmails({
 
   /** Resolves once the subscription's cached email is fresh, or the lookup has failed; never throws. */
   function refresh(name: string, now: Date = new Date()): Promise<void> {
-    if (isApiKeyCredential(name) || config.accountEmails[name] !== undefined) {
+    if (
+      isApiKeyCredential(name) ||
+      isGeminiCredential(name) ||
+      config.accountEmails[name] !== undefined
+    ) {
       return Promise.resolve();
     }
     const row = cachedRow(name);
@@ -137,7 +145,8 @@ export function createAccountEmails({
     emailOf(name: string): string | null {
       const set = config.accountEmails[name];
       if (set !== undefined) return set;
-      if (isApiKeyCredential(name)) return null;
+      // a key reads no profile, and Google's account has no Anthropic token to ask with
+      if (isKeyCredential(name) || isGeminiCredential(name)) return null;
       void refresh(name);
       return cachedRow(name)?.email ?? null;
     },

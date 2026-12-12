@@ -750,35 +750,35 @@ test("with every subscription limited and no key, the launch fails at once namin
 
 // --- only a pool moves ---------------------------------------------------------------------------------------
 
-test("an environment that isn't a pool never uses another subscription, however much headroom one has", async () => {
+test("an environment pinned to a subscription stays on it while it has room, and at its limit falls through to the Pool's order", async () => {
   readings[WORK_TOKEN] = { h5: 0, d7: 0 };
-  readings[DEFAULT_TOKEN] = { h5: 0, d7: 0 };
-  poolEnv();
+  readings[DEFAULT_TOKEN] = { h5: 0.9, d7: 0.9 };
+  setWeight(db, "work", 50);
   const env = readyEnv({ claudeCredential: "personal" });
   const r = await launchedRun(env);
   expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(PERSONAL_TOKEN);
+  // with room, no pool and no probe
+  expect(probes).toHaveLength(0);
 
   await failWith(r, FIVE_HOUR);
   await sessionOpened(2);
-  // the retry is on the key, as before, and a second limit goes nowhere
-  expect(credentialsUsed()).toEqual(["personal", "api-key"]);
+  // the retry goes to the highest-weighted account with room: work's 50 over default's 1
+  expect(credentialsUsed()).toEqual(["personal", "work"]);
 
-  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  // personal is limited now: the next launch is the Pool's, which probes and picks by weight times room
   const next = await launchedRun(env);
-  expect(next.file.SKY_CLAUDE_API_KEY).toBe(API_KEY);
-  for (const session of wire.sessions) {
-    const text = JSON.stringify(envFileOf(wire, session));
-    expect(text).not.toContain(WORK_TOKEN);
-    expect(text).not.toContain(DEFAULT_TOKEN);
-  }
-  // no pool, no probe
-  expect(probes).toHaveLength(0);
+  expect(next.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(WORK_TOKEN);
+  expect(credentialsUsed()).toEqual(["personal", "work", "work"]);
+  expect(probes.length).toBeGreaterThan(0);
 });
 
-test("a non-pool environment with no key fails a limited launch rather than move to another subscription", async () => {
+test("a pinned subscription at its limit with the Pool's key switch off and no subscription left fails the launch, naming the earliest reset", async () => {
   buildApp({ anthropicApiKey: undefined });
   const env = readyEnv({ claudeCredential: "personal" });
-  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  const soon = new Date(Date.now() + 3_600_000);
+  markLimited(db, "personal", soon);
+  markLimited(db, "default", new Date(soon.getTime() + 3_600_000));
+  markLimited(db, "work", new Date(soon.getTime() + 7_200_000));
   const res = await call(admin, "POST", "/v1/agents", {
     envId: env,
     prompt: "go",
@@ -786,8 +786,8 @@ test("a non-pool environment with no key fails a limited launch rather than move
   const { run } = (await res.json()) as Launched;
   await vi.waitFor(() => expect(runRow(run.id)?.status).toBe("failed"));
   expect(failureOf(run.id)).toMatch(/^claude_unavailable: /);
+  expect(failureOf(run.id)).toContain(soon.toISOString());
   expect(wire.sessions).toHaveLength(0);
-  expect(probes).toHaveLength(0);
 });
 
 // --- the env API and the list ----------------------------------------------------------------------------------
@@ -1003,6 +1003,9 @@ test("a pool environment whose pool drops the next subscription while a retry wa
 });
 
 test("an environment whose API key fallback is turned off while a retry waits does not retry on the key", async () => {
+  // no other subscription has room, so the retry is on the key
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
   const env = readyEnv({ claudeCredential: "personal" });
   const r = await launchedRun(env);
   duringRetryWait(r.run.id, () =>
@@ -1021,6 +1024,8 @@ test("an environment whose API key fallback is turned off while a retry waits do
 });
 
 test("a retry refused at launch records no credential, so its chain counts only what ran", async () => {
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
   const env = readyEnv({ claudeCredential: "personal" });
   const r = await launchedRun(env);
   duringRetryWait(r.run.id, () =>
@@ -1616,8 +1621,8 @@ test("weights are set and cleared by the admin key only, and a bad weight is ref
   expect(await none.json()).toEqual({ name: "work", weight: 1, wasSet: false });
 });
 
-test("a weight on a name with no subscription token, or on an API key, is refused naming the subscriptions held", async () => {
-  for (const name of ["nope", "api-key", "api-key%3Abackup"]) {
+test("a weight on a name the server holds no credential for is refused naming the credentials held; an API key's is accepted like a subscription's", async () => {
+  for (const name of ["nope", "api-key%3Amissing"]) {
     for (const method of ["PUT", "DELETE"]) {
       const res = await call(
         admin,
@@ -2043,7 +2048,7 @@ test("exhaustFirst keeps to the top-ranked candidate while a lower one has more 
   expect(await pick()).toBe("personal");
 });
 
-test("a subscription goes ahead of a key of equal weight, with exhaustFirst on or off; off, a key is not picked over subscriptions low on room", async () => {
+test("a subscription goes ahead of a key of equal weight and room, with exhaustFirst on or off; off, a key with all its room beats subscriptions low on room", async () => {
   buildApp(KEYED);
   setOrder(db, ["api-key", "work", "personal", "default", "api-key:backup"]);
   db.update(claudeWeights).set({ weight: 50 }).run();
@@ -2051,7 +2056,8 @@ test("a subscription goes ahead of a key of equal weight, with exhaustFirst on o
   expect(await pick()).toBe("default");
   db.delete(claudeUsage).run();
   used({ default: 0.9, personal: 0.9, work: 0.9 });
-  expect(await pick()).toBe("default");
+  // 50 x 0.1 for each subscription against the key's 50 x 1
+  expect(await pick()).toBe("api-key");
   setExhaustFirst(db, true);
   expect(await pick()).toBe("default");
 });
@@ -2111,12 +2117,12 @@ test("off, usage never read or whose probe failed counts as full room", async ()
   ).toBe("personal");
 });
 
-test("off, a key ranked between subscriptions is not picked over one low on room; on, the order is followed", async () => {
+test("off, a key ranked between subscriptions is weighed like any row; on, the order is followed", async () => {
   buildApp(KEYED);
   setOrder(db, ["default", "api-key:backup", "personal", "work", "api-key"]);
   used({ default: 0.5, personal: 0, work: 0 });
-  // personal 60 x 1 over default 100 x 0.5; backup's 80 is not weighed
-  expect(await pick()).toBe("personal");
+  // backup 80 x 1 over personal 60 x 1 and default 100 x 0.5
+  expect(await pick()).toBe("api-key:backup");
   setExhaustFirst(db, true);
   expect(await pick()).toBe("default");
   markLimited(db, "default", inAnHour());
@@ -2195,16 +2201,20 @@ test("a subscription added after an order was saved sits below every ranked subs
   expect(nextPick(["added"], {}, out)).toBe("api-key:spare");
 });
 
-// --- off: subscriptions by weight times room, API keys only once every subscription is out ---------------------
+// --- off: every account by weight times room, a key with credit counting as all its room ---------------------
 
 /** The saved order top first: default, personal, work, then the keys; `setOrder` weighs them 100/80/60/40/20. */
 const RANKED = ["default", "personal", "work", "api-key", "api-key:backup"];
 
-test("off, a top subscription at 80% use is picked over a key ranked below it with full credit", async () => {
+test("off, a key with full credit is weighed against the subscriptions: it wins over a top subscription at 80% use, and loses to one at 30%", async () => {
   buildApp(KEYED);
   setOrder(db, RANKED);
-  // default 100 x 0.2 over personal 80 x 0.1 and work 60 x 0.1; api-key's 40 is never weighed against them
+  // default 100 x 0.2 over personal 80 x 0.1 and work 60 x 0.1, but api-key's 40 x 1 is more than all of them
   used({ default: 0.8, personal: 0.9, work: 0.9 });
+  expect(await pick()).toBe("api-key");
+  // default 100 x 0.7 is more than api-key's 40
+  db.delete(claudeUsage).run();
+  used({ default: 0.3, personal: 0.9, work: 0.9 });
   expect(await pick()).toBe("default");
 });
 
@@ -2214,9 +2224,9 @@ test("off, a subscription whose usage is unread or whose probe failed counts as 
   // personal never read: 80 x 1, over default 100 x 0.2, work 60 x 0.5 and every key
   used({ default: 0.8, work: 0.5 });
   expect(await pick()).toBe("personal");
-  // personal read as nearly spent: work 60 x 0.5 is the best; once its last probe failed, full room again
+  // personal read as nearly spent: work's 30 is below api-key's 40; once its last probe failed, full room again
   used({ personal: 0.99 });
-  expect(await pick()).toBe("work");
+  expect(await pick()).toBe("api-key");
   expect(await pick({}, { probe: fakeProbe(["personal"]) })).toBe("personal");
 });
 
@@ -2236,16 +2246,16 @@ test("off, with every subscription limited the top-ranked key with credit is pic
   );
 });
 
-test("off, a key ranked first is not picked while any subscription is available", async () => {
+test("off, a key ranked first is picked while it has credit, whatever room the subscriptions have; once out, the subscriptions follow by weight times room", async () => {
   buildApp(KEYED);
   setOrder(db, ["api-key:backup", "default", "personal", "work", "api-key"]);
   used({ default: 0.9, personal: 0.9, work: 0.9 });
-  expect(await pick()).toBe("default");
+  expect(await pick()).toBe("api-key:backup");
+  const out = ["api-key:backup", "api-key"];
+  expect(await pick({}, { out })).toBe("default");
   markLimited(db, "default", inAnHour());
   markLimited(db, "personal", inAnHour());
-  expect(await pick()).toBe("work");
-  markLimited(db, "work", inAnHour());
-  expect(await pick()).toBe("api-key:backup");
+  expect(await pick({}, { out })).toBe("work");
 });
 
 test("on, the same pool follows the strict saved order across subscriptions and keys", async () => {
@@ -2264,22 +2274,23 @@ test("on, the same pool follows the strict saved order across subscriptions and 
   expect(await pick()).toBe("api-key");
 });
 
-test("a retry after a usage limit follows the same rules: off by weight times room with keys last, on by the saved order", async () => {
+test("a retry after a usage limit follows the same rules: off by weight times room across subscriptions and keys, on by the saved order", async () => {
   buildApp(KEYED);
   setOrder(db, ["default", "api-key:backup", "personal", "work", "api-key"]);
   used({ default: 0.8, personal: 0.9, work: 0.9 });
-  // off: personal 60 x 0.1 over work 40 x 0.1, and the key ranked next is not weighed
-  expect(nextPick(["default"])).toBe("personal");
-  expect(nextPick(["default", "personal"])).toBe("work");
+  // off: backup 80 x 1 over personal 60 x 0.1, work 40 x 0.1 and api-key 20 x 1
+  expect(nextPick(["default"])).toBe("api-key:backup");
+  expect(nextPick(["default", "api-key:backup"])).toBe("api-key");
+  expect(nextPick(["default", "api-key:backup", "api-key"])).toBe("personal");
   // with every subscription tried, the keys in the saved order, skipping one out of credit
   expect(nextPick(["default", "personal", "work"])).toBe("api-key:backup");
   expect(
     nextPick(["default", "personal", "work"], {}, ["api-key:backup"]),
   ).toBe("api-key");
-  // an unread subscription has full room on a retry too
+  // an unread subscription has full room on a retry too: work 40 x 1 over api-key's 20
   db.delete(claudeUsage).run();
   used({ personal: 0.9 });
-  expect(nextPick(["default"])).toBe("work");
+  expect(nextPick(["default", "api-key:backup"])).toBe("work");
   // on: the key ranked next
   setExhaustFirst(db, true);
   expect(nextPick(["default"])).toBe("api-key:backup");
@@ -2323,14 +2334,19 @@ test("off, in a pool, a key that runs out of credit moves to the next key in cre
   expect(tokenOfFile(envFileOf(wire, wire.sessions[1]))).toBe(BACKUP_KEY);
 });
 
-test("a non-pool environment on a key that runs out of credit moves to the next key, as before", async () => {
+test("an environment pinned to a key stays on it when it runs out of credit: the run fails, and no other key or subscription is tried", async () => {
   buildApp(KEYED);
-  // a ranked subscription below the key is not where a non-pool environment goes
   setOrder(db, ["api-key", "default", "personal", "work", "api-key:backup"]);
   setExhaustFirst(db, true);
   const r = await launchedRun(readyEnv({ claudeCredential: "api-key" }));
   expect(credentialsUsed()).toEqual(["api-key"]);
   await credit(r);
-  await sessionOpened(2);
-  expect(credentialsUsed()).toEqual(["api-key", "api-key:backup"]);
+  await vi.waitFor(() =>
+    expect(failureOf(r.run.id)).toMatch(
+      /^claude_unavailable: .*pinned to the Anthropic API key/,
+    ),
+  );
+  // the failure is stored, so a retry on another credential would have opened its session by now
+  expect(wire.sessions).toHaveLength(1);
+  expect(credentialsUsed()).toEqual(["api-key"]);
 });

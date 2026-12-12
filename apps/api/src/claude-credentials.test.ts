@@ -13,9 +13,12 @@ import {
 } from "@sky/db";
 import { CreatedApiKey, type EnvironmentId, type RunId } from "@sky/shared";
 import { eq } from "drizzle-orm";
+import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import {
+  completeOrder,
   isCloudflareChallenge,
   limitedUntil,
   MAX_RESET_MS,
@@ -77,6 +80,13 @@ beforeEach(() => {
   migrate(db);
   wire = stubSprites();
   logs = [];
+  // a launch the Pool places probes every subscription it may use; Anthropic here answers none of them,
+  // which leaves each with its stored limit and counts as full room
+  server.use(
+    http.post("https://api.anthropic.com/v1/messages", () =>
+      HttpResponse.json({ error: "overloaded" }, { status: 529 }),
+    ),
+  );
   buildApp();
 });
 afterEach(() => {
@@ -190,6 +200,15 @@ const failureOf = (runId: string) => {
     .where(eq(events.runId, runId as RunId))
     .get();
   return String((row?.payload as { error?: string } | undefined)?.error);
+};
+
+/** Puts every subscription but `keep` at its limit for an hour, so a fall-through or a pool has only the key left. */
+const limitAllBut = (...keep: string[]) => {
+  for (const name of ["default", "personal", "work"]) {
+    if (!keep.includes(name)) {
+      markLimited(db, name, new Date(Date.now() + 3_600_000));
+    }
+  }
 };
 
 const credentialsOf = async () => {
@@ -371,11 +390,12 @@ test.each([
   "2026-11-12T23:05:00Z",
   "2026-12-31T23:05:00Z",
 ])(
-  "a limit error marks that subscription limited until its reset and retries the run once on the API key, in the same session, at %s",
+  "a limit error marks that subscription limited until its reset and, with no other room, retries the run once on the API key, in the same session, at %s",
   async (instant) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(instant));
     const limit = fiveHourLimit();
+    limitAllBut("personal");
     const personal = readyEnv({ claudeCredential: "personal" });
     const r = await launchedRun(personal);
     await failWith(r, limit.text);
@@ -411,7 +431,8 @@ test.each([
   },
 );
 
-test("the retry is one: a limit on the API-key run is not retried, and no other subscription is ever tried", async () => {
+test("the retry is one: a limit on the API-key run is not retried, and a subscription at its limit is never tried", async () => {
+  limitAllBut("personal");
   const personal = readyEnv({ claudeCredential: "personal" });
   const r = await launchedRun(personal);
   await failWith(r, WEEKLY);
@@ -429,8 +450,6 @@ test("the retry is one: a limit on the API-key run is not retried, and no other 
   expect(exitWaits()).toBe(1);
   expect(wire.sessions).toHaveLength(2);
   expect(limitedUntil(db, "api-key")).toBeUndefined();
-  expect(limitedUntil(db, "default")).toBeUndefined();
-  expect(limitedUntil(db, "work")).toBeUndefined();
   for (const session of wire.sessions) {
     expect(JSON.stringify(envFileOf(wire, session))).not.toContain(WORK_TOKEN);
     expect(JSON.stringify(envFileOf(wire, session))).not.toContain(
@@ -457,9 +476,9 @@ test("a limit on one subscription leaves another environment's subscription alon
   );
 });
 
-test("while a subscription is limited, a new launch in its environment goes to the API key", async () => {
+test("while a subscription is limited and no other has room, a new launch in its environment goes to the API key", async () => {
   const personal = readyEnv({ claudeCredential: "personal" });
-  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  limitAllBut();
   const r = await launchedRun(personal);
   expect(r.file).toMatchObject({
     SKY_CLAUDE_AUTH: "api-key",
@@ -469,6 +488,45 @@ test("while a subscription is limited, a new launch in its environment goes to t
   expect(runRow(r.run.id)?.claudeCredential).toBe("api-key");
 });
 
+test("a pinned subscription with no room falls through to the Pool: the highest-weighted account with room, whatever its provider's kind", async () => {
+  const personal = readyEnv({ claudeCredential: "personal" });
+  markLimited(db, "personal", new Date(Date.now() + 3_600_000));
+  // work outranks default, and the key outranks both while it is ranked above them
+  expect(
+    (
+      await call(admin, "PUT", "/v1/claude-credentials/order", {
+        order: ["api-key", "work", "default", "personal"],
+      })
+    ).status,
+  ).toBe(200);
+  const viaKey = await launchedRun(personal);
+  expect(runRow(viaKey.run.id)?.claudeCredential).toBe("api-key");
+
+  // the switch off takes the key out of the Pool: the next account in weight order has the run
+  expect(
+    (
+      await call(admin, "PATCH", `/v1/environments/${personal}`, {
+        claudeFallback: "none",
+      })
+    ).status,
+  ).toBe(200);
+  const viaWork = await launchedRun(personal);
+  expect(viaWork.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(WORK_TOKEN);
+  expect(runRow(viaWork.run.id)?.claudeCredential).toBe("work");
+});
+
+test("a key pinned directly is used whatever the switch says, and never leaves it", async () => {
+  const keyed = readyEnv({
+    claudeCredential: "api-key",
+    claudeFallback: "none",
+  });
+  const r = await launchedRun(keyed);
+  expect(runRow(r.run.id)?.claudeCredential).toBe("api-key");
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  const again = await launchedRun(keyed);
+  expect(runRow(again.run.id)?.claudeCredential).toBe("api-key");
+});
+
 test("once the reset time passes, launches use the subscription again", async () => {
   const personal = readyEnv({ claudeCredential: "personal" });
   markLimited(db, "personal", new Date(Date.now() - 1_000));
@@ -476,11 +534,13 @@ test("once the reset time passes, launches use the subscription again", async ()
   expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(PERSONAL_TOKEN);
 });
 
-test("with no API key set, a limited subscription fails the launch at once, naming the reset time in UTC", async () => {
+test("with no API key set and every subscription limited, a launch fails at once, naming the earliest reset time in UTC", async () => {
   buildApp({ anthropicApiKey: undefined });
   const personal = readyEnv({ claudeCredential: "personal" });
   const until = new Date(Date.now() + 3_600_000);
   markLimited(db, "personal", until);
+  markLimited(db, "default", new Date(until.getTime() + 3_600_000));
+  markLimited(db, "work", new Date(until.getTime() + 7_200_000));
   const { run } = await launch(personal);
   await vi.waitFor(() => expect(runRow(run.id)?.status).toBe("failed"));
   const error = failureOf(run.id);
@@ -493,13 +553,15 @@ test("with no API key set, a limited subscription fails the launch at once, nami
   expect(wire.calls).toEqual([]);
 });
 
-test("claudeFallback none: a limited subscription fails the launch instead of spending the key", async () => {
+test("claudeFallback none: with every subscription limited a launch fails instead of spending the key", async () => {
   const personal = readyEnv({
     claudeCredential: "personal",
     claudeFallback: "none",
   });
   const until = new Date(Date.now() + 3_600_000);
   markLimited(db, "personal", until);
+  markLimited(db, "default", new Date(until.getTime() + 3_600_000));
+  markLimited(db, "work", new Date(until.getTime() + 7_200_000));
   const { run } = await launch(personal);
   await vi.waitFor(() => expect(runRow(run.id)?.status).toBe("failed"));
   const error = failureOf(run.id);
@@ -508,7 +570,8 @@ test("claudeFallback none: a limited subscription fails the launch instead of sp
   expect(wire.sessions).toHaveLength(0);
 });
 
-test("claudeFallback none: a run that hits its limit is not retried on the key", async () => {
+test("claudeFallback none: a run that hits its limit with no subscription left is not retried on the key", async () => {
+  limitAllBut("personal");
   const personal = readyEnv({
     claudeCredential: "personal",
     claudeFallback: "none",
@@ -521,8 +584,9 @@ test("claudeFallback none: a run that hits its limit is not retried on the key",
   expect(limitedUntil(db, "personal")).toBeDefined();
 });
 
-test("with no API key set, a run that hits its limit is marked, not retried", async () => {
+test("with no API key set and no other subscription with room, a run that hits its limit is marked, not retried", async () => {
   buildApp({ anthropicApiKey: undefined });
+  limitAllBut("personal");
   const r = await launchedRun(readyEnv({ claudeCredential: "personal" }));
   await failWith(r, FIVE_HOUR);
   expect(exitWaits()).toBe(0);
@@ -530,7 +594,8 @@ test("with no API key set, a run that hits its limit is marked, not retried", as
   expect(limitedUntil(db, "personal")).toBeDefined();
 });
 
-test("an unassigned environment that hits its limit marks the default token and retries once on the API key, never on another subscription", async () => {
+test("an unassigned environment that hits its limit marks the default token and retries once on the next account with room", async () => {
+  limitAllBut("default");
   const r = await launchedRun(readyEnv());
   expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(DEFAULT_TOKEN);
   await failWith(r, FIVE_HOUR);
@@ -538,8 +603,6 @@ test("an unassigned environment that hits its limit marks the default token and 
 
   expect(exitWaits()).toBe(1);
   expect(limitedUntil(db, "default")).toBeDefined();
-  expect(limitedUntil(db, "personal")).toBeUndefined();
-  expect(limitedUntil(db, "work")).toBeUndefined();
   const retry = wire.sessions[1];
   const file = envFileOf(wire, retry);
   expect(file).toMatchObject({
@@ -550,7 +613,6 @@ test("an unassigned environment that hits its limit marks the default token and 
     claudeCredential: "api-key",
     retryOf: r.run.id,
   });
-  // an unassigned environment is no pool: no probe is made either, as the test server refuses an unanswered request
   for (const session of wire.sessions) {
     const text = JSON.stringify(envFileOf(wire, session));
     expect(text).not.toContain(PERSONAL_TOKEN);
@@ -558,29 +620,33 @@ test("an unassigned environment that hits its limit marks the default token and 
   }
 });
 
-test("while the default token is limited, a launch in an unassigned environment goes to the API key", async () => {
+test("while the default token is limited, a launch in an unassigned environment falls through to the Pool: the next subscription with room", async () => {
   markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  const r = await launchedRun(readyEnv());
+  expect(r.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(PERSONAL_TOKEN);
+  expect(JSON.stringify(r.file)).not.toContain(DEFAULT_TOKEN);
+  expect(runRow(r.run.id)?.claudeCredential).toBe("personal");
+  // the limit is the default token's alone: an environment assigned another subscription is untouched
+  const work = await launchedRun(readyEnv({ claudeCredential: "work" }));
+  expect(work.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(WORK_TOKEN);
+});
+
+test("with every subscription limited, a launch in an unassigned environment goes to the API key", async () => {
+  limitAllBut();
   const r = await launchedRun(readyEnv());
   expect(r.file).toMatchObject({
     SKY_CLAUDE_AUTH: "api-key",
     SKY_CLAUDE_API_KEY: API_KEY,
   });
-  expect(JSON.stringify(r.file)).not.toContain(DEFAULT_TOKEN);
-  expect(JSON.stringify(r.file)).not.toContain(PERSONAL_TOKEN);
-  expect(JSON.stringify(r.file)).not.toContain(WORK_TOKEN);
   expect(runRow(r.run.id)?.claudeCredential).toBe("api-key");
-
-  // the limit is the default token's alone: an environment assigned another subscription is untouched
-  const personal = await launchedRun(
-    readyEnv({ claudeCredential: "personal" }),
-  );
-  expect(personal.file.CLAUDE_CODE_OAUTH_TOKEN).toBe(PERSONAL_TOKEN);
 });
 
-test("with no API key set, a limited default token fails an unassigned environment's launch at once", async () => {
+test("with no API key set, every subscription limited fails an unassigned environment's launch at once", async () => {
   buildApp({ anthropicApiKey: undefined });
   const until = new Date(Date.now() + 3_600_000);
   markLimited(db, "default", until);
+  markLimited(db, "personal", new Date(until.getTime() + 3_600_000));
+  markLimited(db, "work", new Date(until.getTime() + 7_200_000));
   const { run } = await launch(readyEnv());
   await vi.waitFor(() => expect(runRow(run.id)?.status).toBe("failed"));
   expect(failureOf(run.id)).toMatch(/^claude_unavailable: /);
@@ -621,11 +687,13 @@ test("a limit message naming a reset past a week holds the subscription a week a
 });
 
 test("the limited state survives a restart", async () => {
+  limitAllBut("personal");
   const personal = readyEnv({ claudeCredential: "personal" });
   const r = await launchedRun(personal);
   await failWith(r, FIVE_HOUR);
   await sessionOpened(2);
-  expect(db.select().from(claudeLimits).all()).toHaveLength(1);
+  // personal's, with the two the test set up
+  expect(db.select().from(claudeLimits).all()).toHaveLength(3);
 
   // a new process over the same database file: nothing in memory carries over
   buildApp();
@@ -695,10 +763,13 @@ test("GET /v1/claude-credentials lists names, kinds, assignments, limits and run
     ["api-key", "api-key"],
   ]);
   const by = (name: string) => data.find((c) => c.name === name);
+  // an environment with none set is listed under the default subscription, as it was on main
   expect(by("default")).toMatchObject({
     environments: [{ id: unassigned, name: "beta" }],
     runsToday: 1,
     limitedUntil: null,
+    provider: "claude",
+    renewalDay: null,
   });
   expect(by("personal")).toMatchObject({
     environments: [{ id: personal, name: "alpha" }],
@@ -743,6 +814,28 @@ test("an admin assigns a credential and the fallback through the env API; defaul
     claudeCredential: "api-key",
   });
   expect(await key.json()).toMatchObject({ claudeCredential: "api-key" });
+});
+
+test("the control's writes land while a run is active, and other fields are still refused then", async () => {
+  const envId = readyEnv({ claudeCredential: "personal" });
+  await launchedRun(envId);
+  const res = await call(admin, "PATCH", `/v1/environments/${envId}`, {
+    claudeCredential: "pool",
+    claudeFallback: "none",
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    claudeCredential: "pool",
+    claudeFallback: "none",
+  });
+  const back = await call(admin, "PATCH", `/v1/environments/${envId}`, {
+    claudeCredential: "default",
+  });
+  expect(await back.json()).toMatchObject({ claudeCredential: null });
+  const refused = await call(admin, "PATCH", `/v1/environments/${envId}`, {
+    setup: "true",
+  });
+  expect(refused.status).toBe(409);
 });
 
 test("assigning a credential the server doesn't hold is refused, naming the ones it does", async () => {
@@ -836,4 +929,50 @@ test("markLimited holds a reset a month out no later than a week ahead", () => {
   const until = limitedUntil(db, "personal")?.getTime();
   expect(until).toBeGreaterThanOrEqual(before + MAX_RESET_MS);
   expect(until).toBeLessThanOrEqual(Date.now() + MAX_RESET_MS);
+});
+
+test.each<{
+  case: string;
+  order: string[];
+  current: string[];
+  whole: string[];
+}>([
+  {
+    case: "names a few of the current rows, which go on top in the order named",
+    order: ["c", "a"],
+    current: ["a", "b", "c", "d"],
+    whole: ["c", "a", "b", "d"],
+  },
+  {
+    case: "leaves out ranked and unranked rows alike, keeping their relative places after the named",
+    order: ["key-b"],
+    current: ["work", "default", "key-a", "key-b", "new-sub", "new-key"],
+    whole: ["key-b", "work", "default", "key-a", "new-sub", "new-key"],
+  },
+  {
+    case: "names every current row, so it is the whole order",
+    order: ["b", "c", "a"],
+    current: ["a", "b", "c"],
+    whole: ["b", "c", "a"],
+  },
+  {
+    case: "is empty, so the current order stands",
+    order: [],
+    current: ["a", "b"],
+    whole: ["a", "b"],
+  },
+  {
+    case: "names rows when none are current",
+    order: ["a", "b"],
+    current: [],
+    whole: ["a", "b"],
+  },
+  {
+    case: "names one row twice, which orderProblem refuses before this runs, so it is kept as named",
+    order: ["b", "b"],
+    current: ["a", "b"],
+    whole: ["b", "b", "a"],
+  },
+])("a partial order that $case", ({ order, current, whole }) => {
+  expect(completeOrder(order, current)).toEqual(whole);
 });

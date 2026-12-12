@@ -112,6 +112,8 @@ export function attachDrag(host: DragHost) {
     p.offsetY = p.startY - rect.top;
     const placeholder = document.createElement("li");
     placeholder.className = "ph sgrid srow-ph";
+    // as tall as the row it holds the place of, open or closed
+    placeholder.style.minHeight = `${rect.height}px`;
     const slot = document.createElement("div");
     slot.className = "swc";
     placeholder.append(slot);
@@ -120,11 +122,10 @@ export function attachDrag(host: DragHost) {
     p.switchEl = list.querySelector<HTMLElement>(".ex");
     p.home = p.switchEl?.parentElement ?? null;
     p.row.classList.add("lift");
-    // the lifted card spans the columns up to the status, so the switch left in the slot stays in view
-    const status = p.row.querySelector<HTMLElement>(":scope > .stt");
-    const statusBox = status?.getBoundingClientRect();
-    const right =
-      statusBox && statusBox.width > 0 ? statusBox.right : rect.right;
+    // the lifted card spans the header's name, summary and status, so the switch left in the slot stays in view
+    const head = p.row.querySelector<HTMLElement>(":scope > .shd > .acc");
+    const headBox = head?.getBoundingClientRect();
+    const right = headBox && headBox.width > 0 ? headBox.right : rect.right;
     p.row.style.left = `${rect.left - 12}px`;
     p.row.style.width = `${right - rect.left + 24}px`;
     p.row.style.top = `${rect.top}px`;
