@@ -362,8 +362,6 @@ test("an API key is an ordinary row: its weight route sets and clears a weight l
   expect(none.status).toBe(404);
 });
 
-// --- the Google credentials, as rows of the same list ---------------------------------------------------------
-
 const readyEnv = (over: Partial<typeof environments.$inferInsert> = {}) => {
   const id = `env_${Math.random().toString(36).slice(2)}` as EnvironmentId;
   db.insert(environments)
@@ -545,8 +543,6 @@ test("a variable named google can't be a subscription token, while an API key ma
     },
   });
 });
-
-// --- the renewal day -----------------------------------------------------------------------------------------
 
 test("a renewal day is stored per credential, listed, replaced and cleared; admin only", async () => {
   const put = await call(

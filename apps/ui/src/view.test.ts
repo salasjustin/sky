@@ -620,8 +620,6 @@ test("no text on the page is joined by a dot", () => {
   expect(page.textContent).not.toMatch(/[·•]/);
 });
 
-// the control ------------------------------------------------------------------
-
 const claude = (name: string, over: Partial<Credential> = {}) =>
   sub(name, { email: `${name}@x.dev`, ...over });
 const accounts: Credential[] = [
