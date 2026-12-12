@@ -758,30 +758,16 @@ const PR_STATE: Record<PullRequestState, Glyphed> = {
   closed: { label: "Closed", glyph: "git-pull-request-closed" },
 };
 
-/** `isGithubUrl` in `@sky/shared`, which the page can't bundle: that package also holds Node-only code. */
-export function isGithubUrl(url: string) {
-  // checked raw: the URL parser strips edge whitespace and controls, drops tabs and newlines, and reads `\` as `/`
-  if (/[\s\\]/.test(url) || hasControlChar(url) || !URL.canParse(url)) {
-    return false;
-  }
-  const { protocol, hostname } = new URL(url);
-  // the raw authority, since the parsed URL hides an empty `@` and a default `:443`
-  const [authority = ""] = url.slice(url.indexOf("//") + 2).split(/[/?#]/, 1);
-  return (
-    protocol === "https:" &&
-    hostname === "github.com" &&
-    !authority.includes("@") &&
-    !authority.includes(":")
-  );
-}
+// the authority must be literally `github.com`: no userinfo, no port, no case or trailing-dot variant
+const GITHUB_ORIGIN = /^https:\/\/github\.com(?:[/?#]|$)/;
+// the URL parser drops tabs and newlines, trims edge controls and reads `\` as `/`, so any of them can move the host it reports
+const UNSAFE_IN_URL = /[\s\p{Cc}\\]/u;
 
-/** C0, DEL and C1. */
-function hasControlChar(text: string) {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
-  }
-  return false;
+/** Whether `githubHrefOf` in `@sky/shared` serves `url`; that package can't be bundled into the page, as it also holds Node-only code. */
+export function isGithubUrl(url: string) {
+  return (
+    GITHUB_ORIGIN.test(url) && !UNSAFE_IN_URL.test(url) && URL.canParse(url)
+  );
 }
 
 /** A link to GitHub, opened in a new tab; any other URL leaves the same text unlinked, untitled: no keyboard or touch reaches a span's title. */

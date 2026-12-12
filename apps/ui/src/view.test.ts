@@ -1382,8 +1382,8 @@ test("the page's GitHub URL check gives the verdicts the shared check does", () 
   expect(urls.map(isGithubUrl)).toEqual(verdicts);
 });
 
-// the shared check refuses these (githubHrefOf is case-sensitive on `https://github.com`); the page's accepts them
-test.fails("the page's GitHub URL check refuses an upper-case scheme or host (bug: it accepts)", () => {
+// githubHrefOf is case-sensitive on `https://github.com`
+test("the page's GitHub URL check refuses an upper-case scheme or host, as the shared one does", () => {
   expect(isGithubUrl("HTTPS://github.com/x")).toBe(false);
   expect(isGithubUrl("https://GitHub.com/x")).toBe(false);
   expect(isGithubUrl("HTTPS://GITHUB.COM/o/r")).toBe(false);
