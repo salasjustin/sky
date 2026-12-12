@@ -129,7 +129,7 @@ describe("the payloads agy 1.5.28 sent its hook", () => {
       toolName: "Read",
       input: { file_path: `${WORKTREE}/README.md` },
     });
-    // a worktree that can't be resolved has nothing inside it; the measurement's own may exist on this machine, so a root that can't is named
+    // nothing is inside a worktree that doesn't exist: the path under this root can't be resolved on the sandbox, so the read is not on the fast path
     expect(
       readsInsideWorktree(
         "read_file",
