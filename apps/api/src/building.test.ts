@@ -944,7 +944,10 @@ test("a wait=true read 5 s after a lookup that timed out asks GitHub again once 
     stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
   }));
   vi.setSystemTime(Date.now() + 5_000);
-  expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+  // the lookup ends only once its cleanup in the sprite has, after the hung exec; until then a read gets its `failed` and calls nothing
+  await vi.waitFor(async () => {
+    expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+  });
   expect(calls).toHaveLength(1);
 });
 

@@ -61,7 +61,8 @@ export function createApi(
     lanes: async () => (await call<{ data: LaneEnv[] }>("/v1/lanes")).data,
     /**
      * What an environment is building: with `wait`, after asking GitHub; without, from what Sky already
-     * has. A `wait` within a minute of the last lookup gets that lookup's answer unless `refresh` is set.
+     * has. A `wait` within a minute of the last `ok` lookup gets that lookup's answer unless `refresh` is set;
+     * after a failed one it asks GitHub again.
      */
     building: (id: string, wait: boolean, refresh = false) =>
       call<EnvironmentBuilding>(
