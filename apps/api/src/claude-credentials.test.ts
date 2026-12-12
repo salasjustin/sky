@@ -18,6 +18,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import {
+  completeOrder,
   isCloudflareChallenge,
   limitedUntil,
   MAX_RESET_MS,
@@ -928,4 +929,50 @@ test("markLimited holds a reset a month out no later than a week ahead", () => {
   const until = limitedUntil(db, "personal")?.getTime();
   expect(until).toBeGreaterThanOrEqual(before + MAX_RESET_MS);
   expect(until).toBeLessThanOrEqual(Date.now() + MAX_RESET_MS);
+});
+
+test.each<{
+  case: string;
+  order: string[];
+  current: string[];
+  whole: string[];
+}>([
+  {
+    case: "names a few of the current rows, which go on top in the order named",
+    order: ["c", "a"],
+    current: ["a", "b", "c", "d"],
+    whole: ["c", "a", "b", "d"],
+  },
+  {
+    case: "leaves out ranked and unranked rows alike, keeping their relative places after the named",
+    order: ["key-b"],
+    current: ["work", "default", "key-a", "key-b", "new-sub", "new-key"],
+    whole: ["key-b", "work", "default", "key-a", "new-sub", "new-key"],
+  },
+  {
+    case: "names every current row, so it is the whole order",
+    order: ["b", "c", "a"],
+    current: ["a", "b", "c"],
+    whole: ["b", "c", "a"],
+  },
+  {
+    case: "is empty, so the current order stands",
+    order: [],
+    current: ["a", "b"],
+    whole: ["a", "b"],
+  },
+  {
+    case: "names rows when none are current",
+    order: ["a", "b"],
+    current: [],
+    whole: ["a", "b"],
+  },
+  {
+    case: "names one row twice, which orderProblem refuses before this runs, so it is kept as named",
+    order: ["b", "b"],
+    current: ["a", "b"],
+    whole: ["b", "b", "a"],
+  },
+])("a partial order that $case", ({ order, current, whole }) => {
+  expect(completeOrder(order, current)).toEqual(whole);
 });

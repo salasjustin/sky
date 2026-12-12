@@ -160,6 +160,47 @@ test("an order that leaves credentials out ranks the ones it names first, and th
   });
 });
 
+test("a partial order on a server with rows added since the last order ranks the named first, then the ranked rows, then the new subscription, then the new key", async () => {
+  expect(
+    (
+      await putOrder([
+        "api-key:backup",
+        "work",
+        "default",
+        "api-key",
+        "personal",
+      ])
+    ).status,
+  ).toBe(200);
+  // a subscription and a key arrive with no weight stored
+  buildApp({
+    claudeOauthTokens: {
+      personal: "personal-subscription-opaque-2",
+      work: "work-subscription-opaque-3",
+      extra: "extra-subscription-opaque-6",
+    },
+    anthropicApiKeys: {
+      backup: "anthropic-api-key-opaque-5",
+      spare: "anthropic-api-key-opaque-7",
+    },
+  });
+  const res = await putOrder(["personal"]);
+  expect(res.status).toBe(200);
+  const whole = [
+    "personal",
+    "api-key:backup",
+    "work",
+    "default",
+    "api-key",
+    "extra",
+    "api-key:spare",
+  ];
+  expect(await res.json()).toEqual({ order: whole });
+  expect(positions(await listed())).toEqual(
+    Object.fromEntries(whole.map((name, i) => [name, i + 1])),
+  );
+});
+
 test.each([
   {
     case: "a name the server doesn't hold",

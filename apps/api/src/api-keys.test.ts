@@ -40,6 +40,8 @@ const BACKUP_KEY = "backup-api-key-opaque-3";
 const SPARE_KEY = "spare-api-key-opaque-4";
 const CREDIT_LOW =
   "Claude Code returned an error result: Credit balance is too low";
+const PINNED_KEY_OUT_OF_CREDIT =
+  /^claude_unavailable: .*pinned to the Anthropic API key/;
 
 let dir: string;
 let db: Db;
@@ -361,18 +363,17 @@ test("an environment pinned to a key stays on it: out of credit, its run fails c
   const first = await launchedRun(envId);
   expect(first.file.SKY_CLAUDE_API_KEY).toBe(PLAIN_KEY);
   await failWith(first, CREDIT_LOW);
+  await vi.waitFor(() =>
+    expect(failureOf(first.run.id)).toMatch(PINNED_KEY_OUT_OF_CREDIT),
+  );
   const error = failureOf(first.run.id);
-  expect(error).toMatch(/^claude_unavailable: /);
   expect(error).toContain('pinned to the Anthropic API key "api-key"');
   expect(error).toContain("clear-credit default");
   expect(error.endsWith(`sky env set-runtime ${envId} codex`)).toBe(true);
-  // no retry on the other keys
-  await new Promise((r) => setTimeout(r, 50));
+  // the failure is stored, so a retry on another key would have opened its session by now
   expect(wire.sessions).toHaveLength(1);
   const next = await refused(envId);
-  expect(next).toMatch(
-    /^claude_unavailable: .*pinned to the Anthropic API key/,
-  );
+  expect(next).toMatch(PINNED_KEY_OUT_OF_CREDIT);
   expect(wire.sessions).toHaveLength(1);
   expect(
     (await credentialsOf())
@@ -383,6 +384,68 @@ test("an environment pinned to a key stays on it: out of credit, its run fails c
     ["api-key:backup", false],
     ["api-key:spare", false],
   ]);
+});
+
+test("a run pinned to a key that fails with a limit message keeps that failure, and no subscription is marked or key tried", async () => {
+  const limit = fiveHourLimit().text;
+  const r = await launchedRun(readyEnv({ claudeCredential: "api-key:backup" }));
+  await failWith(r, limit);
+  expect(failureOf(r.run.id)).toBe(limit);
+  expect(wire.sessions).toHaveLength(1);
+  expect(runRow(r.run.id)?.claudeCredential).toBe("api-key:backup");
+  const data = await credentialsOf();
+  expect(data.map((c) => [c.name, c.limitedUntil, c.outOfCredit])).toEqual([
+    ["default", null, false],
+    ["api-key", null, false],
+    ["api-key:backup", null, false],
+    ["api-key:spare", null, false],
+  ]);
+
+  // the same read is live: the key's own credit failure does mark it and end the run on it
+  const second = await launchedRun(
+    readyEnv({ claudeCredential: "api-key:backup" }),
+  );
+  await failWith(second, CREDIT_LOW);
+  expect(failureOf(second.run.id)).toMatch(PINNED_KEY_OUT_OF_CREDIT);
+  expect(
+    (await credentialsOf()).find((c) => c.name === "api-key:backup")
+      ?.outOfCredit,
+  ).toBe(true);
+});
+
+test("with two keys in credit, an environment pinned to one launches on that key even when another ranks first and the subscription is limited", async () => {
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  await putOrder(["api-key", "api-key:backup", "api-key:spare", "default"]);
+  const pinned = await launchedRun(
+    readyEnv({ claudeCredential: "api-key:spare" }),
+  );
+  expect(pinned.file).toMatchObject({
+    SKY_CLAUDE_AUTH: "api-key",
+    SKY_CLAUDE_API_KEY: SPARE_KEY,
+  });
+  expect(runRow(pinned.run.id)?.claudeCredential).toBe("api-key:spare");
+
+  // an environment pinned to nothing takes the first key in that order
+  const unpinned = await launchedRun(readyEnv());
+  expect(unpinned.file.SKY_CLAUDE_API_KEY).toBe(PLAIN_KEY);
+});
+
+test("a pinned key's run that runs out of credit once its environment is no longer ready is not retried on another key, and keeps its own error", async () => {
+  const envId = readyEnv({ claudeCredential: "api-key:backup" });
+  const r = await launchedRun(envId);
+  db.update(environments)
+    .set({ status: "provisioning" })
+    .where(eq(environments.id, envId))
+    .run();
+  await failWith(r, CREDIT_LOW);
+  await vi.waitFor(() => expect(runRow(r.run.id)?.status).toBe("failed"));
+  expect(failureOf(r.run.id)).toBe(CREDIT_LOW);
+  expect(wire.sessions).toHaveLength(1);
+  // the key is still marked, so a live read ran
+  expect(
+    (await credentialsOf()).find((c) => c.name === "api-key:backup")
+      ?.outOfCredit,
+  ).toBe(true);
 });
 
 test("an environment pinned to a key the server no longer holds fails claude_credential_missing naming its secret, on no other key", async () => {
@@ -648,7 +711,7 @@ test("a credit failure retries on the next key in the saved order, skipping one 
   expect(keyOf(3)).toBe(PLAIN_KEY);
 });
 
-test("a run that hits its limit retries on the next account with room, then on the keys in the saved order, skipping one out of credit", async () => {
+test("a run that hits its limit retries on the next account with room; with every subscription limited a launch takes the keys in the saved order, skipping one out of credit", async () => {
   buildApp({ claudeOauthTokens: { work: "work-subscription-opaque-5" } });
   const first = await launchedRun(readyEnv());
   await failWith(first, fiveHourLimit().text);
@@ -672,6 +735,30 @@ test("a run that hits its limit retries on the next account with room, then on t
   await sessionOpened(4);
   // the fixed order would go to api-key
   expect(keyOf(3)).toBe(BACKUP_KEY);
+});
+
+test("a run that hits its limit on the last subscription with room retries on the keys in the saved order", async () => {
+  buildApp({ claudeOauthTokens: { work: "work-subscription-opaque-5" } });
+  await putOrder([
+    "default",
+    "work",
+    "api-key:spare",
+    "api-key:backup",
+    "api-key",
+  ]);
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  const onWork = await launchedRun(readyEnv({ claudeCredential: "work" }));
+  expect(session(0).file.CLAUDE_CODE_OAUTH_TOKEN).toBe(
+    "work-subscription-opaque-5",
+  );
+  await failWith(onWork, fiveHourLimit().text);
+  await sessionOpened(2);
+  // spare, where the fixed order would go to api-key
+  expect(keyOf(1)).toBe(SPARE_KEY);
+  expect(runRow(String(wire.sessions[1]?.env.RUN_ID))).toMatchObject({
+    claudeCredential: "api-key:spare",
+    retryOf: onWork.run.id,
+  });
 });
 
 test("a key running out of credit, and its mark cleared, reach an admin's stream as credit changes", async () => {

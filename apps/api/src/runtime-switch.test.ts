@@ -267,11 +267,8 @@ test("a run whose only API key is out of credit fails claude_unavailable with th
   await start(r);
   await fail(r, CREDIT_LOW);
   const error = failureOf(r.run.id);
-  expect(error).toMatch(/^claude_unavailable: /);
-  expect(error).toContain("is out of credit");
-  expect(error).toContain('pinned to the Anthropic API key "api-key"');
-  expect(error).toContain(
-    `clear-credit default; to run this environment on Codex instead: sky env set-runtime ${envId} codex`,
+  expect(error).toBe(
+    `claude_unavailable: this environment is pinned to the Anthropic API key "api-key", which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit default; to run this environment on Codex instead: sky env set-runtime ${envId} codex`,
   );
 
   // no runner is started for a launch that would die the same way

@@ -2341,7 +2341,12 @@ test("an environment pinned to a key stays on it when it runs out of credit: the
   const r = await launchedRun(readyEnv({ claudeCredential: "api-key" }));
   expect(credentialsUsed()).toEqual(["api-key"]);
   await credit(r);
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await vi.waitFor(() =>
+    expect(failureOf(r.run.id)).toMatch(
+      /^claude_unavailable: .*pinned to the Anthropic API key/,
+    ),
+  );
+  // the failure is stored, so a retry on another credential would have opened its session by now
   expect(wire.sessions).toHaveLength(1);
   expect(credentialsUsed()).toEqual(["api-key"]);
 });
