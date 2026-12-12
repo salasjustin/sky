@@ -771,6 +771,8 @@ section[data-fx-enter] {
     left: calc(100% + 6px);
     top: calc(0.5lh - 7px);
     opacity: 0;
+    /* hidden or shown it is a mark, not a target: the button's own box takes the click and the hover */
+    pointer-events: none;
   }
   .idl .nb .ic {
     top: 0;
@@ -832,7 +834,12 @@ section[data-fx-enter] {
 }
 .idl .en {
   align-items: center;
-  gap: 8px;
+}
+/* the Idle list's mark and chip sit 8px after the name; a phone keeps the 10px it had */
+@media (min-width: 908px) {
+  .idl .en {
+    gap: 8px;
+  }
 }
 .idl .rtm {
   margin-top: 0;

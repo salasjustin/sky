@@ -1788,7 +1788,9 @@ test("a name's hover chevron sits out of flow, so the mark, the chip and the nex
   // in a row the mark sits 10px after the name and the chip 12px; in the idle list both 8px, names 28px apart
   expect(rule(css, ".en")).toContain("gap: 10px;");
   expect(rule(css, ".cnt")).toContain("margin: -1px 0 0 2px;");
-  expect(rule(css, ".idl .en")).toContain("gap: 8px;");
+  // the 8px is for wide screens only: a phone's Idle list keeps the row's 10px
+  expect(rule(css, ".idl .en")).not.toMatch(/gap/);
+  expect(rule(block("(min-width: 908px)"), ".idl .en")).toContain("gap: 8px;");
   expect(rule(css, ".idl .cnt")).toContain("margin: 0;");
   expect(rule(css, ".names")).toContain("gap: 8px 28px;");
 
@@ -1801,6 +1803,11 @@ test("a name's hover chevron sits out of flow, so the mark, the chip and the nex
   expect(rest).toContain("position: absolute;");
   expect(rest).toContain("left: calc(100% + 6px);");
   expect(rest).toContain("opacity: 0;");
+  expect(rest).toContain("top: calc(0.5lh - 7px);");
+  // a mark, not a target: hidden or shown it takes neither click nor hover past the button's own box
+  expect(rest).toContain("pointer-events: none;");
+  const idleIc = rule(fine, ".idl .nb .ic");
+  expect(idleIc).toContain("margin-block: auto;");
   expect(rest).not.toMatch(/width|margin-left/);
   // its 20px overhang fits a row's 24px column gap; where the gap is 16px a full name cell stops 8px short
   const mid = block("(min-width: 908px) and (max-width: 1199px)");
