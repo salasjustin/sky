@@ -863,7 +863,7 @@ test("a lookup abandoned at its time box keeps its slot until it ends: a caller 
   expect(lookups()).toBe(2);
 });
 
-test("a wait=true read within 60 s of the last lookup answers from stored state with that lookup's outcome, without the sprite; past 60 s it looks up again", async () => {
+test("a wait=true read within 60 s of the last lookup answers from stored state with that lookup's outcome, without the sprite; from 60 s on it looks up again", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const envId = readyEnv();
   await connect(envId);
@@ -890,7 +890,8 @@ test("a wait=true read within 60 s of the last lookup answers from stored state 
     exitCode: 0,
     stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
   };
-  vi.setSystemTime(Date.now() + 2_000);
+  // exactly 60 s: the window is over
+  vi.setSystemTime(Date.now() + 1_000);
   const later = await building(envId, "?wait=true");
   expect(calls).toHaveLength(2);
   expect(later.body.lookup).toBe("ok");
@@ -910,6 +911,11 @@ test("a wait=true read 5 s after a failed lookup asks GitHub again, and wait=fal
   const calls = lookupAnswers(() => answer);
   expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
   expect((await building(envId)).body.lookup).toBe("failed");
+  expect(calls).toHaveLength(1);
+
+  // no clock advance: a failed answer is not reused, the caller is asked at once
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
+  expect(calls).toHaveLength(2);
 
   answer = {
     exitCode: 0,
@@ -917,7 +923,7 @@ test("a wait=true read 5 s after a failed lookup asks GitHub again, and wait=fal
   };
   vi.setSystemTime(Date.now() + 5_000);
   const again = await building(envId, "?wait=true");
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(3);
   expect(again.body.lookup).toBe("ok");
   expect(again.body.items[0]?.pr?.number).toBe(8);
 });
@@ -938,9 +944,7 @@ test("a wait=true read 5 s after a lookup that timed out asks GitHub again once 
     stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
   }));
   vi.setSystemTime(Date.now() + 5_000);
-  await vi.waitFor(async () => {
-    expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
-  });
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
   expect(calls).toHaveLength(1);
 });
 
