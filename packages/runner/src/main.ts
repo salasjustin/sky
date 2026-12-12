@@ -35,6 +35,7 @@ import {
   type PluginRefreshRecord,
   refreshPlugins,
 } from "./plugins.js";
+import { prLookupMain } from "./pr-lookup.js";
 import { previewProxyMain } from "./preview-proxy.js";
 import { endSessionProcesses } from "./reap.js";
 import {
@@ -403,8 +404,8 @@ const io = {
   stderr: (s: string) => process.stderr.write(s),
 };
 // `runner.mjs publish …` and `sync` are the agent's own commands, run from its worktree; `store-sync` and
-// `repo-pull` are the API's, at provisioning, and `branch-check` before it starts an agent on an
-// existing branch; anything else is a run
+// `repo-pull` are the API's, at provisioning, `branch-check` before it starts an agent on an
+// existing branch, and `pr-lookup` for an environment's pull requests; anything else is a run
 const commands: Record<
   string,
   (argv: string[], env: NodeJS.ProcessEnv) => Promise<number>
@@ -425,6 +426,7 @@ const commands: Record<
   "store-sync": (argv, env) => storeSyncMain(argv, env, io),
   "repo-pull": (argv, env) => repoPullMain(argv, env, io),
   "branch-check": (argv, env) => branchCheckMain(argv, env, io),
+  "pr-lookup": (argv, env) => prLookupMain(argv, env, io),
   // a sprite service the API starts for an agent's preview; it runs until the API removes it
   "preview-proxy": (argv, env) => previewProxyMain(argv, env, io),
 };

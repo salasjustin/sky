@@ -15,10 +15,16 @@ import {
 import { and, count, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { z } from "zod";
-import { AgentListQuery, decodeCursor, listAgents } from "./agent-list.js";
+import {
+  AgentListQuery,
+  decodeCursor,
+  listAgents,
+  pullRequestOf,
+} from "./agent-list.js";
 import { mintAgentToken } from "./agent-token.js";
 import { canUseEnv, ownAgents, ownerKeyOf, type Principal } from "./auth.js";
 import type { BranchCheck, BranchChecker } from "./branch-check.js";
+import { branchPath } from "./building.js";
 import { apiError } from "./errors.js";
 import { type AppEnv, factory } from "./factory.js";
 import { mintId } from "./ids.js";
@@ -104,12 +110,9 @@ const ApprovalInput = z.discriminatedUnion("decision", [
 
 type AgentRow = typeof agents.$inferSelect;
 
-/** The branch the agent's publishes land on, path-escaped: a branch name may hold `#` or `%`. */
+/** The branch the agent's publishes land on, path-escaped. */
 const compareHead = (agent: Pick<AgentRow, "branch" | "remoteBranch">) =>
-  (agent.remoteBranch ?? agent.branch)
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/");
+  branchPath(agent.remoteBranch ?? agent.branch);
 
 const presentRunDetail = (
   db: Db,
@@ -148,6 +151,7 @@ const presentAgent = (row: AgentRow) => ({
   status: row.status,
   createdAt: row.createdAt,
   archivedAt: row.archivedAt,
+  pullRequest: pullRequestOf(row),
 });
 
 /** Runs still holding one of the env's concurrency slots. */

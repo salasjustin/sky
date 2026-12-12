@@ -1,4 +1,4 @@
-import type { LiveEvent } from "@sky/shared";
+import type { EnvironmentBuilding, LiveEvent } from "@sky/shared";
 import { POOL, selectedValue } from "./accounts.js";
 import { type Api, ApiError, createApi } from "./api.js";
 import { keyStore } from "./auth.js";
@@ -17,6 +17,7 @@ import {
   flip,
   measure,
   motionHooks,
+  reducedMotion,
   settle,
 } from "./motion.js";
 import { type Item, overview } from "./overview.js";
@@ -25,6 +26,7 @@ import { followStream } from "./sse.js";
 import { type Credential, inOrder, sameOrder } from "./subscriptions.js";
 import { clock } from "./time.js";
 import {
+  type BuildingPanel,
   type ControlState,
   type CopyState,
   deniedView,
@@ -59,6 +61,9 @@ type EnvWrite =
 
 const COPIED_MS = 2_000;
 const MINUTE_MS = 60_000;
+
+/** An open building panel, with which of its GitHub lookups is the latest and the row count it last followed. */
+type Panel = BuildingPanel & { asks: number; base: number };
 
 /** The names in the order the page shows them: one list across providers, in Sky's order. */
 const shownOrder = (list: Credential[]) => inOrder(list).map((c) => c.name);
@@ -201,6 +206,12 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
     let envSeq = 0;
     // what Try again in the control writes
     let retryEnv: { id: string; body: EnvWrite } | null = null;
+    // the open building panels, one or several, by environment id; none outlives a reload
+    const panels = new Map<string, Panel>();
+    // each chip's count from its last answer, held while the row's own count is the one it answered against
+    const answered = new Map<string, { count: number; base: number }>();
+    // the row a panel just opened for, which a phone scrolls to the top
+    let scrollTo: string | null = null;
 
     const tabFromHash = (): Tab =>
       location.hash === "#/subscriptions" ? "subscriptions" : "environments";
@@ -371,6 +382,21 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                     void writeEnv(env.id, {
                       claudeFallback: on ? "api-key" : "none",
                     }),
+                  building: panels,
+                  countOf: (env) => {
+                    const last = answered.get(env.id);
+                    const base = env.buildingCount ?? 0;
+                    return last && last.base === base ? last.count : base;
+                  },
+                  onToggleBuilding: (id) => {
+                    if (panels.delete(id)) render();
+                    else void openBuilding(id);
+                  },
+                  onCheckBuilding: (id) => {
+                    // the press takes its own button away while GitHub is asked
+                    pendingFocus = `cnt-${id}`;
+                    void checkBuilding(id);
+                  },
                   onRetryControl: () => {
                     if (!retryEnv) return;
                     // the retry's render removes Try again; focus moves to the choice it writes
@@ -417,6 +443,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         radio.checked = radio.hasAttribute("checked");
       holdPageBehindSheet();
       keepPopoverInView();
+      scrollToOpened();
       const drags = [...screen.querySelectorAll<HTMLElement>(".slist")].map(
         (list) =>
           attachDrag({
@@ -638,6 +665,107 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         );
     }
 
+    /** On a phone a panel that just opened brings its row to the top of the window. */
+    function scrollToOpened() {
+      const id = scrollTo;
+      scrollTo = null;
+      if (!id || !phoneQuery.matches) return;
+      const row = [...screen.querySelectorAll<HTMLElement>("[data-env]")].find(
+        (r) => r.dataset.env === id,
+      );
+      const target =
+        row ??
+        [...screen.querySelectorAll<HTMLElement>(".idl")].find(
+          (r) => r.dataset.key === `idle-${id}`,
+        );
+      target?.scrollIntoView?.({
+        block: "start",
+        behavior: reducedMotion() ? "auto" : "smooth",
+      });
+    }
+
+    const rowCount = (id: string) =>
+      envs.find((e) => e.id === id)?.buildingCount ?? 0;
+
+    /** An answer's items go into its panel, and the chip counts what isn't landed. */
+    function take(p: Panel, id: string, answer: EnvironmentBuilding) {
+      p.items = answer.items;
+      p.lookedUpAt = answer.lookedUpAt ?? p.lookedUpAt;
+      answered.set(id, {
+        count: answer.items.filter((i) => !i.landed).length,
+        base: rowCount(id),
+      });
+    }
+
+    /**
+     * Opens a panel: Sky's own answer first, so the branches, run states and numbers show at once,
+     * then GitHub's. An environment with no connector is never sent to GitHub.
+     */
+    async function openBuilding(id: string) {
+      const p: Panel = {
+        status: "checking",
+        items: null,
+        lookedUpAt: null,
+        checkedAt: null,
+        asks: 0,
+        base: rowCount(id),
+      };
+      panels.set(id, p);
+      scrollTo = id;
+      render();
+      // a failed first read leaves GitHub's answer to fill the panel
+      const first = await api.building(id, false).catch(() => null);
+      if (panels.get(id) !== p) return;
+      if (first) {
+        take(p, id, first);
+        if (first.lookup === "no-connector") {
+          p.status = "no-connector";
+          render("data");
+          return;
+        }
+        render("data");
+      }
+      await checkBuilding(id);
+    }
+
+    /** Asks GitHub through Sky; the panel says how that went. Only the latest ask lands. */
+    async function checkBuilding(id: string) {
+      const p = panels.get(id);
+      if (!p) return;
+      const mine = ++p.asks;
+      p.status = "checking";
+      render();
+      const answer = await api.building(id, true).catch(() => null);
+      if (panels.get(id) !== p || p.asks !== mine) return;
+      if (answer) take(p, id, answer);
+      p.status =
+        answer === null || answer.lookup === "failed"
+          ? "failed"
+          : answer.lookup === "no-connector"
+            ? "no-connector"
+            : "checked";
+      if (p.status === "checked") p.checkedAt = now();
+      render("data");
+    }
+
+    /** An open panel whose row count moved reads Sky's answer again, without asking GitHub. */
+    function followCounts() {
+      for (const [id, p] of panels) {
+        const count = rowCount(id);
+        if (count === p.base) continue;
+        p.base = count;
+        const asks = p.asks;
+        void api
+          .building(id, false)
+          .catch(() => null)
+          .then((answer) => {
+            if (!answer || panels.get(id) !== p || p.asks !== asks) return;
+            take(p, id, answer);
+            render("data");
+          });
+      }
+    }
+
     /** Closes the subscription control and puts focus back on the name that opened it. */
     function closeControl() {
       if (!controlEnv) return;
@@ -746,6 +874,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       if (e.status === "fulfilled") {
         envs = e.value;
         envsDenied = false;
+        followCounts();
       } else envsDenied = e.reason instanceof ApiError && e.reason.notAllowed;
       if (a.status === "fulfilled") {
         agents = mergeList(agents, a.value);
@@ -893,9 +1022,10 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         if (live.type === "claude_credentials.changed") {
           applyCredentials(live.data.data, live.data.exhaustFirst);
           credsState = "ok";
-        } else if (live.type === "environment.deleted")
+        } else if (live.type === "environment.deleted") {
           envs = envs.filter((e) => e.id !== live.environmentId);
-        else if (
+          panels.delete(live.environmentId);
+        } else if (
           live.type === "environment.created" ||
           live.type === "environment.updated"
         ) {
@@ -904,6 +1034,7 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
             at === -1
               ? [...envs, live.environment]
               : envs.map((e, i) => (i === at ? live.environment : e));
+          followCounts();
         } else return undefined;
         current();
         render("data");

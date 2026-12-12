@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { renewal, resetsIn, timeLeft } from "./time.js";
+import { ago, renewal, resetsIn, timeLeft } from "./time.js";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -79,4 +79,11 @@ test("ordinals read right for 1, 2, 3, 11, 12, 13, 21 and 22", () => {
     "21st",
     "22nd",
   ]);
+});
+
+test("ago reads just now under a minute, then the For column's span with ago", () => {
+  expect(ago(59_000)).toBe("just now");
+  expect(ago(6 * 60_000)).toBe("6 min ago");
+  expect(ago(109 * 60_000)).toBe("1 h 49 min ago");
+  expect(ago(120 * 60_000)).toBe("2 h ago");
 });

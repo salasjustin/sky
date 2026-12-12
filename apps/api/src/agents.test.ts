@@ -164,6 +164,7 @@ test("POST returns 202 with the agent on claude/<agentId> and a starting run", a
       status: "running",
       createdAt: iso,
       archivedAt: null,
+      pullRequest: null,
     },
     run: {
       id: expect.stringMatching(/^run_[0-9A-Za-z]+$/),
@@ -2125,6 +2126,93 @@ test("a failed run's rollup is stored with its commit subjects redacted", async 
     status: "failed",
     rollup: { run: { commits: [{ subject: "add API_KEY=[redacted]" }] } },
   });
+});
+
+const publishedTo = (number: number) => ({
+  ...rollupWith("open the PR"),
+  published: {
+    head: sha("1"),
+    branch: "claude/x",
+    pullRequest: {
+      number,
+      url: `https://github.com/acme/kru/pull/${number}`,
+    },
+  },
+});
+
+const prColumns = (agentId: string) =>
+  db.$client
+    .prepare(
+      "select pr_number, pr_url, pr_title, pr_state, pr_closed_at, pr_looked_up_at from agents where id = ?",
+    )
+    .get(agentId);
+
+test("a run that ends with a published pull request stores it on the agent, which GET and the list show", async () => {
+  for (const type of ["run.finished", "run.failed"] as const) {
+    const { agent, res } = await endedWith(type, publishedTo(7));
+    expect(res.status).toBe(201);
+    expect(prColumns(agent.id)).toEqual({
+      pr_number: 7,
+      pr_url: "https://github.com/acme/kru/pull/7",
+      pr_title: null,
+      pr_state: null,
+      pr_closed_at: null,
+      pr_looked_up_at: null,
+    });
+    const pullRequest = {
+      number: 7,
+      url: "https://github.com/acme/kru/pull/7",
+    };
+    expect((await getAgent(agent.id)).body.pullRequest).toEqual(pullRequest);
+    const list = await app.request("/v1/agents", { headers: auth });
+    const listed = ((await list.json()) as { data: { id: string }[] }).data;
+    expect(listed.find((a) => a.id === agent.id)).toMatchObject({
+      pullRequest,
+    });
+  }
+});
+
+test("a run with no published pull request leaves the agent's stored one; a new number replaces it and clears its last-known state", async () => {
+  const { agent } = await endedWith("run.finished", publishedTo(7));
+  db.$client
+    .prepare(
+      "update agents set pr_title = 'Add login', pr_state = 'open', pr_looked_up_at = '2026-12-12T10:00:00.000Z' where id = ?",
+    )
+    .run(agent.id);
+  const known = prColumns(agent.id);
+
+  const followUpEnding = async (rollup: unknown) => {
+    const next = await followUpRun(agent.id, wire.sessions.length + 1);
+    await postEvent(next.token, {
+      runId: next.runId,
+      type: "run.started",
+      payload: { sessionId: "s" },
+    });
+    await postEvent(next.token, {
+      runId: next.runId,
+      type: "run.finished",
+      payload: { summary: "done", usage, rollup },
+    });
+  };
+  await followUpEnding(rollupWith("no publish"));
+  expect(prColumns(agent.id)).toEqual(known);
+  await followUpEnding(publishedTo(7));
+  expect(prColumns(agent.id)).toEqual(known);
+
+  await followUpEnding(publishedTo(9));
+  expect(prColumns(agent.id)).toEqual({
+    pr_number: 9,
+    pr_url: "https://github.com/acme/kru/pull/9",
+    pr_title: null,
+    pr_state: null,
+    pr_closed_at: null,
+    pr_looked_up_at: null,
+  });
+});
+
+test("an agent with no pull request shows pullRequest null", async () => {
+  const { agent } = await endedWith("run.finished", rollupWith("x"));
+  expect((await getAgent(agent.id)).body.pullRequest).toBeNull();
 });
 
 test("an unparseable rollup is dropped with a log line and the event still lands", async () => {
@@ -6057,6 +6145,7 @@ test("GET agent totals usage across its runs; a stopped run adds nothing", async
     status: "idle",
     createdAt: expect.any(String),
     archivedAt: null,
+    pullRequest: null,
     usage: {
       inputTokens: 2000,
       outputTokens: 400,

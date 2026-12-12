@@ -218,6 +218,7 @@ test("each agent lists with its env, branch and latest run, newest activity firs
     remoteBranch: null,
     createdAt: at(40),
     archivedAt: null,
+    pullRequest: null,
     run: null,
   });
   expect(p.data[1]).toMatchObject({

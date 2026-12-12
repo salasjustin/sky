@@ -39,6 +39,11 @@
   --duration-flash: 1200ms;
   --duration-highlight: 1600ms;
   --duration-breathe: 2800ms;
+  /* a live run's glyph: running pulses, waiting breathes slower; a lookup's glyph turns, its skeleton pulses */
+  --duration-run: 2000ms;
+  --duration-wait: 3600ms;
+  --duration-spin: 1200ms;
+  --duration-pulse: 1200ms;
   --shadow-lift: 0 10px 28px rgba(22, 24, 29, 0.18);
 }
 
@@ -733,15 +738,16 @@ section[data-fx-enter] {
   margin-top: 3px;
   flex: none;
 }
+/* the account under a name or a status is secondary: smaller, a step lighter, its mark quieted */
 .sub,
 .st .acct {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   align-items: center;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 400;
-  line-height: 18px;
-  color: var(--color-ink-2);
+  line-height: 16px;
+  color: var(--color-ink-3);
 }
 .sub {
   margin-top: 2px;
@@ -759,6 +765,17 @@ section[data-fx-enter] {
   width: 14px;
   height: 14px;
 }
+.sub .lm,
+.st .acct .lm {
+  width: 11px;
+  height: 11px;
+  opacity: 0.55;
+}
+.sub .lim .ic,
+.st .acct .lim .ic {
+  width: 12px;
+  height: 12px;
+}
 .idl {
   display: inline-flex;
 }
@@ -767,6 +784,333 @@ section[data-fx-enter] {
 }
 .idl .rtm {
   margin-top: 0;
+}
+
+/* a live run's glyph: the play's weight sits left of its box, so it moves a unit left to line up */
+svg.i-play path {
+  transform: translateX(-1px);
+}
+.ic.running {
+  animation: live-run var(--duration-run) ease-in-out infinite;
+}
+.ic.waiting {
+  animation: live-wait var(--duration-wait) ease-in-out infinite;
+}
+.ic.spin {
+  animation: spin var(--duration-spin) linear infinite;
+}
+@keyframes live-run {
+  50% {
+    opacity: 0.55;
+    transform: scale(0.9);
+  }
+}
+@keyframes live-wait {
+  50% {
+    opacity: 0.4;
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* what an environment is building: the count after its name, a disclosure for the panel under its row */
+.cnt {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  margin: -1px 0 0 2px;
+  border-radius: var(--radius);
+  background: var(--color-tint);
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  flex: none;
+  transition: background-color var(--duration-out) ease;
+}
+.cnt .ic {
+  width: 14px;
+  height: 14px;
+  color: var(--color-ink-2);
+}
+.cnt[aria-expanded="true"] {
+  background: var(--color-line);
+}
+@media (hover: hover) {
+  .cnt:hover {
+    background: var(--color-line);
+  }
+}
+.cnt[data-fx-flash] {
+  animation: fx-flash var(--duration-flash) var(--ease-out);
+}
+.idl .cnt {
+  margin: 0;
+}
+/* the wrapper's one grid row is what opens and closes the panel's height */
+.pnw {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.pnw[data-fx-enter] {
+  animation: fx-enter--panel var(--duration-enter) var(--ease-out);
+}
+.pnw[data-fx-leave] {
+  animation: fx-leave--panel var(--duration-fade) var(--ease-out) forwards;
+}
+@keyframes fx-enter--panel {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+@keyframes fx-leave--panel {
+  to {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+.pni {
+  min-height: 0;
+}
+.pnw[data-fx-enter] > .pni,
+.pnw[data-fx-leave] > .pni {
+  overflow: hidden;
+}
+/* in the idle names it takes a whole line, pulled under the Idle label to line up with every other panel */
+.names > .pnw {
+  flex: 0 0 calc(100% + 234px);
+  margin-left: -234px;
+}
+.pn {
+  margin: 0 0 16px;
+  padding: 8px 20px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius);
+  color: var(--color-ink);
+  font-size: 14px;
+  font-weight: 400;
+  overflow-wrap: normal;
+}
+.names .pn {
+  margin: 8px 0;
+}
+.pst {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 32px;
+  font-size: 13px;
+  color: var(--color-ink-2);
+}
+.pst.f {
+  min-height: 40px;
+}
+.lbl {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.pst .m {
+  display: flex;
+  gap: 24px;
+  align-items: center;
+}
+.pst .m .lbl {
+  color: var(--color-ink);
+}
+.pst .m .ic {
+  color: var(--color-fail-text);
+}
+.pst .btn {
+  height: 32px;
+}
+.at .tip {
+  left: 0;
+  transform-origin: bottom left;
+}
+/* the refresh glyph is bare; its tap area is an invisible 44px square */
+.gb {
+  position: relative;
+  display: flex;
+  color: var(--color-ink-2);
+}
+.gb::after {
+  content: "";
+  position: absolute;
+  inset: -14px;
+}
+@media (hover: hover) {
+  .gb:hover {
+    color: var(--color-ink);
+  }
+}
+.nil {
+  display: flex;
+  align-items: center;
+  min-height: 56px;
+  color: var(--color-ink-2);
+}
+/* one item: branch, pull request, its state, the run's state, when; every text edge 24px past its glyph's */
+.bi {
+  display: grid;
+  grid-template-columns: 292px minmax(0, 500px) 96px 190px minmax(0, 1fr);
+  column-gap: 24px;
+  align-items: center;
+  min-height: 40px;
+  font-size: 13px;
+  color: var(--color-ink-2);
+}
+.bi:not(.ld) + .ld {
+  margin-top: 8px;
+}
+.tx {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.br {
+  grid-column: 1;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  color: var(--color-ink-2);
+  text-decoration: none;
+}
+/* with no pull request, the branch is the item's only name: it takes the title's ink and size */
+.np .br {
+  font-size: 14px;
+  color: var(--color-ink);
+}
+.np .br .ic {
+  color: var(--color-ink-2);
+}
+.br:hover .tx,
+.br:focus-visible .tx {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+/* the number and the title are one link, one underline run */
+.pr {
+  grid-column: 2;
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  color: var(--color-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--color-ink-3);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.pr .n {
+  color: var(--color-ink-2);
+}
+.pr:hover,
+.pr:focus-visible {
+  text-decoration-color: var(--color-ink);
+}
+.pr.wt {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  text-decoration: none;
+}
+.pr.wt .n {
+  flex: none;
+  text-decoration: underline;
+  text-decoration-color: var(--color-ink-3);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.pr.wt .n:hover,
+.pr.wt .n:focus-visible {
+  text-decoration-color: var(--color-ink);
+}
+.bps,
+.brs {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  white-space: nowrap;
+}
+.bps {
+  grid-column: 3;
+}
+.brs {
+  grid-column: 4;
+}
+.brs.wait {
+  color: var(--color-wait-text);
+}
+.brs.fail {
+  color: var(--color-fail-text);
+}
+.when {
+  grid-column: 5;
+  justify-self: end;
+  white-space: nowrap;
+}
+.when .tip {
+  right: 0;
+  transform-origin: bottom right;
+}
+/* a landed item reads one step lighter on every cell; size and weight stay */
+.ld,
+.ld .br,
+.ld .pr,
+.ld .pr .n,
+.ld .brs {
+  color: var(--color-ink-3);
+}
+.ld .pr {
+  text-decoration-color: var(--color-line);
+}
+.ld .pr:hover,
+.ld .pr:focus-visible {
+  text-decoration-color: var(--color-ink-3);
+}
+.sk {
+  display: block;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--color-line);
+  animation: pulse var(--duration-pulse) ease-in-out infinite;
+}
+.sk-t {
+  width: 60%;
+}
+/* a hidden tab pauses them, as it does the Live ring */
+[data-hidden] .ic.running,
+[data-hidden] .ic.waiting,
+[data-hidden] .ic.spin,
+[data-hidden] .sk {
+  animation-play-state: paused;
+}
+.bi:nth-child(3n) .sk-t {
+  width: 44%;
+}
+.bi:nth-child(3n + 1) .sk-t {
+  width: 30%;
+}
+.sk-s {
+  width: 48px;
 }
 
 /* the subscription control: a popover under the name, a bottom sheet on a phone */
@@ -1529,6 +1873,10 @@ section[data-fx-enter] {
   .act .btn {
     min-width: 0;
   }
+  .bi {
+    grid-template-columns: 200px minmax(0, 1fr) 84px 170px auto;
+    column-gap: 16px;
+  }
 }
 
 /* the phone layout, up to the point nearer 375 than 1440 */
@@ -1718,6 +2066,92 @@ section[data-fx-enter] {
   }
   .nb .ic {
     opacity: 1;
+  }
+  /* the chip's tap area grows to 44px past its drawn box */
+  .cnt::after {
+    content: "";
+    position: absolute;
+    inset: -10px -6px;
+  }
+  .names > .pnw {
+    flex: 0 0 100%;
+    margin-left: 0;
+  }
+  .pn {
+    margin: 8px 0;
+    padding: 0 16px 8px;
+  }
+  .pst {
+    min-height: 44px;
+  }
+  .pst.f {
+    display: block;
+    padding: 12px 0 4px;
+  }
+  .pst .m {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .pst .m > span {
+    min-height: 22px;
+  }
+  .pst .btn {
+    width: 100%;
+    margin-top: 10px;
+    height: 44px;
+    font-size: 14px;
+  }
+  /* an item in three lines: number and title; branch and when; the PR's state and the run's */
+  .bi {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "pr pr pr" "br br when" "bps brs brs";
+    column-gap: 12px;
+    row-gap: 2px;
+    min-height: 0;
+    padding: 10px 0;
+  }
+  .bi.np {
+    grid-template-areas: "br br when" "brs brs brs";
+    padding: 6px 0 10px;
+  }
+  .bi:not(.ld) + .ld {
+    margin-top: 6px;
+  }
+  .br {
+    grid-area: br;
+    min-height: 24px;
+  }
+  .np .br {
+    min-height: 28px;
+  }
+  .pr {
+    grid-area: pr;
+    line-height: 28px;
+  }
+  .pr.wt {
+    min-height: 28px;
+  }
+  .bps {
+    grid-area: bps;
+    min-height: 24px;
+  }
+  .brs {
+    grid-area: brs;
+    min-height: 24px;
+  }
+  .bps + .brs {
+    margin-left: 8px;
+  }
+  .bi:not(:has(.bps)) .brs {
+    grid-column: 1 / -1;
+  }
+  .when {
+    grid-area: when;
+    line-height: 24px;
+  }
+  .np .when {
+    line-height: 28px;
   }
 
   /* the control is a bottom sheet: it travels its own height from the edge it belongs to */
@@ -2061,7 +2495,24 @@ section[data-fx-enter] {
       transform: none;
     }
   }
+  /* a live glyph, the lookup's turn and the skeleton's pulse all stop; the glyph stays, at full opacity */
+  .ic.running,
+  .ic.waiting,
+  .ic.spin,
+  .sk {
+    animation: none;
+  }
   /* heights snap: only the opacity moves */
+  @keyframes fx-enter--panel {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes fx-leave--panel {
+    to {
+      opacity: 0;
+    }
+  }
   @keyframes fx-enter--banner {
     from {
       opacity: 0;

@@ -58,6 +58,9 @@ export const requestKinds = ["question", "approval"] as const;
 // a stored env value, or a Sprites connector whose connection id the runner gets under the name; the CHECK on `kind` spells the same list
 export const secretKinds = ["value", "connector"] as const;
 
+// a pull request's state as GitHub last showed it; no CHECK on `pr_state`, for the same reason as agents.archived_at
+export const pullRequestStates = ["open", "draft", "merged", "closed"] as const;
+
 // an env-var name, the rule `^[A-Za-z_][A-Za-z0-9_]*$` in glob form
 const envVarName = (column: AnyColumn) =>
   sql`${c(column)} glob '[A-Za-z_]*' and ${c(column)} not glob '*[^A-Za-z0-9_]*'`;
@@ -204,6 +207,16 @@ export const agents = sqliteTable(
     // the existing GitHub branch the agent started from and publishes to; null means it uses `branch`.
     // no CHECK, for the same reason as archivedAt; the API validates the name
     remoteBranch: text("remote_branch"),
+    // the pull request a run's publish reported, or a lookup found from the branch; a new number clears the cache below.
+    // No CHECK on any pr_ column, for the same reason as archivedAt
+    prNumber: integer("pr_number"),
+    prUrl: text("pr_url"),
+    // the PR as the last lookup found it; all null until one has
+    prTitle: text("pr_title"),
+    prState: text("pr_state", { enum: pullRequestStates }),
+    // when it was merged or closed; null while open
+    prClosedAt: text("pr_closed_at"),
+    prLookedUpAt: text("pr_looked_up_at"),
     // when a rebuild or retry of the environment kept this unarchived agent and dropped its worktree; its next run starts a new one and says so, and creating that run clears it. No CHECK, for the same reason as archivedAt
     rebuiltAt: text("rebuilt_at"),
     // the key that started the agent; null means an admin did

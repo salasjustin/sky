@@ -220,8 +220,8 @@ export async function diffRollup(options: {
 }
 
 /**
- * What of the worktree's branch is on GitHub, as the sprite knows it: the last `publish`'s head and
- * branch, else the tip of the branch the agent was started on, which GitHub has by definition.
+ * What of the worktree's branch is on GitHub, as the sprite knows it: the last `publish`'s head,
+ * branch and pull request, else the tip of the branch the agent was started on, which GitHub has by definition.
  */
 async function publishedOf(
   cwd: string,

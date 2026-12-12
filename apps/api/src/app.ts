@@ -24,6 +24,7 @@ import { keyRoutes } from "./keys.js";
 import { laneRoutes } from "./lanes.js";
 import { createLauncher } from "./launch.js";
 import { createLeases, type Leases } from "./leases.js";
+import { createPrLookup } from "./pr-lookup.js";
 import { createPreviews } from "./previews.js";
 import { wakeLaunch } from "./probe.js";
 import { createProvisioner } from "./provision.js";
@@ -63,6 +64,8 @@ export type AppDeps = {
   spritesTimeoutMs?: number;
   /** How long the sprite calls before a launch may take (the follow-up's wait for the previous runner, the branch check); 20 s, inside the CLI's 30 s request timeout, unless a test shortens it. */
   preLaunchDeadlineMs?: number;
+  /** How long `GET /v1/environments/:id/building?wait=true` may spend refreshing pull requests, waking the sprite included; 25 s unless a test shortens it. */
+  prLookupTimeoutMs?: number;
   /** How long a preview's production build may run; 15 minutes unless a test shortens it. */
   previewBuildCapMs?: number;
   /** How long a preview's app has to listen on its port once started; 2 minutes unless a test shortens it. */
@@ -96,6 +99,7 @@ export function createApp({
   leases = createLeases({ db, log, nudgeDeliveries }),
   spritesTimeoutMs = SPRITES_TIMEOUT_MS,
   preLaunchDeadlineMs = 20_000,
+  prLookupTimeoutMs = 25_000,
   previewBuildCapMs,
   previewReadyTimeoutMs,
   previewReadyPollMs,
@@ -160,6 +164,15 @@ export function createApp({
     ensureBundle,
     log,
   });
+  const prLookup = createPrLookup({
+    db,
+    secretEncryptionKey: config.secretEncryptionKey,
+    secrets,
+    sprites: spriteOps,
+    ensureBundle,
+    log,
+    timeoutMs: prLookupTimeoutMs,
+  });
   const previews = createPreviews({
     db,
     config,
@@ -181,7 +194,7 @@ export function createApp({
     .createApp()
     .route(
       "/environments",
-      environmentRoutes(provisioner, spriteOps, log, previews),
+      environmentRoutes(provisioner, spriteOps, log, previews, prLookup),
     )
     .route("/environments", secretRoutes())
     .route(

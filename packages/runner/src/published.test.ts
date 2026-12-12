@@ -62,6 +62,50 @@ test("the file name escapes % and /, as the API's check does", () => {
   expect(publishedFileName("a%2Fb/c")).toBe("a%252Fb%2Fc");
 });
 
+test("a record with the pull request adds its number and url as lines three and four, after the two the API's shell reads", async () => {
+  const pullRequest = {
+    number: 12,
+    url: "https://github.com/acme/app/pull/12",
+  };
+  await recordPublished(repo, "claude/agt_1", {
+    head,
+    branch: "feature/x",
+    pullRequest,
+  });
+  expect(
+    readFileSync(join(repo, ".git", PUBLISHED_DIR, "claude%2Fagt_1"), "utf8"),
+  ).toBe(`${head}\nfeature/x\n12\nhttps://github.com/acme/app/pull/12\n`);
+  expect(await readPublished(repo, "claude/agt_1")).toEqual({
+    head,
+    branch: "feature/x",
+    pullRequest,
+  });
+});
+
+test("a record an older runner wrote, the head then the branch, still reads, with no pull request", async () => {
+  await recordPublished(repo, "claude/agt_1", { head, branch: "one" });
+  writeFileSync(
+    join(repo, ".git", PUBLISHED_DIR, "claude%2Fagt_1"),
+    `${head}\nfeature/x\n`,
+  );
+  expect(await readPublished(repo, "claude/agt_1")).toStrictEqual({
+    head,
+    branch: "feature/x",
+  });
+});
+
+test("a pull request line that isn't one is dropped and the head and branch still read", async () => {
+  await recordPublished(repo, "claude/agt_1", { head, branch: "one" });
+  writeFileSync(
+    join(repo, ".git", PUBLISHED_DIR, "claude%2Fagt_1"),
+    `${head}\nfeature/x\nzero\nhttps://github.com/acme/app/pull/0\n`,
+  );
+  expect(await readPublished(repo, "claude/agt_1")).toStrictEqual({
+    head,
+    branch: "feature/x",
+  });
+});
+
 test("a file that isn't a record reads as none", async () => {
   await recordPublished(repo, "claude/agt_1", { head, branch: "one" });
   writeFileSync(join(repo, ".git", PUBLISHED_DIR, "claude%2Fagt_1"), "junk\n");

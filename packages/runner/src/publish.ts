@@ -1679,6 +1679,8 @@ export async function publishWith(
     review?: (plan: PublishPlan) => Promise<void>;
     /** Posts a `runner.warning`; told when a refused read succeeded on retry. */
     warn?: (message: string) => void;
+    /** Told what went out once the publish succeeded, before the exit status is returned. */
+    onPublished?: (result: PublishResult) => void;
   } = {},
 ): Promise<number> {
   const connectorId = env[CONNECTOR_ENV];
@@ -1706,6 +1708,7 @@ export async function publishWith(
         : `sky publish: pull request #${result.pullRequest.number} was already open${result.updated ? " and updated" : ""}; ${result.branch} is now ${result.sha}\n`,
     );
     io.stdout(`${result.pullRequest.url}\n`);
+    deps.onPublished?.(result);
     return 0;
   } catch (error) {
     io.stderr(

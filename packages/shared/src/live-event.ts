@@ -23,6 +23,10 @@ export const EnvironmentListItem = Environment.extend({
   /** A failed environment's step and its output's tail; null otherwise. */
   failure: z.object({ step: z.string(), stderr: z.string() }).nullable(),
   createdAt: z.iso.datetime(),
+  /** Its agents whose latest run is active or whose pull request is open, draft or not yet looked up; from stored state, never GitHub. */
+  buildingCount: z.int().min(0),
+  /** Whether it has a `GITHUB_CONNECTOR` connector secret, without which no pull request can be looked up. */
+  hasGithub: z.boolean(),
 });
 export type EnvironmentListItem = z.infer<typeof EnvironmentListItem>;
 

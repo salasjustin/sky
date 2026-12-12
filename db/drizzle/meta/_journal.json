@@ -260,6 +260,13 @@
       "when": 1797076889868,
       "tag": "0036_friendly_scalphunter",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1797092895137,
+      "tag": "0037_salty_monster_badoon",
+      "breakpoints": true
     }
   ]
 }

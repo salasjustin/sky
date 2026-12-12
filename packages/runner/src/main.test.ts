@@ -180,6 +180,23 @@ test("branch-check is its own command, not a run: with no branch it exits 2 with
   });
 });
 
+test("pr-lookup is its own command, not a run: with no input file it exits 2 with its usage", async () => {
+  const child = spawn(process.execPath, [bundle, "pr-lookup"], {
+    env: { PATH: process.env.PATH ?? "", CLAUDE_CONFIG_DIR },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (d) => (stdout += d));
+  child.stderr.on("data", (d) => (stderr += d));
+  const [code] = await once(child, "exit");
+  expect({ code, stdout, stderr }).toEqual({
+    code: 2,
+    stdout: "",
+    stderr: "usage: pr-lookup <inputFile>\n",
+  });
+});
+
 describe("a subcommand started with the GitHub connector", () => {
   const USAGE = "usage: branch-check <branch>\n";
   const withConnector = {

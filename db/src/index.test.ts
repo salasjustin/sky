@@ -1136,6 +1136,70 @@ test("migrating a populated 0008 file adds remote_branch as NULL and keeps every
   expect(count("runs")).toBe(1);
 });
 
+test("migrating a populated 0036 file adds the pull request columns as NULL and keeps every agent and run", () => {
+  migrateThrough("0036_friendly_scalphunter");
+  seedRun();
+
+  migrate(db);
+
+  expect(
+    db.$client
+      .prepare(
+        "select id, pr_number, pr_url, pr_title, pr_state, pr_closed_at, pr_looked_up_at from agents",
+      )
+      .all(),
+  ).toEqual([
+    {
+      id: "agt_1",
+      pr_number: null,
+      pr_url: null,
+      pr_title: null,
+      pr_state: null,
+      pr_closed_at: null,
+      pr_looked_up_at: null,
+    },
+  ]);
+  expect(count("runs")).toBe(1);
+});
+
+test("an agent's pull request and its last-known state round-trip", () => {
+  migrate(db);
+  seedRun();
+  db.update(agents)
+    .set({
+      prNumber: 42,
+      prUrl: "https://github.com/o/r/pull/42",
+      prTitle: "Add login",
+      prState: "merged",
+      prClosedAt: "2026-12-12T10:00:00.000Z",
+      prLookedUpAt: "2026-12-12T11:00:00.000Z",
+    })
+    .run();
+
+  expect(
+    db
+      .select({
+        prNumber: agents.prNumber,
+        prUrl: agents.prUrl,
+        prTitle: agents.prTitle,
+        prState: agents.prState,
+        prClosedAt: agents.prClosedAt,
+        prLookedUpAt: agents.prLookedUpAt,
+      })
+      .from(agents)
+      .all(),
+  ).toEqual([
+    {
+      prNumber: 42,
+      prUrl: "https://github.com/o/r/pull/42",
+      prTitle: "Add login",
+      prState: "merged",
+      prClosedAt: "2026-12-12T10:00:00.000Z",
+      prLookedUpAt: "2026-12-12T11:00:00.000Z",
+    },
+  ]);
+});
+
 const seedKey = (id = "key_1", hash = "a".repeat(64)) =>
   run(
     "insert into api_keys (id, name, key_hash, role, environment_ids) values (?, 'ci', ?, 'runs', '[\"env_1\"]')",
@@ -1533,14 +1597,14 @@ test("migrating a populated 0031 file adds an empty claude_pool table and keeps 
   migrate(db);
 
   expect(count("claude_pool")).toBe(0);
-  // the one column the later migration adds: no memory limit of its own, as before
-  const [envs, ...rest] = [
+  // the columns later migrations add, at their defaults: no memory limit of its own and no pull request, as before
+  const [envs, agentRows, ...rest] = [
     "environments",
     "agents",
     "runs",
     "claude_weights",
   ].map((table) => db.$client.prepare(`select * from ${table}`).all());
-  expect([envs, ...rest]).toEqual([
+  expect([envs, agentRows, ...rest]).toEqual([
     (before[0] as object[]).map((row) => ({
       ...row,
       memory_mb: null,
@@ -1548,7 +1612,16 @@ test("migrating a populated 0031 file adds an empty claude_pool table and keeps 
       memory_gb: null,
       cpus: null,
     })),
-    ...before.slice(1),
+    (before[1] as object[]).map((row) => ({
+      ...row,
+      pr_number: null,
+      pr_url: null,
+      pr_title: null,
+      pr_state: null,
+      pr_closed_at: null,
+      pr_looked_up_at: null,
+    })),
+    ...before.slice(2),
   ]);
 });
 
@@ -1761,7 +1834,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra, 0036_friendly_scalphunter needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra, 0036_friendly_scalphunter, 0037_salty_monster_badoon needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 

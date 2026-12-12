@@ -10,6 +10,7 @@ import {
   Rollup,
   RUNNER_TEXT_MAX,
   RunnerEventPost,
+  RunRollup,
   TOOL_INPUT_MAX,
   TOOL_INPUT_POST_MAX,
   truncationMarker,
@@ -285,6 +286,34 @@ test("a rollup caps its commit list at 50 and each subject at 200 characters", (
     }).success,
   ).toBe(false);
   expect(Rollup.safeParse({ ...rollup.run, added: -1 }).success).toBe(false);
+});
+
+test("a rollup's published record may name the pull request the publish opened, and parses without one", () => {
+  const published = { head: sha("c"), branch: "feature/x" };
+  const pullRequest = {
+    number: 12,
+    url: "https://github.com/acme/app/pull/12",
+  };
+  expect(RunRollup.parse({ ...rollup, published })).toEqual({
+    ...rollup,
+    published,
+  });
+  expect(
+    RunRollup.parse({ ...rollup, published: { ...published, pullRequest } }),
+  ).toEqual({ ...rollup, published: { ...published, pullRequest } });
+  for (const bad of [
+    { ...pullRequest, number: 0 },
+    { ...pullRequest, number: 1.5 },
+    { ...pullRequest, url: "not a url" },
+    { ...pullRequest, url: `https://github.com/${"x".repeat(500)}` },
+  ]) {
+    expect(
+      RunRollup.safeParse({
+        ...rollup,
+        published: { ...published, pullRequest: bad },
+      }).success,
+    ).toBe(false);
+  }
 });
 
 test("a stored event names its agent, so a run.waiting can be answered from the event alone", () => {

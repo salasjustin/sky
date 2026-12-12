@@ -3,6 +3,7 @@ import {
   AGENT_LIST_DEFAULT_LIMIT,
   AGENT_LIST_MAX_LIMIT,
   type AgentId,
+  type AgentPullRequest,
   AgentState,
   ArchivedFilter,
   type EnvironmentId,
@@ -69,10 +70,10 @@ export function decodeCursor(raw: string): [string, string] | undefined {
 
 // the agent's latest run is the first of its runs newest first, ties by insert order (rowid), as `GET /:id/runs` orders them;
 // `runs_agent_id_created_at` serves the lookup. The subquery's aliases keep it apart from the outer `runs`
-const latestRunRowid = sql`(select r.rowid from runs r where r.agent_id = ${agents.id} order by r.created_at desc, r.rowid desc limit 1)`;
+export const latestRunRowid = sql`(select r.rowid from runs r where r.agent_id = ${agents.id} order by r.created_at desc, r.rowid desc limit 1)`;
 
 // the id order of events is their time order, and `events_run_id_id` ends at the newest
-const lastEventAt = sql<
+export const lastEventAt = sql<
   string | null
 >`coalesce((select e.ts from events e where e.run_id = ${runs.id} order by e.id desc limit 1), ${runs.createdAt})`;
 
@@ -91,7 +92,7 @@ end`;
  * open request, since deciding or withdrawing one moves the run to `running` in the same commit,
  * so the `running` fallback below covers rows written some other way.
  */
-const stateOf = sql<AgentState | null>`case
+export const stateOf = sql<AgentState | null>`case
   when ${runs.id} is null then null
   when ${runs.status} <> 'waiting' then ${runs.status}
   else case (select q.kind from run_requests q where q.run_id = ${runs.id} and q.decided_at is null)
@@ -113,6 +114,7 @@ export type ListedAgent = {
   remoteBranch: string | null;
   createdAt: string;
   archivedAt: string | null;
+  pullRequest: AgentPullRequest | null;
   run: {
     id: RunId;
     status: RunStatus;
@@ -127,6 +129,15 @@ export type ListedAgent = {
     claudeCredential: string | null;
   } | null;
 };
+
+/** The agent's pull request as its payload shows it; null when none is stored. */
+export const pullRequestOf = (row: {
+  prNumber: number | null;
+  prUrl: string | null;
+}): AgentPullRequest | null =>
+  row.prNumber !== null && row.prUrl !== null
+    ? { number: row.prNumber, url: row.prUrl }
+    : null;
 
 export type AgentPage = { data: ListedAgent[]; nextCursor?: string };
 
@@ -181,6 +192,8 @@ export function listAgents(
       remoteBranch: agents.remoteBranch,
       createdAt: agents.createdAt,
       archivedAt: agents.archivedAt,
+      prNumber: agents.prNumber,
+      prUrl: agents.prUrl,
       activityAt,
       runId: runs.id,
       runStatus: runs.status,
@@ -224,6 +237,7 @@ export function listAgents(
       remoteBranch: r.remoteBranch,
       createdAt: r.createdAt,
       archivedAt: r.archivedAt,
+      pullRequest: pullRequestOf(r),
       run:
         r.runId === null
           ? null

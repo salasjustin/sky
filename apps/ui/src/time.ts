@@ -139,3 +139,7 @@ export function shortSpan(ms: number) {
   const rest = total % 60;
   return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
 }
+
+/** How long ago, as a panel's times read: "just now", "6 min ago", "1 h 49 min ago". */
+export const ago = (ms: number) =>
+  ms < 60_000 ? "just now" : `${shortSpan(ms)} ago`;

@@ -1,0 +1,286 @@
+import { randomUUID } from "node:crypto";
+import { agents, type Db } from "@sky/db";
+import { type EnvironmentId, PullRequestState } from "@sky/shared";
+import { and, eq, isNull } from "drizzle-orm";
+import { z } from "zod";
+import {
+  type AgentFacts,
+  agentFactsIn,
+  buildingSummaryOf,
+} from "./building.js";
+import { isActiveState, isFinalPr } from "./building-rule.js";
+import { liveEvents } from "./live-events.js";
+import { envFile, REPO_DIR, RUNNER } from "./provision.js";
+import { type KnownSecrets, redact } from "./redact.js";
+import type { BundleInstaller } from "./runner-bundle.js";
+import { openEnvSecrets } from "./secrets.js";
+import { execInSprite, type SpriteOps, writeSpriteFile } from "./sprites.js";
+
+// the connector and gateway ride in a file, as branch-check's do: an exec's argv reaches the sprite as URL query params
+const LOOK_UP = `. "$1" && exec node ${RUNNER} pr-lookup "$2"`;
+// the runner's own cap on items
+const MAX_ITEMS = 50;
+const TAIL_CHARS = 2000;
+
+const Timestamp = z.iso.datetime({ offset: true });
+const Output = z.object({
+  results: z.array(
+    z.union([
+      z.object({
+        key: z.string(),
+        status: z.literal("found"),
+        number: z.int().positive(),
+        url: z.url().max(500),
+        title: z.string(),
+        state: PullRequestState,
+        mergedAt: Timestamp.nullable(),
+        closedAt: Timestamp.nullable(),
+      }),
+      z.object({ key: z.string(), status: z.enum(["none", "error"]) }),
+    ]),
+  ),
+});
+type Found = Extract<
+  z.infer<typeof Output>["results"][number],
+  { status: "found" }
+>;
+
+export type LookupOutcome = "ok" | "failed";
+
+type Env = { id: EnvironmentId; name: string; spriteName: string };
+
+type Deps = {
+  db: Db;
+  secretEncryptionKey: Buffer;
+  secrets: KnownSecrets;
+  sprites: SpriteOps;
+  ensureBundle: BundleInstaller;
+  log: (line: string) => void;
+  /** How long a refresh may take in all, the sprite's wake included. */
+  timeoutMs: number;
+};
+
+/**
+ * Which agents a refresh asks about, newest first: a pull request not yet merged or closed by its
+ * number (a final one is never asked again), and an agent with none whose run is active or that has
+ * published, by its head branch.
+ */
+export function lookupItems(facts: AgentFacts[]) {
+  return facts
+    .filter((a) =>
+      a.prNumber !== null
+        ? !isFinalPr(a.prState)
+        : isActiveState(a.runState) || a.publishedBranch !== null,
+    )
+    .sort((a, b) => (b.changedAt ?? "").localeCompare(a.changedAt ?? ""))
+    .slice(0, MAX_ITEMS)
+    .map((a) => ({
+      key: a.id,
+      number: a.prNumber,
+      branch:
+        (a.prNumber === null ? a.publishedBranch : null) ??
+        a.remoteBranch ??
+        a.branch,
+    }));
+}
+
+const lastLine = (stdout: string) => stdout.trim().split("\n").at(-1) ?? "";
+
+const parseOutput = (stdout: string) => {
+  try {
+    return Output.safeParse(JSON.parse(lastLine(stdout))).data;
+  } catch {
+    return undefined;
+  }
+};
+
+// GitHub's `2026-12-12T09:30:00Z`, in the form the API writes every timestamp
+const isoOf = (at: string | null) =>
+  at === null ? null : new Date(at).toISOString();
+
+const cacheOf = (found: Found, at: string) => ({
+  prUrl: found.url,
+  prTitle: found.title,
+  prState: found.state,
+  prClosedAt: isoOf(found.mergedAt ?? found.closedAt),
+  prLookedUpAt: at,
+});
+
+/**
+ * Refreshes an environment's pull requests from GitHub through ONE `pr-lookup` exec in its sprite,
+ * time-boxed, one at a time per environment (a caller arriving mid-refresh shares it). A `found`
+ * result updates the agent's last-known state, and a by-branch find records the pull request; `none`
+ * and `error` change nothing, since a by-number error is no proof the pull request is gone. Never
+ * rejects: a failure is logged redacted and comes back as `failed`.
+ */
+export function createPrLookup({
+  db,
+  secretEncryptionKey,
+  secrets,
+  sprites,
+  ensureBundle,
+  log,
+  timeoutMs,
+}: Deps) {
+  const inflight = new Map<EnvironmentId, Promise<LookupOutcome>>();
+  const outcomes = new Map<EnvironmentId, LookupOutcome>();
+
+  function apply(
+    env: Env,
+    asked: ReturnType<typeof lookupItems>,
+    results: Found[],
+  ) {
+    const before = buildingSummaryOf(db, env.id).buildingCount;
+    const at = new Date().toISOString();
+    const askedByKey = new Map<string, (typeof asked)[number]>(
+      asked.map((item) => [item.key, item]),
+    );
+    db.transaction((tx) => {
+      for (const found of results) {
+        const item = askedByKey.get(found.key);
+        if (!item) continue;
+        const { key: id, number } = item;
+        // a run that ended with another pull request meanwhile keeps it
+        if (number !== null) {
+          tx.update(agents)
+            .set(cacheOf(found, at))
+            .where(and(eq(agents.id, id), eq(agents.prNumber, number)))
+            .run();
+        } else {
+          tx.update(agents)
+            .set({ prNumber: found.number, ...cacheOf(found, at) })
+            .where(and(eq(agents.id, id), isNull(agents.prNumber)))
+            .run();
+        }
+      }
+    });
+    if (buildingSummaryOf(db, env.id).buildingCount !== before) {
+      liveEvents.environmentChanged(env.id);
+    }
+  }
+
+  async function lookUp(env: Env, signal: AbortSignal): Promise<LookupOutcome> {
+    const asked = lookupItems(agentFactsIn(db, [env.id]));
+    if (asked.length === 0) return "ok";
+    let known: string[] = [];
+    const scrub = (text: string) =>
+      redact(text, [...secrets.values(), ...known]).slice(-TAIL_CHARS);
+    const failed = (detail: string) => {
+      log(`pr lookup in environment ${env.name} failed: ${scrub(detail)}`);
+      return "failed" as const;
+    };
+    // per lookup, so two in one sprite never remove each other's files
+    const id = randomUUID();
+    const envFilePath = `/tmp/sky-pr-lookup-${id}.env`;
+    const inputPath = `/tmp/sky-pr-lookup-${id}.json`;
+    try {
+      // in the try: a value that won't decrypt is a failed lookup, not a 500
+      const pulled = openEnvSecrets(db, secretEncryptionKey, env.id, [
+        "GITHUB_CONNECTOR",
+        "GITHUB_GATEWAY_URL",
+      ]);
+      known = [...pulled.values()];
+      await ensureBundle(env.spriteName, `pr-lookup-${id}`);
+      // in the try: a write that errors client-side may still have landed
+      await writeSpriteFile(
+        sprites,
+        env.spriteName,
+        envFilePath,
+        envFile(pulled),
+        {
+          op: "write-pr-lookup-env",
+          mode: 0o600,
+          known,
+        },
+      );
+      await writeSpriteFile(
+        sprites,
+        env.spriteName,
+        inputPath,
+        JSON.stringify({ items: asked }),
+        { op: "write-pr-lookup-input", mode: 0o600, known },
+      );
+      const out = await execInSprite(
+        sprites,
+        env.spriteName,
+        ["sh", "-c", LOOK_UP, "sh", envFilePath, inputPath],
+        { op: "pr-lookup", cwd: REPO_DIR, known, signal, timeoutMs },
+      );
+      if (signal.aborted) return "failed";
+      const output = out.exitCode === 0 ? parseOutput(out.stdout) : undefined;
+      if (!output) {
+        return failed(
+          out.exitCode === 0
+            ? "its output isn't the pr-lookup contract"
+            : out.stderr.trim() || `exited with code ${out.exitCode}`,
+        );
+      }
+      const found = output.results.filter(
+        (r): r is Found => r.status === "found",
+      );
+      apply(env, asked, found);
+      // exit 0 means at least one result wasn't an error
+      return "ok";
+    } catch (err) {
+      return failed(err instanceof Error ? err.message : String(err));
+    } finally {
+      // the lookup's outcome stands; a file left behind is only logged
+      await execInSprite(
+        sprites,
+        env.spriteName,
+        ["rm", "-f", envFilePath, inputPath],
+        { op: "rm-pr-lookup-files", known },
+      )
+        .then((out) => {
+          if (out.exitCode !== 0) throw new Error(out.stderr.trim());
+        })
+        .catch((err: unknown) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          log(
+            `sprite ${env.spriteName} kept ${envFilePath} after a pr lookup: ${scrub(detail)}`,
+          );
+        });
+    }
+  }
+
+  async function timeBoxed(env: Env): Promise<LookupOutcome> {
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<LookupOutcome>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        log(
+          `pr lookup in environment ${env.name} failed: no answer in ${timeoutMs / 1000} s`,
+        );
+        resolve("failed");
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([
+        lookUp(env, controller.signal).catch(() => "failed" as const),
+        late,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    /** The last refresh's outcome; `ok` when none has been tried since the server started. */
+    lastOutcome: (envId: EnvironmentId): LookupOutcome =>
+      outcomes.get(envId) ?? "ok",
+    refresh(env: Env): Promise<LookupOutcome> {
+      const running = inflight.get(env.id);
+      if (running) return running;
+      const refreshed = timeBoxed(env).then((outcome) => {
+        outcomes.set(env.id, outcome);
+        inflight.delete(env.id);
+        return outcome;
+      });
+      inflight.set(env.id, refreshed);
+      return refreshed;
+    },
+  };
+}
+
+export type PrLookup = ReturnType<typeof createPrLookup>;

@@ -230,6 +230,8 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     runtime: null,
     owner: null,
     webhook: null,
+    buildingCount: 0,
+    hasGithub: false,
     statusChangedAt: expect.stringMatching(
       /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/,
     ),

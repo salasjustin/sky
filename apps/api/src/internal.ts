@@ -18,6 +18,7 @@ import {
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { isAgentTokenFor } from "./agent-token.js";
+import { pullRequestChange } from "./building.js";
 import {
   isCloudflareChallenge,
   UPSTREAM_BLOCKED,
@@ -332,11 +333,11 @@ export function internalRoutes(
               ? trimText(redacted.payload)
               : redacted.payload,
           );
+          const ended =
+            redacted.type === "run.finished" || redacted.type === "run.failed"
+              ? redacted.payload
+              : undefined;
           if (next) {
-            const ended =
-              redacted.type === "run.finished" || redacted.type === "run.failed"
-                ? redacted.payload
-                : undefined;
             tx.update(runs)
               .set({
                 status: next,
@@ -350,9 +351,13 @@ export function internalRoutes(
               .where(eq(runs.id, run.id))
               .run();
           }
+          const pullRequest = ended?.rollup?.published?.pullRequest;
           tx.update(agents)
             .set({
               status: agentStatusFor(next ?? run.status),
+              ...(pullRequest
+                ? pullRequestChange(tx, run.agentId, pullRequest)
+                : {}),
               // the runtime the session runs on, so a follow-up on the other one doesn't try to resume it
               ...(event.type === "run.started"
                 ? {

@@ -100,6 +100,12 @@ export function motionHooks(
   return {
     changed(el, before) {
       if (quiet) return;
+      // a chip's count that moved under it flashes the chip, not its row
+      const chip = el.closest(".cnt");
+      if (chip) {
+        if (cause === "data") once(chip, "flash");
+        return;
+      }
       const live = el.closest(".live");
       if (live) return once(live, "fade");
       if (el.matches(".pill b")) {
@@ -149,7 +155,16 @@ export function motionHooks(
         once(parent.closest(ROW), "flash");
         return;
       }
-      if (node.matches(".lostwrap")) mark(node, "enter");
+      if (node.matches(".lostwrap, .pnw")) mark(node, "enter");
+      else if (cause === "data" && node.matches(".cnt")) mark(node, "flash");
+      // what an answer brings into a panel (an item, a title or a state where a skeleton was) fades in
+      else if (
+        cause === "data" &&
+        node.matches(".bi, .pr, .bps") &&
+        parent instanceof Element &&
+        parent.closest(".pn")
+      )
+        mark(node, "fade");
       else if (node.matches(".cfw")) {
         if (o.reveal) mark(node, "enter");
       } else if (cause === "data" && node.matches(`${ROW}, ${GROUP}`))
@@ -157,7 +172,7 @@ export function motionHooks(
     },
     removing(node) {
       if (!(node instanceof Element)) return false;
-      if (node.matches(".lostwrap, .cfw, .ctlw")) {
+      if (node.matches(".lostwrap, .cfw, .ctlw, .pnw")) {
         if (quiet) return false;
         leave(node);
         return true;

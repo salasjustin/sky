@@ -11,6 +11,7 @@ const agent = {
   status: "idle",
   archivedAt: null,
   remoteBranch: null,
+  pullRequest: null,
 };
 
 test("accepts an agent on its own branch", () => {
@@ -49,6 +50,18 @@ test("remoteBranch is null or an existing branch name, beside its own branch", (
   const bad = Agent.safeParse({ ...agent, remoteBranch: "a..b" });
   expect(bad.error?.issues[0]?.path).toEqual(["remoteBranch"]);
   const { remoteBranch: _, ...withoutField } = agent;
+  expect(Agent.safeParse(withoutField).success).toBe(false);
+});
+
+test("pullRequest is null or the number and url of the agent's pull request", () => {
+  const pullRequest = { number: 42, url: "https://github.com/o/r/pull/42" };
+  expect(Agent.parse({ ...agent, pullRequest }).pullRequest).toEqual(
+    pullRequest,
+  );
+  expect(
+    Agent.safeParse({ ...agent, pullRequest: { number: 0, url: "x" } }).success,
+  ).toBe(false);
+  const { pullRequest: _, ...withoutField } = agent;
   expect(Agent.safeParse(withoutField).success).toBe(false);
 });
 

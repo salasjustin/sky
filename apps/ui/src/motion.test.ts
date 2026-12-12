@@ -300,3 +300,57 @@ test("in a stream update the clock's own work (For, the lane sliding, an hour ti
   update(row("49 min", "8%", ["tick", "tick", "b past", "b run"]), "data");
   expect(has('[data-env="env_a"]', "flash")).toBe(true);
 });
+
+const chipRow = (count: string, panel?: Node) =>
+  h(
+    "ul",
+    { class: "rows", "data-key": "running" },
+    h(
+      "li",
+      { class: "row", "data-env": "env_a" },
+      h(
+        "div",
+        { class: "env" },
+        h("button", { class: "cnt", "data-key": "cnt-env_a" }, count),
+      ),
+    ),
+    panel ?? null,
+  );
+
+const panelOf = (...items: Node[]) =>
+  h(
+    "li",
+    { class: "pnw", "data-key": "pn-env_a" },
+    h("div", { class: "pni" }, h("section", { class: "pn" }, ...items)),
+  );
+
+test("a chip's count that changes with new data flashes the chip and not its row; a person's own press does neither", () => {
+  update(chipRow("3"), "data");
+  update(chipRow("2"), "user");
+  expect(has(".cnt", "flash")).toBe(false);
+  update(chipRow("1"), "data");
+  expect(has(".cnt", "flash")).toBe(true);
+  expect(has('[data-env="env_a"]', "flash")).toBe(false);
+});
+
+test("a panel enters on its own grid row and leaves the same way; what an answer brings into it fades in", () => {
+  update(chipRow("3"), "data");
+  update(chipRow("3", panelOf()), "user");
+  expect(has(".pnw", "enter")).toBe(true);
+  update(
+    chipRow(
+      "3",
+      panelOf(h("div", { class: "bi", "data-key": "it-agt_1" }, "item")),
+    ),
+    "data",
+  );
+  expect(has(".bi", "fade")).toBe(true);
+  // the closing panel stays for its exit, out of reach
+  vi.spyOn(Element.prototype, "getAnimations").mockReturnValue([
+    {} as Animation,
+  ]);
+  update(chipRow("3"), "user");
+  const leaving = root.querySelector(".pnw");
+  expect(leaving?.hasAttribute("data-fx-leave")).toBe(true);
+  expect(leaving?.hasAttribute("inert")).toBe(true);
+});

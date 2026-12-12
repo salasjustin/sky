@@ -48,6 +48,13 @@ export const BranchName = z
   });
 export type BranchName = z.infer<typeof BranchName>;
 
+/** The pull request an agent's publish opened or found, or a lookup found from its branch. */
+export const AgentPullRequest = z.object({
+  number: z.int().positive(),
+  url: z.url(),
+});
+export type AgentPullRequest = z.infer<typeof AgentPullRequest>;
+
 export const Agent = z
   .object({
     id: AgentId,
@@ -57,6 +64,7 @@ export const Agent = z
     branch: z.templateLiteral(["claude/", AgentId]),
     /** The existing GitHub branch this agent works on and publishes to; null when it publishes its own `branch`. */
     remoteBranch: BranchName.nullable(),
+    pullRequest: AgentPullRequest.nullable(),
     status: AgentStatus,
     /** When the agent was archived; an archived agent takes no more runs. */
     archivedAt: z.iso.datetime().nullable(),
