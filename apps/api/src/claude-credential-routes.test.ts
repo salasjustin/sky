@@ -153,8 +153,8 @@ test("an order that leaves credentials out ranks the ones it names first, and th
   ]);
   // a later partial order moves one row to the top and leaves the others where they stood
   const second = await putOrder(["api-key:backup"]);
-  // the named row, and the rows already ranked, which keep their place after it; the unranked stay unranked
   expect(second.status).toBe(200);
+  // the named row, and the rows already ranked, which keep their place after it; the unranked stay unranked
   expect(storedWeightsByName()).toEqual({
     "api-key:backup": 100,
     work: 80,
