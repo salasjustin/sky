@@ -759,19 +759,15 @@ section[data-fx-enter] {
   transform: rotate(180deg);
 }
 /* 25 names should not carry 25 glyphs: shown on hover or focus; a touch screen has no hover and always shows it.
-   Hidden, it takes no room, so the count chip sits right after the name; shown, it pushes the chip along */
+   Hidden, it keeps its room, so hovering or tabbing through names never moves the mark, the count or a wrapped line */
 @media (hover: hover) and (pointer: fine) {
   .nb .ic {
     opacity: 0;
-    width: 0;
-    margin-left: -6px;
   }
   .nb:hover .ic,
   .nb:focus-visible .ic,
   .nb.open .ic {
     opacity: 1;
-    width: 14px;
-    margin-left: 0;
   }
 }
 .rtm {
@@ -2075,8 +2071,6 @@ span.pr:not(.wt),
   }
   .nb .ic {
     opacity: 1;
-    width: 14px;
-    margin-left: 0;
   }
   /* the chip's tap area grows to 44px past its drawn box */
   .cnt::after {

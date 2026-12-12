@@ -760,12 +760,31 @@ const PR_STATE: Record<PullRequestState, Glyphed> = {
 
 /** `isGithubUrl` in `@sky/shared`, which the page can't bundle: that package also holds Node-only code. */
 export function isGithubUrl(url: string) {
-  if (!URL.canParse(url)) return false;
+  // checked raw: the URL parser strips edge whitespace and controls, drops tabs and newlines, and reads `\` as `/`
+  if (/[\s\\]/.test(url) || hasControlChar(url) || !URL.canParse(url)) {
+    return false;
+  }
   const { protocol, hostname } = new URL(url);
-  return protocol === "https:" && hostname === "github.com";
+  // the raw authority, since the parsed URL hides an empty `@` and a default `:443`
+  const [authority = ""] = url.slice(url.indexOf("//") + 2).split(/[/?#]/, 1);
+  return (
+    protocol === "https:" &&
+    hostname === "github.com" &&
+    !authority.includes("@") &&
+    !authority.includes(":")
+  );
 }
 
-/** A link to GitHub, opened in a new tab; any other URL leaves the same text unlinked. */
+/** C0, DEL and C1. */
+function hasControlChar(text: string) {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+/** A link to GitHub, opened in a new tab; any other URL leaves the same text unlinked, untitled: no keyboard or touch reaches a span's title. */
 const gitHubLink = (
   cls: string,
   href: string,
@@ -784,7 +803,7 @@ const gitHubLink = (
         },
         ...children,
       )
-    : h("span", { class: cls, title }, ...children);
+    : h("span", { class: cls }, ...children);
 
 const skeleton = (cls: string) =>
   h("i", { class: `sk ${cls}`, "aria-hidden": "true" });
