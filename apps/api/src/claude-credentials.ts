@@ -387,8 +387,7 @@ export function completeOrder(
 /**
  * Ranks credentials top first: the one at index i of n gets `weightForPosition(i, n)`. Written in
  * one transaction, so a reader sees the old order or the new one whole. With `write`, only those
- * credentials are stored: a credential outside it (an API key nobody ranked) keeps its place in the
- * order without a weight.
+ * credentials are stored: a credential outside it keeps its place in the order without a weight.
  */
 export function setOrder(
   db: Db,

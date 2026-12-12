@@ -246,8 +246,8 @@ export function claudeCredentialRoutes(
           .map(({ name }) => name);
         const named = c.req.valid("json").order;
         const order = completeOrder(named, current);
-        // every subscription gets a weight from its place in the whole order, so one left out ranks below the
-        // named ones whatever room it has; only an API key nobody ever ranked stays unstored
+        // every subscription gets a weight from its place in the whole order, so one left out weighs less than the
+        // named ones (exhaust-first off still multiplies by room); only a key with no weight stored stays unstored
         setOrder(
           c.var.db,
           order,
