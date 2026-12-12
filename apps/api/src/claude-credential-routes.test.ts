@@ -516,6 +516,17 @@ test("a variable named google can't be a subscription token, while an API key ma
     ok: false,
     message: expect.stringContaining("CLAUDE_OAUTH_TOKEN_GOOGLE is invalid"),
   });
+  for (const variable of [
+    "CLAUDE_OAUTH_TOKEN_GOOGLE",
+    "CLAUDE_OAUTH_EMAIL_GOOGLE",
+  ]) {
+    const refused = loadConfig({ ...base, [variable]: "t" });
+    expect(refused).toMatchObject({ ok: false });
+    if (!refused.ok) {
+      expect(refused.message).toContain(`${variable} is invalid`);
+      expect(refused.message).toContain('"google"');
+    }
+  }
   expect(
     loadConfig({
       ...base,

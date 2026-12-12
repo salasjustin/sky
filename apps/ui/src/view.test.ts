@@ -548,6 +548,28 @@ test("a limited account shows Limited with its glyph, and Back in only when the 
   expect(apart?.querySelector(".rem .tip")?.textContent).toMatch(/\d{2}:\d{2}/);
 });
 
+test("a limited row's button is described by the exact Back in time, and the time inside it is no tab stop", () => {
+  const until = NOW + 42 * MIN;
+  const row = (shown: number) =>
+    subs([
+      sub("work", {
+        limitedUntil: new Date(until).toISOString(),
+        usage: { fiveHour: win(1, shown), sevenDay: win(0.4, 4 * 24 * 60) },
+      }),
+    ]);
+  const button = row(300).querySelector('[data-key="acc-work"]');
+  expect(button?.getAttribute("aria-describedby")).toBe("back-work");
+  const tip = button?.querySelector("#back-work");
+  expect(tip?.textContent).toMatch(/\d{2}:\d{2}/);
+  expect(tip?.getAttribute("aria-hidden")).toBe("true");
+  expect(button?.querySelector(".rem .lt")?.textContent).toBe("Back in 42m");
+  expect(button?.querySelector("[tabindex]")).toBeNull();
+  // no Back in to describe it by when the limit lifts at a reset the row shows
+  const same = row(42).querySelector('[data-key="acc-work"]');
+  expect(same?.hasAttribute("aria-describedby")).toBe(false);
+  expect(same?.querySelector(".rem")).toBeNull();
+});
+
 test("an account that is out of credit says so, and an available one says nothing", () => {
   const page = subs([apiKey("api-key", { outOfCredit: true }), sub("a")]);
   expect(page.querySelector('[data-name="api-key"] .stt')?.textContent).toBe(

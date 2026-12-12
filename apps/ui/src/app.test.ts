@@ -759,6 +759,93 @@ test("a pick that fails goes back to what was checked, says Couldn't save, and T
   expect(radio("work").checked).toBe(true);
 });
 
+const press = (value: string, k: string) => {
+  const event = new KeyboardEvent("keydown", {
+    key: k,
+    bubbles: true,
+    cancelable: true,
+  });
+  radio(value).dispatchEvent(event);
+  return event;
+};
+
+test("arrow keys on the options move focus around the group, wrapping, without checking or writing anything", async () => {
+  const { calls } = await openControl();
+  expect(document.activeElement).toBe(radio("default"));
+  expect(press("default", "ArrowDown").defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(radio("proton"));
+  press("proton", "ArrowRight");
+  expect(document.activeElement).toBe(radio("work"));
+  press("work", "ArrowUp");
+  expect(document.activeElement).toBe(radio("proton"));
+  press("proton", "ArrowLeft");
+  expect(document.activeElement).toBe(radio("default"));
+  press("default", "ArrowUp");
+  expect(document.activeElement).toBe(radio("pool"));
+  press("pool", "ArrowUp");
+  expect(document.activeElement).toBe(radio("api-key"));
+  press("api-key", "ArrowDown");
+  expect(document.activeElement).toBe(radio("pool"));
+  // the focus passed over every option and checked none of them
+  expect(radio("default").checked).toBe(true);
+  expect(radio("proton").checked).toBe(false);
+  expect(envWrites(calls)).toEqual([]);
+});
+
+test("Enter on the checked option writes nothing, and on an unchecked one saves it exactly once", async () => {
+  const { calls } = await openControl();
+  expect(press("default", "Enter").defaultPrevented).toBe(true);
+  expect(envWrites(calls)).toEqual([]);
+  radio("proton").focus();
+  press("proton", "Enter");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls)).toEqual([
+    { path: "/v1/environments/env_a", body: { claudeCredential: "proton" } },
+  ]);
+  expect(radio("proton").checked).toBe(true);
+  // Enter on it again is on the checked option now
+  press("proton", "Enter");
+  expect(envWrites(calls)).toHaveLength(1);
+});
+
+test("Space on an unchecked option is left to the browser's own press and saves exactly once", async () => {
+  const { calls } = await openControl();
+  const space = press("work", " ");
+  // not taken over: the browser's activation of a radio is what checks it
+  expect(space.defaultPrevented).toBe(false);
+  expect(envWrites(calls)).toEqual([]);
+  radio("work").click();
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeCredential: "work" },
+  ]);
+});
+
+test("after Try again in the control the keyboard is on the option it writes, or on the Pool keys switch", async () => {
+  const { w } = await openControl();
+  w.failEnvWrite = true;
+  pick("work");
+  await vi.waitFor(() =>
+    expect(q(".ctl .pf .sd.f")?.textContent).toBe("Couldn't save"),
+  );
+  key("retry-control")?.focus();
+  w.failEnvWrite = false;
+  click("retry-control");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(document.activeElement).toBe(key("opt-work"));
+
+  w.failEnvWrite = true;
+  click("pool-keys");
+  await vi.waitFor(() =>
+    expect(q(".ctl .pf .sd.f")?.textContent).toBe("Couldn't save"),
+  );
+  key("retry-control")?.focus();
+  w.failEnvWrite = false;
+  click("retry-control");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(document.activeElement).toBe(key("pool-keys"));
+});
+
 test("a press outside the control closes it, and a press on the name closes it too", async () => {
   await openControl();
   document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));

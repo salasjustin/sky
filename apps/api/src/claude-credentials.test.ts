@@ -770,7 +770,6 @@ test("GET /v1/claude-credentials lists names, kinds, assignments, limits and run
     provider: "claude",
     renewalDay: null,
   });
-  expect(unassigned).toBeDefined();
   expect(by("personal")).toMatchObject({
     environments: [{ id: personal, name: "alpha" }],
     runsToday: 1,

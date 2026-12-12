@@ -1180,10 +1180,65 @@ test("an agy environment holding both credentials signs in with the one it is pi
   const unpinned = await withBoth(null);
   expect(unpinned.AGY_OAUTH_TOKEN).toBe("agy-oauth-token-value");
   expect(unpinned.GEMINI_API_KEY).toBe("gem-key-value");
-  // a pin to a credential the environment doesn't hold changes nothing
-  const envId = readyEnv({ runtime: "agy", claudeCredential: "google" });
-  await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
-  expect((await launched(envId)).file.GEMINI_API_KEY).toBe("gem-key-value");
+});
+
+test.each([
+  ["google", "GEMINI_API_KEY", "gem-key-value", "AGY_OAUTH_TOKEN"],
+  [
+    "gemini-api-key",
+    "AGY_OAUTH_TOKEN",
+    "agy-oauth-token-value",
+    "GEMINI_API_KEY",
+  ],
+])(
+  "an agy environment pinned to %s that holds only %s fails agy_unavailable naming %s, and never signs in with the other",
+  async (pin, held, value, missing) => {
+    const envId = readyEnv({ runtime: "agy", claudeCredential: pin });
+    await setSecret(envId, held, value);
+    const error = await refused(envId);
+    expect(error).toMatch(/^agy_unavailable: /);
+    expect(error).toContain(`assigned ${pin}`);
+    expect(error).toContain(`sky secret set ${envId} ${missing}`);
+    expect(error).not.toContain(value);
+    expect(wire.sessions).toHaveLength(0);
+  },
+);
+
+test("a pinned agy run is recorded on the credential it signed in with, which runs today and the agent list show, and an unpinned one stays null", async () => {
+  const withBoth = async (claudeCredential: string | null) => {
+    const envId = readyEnv({ runtime: "agy", claudeCredential });
+    await setSecret(envId, "AGY_OAUTH_TOKEN", "agy-oauth-token-value");
+    await setSecret(envId, "GEMINI_API_KEY", "gem-key-value");
+    return launched(envId);
+  };
+  const google = await withBoth("google");
+  const key = await withBoth("gemini-api-key");
+  const unpinned = await withBoth(null);
+  expect(runRow(google.run.id)?.claudeCredential).toBe("google");
+  expect(runRow(key.run.id)?.claudeCredential).toBe("gemini-api-key");
+  expect(runRow(unpinned.run.id)?.claudeCredential).toBeNull();
+
+  const credentials = (
+    (await (await call("GET", "/v1/claude-credentials")).json()) as {
+      data: { name: string; runsToday: number }[];
+    }
+  ).data;
+  const todays = (name: string) =>
+    credentials.find((c) => c.name === name)?.runsToday;
+  expect(todays("google")).toBe(1);
+  expect(todays("gemini-api-key")).toBe(1);
+  expect(todays("default")).toBe(0);
+
+  const agents = (
+    (await (await call("GET", "/v1/agents")).json()) as {
+      data: { id: string; run: { claudeCredential: string | null } | null }[];
+    }
+  ).data;
+  const credentialOf = (id: AgentId) =>
+    agents.find((a) => a.id === id)?.run?.claudeCredential;
+  expect(credentialOf(google.agent.id)).toBe("google");
+  expect(credentialOf(key.agent.id)).toBe("gemini-api-key");
+  expect(credentialOf(unpinned.agent.id)).toBeNull();
 });
 
 test("a Claude Code environment still pinned to a Google credential runs on the default subscription", async () => {
