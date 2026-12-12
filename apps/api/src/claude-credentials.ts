@@ -386,12 +386,18 @@ export function completeOrder(
 
 /**
  * Ranks credentials top first: the one at index i of n gets `weightForPosition(i, n)`. Written in
- * one transaction, so a reader sees the old order or the new one whole.
+ * one transaction, so a reader sees the old order or the new one whole. With `write`, only those
+ * credentials are stored: a credential outside it keeps its place in the order without a weight.
  */
-export function setOrder(db: Db, order: readonly string[]): void {
+export function setOrder(
+  db: Db,
+  order: readonly string[],
+  write?: ReadonlySet<string>,
+): void {
   const updatedAt = new Date().toISOString();
   db.transaction((tx) => {
     order.forEach((credential, index) => {
+      if (write && !write.has(credential)) return;
       const weight = weightForPosition(index, order.length);
       tx.insert(claudeWeights)
         .values({ credential, weight, updatedAt })

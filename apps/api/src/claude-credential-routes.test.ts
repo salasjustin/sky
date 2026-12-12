@@ -146,8 +146,30 @@ test("an order that leaves credentials out ranks the ones it names first, and th
   expect(positions(await listed())).toEqual(
     Object.fromEntries(firstOrder.map((name, i) => [name, i + 1])),
   );
+  // only the rows it named are stored: a key nobody ranked stays unranked, below every subscription
+  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
+    "api-key",
+    "work",
+  ]);
+  // only the rows it named are stored: a key nobody ranked stays unranked, below every subscription
+  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
+    "api-key",
+    "work",
+  ]);
   // a later partial order moves one row to the top and leaves the others where they stood
   const second = await putOrder(["api-key:backup"]);
+  // the named row, and the rows already ranked, which keep their place after it; the unranked stay unranked
+  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
+    "api-key",
+    "api-key:backup",
+    "work",
+  ]);
+  // the named row, and the rows already ranked, which keep their place after it; the unranked stay unranked
+  expect(Object.keys(storedWeightsByName()).sort()).toEqual([
+    "api-key",
+    "api-key:backup",
+    "work",
+  ]);
   expect(await second.json()).toEqual({
     order: ["api-key:backup", "work", "api-key", "default", "personal"],
   });
@@ -158,6 +180,22 @@ test("an order that leaves credentials out ranks the ones it names first, and th
     default: 4,
     personal: 5,
   });
+});
+
+test("a key a partial order left out stays unranked, so a subscription added later still sits above it", async () => {
+  expect((await putOrder(["work"])).status).toBe(200);
+  expect(storedWeightsByName()).toEqual({ work: 100 });
+  buildApp({
+    claudeOauthTokens: {
+      personal: "personal-subscription-opaque-2",
+      work: "work-subscription-opaque-3",
+      extra: "extra-subscription-opaque-6",
+    },
+  });
+  const at = positions(await listed());
+  expect(at.work).toBe(1);
+  expect(at.extra).toBeLessThan(at["api-key"] ?? 0);
+  expect(at.extra).toBeLessThan(at["api-key:backup"] ?? 0);
 });
 
 test("a partial order on a server with rows added since the last order ranks the named first, then the ranked rows, then the new subscription, then the new key", async () => {

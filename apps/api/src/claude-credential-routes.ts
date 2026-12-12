@@ -243,8 +243,14 @@ export function claudeCredentialRoutes(
           .map((name) => rankOf(name, weights))
           .sort(byRank)
           .map(({ name }) => name);
-        const order = completeOrder(c.req.valid("json").order, current);
-        setOrder(c.var.db, order);
+        const named = c.req.valid("json").order;
+        const order = completeOrder(named, current);
+        // a row left out that nobody ranked stays unranked; one already ranked is moved to keep its place after the named
+        setOrder(
+          c.var.db,
+          order,
+          new Set([...named, ...order.filter((name) => weights.has(name))]),
+        );
         liveEvents.credentialsChanged("order");
         return c.json({ order } satisfies ClaudeOrderSet, 200);
       },

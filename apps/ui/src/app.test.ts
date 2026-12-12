@@ -890,7 +890,7 @@ function viewport(phone: boolean) {
 /** Elements made inert other than a node on its way out, which `leave()` makes inert itself. */
 const held = () => [...root.querySelectorAll("[inert]:not([data-fx-leave])")];
 
-const escape = () =>
+const pressEscape = () =>
   document.dispatchEvent(
     new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
   );
@@ -922,7 +922,7 @@ test("a sheet closing while its exit animation runs leaves the page live and foc
   ]);
   await openControl();
   expect(q(".top")?.hasAttribute("inert")).toBe(true);
-  escape();
+  pressEscape();
   expect(q(".ctlw[data-fx-leave]")).not.toBeNull();
   expect(held()).toEqual([]);
   expect(q("[data-held]")).toBeNull();

@@ -629,8 +629,9 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       if (trigger && room >= box.height) {
         ctl.style.top = "auto";
         ctl.style.bottom = "calc(100% + 8px)";
-      } else
-        // a popover taller than the window keeps its heading in view rather than its last line
+      }
+      // a popover taller than the window keeps its heading in view rather than its last line
+      else
         window.scrollBy(
           0,
           Math.min(box.bottom - high + margin, box.top - margin),
