@@ -83,6 +83,8 @@ beforeEach(() => {
   buildApp();
 });
 afterEach(() => {
+  // a test that timed out or threw under fake timers must not leave them on for the next
+  vi.useRealTimers();
   if (db.$client.open) db.$client.close();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -381,6 +383,54 @@ test("an environment pinned to a key stays on it: out of credit, its run fails c
     ["api-key:backup", false],
     ["api-key:spare", false],
   ]);
+});
+
+test("an environment pinned to a key the server no longer holds fails claude_credential_missing naming its secret, on no other key", async () => {
+  buildApp({ anthropicApiKeys: { spare: SPARE_KEY } });
+  const named = await refused(readyEnv({ claudeCredential: "api-key:backup" }));
+  expect(named).toMatch(/^claude_credential_missing: /);
+  expect(named).toContain(
+    'no SKY_ANTHROPIC_API_KEY_BACKUP for the Anthropic API key "api-key:backup"',
+  );
+
+  buildApp({ anthropicApiKey: undefined });
+  const plain = await refused(readyEnv({ claudeCredential: "api-key" }));
+  expect(plain).toMatch(/^claude_credential_missing: /);
+  expect(plain).toContain(
+    'no SKY_ANTHROPIC_API_KEY for the Anthropic API key "api-key"',
+  );
+  expect(wire.sessions).toHaveLength(0);
+});
+
+const CHALLENGE =
+  "Claude Code returned an error result: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare";
+const CHALLENGE_DELAY_MS = 60_000;
+
+test("a challenge retry on a pinned key that ran out of credit meanwhile fails claude_unavailable, on no other key", async () => {
+  const envId = readyEnv({ claudeCredential: "api-key:backup" });
+  const a = await launchedRun(envId);
+  const b = await launchedRun(envId);
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  await failWith(a, CREDIT_LOW);
+  await failWith(b, CHALLENGE);
+  await vi.advanceTimersByTimeAsync(CHALLENGE_DELAY_MS);
+
+  const retry = await vi.waitFor(() => {
+    const row = db
+      .select()
+      .from(runs)
+      .where(eq(runs.retryOf, b.run.id as RunId))
+      .get();
+    expect(row?.status).toBe("failed");
+    return row as NonNullable<typeof row>;
+  });
+  expect(failureOf(retry.id)).toMatch(
+    /^claude_unavailable: this environment is pinned to the Anthropic API key "api-key:backup", which is out of credit/,
+  );
+  expect(wire.sessions).toHaveLength(2);
+  expect(
+    wire.sessions.map((s) => envFileOf(wire, s).SKY_CLAUDE_API_KEY),
+  ).toEqual([BACKUP_KEY, BACKUP_KEY]);
 });
 
 test("a limited subscription falls back on the first key with credit", async () => {

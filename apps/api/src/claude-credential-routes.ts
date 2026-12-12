@@ -64,7 +64,7 @@ const noCredential = (c: Context<AppEnv>, name: string) =>
  * `invalid_order` naming which; a list may leave credentials out. A body that isn't a list of names
  * is left to the validator after it.
  */
-const ranksEveryCredential = factory.createMiddleware(async (c, next) => {
+const validOrder = factory.createMiddleware(async (c, next) => {
   const { order } = ((await c.req.json()) ?? {}) as { order?: unknown };
   const problem =
     Array.isArray(order) && order.every((name) => typeof name === "string")
@@ -193,7 +193,8 @@ export function credentialList(
 /**
  * `GET /v1/claude-credentials`: every credential this server holds, who uses it, whether it is
  * limited or out of credit, its weight and its position in the order, and the pool's `exhaustFirst`;
- * `PUT /v1/claude-credentials/order` ranks every credential at once, API keys included, and
+ * `PUT /v1/claude-credentials/order` puts the credentials it names on top in that order, API keys
+ * included, the ones it leaves out keeping their relative places after them, and
  * `PUT /v1/claude-credentials/pool` sets `exhaustFirst`; `POST /v1/claude-credentials/:name/clear-credit`
  * clears an API key's out-of-credit mark once it is topped up; `PUT` and `DELETE`
  * `/v1/claude-credentials/:name/weight` set a subscription's weight (1 to 100) and take it back to 1.
@@ -228,7 +229,7 @@ export function claudeCredentialRoutes(
       "/order",
       adminOnly,
       jsonBody,
-      ranksEveryCredential,
+      validOrder,
       body(ClaudeOrderInput),
       (c) => {
         // a list that leaves rows out ranks the ones it names first; the rest keep their relative order after them

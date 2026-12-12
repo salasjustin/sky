@@ -105,6 +105,39 @@ export const apiKeyValue = (
     : config.anthropicApiKeys[name];
 };
 
+/** The secret an API key credential is read from. */
+const apiKeySecretOf = (credential: string): string =>
+  credential === API_KEY_CREDENTIAL
+    ? "SKY_ANTHROPIC_API_KEY"
+    : `SKY_ANTHROPIC_API_KEY_${(apiKeyNameOf(credential) ?? "").toUpperCase()}`;
+
+/** Why an environment pinned to the API key `name` can't launch while that key is out of credit. */
+export const pinnedKeyOutOfCredit = (name: string): string =>
+  `this environment is pinned to the Anthropic API key ${JSON.stringify(name)}, which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit ${apiKeyNameOf(name)}`;
+
+/**
+ * The key a launch in an environment pinned to the API key `name` runs on. It never moves to another
+ * key: one this server no longer holds, or one out of credit, throws a `ClaudeCredentialError`.
+ */
+export function pinnedKeyAuth(
+  config: Config,
+  credit: ApiKeyCredit,
+  name: string,
+): ClaudeAuth {
+  const key = apiKeyValue(config, name);
+  if (!key) {
+    throw new ClaudeCredentialError(
+      `claude_credential_missing: this server has no ${apiKeySecretOf(name)} for the Anthropic API key ${JSON.stringify(name)} this environment is pinned to`,
+    );
+  }
+  if (credit.outOfCredit(name)) {
+    throw new ClaudeCredentialError(
+      `claude_unavailable: ${pinnedKeyOutOfCredit(name)}`,
+    );
+  }
+  return { kind: "api-key", credential: name, key };
+}
+
 /**
  * The first API key that has credit and isn't in `skip`, by the saved order (`byRank` over `weights`,
  * so with none stored, `apiKeyCredentials`' order); `preferred` goes first when it is held. Undefined
@@ -200,9 +233,7 @@ export function assignmentProblem(
   }
   if (isApiKeyCredential(assigned)) {
     if (apiKeyValue(config, assigned)) return undefined;
-    return assigned === API_KEY_CREDENTIAL
-      ? "this server has no SKY_ANTHROPIC_API_KEY"
-      : `this server has no SKY_ANTHROPIC_API_KEY_${(apiKeyNameOf(assigned) ?? "").toUpperCase()}`;
+    return `this server has no ${apiKeySecretOf(assigned)}`;
   }
   return Object.hasOwn(config.claudeOauthTokens, assigned)
     ? undefined
@@ -471,19 +502,8 @@ export function resolveClaudeAuth(
   if (name === POOL_CREDENTIAL) {
     throw new Error("a pool assignment goes through resolvePoolAuth");
   }
-  const weights = credentialWeights(db);
-  if (isApiKeyCredential(name)) {
-    // a pinned key is the only key this environment runs on: out of credit, the launch fails
-    const key = apiKeyValue(config, name);
-    if (!key)
-      return apiKeyAuth(config, "the environment", credit, name, weights);
-    if (credit.outOfCredit(name)) {
-      throw new ClaudeCredentialError(
-        `claude_unavailable: this environment is pinned to the Anthropic API key ${JSON.stringify(name)}, which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit ${apiKeyNameOf(name)}`,
-      );
-    }
-    return { kind: "api-key", credential: name, key };
-  }
+  // a pinned key is the only key this environment runs on: unset or out of credit, the launch fails
+  if (isApiKeyCredential(name)) return pinnedKeyAuth(config, credit, name);
   const token = tokenOf(config, name);
   if (!token) {
     throw new ClaudeCredentialError(

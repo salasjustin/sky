@@ -5,7 +5,6 @@ import {
   AgentId,
   type AutoApprove,
   apiKeyCredential,
-  apiKeyNameOf,
   type BaseProfile,
   CODEX_GATEWAY_SECRET,
   type DrainStatus,
@@ -59,6 +58,8 @@ import {
   markLimited,
   nextApiKey,
   parseUsageLimit,
+  pinnedKeyAuth,
+  pinnedKeyOutOfCredit,
   placedByPool,
   resolveClaudeAuth,
   subscriptionAuth,
@@ -1012,11 +1013,18 @@ export function createLauncher({
   }
 
   /** Whether the environment is pinned to one API key, which no run of it leaves. */
-  const pinnedToKey = (env: { claudeCredential: string | null }) =>
+  const pinnedToKey = <T extends { claudeCredential: string | null }>(
+    env: T,
+  ): env is T & { claudeCredential: string } =>
     env.claudeCredential !== null && isApiKeyCredential(env.claudeCredential);
 
   /** The credential the launch runs on, by its environment's assignment; throws a `ClaudeCredentialError` when none is usable. */
   async function claudeAuthFor(launch: Launch): Promise<ClaudeAuth> {
+    // a pinned key is the only credential its runs take, whatever a retry forces: unset or out of credit, the launch fails
+    const env = assignmentOf(launch.envId);
+    if (env && pinnedToKey(env)) {
+      return pinnedKeyAuth(config, credit, env.claudeCredential);
+    }
     const forced = launch.forceCredential;
     if (forced && launch.keepCredential) {
       return isApiKeyCredential(forced)
@@ -1841,10 +1849,9 @@ export function createLauncher({
         : undefined;
     // an environment pinned to a key stays on it: when it runs out of credit the run fails, it doesn't move to another key
     if (env?.status === "ready" && pinnedToKey(env)) {
-      const pinned = env.claudeCredential ?? "";
       return {
         skip: "not retried: its environment is pinned to an API key that is out of credit",
-        unavailable: `${CLAUDE_UNAVAILABLE} this environment is pinned to the Anthropic API key ${JSON.stringify(pinned)}, which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit ${apiKeyNameOf(pinned)}`,
+        unavailable: `${CLAUDE_UNAVAILABLE} ${pinnedKeyOutOfCredit(env.claudeCredential)}`,
       };
     }
     const next =
