@@ -59,7 +59,7 @@ export function createApi(
     /** Every environment's runs in the last four hours, for the lanes. */
     lanes: async () => (await call<{ data: LaneEnv[] }>("/v1/lanes")).data,
     credentials: () => call<CredentialList>("/v1/claude-credentials"),
-    /** Ranks every credential, top first; the server derives the weights. */
+    /** Ranks the credentials named, top first, the rest keeping their order after them; the server derives the weights. */
     setOrder: (order: string[]) =>
       call<{ order: string[] }>("/v1/claude-credentials/order", {
         method: "PUT",

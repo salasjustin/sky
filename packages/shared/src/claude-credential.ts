@@ -209,8 +209,9 @@ const firstRepeat = (names: readonly string[]) =>
   names.find((name, index) => names.indexOf(name) !== index);
 
 /**
- * The body that ranks the credentials: every credential Sky may use, top first, by its
- * {@link ClaudeCredentialSummary} `name` (a subscription, `api-key` or `api-key:<name>`); each once.
+ * The body that ranks the credentials: the ones it names, top first, by their
+ * {@link ClaudeCredentialSummary} `name` (a subscription, `api-key` or `api-key:<name>`); each once. Any it
+ * leaves out keep their relative order after them.
  */
 export const ClaudeOrderInput = z.strictObject({
   order: z
