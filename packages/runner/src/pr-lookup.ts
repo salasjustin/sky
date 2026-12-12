@@ -1,15 +1,27 @@
 import { readFile } from "node:fs/promises";
+import { parseArgs } from "node:util";
 import { z } from "zod";
 import { CONNECTOR_ENV, GATEWAY_URL_ENV } from "./connector.js";
 import { DEFAULT_GATEWAY_URL, gateway, parseOrigin } from "./publish.js";
 import { git, messageOf } from "./store.js";
 
-export const PR_LOOKUP_USAGE = "pr-lookup <inputFile>";
+export const PR_LOOKUP_USAGE = "pr-lookup [--deadline-ms <ms>] <inputFile>";
 
 const MAX_ITEMS = 50;
 const CONCURRENCY = 4;
 // the GitHub calls' share of the ~20 s the command may run; node's start and the output take the rest
-const DEADLINE_MS = 18_000;
+const MAX_DEADLINE_MS = 18_000;
+// below this every call is cut before GitHub could answer, so a shorter budget gets this much
+const MIN_DEADLINE_MS = 1_000;
+
+/** `--deadline-ms`, clamped to the budget the command can use; absent, the most it may take. */
+function deadlineMsOf(value: string | undefined) {
+  if (value === undefined) return MAX_DEADLINE_MS;
+  if (!/^\d+$/.test(value)) {
+    throw new Error("--deadline-ms is a whole number of milliseconds");
+  }
+  return Math.min(MAX_DEADLINE_MS, Math.max(MIN_DEADLINE_MS, Number(value)));
+}
 
 const Input = z.object({
   items: z
@@ -97,26 +109,39 @@ function scrubberOf(connectorId: string, gatewayUrl: string) {
 }
 
 /**
- * `runner.mjs pr-lookup <inputFile>`: the API's, for an environment's branches and pull requests.
- * Looks each item's pull request up through the gateway, by its number or else as the newest one
- * from its head branch, and prints `{"results":[…]}` on one line in the input's order; a failed
- * item is `status: "error"` and a line on stderr. Exit status: 0 printed, 1 every item failed (also
- * printed) or the input or clone can't be read, 2 a usage error or no connector.
+ * `runner.mjs pr-lookup [--deadline-ms <ms>] <inputFile>`: the API's, for an environment's branches
+ * and pull requests. Looks each item's pull request up through the gateway, by its number or else
+ * as the newest one from its head branch, and prints `{"results":[…]}` on one line in the input's
+ * order; a failed item is `status: "error"` and a line on stderr. `--deadline-ms` is how long the
+ * GitHub calls may take in all, held to 1–18 s (18 s when absent), so the API can hand over what is
+ * left of its own budget. Exit status: 0 printed, 1 every item failed (also printed) or the input or
+ * clone can't be read, 2 a usage error or no connector.
  */
 export async function prLookupMain(
   argv: string[],
   env: NodeJS.ProcessEnv,
   io: { stdout: (s: string) => void; stderr: (s: string) => void },
-  /** `deadlineMs`: how long the GitHub calls may take in all; the default is what runs. */
-  { deadlineMs = DEADLINE_MS }: { deadlineMs?: number } = {},
 ): Promise<number> {
-  const deadline = Date.now() + deadlineMs;
-  const left = () => Math.max(0, deadline - Date.now());
-  const [file, ...rest] = argv;
-  if (!file || rest.length > 0) {
+  let file: string | undefined;
+  let deadlineMs: number;
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: { "deadline-ms": { type: "string" } },
+    });
+    deadlineMs = deadlineMsOf(values["deadline-ms"]);
+    if (positionals.length === 1) file = positionals[0];
+  } catch (error) {
+    io.stderr(`pr-lookup: ${messageOf(error)}\nusage: ${PR_LOOKUP_USAGE}\n`);
+    return 2;
+  }
+  if (!file) {
     io.stderr(`usage: ${PR_LOOKUP_USAGE}\n`);
     return 2;
   }
+  const deadline = Date.now() + deadlineMs;
+  const left = () => Math.max(0, deadline - Date.now());
   const connectorId = env[CONNECTOR_ENV];
   if (!connectorId) {
     io.stderr(`pr-lookup: ${CONNECTOR_ENV} is not set\n`);

@@ -193,7 +193,7 @@ test("pr-lookup is its own command, not a run: with no input file it exits 2 wit
   expect({ code, stdout, stderr }).toEqual({
     code: 2,
     stdout: "",
-    stderr: "usage: pr-lookup <inputFile>\n",
+    stderr: "usage: pr-lookup [--deadline-ms <ms>] <inputFile>\n",
   });
 });
 

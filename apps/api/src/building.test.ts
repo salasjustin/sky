@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { SpritesClient } from "@fly/sprites";
 import { apiKeys, type Db, environments, migrate, openDb } from "@sky/db";
 import type {
@@ -9,7 +10,7 @@ import type {
   EnvironmentBuilding,
   EnvironmentId,
 } from "@sky/shared";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
 import { keyHashOf } from "./auth.js";
 import { spriteNameFor } from "./sprites.js";
@@ -525,6 +526,7 @@ test("wait=true asks about every agent in ONE exec, writes what it found, and an
     `exec ${spriteNameFor(envId)} - rm -f ${envFilePath} ${inputPath}`,
   );
   expect(calls[0]?.envFile).toContain(CONNECTOR);
+  expect(calls[0]?.argv[2]).toContain(' pr-lookup --deadline-ms "$3" "$2"');
 
   // a later read answers from what was stored, with no call
   const after = wire.calls.length;
@@ -592,6 +594,58 @@ test("a lookup past its time box answers the last known items as failed, and nev
   expect(
     logs.some((l) => l.includes("pr lookup") && l.includes("failed")),
   ).toBe(true);
+});
+
+test("the runner is handed what is left of the refresh's budget once the sprite is ready, less its start-up", async () => {
+  const envId = readyEnv();
+  await connect(envId);
+  seedAgent(envId, { status: "running" });
+  const calls = lookupAnswers(() => ({ exitCode: 1, stderr: "down\n" }));
+  // every exec before the lookup's (the bundle check and install) is slow
+  wire.gate = (call) => (call.includes(" pr-lookup ") ? undefined : sleep(300));
+  await building(envId, "?wait=true");
+  const runnerMs = Number(calls[0]?.argv[6]);
+  // 25 s in all, 3 s of it the runner's start and output, 300 ms or more spent before the exec
+  expect(runnerMs).toBeLessThanOrEqual(21_700);
+  expect(runnerMs).toBeGreaterThan(15_000);
+});
+
+test("a lookup abandoned at its time box keeps its slot until it ends: a caller meanwhile is answered failed at once and starts none", async () => {
+  app = buildApp(150);
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, { status: "running" });
+  const ENV_FILE = /^write \S+ \/tmp\/sky-pr-lookup-.+\.env$/;
+  const lookups = () => wire.calls.filter((c) => ENV_FILE.test(c)).length;
+  const cleaningUp = () =>
+    wire.calls.some((c) => c.includes(" rm -f /tmp/sky-pr-lookup-"));
+  wire.hangs = (call) => call.includes(" pr-lookup ");
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  // the abandoned lookup is still removing its files in the sprite
+  wire.gate = (call) =>
+    call.includes(" rm -f /tmp/sky-pr-lookup-") ? held : undefined;
+
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
+  await vi.waitFor(() => expect(cleaningUp()).toBe(true));
+  const started = Date.now();
+  const meanwhile = await building(envId, "?wait=true");
+  expect(Date.now() - started).toBeLessThan(1000);
+  expect(meanwhile.body.lookup).toBe("failed");
+  expect(lookups()).toBe(1);
+
+  release();
+  wire.hangs = () => false;
+  lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
+  }));
+  await vi.waitFor(async () => {
+    expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+  });
+  expect(lookups()).toBe(2);
 });
 
 test("concurrent wait=true callers share one lookup", async () => {

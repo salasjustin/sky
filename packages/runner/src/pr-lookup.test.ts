@@ -287,7 +287,7 @@ test("neither the connector nor the gateway URL's credentials reach stdout or st
   }
 });
 
-const USAGE = "usage: pr-lookup <inputFile>\n";
+const USAGE = "usage: pr-lookup [--deadline-ms <ms>] <inputFile>\n";
 const item = { key: "agt_1", number: 1, branch: "a" };
 
 test.each([
@@ -313,6 +313,13 @@ test.each([
     ENV,
     undefined,
     `pr-lookup: the input file isn't {"items":[{"key","number","branch"}]} of at most 50 items\n${USAGE}`,
+  ],
+  [
+    "a deadline that isn't whole milliseconds",
+    { items: [item] },
+    ENV,
+    ["--deadline-ms", "5s", "input.json"],
+    `pr-lookup: --deadline-ms is a whole number of milliseconds\n${USAGE}`,
   ],
   [
     "no connector",
@@ -373,7 +380,7 @@ test("at most four GitHub calls are in flight at once, and the results keep the 
   expect(most).toBe(4);
 });
 
-test("a GitHub call still unanswered at the deadline is cut: that item errors and the command ends", async () => {
+test("a GitHub call still unanswered at the deadline is cut: that item errors and the command ends, no sooner than the 1 s floor", async () => {
   github([{ head: "feature/a", body: pull(12) }]);
   server.use(http.get(`${REPO}/pulls/13`, () => delay("infinite")));
   const file = join(root, "input.json");
@@ -389,13 +396,15 @@ test("a GitHub call still unanswered at the deadline is cut: that item errors an
   let out = "";
   let err = "";
   const started = Date.now();
+  // the API hands over what is left of its budget, which can be next to nothing
   const code = await prLookupMain(
-    [file],
+    ["--deadline-ms", "5", file],
     { REPO_DIR: repoDir, ...ENV },
     { stdout: (s) => (out += s), stderr: (s) => (err += s) },
-    { deadlineMs: 300 },
   );
-  expect(Date.now() - started).toBeLessThan(2000);
+  const took = Date.now() - started;
+  expect(took).toBeGreaterThanOrEqual(950);
+  expect(took).toBeLessThan(3000);
   expect(code).toBe(0);
   expect(
     resultsOf(out).results.map((r: { status: string }) => r.status),
@@ -404,6 +413,38 @@ test("a GitHub call still unanswered at the deadline is cut: that item errors an
     /^pr-lookup: agt_2: GitHub gateway: GET \/repos\/acme\/private\/pulls\/13 failed: .+\n$/,
   );
 });
+
+test.each([
+  ["the budget it's given", ["--deadline-ms", "7000"], "7 s"],
+  ["at most 18 s, however much it's given", ["--deadline-ms", "60000"], "18 s"],
+  ["18 s when given none", [], "18 s"],
+] as const)(
+  "a GitHub wait past the deadline fails at once, the deadline %s",
+  async (_, flags, budget) => {
+    server.use(
+      http.get(
+        `${REPO}/pulls/12`,
+        () =>
+          new HttpResponse(null, {
+            status: 429,
+            headers: { "retry-after": "30" },
+          }),
+      ),
+    );
+    const { code, out, err } = await lookup(
+      { items: [{ key: "agt_1", number: 12, branch: "feature/a" }] },
+      ENV,
+      [...flags, join(root, "input.json")],
+    );
+    expect(code).toBe(1);
+    expect(resultsOf(out)).toEqual({
+      results: [{ key: "agt_1", status: "error" }],
+    });
+    expect(err).toBe(
+      `pr-lookup: agt_1: GitHub asked for a 30 s wait, past pr-lookup's ${budget}\n`,
+    );
+  },
+);
 
 test("a clone whose origin isn't a GitHub repo exits 1, asking GitHub nothing", async () => {
   execFileSync("git", [

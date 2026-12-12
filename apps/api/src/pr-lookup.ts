@@ -17,7 +17,9 @@ import { openEnvSecrets } from "./secrets.js";
 import { execInSprite, type SpriteOps, writeSpriteFile } from "./sprites.js";
 
 // the connector and gateway ride in a file, as branch-check's do: an exec's argv reaches the sprite as URL query params
-const LOOK_UP = `. "$1" && exec node ${RUNNER} pr-lookup "$2"`;
+const LOOK_UP = `. "$1" && exec node ${RUNNER} pr-lookup --deadline-ms "$3" "$2"`;
+// what the runner's GitHub calls leave of the refresh's budget: node's start, its output, the exec's round trip
+const RUNNER_OVERHEAD_MS = 3_000;
 // the runner's own cap on items
 const MAX_ITEMS = 50;
 const TAIL_CHARS = 2000;
@@ -159,7 +161,11 @@ export function createPrLookup({
     }
   }
 
-  async function lookUp(env: Env, signal: AbortSignal): Promise<LookupOutcome> {
+  async function lookUp(
+    env: Env,
+    signal: AbortSignal,
+    deadline: number,
+  ): Promise<LookupOutcome> {
     const asked = lookupItems(agentFactsIn(db, [env.id]));
     if (asked.length === 0) return "ok";
     let known: string[] = [];
@@ -200,10 +206,20 @@ export function createPrLookup({
         JSON.stringify({ items: asked }),
         { op: "write-pr-lookup-input", mode: 0o600, known },
       );
+      // the wake, install and writes have spent part of the budget; the runner holds to what is left
+      const runnerMs = Math.max(0, deadline - Date.now() - RUNNER_OVERHEAD_MS);
       const out = await execInSprite(
         sprites,
         env.spriteName,
-        ["sh", "-c", LOOK_UP, "sh", envFilePath, inputPath],
+        [
+          "sh",
+          "-c",
+          LOOK_UP,
+          "sh",
+          envFilePath,
+          inputPath,
+          String(Math.floor(runnerMs)),
+        ],
         { op: "pr-lookup", cwd: REPO_DIR, known, signal, timeoutMs },
       );
       if (signal.aborted) return "failed";
@@ -243,7 +259,11 @@ export function createPrLookup({
     }
   }
 
-  async function timeBoxed(env: Env): Promise<LookupOutcome> {
+  /**
+   * `answer` is the lookup's outcome, or `failed` at the time box; `settled` resolves once the
+   * lookup itself has ended, which an abandoned one does later, still cleaning up in the sprite.
+   */
+  function timeBoxed(env: Env) {
     const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<LookupOutcome>((resolve) => {
@@ -255,29 +275,36 @@ export function createPrLookup({
         resolve("failed");
       }, timeoutMs);
     });
-    try {
-      return await Promise.race([
-        lookUp(env, controller.signal).catch(() => "failed" as const),
-        late,
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+    const deadline = Date.now() + timeoutMs;
+    const looked = lookUp(env, controller.signal, deadline).catch(
+      () => "failed" as const,
+    );
+    const answer = Promise.race([looked, late]).finally(() =>
+      clearTimeout(timer),
+    );
+    return { answer, settled: looked.then(() => undefined) };
   }
 
   return {
     /** The last refresh's outcome; `ok` when none has been tried since the server started. */
     lastOutcome: (envId: EnvironmentId): LookupOutcome =>
       outcomes.get(envId) ?? "ok",
+    /**
+     * A caller arriving while a lookup is in flight shares its answer, and while one abandoned at
+     * the time box is still ending, gets that `failed` at once rather than starting a second.
+     */
     refresh(env: Env): Promise<LookupOutcome> {
       const running = inflight.get(env.id);
       if (running) return running;
-      const refreshed = timeBoxed(env).then((outcome) => {
+      const { answer, settled } = timeBoxed(env);
+      const refreshed = answer.then((outcome) => {
         outcomes.set(env.id, outcome);
-        inflight.delete(env.id);
         return outcome;
       });
       inflight.set(env.id, refreshed);
+      void Promise.all([refreshed, settled]).then(() =>
+        inflight.delete(env.id),
+      );
       return refreshed;
     },
   };
