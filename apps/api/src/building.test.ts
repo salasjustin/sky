@@ -309,6 +309,12 @@ test("building lists waiting, then running, then an ended run's open pull reques
     status: "finished",
     pr: { number: 9, state: "closed", closedAt: ago(60 * 25) },
   });
+  // an old merged pull request, and a final one with no close time: neither is listed
+  seedAgent(envId, {
+    status: "finished",
+    pr: { number: 8, state: "merged", closedAt: ago(60 * 24 * 10) },
+  });
+  seedAgent(envId, { status: "finished", pr: { number: 7, state: "closed" } });
   seedAgent(envId, { status: "running", archived: true });
   const calls = wire.calls.length;
 
@@ -350,6 +356,10 @@ test("building lists waiting, then running, then an ended run's open pull reques
   });
   expect(body.lookedUpAt).toBe(ago(2));
   expect(body.lookup).toBe("ok");
+  // the environment's count is the panel's items not yet landed: 4 of the 5
+  const [row] = await listEnvironments();
+  expect(row?.buildingCount).toBe(4);
+  expect(row?.buildingCount).toBe(body.items.filter((i) => !i.landed).length);
 });
 
 test("an environment with no GitHub connector lists branches and run states, and says no-connector without a call", async () => {
@@ -397,6 +407,15 @@ test("building answers 404 for an unknown environment and one the key may not us
 
 const isLookup = (argv: string[]) =>
   argv[0] === "sh" && argv[2]?.includes(" pr-lookup ") === true;
+
+/** The two files a lookup wrote to the sprite (env, then input), from the wire's call log. */
+const writtenLookupFiles = () =>
+  wire.calls
+    .filter((c) => /^write \S+ \/tmp\/sky-pr-lookup-/.test(c))
+    .map((c) => c.split(" ")[2] ?? "");
+
+const removeCall = (envId: EnvironmentId, envFilePath = "", inputPath = "") =>
+  `exec ${spriteNameFor(envId)} - rm -f ${envFilePath} ${inputPath}`;
 
 type LookupCall = {
   argv: string[];
@@ -562,10 +581,15 @@ test("a lookup whose every item errored, or whose exec fails, answers the last k
     { exitCode: 2, stderr: "usage\n" },
     { exitCode: 0, stdout: "not json\n" },
   ]) {
-    lookupAnswers(() => outcome);
+    const calls = lookupAnswers(() => outcome);
     const { status, body } = await building(envId, "?wait=true");
     expect(status).toBe(200);
     expect(body).toEqual({ ...known.body, lookup: "failed" });
+    // the files carry the connector, so a failed lookup removes them too
+    expect(calls).toHaveLength(1);
+    expect(wire.calls).toContain(
+      removeCall(envId, calls[0]?.argv[4], calls[0]?.argv[5]),
+    );
     expect((await building(envId)).body.lookup).toBe("failed");
   }
   expect(logs.some((l) => l.includes("gateway down"))).toBe(true);
@@ -578,22 +602,61 @@ test("a lookup whose every item errored, or whose exec fails, answers the last k
   expect((await building(envId)).body.lookup).toBe("ok");
 });
 
-test("a lookup past its time box answers the last known items as failed, and never throws", async () => {
+test("a lookup past its time box answers the last known items as failed, keeps what was stored, removes its files, and never throws", async () => {
   app = buildApp(150);
   const envId = readyEnv();
   await connect(envId);
-  seedAgent(envId, { status: "running" });
+  seedAgent(envId, {
+    status: "running",
+    pr: { number: 4, state: "open", title: "known", lookedUpAt: ago(60) },
+  });
+  const known = await building(envId);
   wire.hangs = (call) => call.includes(" pr-lookup ");
   const started = Date.now();
   const { status, body } = await building(envId, "?wait=true");
   expect(Date.now() - started).toBeLessThan(3000);
   expect(status).toBe(200);
-  expect(body.lookup).toBe("failed");
-  expect(body.items).toHaveLength(1);
+  expect(body).toEqual({ ...known.body, lookup: "failed" });
+  expect((await building(envId)).body).toEqual(body);
   await wire.hangsSettled();
   expect(
     logs.some((l) => l.includes("pr lookup") && l.includes("failed")),
   ).toBe(true);
+  const [envFilePath, inputPath] = writtenLookupFiles();
+  expect(envFilePath).toMatch(/\.env$/);
+  await vi.waitFor(() =>
+    expect(wire.calls).toContain(removeCall(envId, envFilePath, inputPath)),
+  );
+});
+
+test("an exec that finishes after the time box with a found pull request changes nothing stored", async () => {
+  app = buildApp(150);
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, {
+    status: "running",
+    pr: { number: 4, state: "open", title: "known", lookedUpAt: ago(60) },
+  });
+  const known = await building(envId);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  wire.gate = (call) => (call.includes(" pr-lookup ") ? held : undefined);
+  const late = lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({
+      results: [{ ...found(agentId, 4, "merged", ago(1)), title: "late" }],
+    })}\n`,
+  }));
+
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
+  release();
+  // the runner's answer is produced after the caller was told `failed`
+  await vi.waitFor(() => expect(late).toHaveLength(1));
+  const after = await building(envId);
+  expect(after.body).toEqual({ ...known.body, lookup: "failed" });
+  expect(after.body.items[0]?.pr?.title).toBe("known");
 });
 
 test("the runner is handed what is left of the refresh's budget once the sprite is ready, less its start-up", async () => {
@@ -662,24 +725,53 @@ test("concurrent wait=true callers share one lookup", async () => {
   ]);
   expect(calls).toHaveLength(1);
   expect(a.body).toEqual(b.body);
+  // once it has ended the slot is free: the next caller looks up afresh
+  await vi.waitFor(async () => {
+    await building(envId, "?wait=true");
+    expect(calls).toHaveLength(2);
+  });
 });
 
-test("the connector never reaches a response, a log line or an exec's argv", async () => {
-  const envId = readyEnv();
+test("neither the connector nor the gateway's credentials reach a response, a log line, an exec's argv or a file written to the sprite", async () => {
+  const GATEWAY_PASSWORD = "gw-s3cret-pass";
+  const GATEWAY = `https://sky:${GATEWAY_PASSWORD}@gateway.test/v1/gateway/github`;
+  const envId = readyEnv("leak");
   await connect(envId);
+  const put = await app.request(
+    `/v1/environments/${envId}/secrets/GITHUB_GATEWAY_URL`,
+    {
+      method: "PUT",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ value: GATEWAY }),
+    },
+  );
+  expect(put.status).toBe(200);
   const agentId = seedAgent(envId, { status: "running" });
-  lookupAnswers(() => ({
+  const failing = lookupAnswers(() => ({
     exitCode: 1,
-    stderr: `pr-lookup: ${agentId}: fetch https://api.sprites.dev/v1/github/${CONNECTOR}/repos failed\n`,
+    stderr: `pr-lookup: ${agentId}: fetch ${GATEWAY}/${CONNECTOR}/repos failed\n`,
   }));
   const failed = await building(envId, "?wait=true");
   expect(failed.body.lookup).toBe("failed");
-  lookupAnswers(() => ({
+  const succeeding = lookupAnswers(() => ({
     exitCode: 0,
     stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
   }));
   const ok = await building(envId, "?wait=true");
+  expect(ok.body.lookup).toBe("ok");
   const listed = await app.request("/v1/environments", { headers: auth });
+
+  // the lookup does hand the env file the secrets, so the scan below can fail
+  for (const call of [failing[0], succeeding[0]]) {
+    expect(call?.envFile).toContain(CONNECTOR);
+    expect(call?.envFile).toContain(GATEWAY_PASSWORD);
+  }
+  const inputs = [...failing, ...succeeding].map((c) =>
+    JSON.stringify(c.input),
+  );
+  const sentToSprite = [...wire.files.entries()]
+    .filter(([path]) => !path.endsWith(".env"))
+    .map(([, bytes]) => new TextDecoder().decode(bytes));
   for (const text of [
     JSON.stringify(failed.body),
     JSON.stringify(ok.body),
@@ -687,10 +779,18 @@ test("the connector never reaches a response, a log line or an exec's argv", asy
     ...logs,
     ...wire.calls,
     ...wire.execUrls,
+    ...failing.flatMap((c) => c.argv),
+    ...inputs,
+    ...sentToSprite,
   ]) {
-    expect(text).not.toContain(CONNECTOR);
+    for (const secret of [CONNECTOR, GATEWAY_PASSWORD, GATEWAY]) {
+      expect(text).not.toContain(secret);
+    }
   }
-  expect(logs.some((l) => l.includes("[redacted]"))).toBe(true);
+  // the failed lookup's stderr quoted both, and the log has them taken out
+  expect(logs).toContain(
+    `pr lookup in environment leak failed: pr-lookup: ${agentId}: fetch [redacted]/[redacted]/repos failed`,
+  );
 });
 
 test("a refresh that changes the count wakes the environment's live stream", async () => {

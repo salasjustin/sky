@@ -60,6 +60,31 @@ test("a pull request merged or closed in the last 24 h is landed, and one older 
   }
 });
 
+test("a pull request landed exactly 24 h ago is still landed, and 1 ms more is not listed", () => {
+  const exactly = new Date(now - 24 * 3_600_000).toISOString();
+  const justOver = new Date(now - 24 * 3_600_000 - 1).toISOString();
+  for (const state of ["merged", "closed"] as const) {
+    expect(buildingKind(facts({ pr: pr(state, exactly) }), now)).toBe(
+      "landed",
+    );
+    expect(
+      buildingKind(facts({ pr: pr(state, justOver) }), now),
+    ).toBeUndefined();
+  }
+});
+
+test("a pull request merged long ago is not listed", () => {
+  expect(
+    buildingKind(facts({ pr: pr("merged", hoursAgo(24 * 30)) }), now),
+  ).toBeUndefined();
+});
+
+test("a final pull request with no close time is not listed", () => {
+  for (const state of ["merged", "closed"] as const) {
+    expect(buildingKind(facts({ pr: pr(state, null) }), now)).toBeUndefined();
+  }
+});
+
 test("an ended run with no pull request is not listed", () => {
   for (const runState of ["finished", "failed", "stopped", null] as const)
     expect(buildingKind(facts({ runState }), now)).toBeUndefined();

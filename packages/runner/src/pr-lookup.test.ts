@@ -282,6 +282,9 @@ test("neither the connector nor the gateway URL's credentials reach stdout or st
     results: [{ key: "agt_1", status: "error" }],
   });
   expect(err).toMatch(/^pr-lookup: agt_1: .+\n$/);
+  // fetch refuses the credentialed URL and quotes it: the message is there, with both taken out
+  expect(err).toContain("https://[redacted]@gateway.test/");
+  expect(err).toContain("/github/[redacted]/repos/acme/private/pulls/12");
   for (const secret of ["s3cret-pass", CONNECTOR, "sky:"]) {
     expect(out + err).not.toContain(secret);
   }
