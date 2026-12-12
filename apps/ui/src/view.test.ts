@@ -1769,7 +1769,7 @@ test("live glyphs breathe, the lookup's glyph turns and skeletons pulse, each fr
   );
 });
 
-test("a name's hover chevron takes no room at rest, so the chip sits as close after the name as on a phone, and makes room when shown", () => {
+test("a name's hover chevron sits out of flow, so the mark, the chip and the next idle name keep their places at rest, hovered, focused and open", () => {
   /** The declarations of `selector`'s rule in `text`, as one string. */
   const rule = (text: string, selector: string) =>
     new RegExp(
@@ -1781,28 +1781,59 @@ test("a name's hover chevron takes no room at rest, so the chip sits as close af
     const end = css.indexOf("\n}\n", at);
     return css.slice(at, end);
   };
-  // the button's own padding past the name is drawn, not spaced: the chip's gap starts at the name
+  // the button's own padding past the name is drawn, not spaced: every gap after it starts at the name
   const nb = rule(css, ".nb");
   expect(nb).toContain("padding: 2px 6px 2px 8px;");
   expect(nb).toContain("margin: -2px -6px 0 -8px;");
-  // with a pointer that hovers, the hidden chevron has no width and gives back the gap before it
+  // in a row the mark sits 10px after the name and the chip 12px; in the idle list both 8px, names 28px apart
+  expect(rule(css, ".en")).toContain("gap: 10px;");
+  expect(rule(css, ".cnt")).toContain("margin: -1px 0 0 2px;");
+  expect(rule(css, ".idl .en")).toContain("gap: 8px;");
+  expect(rule(css, ".idl .cnt")).toContain("margin: 0;");
+  expect(rule(css, ".names")).toContain("gap: 8px 28px;");
+
+  // with a pointer that hovers, the chevron is placed after the name's last item and takes no room
   const fine = block("(hover: hover) and (pointer: fine)");
+  const en = rule(fine, ".en");
+  expect(en).toContain("position: relative;");
+  expect(en).toContain("width: fit-content;");
   const rest = rule(fine, ".nb .ic");
+  expect(rest).toContain("position: absolute;");
+  expect(rest).toContain("left: calc(100% + 6px);");
   expect(rest).toContain("opacity: 0;");
-  expect(rest).toContain("width: 0;");
-  expect(rest).toContain("margin-left: -6px;");
+  expect(rest).not.toMatch(/width|margin-left/);
+  // its 20px overhang fits a row's 24px column gap; where the gap is 16px a full name cell stops 8px short
+  const mid = block("(min-width: 908px) and (max-width: 1199px)");
+  expect(rule(mid, ".grid")).toContain("column-gap: 16px;");
+  expect(mid).toMatch(
+    /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.env \.en \{\s*max-width: calc\(100% - 8px\);/,
+  );
   const shown =
     /\.nb:hover \.ic,\s*\.nb:focus-visible \.ic,\s*\.nb\.open \.ic \{([^}]*)\}/.exec(
       fine,
     )?.[1];
   expect(shown).toContain("opacity: 1;");
-  expect(shown).toContain("width: 14px;");
-  expect(shown).toContain("margin-left: 0;");
-  // a phone, which has no hover, always shows it in its own room
+
+  // no rule keyed on the button's hover, focus or open state changes a box: only paint moves
+  const stateRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+    ([, selector]) =>
+      /\.nb(?::hover|:focus-visible|\.open)/.test(selector ?? ""),
+  );
+  expect(stateRules.length).toBeGreaterThanOrEqual(3);
+  for (const [, selector, body] of stateRules) {
+    const props = [...(body ?? "").matchAll(/([a-z-]+):/g)].map((m) => m[1]);
+    expect({ selector: selector?.trim(), props }).toEqual({
+      selector: selector?.trim(),
+      props: props.filter((p) =>
+        ["opacity", "transform", "background", "color"].includes(p ?? ""),
+      ),
+    });
+  }
+
+  // a phone, which has no hover, always shows it in its own room after the name
   const phone = rule(block("(max-width: 907px)"), ".nb .ic");
   expect(phone).toContain("opacity: 1;");
-  expect(phone).toContain("width: 14px;");
-  expect(phone).toContain("margin-left: 0;");
+  expect(phone).toContain("position: static;");
 });
 
 test("live glyphs keep one beat per state: a glyph made later starts where one made earlier already is", () => {

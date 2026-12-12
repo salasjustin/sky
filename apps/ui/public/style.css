@@ -759,19 +759,28 @@ section[data-fx-enter] {
   transform: rotate(180deg);
 }
 /* 25 names should not carry 25 glyphs: shown on hover or focus; a touch screen has no hover and always shows it.
-   Hidden, it takes no room, so the count chip sits right after the name; shown, it pushes the chip along */
+   Out of flow, after the name's last item, so the mark, the chip and the next idle name never move when it shows.
+   It overhangs .en by 20px: less than a row's 24px column gap and an idle name's 28px */
 @media (hover: hover) and (pointer: fine) {
+  .en {
+    position: relative;
+    width: fit-content;
+  }
   .nb .ic {
+    position: absolute;
+    left: calc(100% + 6px);
+    top: calc(0.5lh - 7px);
     opacity: 0;
-    width: 0;
-    margin-left: -6px;
+  }
+  .idl .nb .ic {
+    top: 0;
+    bottom: 0;
+    margin-block: auto;
   }
   .nb:hover .ic,
   .nb:focus-visible .ic,
   .nb.open .ic {
     opacity: 1;
-    width: 14px;
-    margin-left: 0;
   }
 }
 .rtm {
@@ -823,6 +832,7 @@ section[data-fx-enter] {
 }
 .idl .en {
   align-items: center;
+  gap: 8px;
 }
 .idl .rtm {
   margin-top: 0;
@@ -1886,6 +1896,12 @@ span.pr:not(.wt),
     grid-template-columns: 200px minmax(0, 1fr) 84px 170px auto;
     column-gap: 16px;
   }
+  /* a 16px column gap is narrower than the hover chevron's overhang: a full name cell stops short of it */
+  @media (hover: hover) and (pointer: fine) {
+    .env .en {
+      max-width: calc(100% - 8px);
+    }
+  }
 }
 
 /* the phone layout, up to the point nearer 375 than 1440 */
@@ -2074,9 +2090,8 @@ span.pr:not(.wt),
     gap: 8px 20px;
   }
   .nb .ic {
+    position: static;
     opacity: 1;
-    width: 14px;
-    margin-left: 0;
   }
   /* the chip's tap area grows to 44px past its drawn box */
   .cnt::after {
