@@ -28,7 +28,7 @@ const RUNNER_OVERHEAD_MS = 3_000;
 // the runner's own cap on items
 const MAX_ITEMS = 50;
 const TAIL_CHARS = 2000;
-// a panel opened again within this of an ok lookup answers from it rather than waking the sprite
+// a panel opened again within this long after an ok lookup answers from it rather than waking the sprite
 const FRESH_FOR_MS = 60_000;
 
 const Timestamp = z.iso.datetime({ offset: true });
