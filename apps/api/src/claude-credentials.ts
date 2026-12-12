@@ -312,8 +312,9 @@ export function setWeight(db: Db, credential: string, weight: number): void {
 }
 
 /**
- * Why `order` can't rank this server's credentials: it must name every subscription, API key and
- * Google credential (`google`) it holds exactly once. Undefined when it can.
+ * Why `order` can't rank this server's credentials: each name must be a subscription, API key or
+ * Google credential it holds, and appear once; a credential it leaves out keeps its relative place
+ * after the ones named (see `completeOrder`). Undefined when it can.
  */
 export function orderProblem(
   config: Config,
@@ -337,11 +338,19 @@ export function orderProblem(
   if (unknown.length > 0) {
     return `the order names ${quoted(unknown)}, which this server holds no credential for; it has: ${held.join(", ")}`;
   }
-  const missing = held.filter((name) => !order.includes(name));
-  if (missing.length > 0) {
-    return `the order leaves out ${quoted(missing)}; list every credential this server holds: ${held.join(", ")}`;
-  }
   return undefined;
+}
+
+/**
+ * The whole order a partial one means: the credentials it names take the top places in that order,
+ * and every credential it leaves out keeps its place relative to the others, after them.
+ */
+export function completeOrder(
+  order: readonly string[],
+  current: readonly string[],
+): string[] {
+  const named = new Set(order);
+  return [...order, ...current.filter((name) => !named.has(name))];
 }
 
 /**
@@ -464,7 +473,16 @@ export function resolveClaudeAuth(
   }
   const weights = credentialWeights(db);
   if (isApiKeyCredential(name)) {
-    return apiKeyAuth(config, "the environment", credit, name, weights);
+    // a pinned key is the only key this environment runs on: out of credit, the launch fails
+    const key = apiKeyValue(config, name);
+    if (!key)
+      return apiKeyAuth(config, "the environment", credit, name, weights);
+    if (credit.outOfCredit(name)) {
+      throw new ClaudeCredentialError(
+        `claude_unavailable: this environment is pinned to the Anthropic API key ${JSON.stringify(name)}, which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit ${apiKeyNameOf(name)}`,
+      );
+    }
+    return { kind: "api-key", credential: name, key };
   }
   const token = tokenOf(config, name);
   if (!token) {

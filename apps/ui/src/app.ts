@@ -413,6 +413,8 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
         'input[type="radio"]',
       ))
         radio.checked = radio.hasAttribute("checked");
+      holdPageBehindSheet();
+      keepPopoverInView();
       const drags = [...screen.querySelectorAll<HTMLElement>(".slist")].map(
         (list) =>
           attachDrag({
@@ -562,6 +564,68 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
       } catch {
         // the next read tries again
       }
+    }
+
+    /**
+     * At phone width the control is a modal bottom sheet: everything else on the page, which the
+     * scrim covers, is inert while it is open, so neither a keyboard nor a screen reader reaches
+     * behind it. Marked again after every patch, which drops attributes the new tree lacks.
+     */
+    function holdPageBehindSheet() {
+      for (const held of screen.querySelectorAll("[data-held]")) {
+        held.removeAttribute("inert");
+        held.removeAttribute("data-held");
+      }
+      const sheet = screen.querySelector(".ctlw");
+      const phone =
+        typeof matchMedia === "function" &&
+        matchMedia("(max-width: 907px)").matches;
+      if (!sheet || !phone) return;
+      // every sibling along the way from the sheet up to the screen: the sheet's own branch stays live
+      for (let at: Element | null = sheet; at && at !== screen; ) {
+        const parent: Element | null = at.parentElement;
+        for (const other of parent?.children ?? []) {
+          if (other === at) continue;
+          other.setAttribute("inert", "");
+          other.setAttribute("data-held", "");
+        }
+        at = parent;
+      }
+    }
+
+    /**
+     * Keeps the desktop popover inside the window: slid left when its right edge would pass the
+     * window's, opened above the name when its bottom would pass the window's and there is room above,
+     * else the page scrolls the rest of it into view. The phone's sheet sits on the bottom edge itself.
+     */
+    function keepPopoverInView() {
+      const ctl = screen.querySelector<HTMLElement>(".ctl");
+      if (!ctl) return;
+      ctl.style.removeProperty("left");
+      ctl.style.removeProperty("top");
+      ctl.style.removeProperty("bottom");
+      if (
+        typeof matchMedia === "function" &&
+        matchMedia("(max-width: 907px)").matches
+      )
+        return;
+      const margin = 12;
+      const wide = document.documentElement.clientWidth || window.innerWidth;
+      const high = window.innerHeight;
+      const box = ctl.getBoundingClientRect();
+      if (box.width === 0 && box.height === 0) return;
+      let shift = 0;
+      if (box.right > wide - margin) shift = wide - margin - box.right;
+      if (box.left + shift < margin) shift = margin - box.left;
+      // the popover sits 8px left of its name, which `left: -8px` in the stylesheet says
+      if (shift !== 0) ctl.style.left = `${-8 + shift}px`;
+      if (box.bottom <= high - margin) return;
+      const trigger = ctl.closest(".envc")?.getBoundingClientRect();
+      const room = trigger ? trigger.top - 8 - margin : 0;
+      if (trigger && room >= box.height) {
+        ctl.style.top = "auto";
+        ctl.style.bottom = "calc(100% + 8px)";
+      } else window.scrollBy(0, box.bottom - high + margin);
     }
 
     /** Closes the subscription control and puts focus back on the name that opened it. */

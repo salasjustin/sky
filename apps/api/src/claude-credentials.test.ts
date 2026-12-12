@@ -762,9 +762,9 @@ test("GET /v1/claude-credentials lists names, kinds, assignments, limits and run
     ["api-key", "api-key"],
   ]);
   const by = (name: string) => data.find((c) => c.name === name);
-  // an environment on the default subscription chose nothing, so no chip shows under it
+  // an environment with none set is listed under the default subscription, as it was on main
   expect(by("default")).toMatchObject({
-    environments: [],
+    environments: [{ id: unassigned, name: "beta" }],
     runsToday: 1,
     limitedUntil: null,
     provider: "claude",

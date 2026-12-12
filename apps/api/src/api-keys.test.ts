@@ -118,6 +118,17 @@ function readyEnv(
   return id;
 }
 
+/**
+ * An environment whose runs reach the API keys through the Pool: the default subscription is at its
+ * limit, so a launch goes on to the keys in their weight order, and a credit failure moves down them.
+ */
+function keyEnv(
+  overrides: Partial<typeof environments.$inferInsert> = {},
+): EnvironmentId {
+  markLimited(db, "default", new Date(Date.now() + 3_600_000));
+  return readyEnv(overrides);
+}
+
 type Launched = { agent: { id: string }; run: { id: string } };
 
 const sessionOpened = (count: number) =>
@@ -316,7 +327,7 @@ test("assigning a key the server doesn't hold is refused", async () => {
 // --- moving to the next key ------------------------------------------------------------------------------
 
 test("a credit failure on the first key retries the run on the next key, in the same session", async () => {
-  const envId = readyEnv({ claudeCredential: "api-key" });
+  const envId = keyEnv();
   const first = await launchedRun(envId);
   expect(first.file.SKY_CLAUDE_API_KEY).toBe(PLAIN_KEY);
   await failWith(first, CREDIT_LOW);
@@ -343,10 +354,39 @@ test("a credit failure on the first key retries the run on the next key, in the 
   ]);
 });
 
+test("an environment pinned to a key stays on it: out of credit, its run fails claude_unavailable and the next launch fails at once, on no other key", async () => {
+  const envId = readyEnv({ claudeCredential: "api-key" });
+  const first = await launchedRun(envId);
+  expect(first.file.SKY_CLAUDE_API_KEY).toBe(PLAIN_KEY);
+  await failWith(first, CREDIT_LOW);
+  const error = failureOf(first.run.id);
+  expect(error).toMatch(/^claude_unavailable: /);
+  expect(error).toContain('pinned to the Anthropic API key "api-key"');
+  expect(error).toContain("clear-credit default");
+  expect(error.endsWith(`sky env set-runtime ${envId} codex`)).toBe(true);
+  // no retry on the other keys
+  await new Promise((r) => setTimeout(r, 50));
+  expect(wire.sessions).toHaveLength(1);
+  const next = await refused(envId);
+  expect(next).toMatch(
+    /^claude_unavailable: .*pinned to the Anthropic API key/,
+  );
+  expect(wire.sessions).toHaveLength(1);
+  expect(
+    (await credentialsOf())
+      .filter((c) => c.kind === "api-key")
+      .map((c) => [c.name, c.outOfCredit]),
+  ).toEqual([
+    ["api-key", true],
+    ["api-key:backup", false],
+    ["api-key:spare", false],
+  ]);
+});
+
 test("a limited subscription falls back on the first key with credit", async () => {
   const envId = readyEnv();
   markLimited(db, "default", new Date(Date.now() + 3_600_000));
-  const a = await launchedRun(readyEnv({ claudeCredential: "api-key" }));
+  const a = await launchedRun(readyEnv());
   await failWith(a, CREDIT_LOW);
   await sessionOpened(2);
 
@@ -356,7 +396,7 @@ test("a limited subscription falls back on the first key with credit", async () 
 });
 
 test("with every key out of credit the run fails claude_unavailable with the switch command, and the next launch fails at once", async () => {
-  const envId = readyEnv({ claudeCredential: "api-key" });
+  const envId = keyEnv();
   const first = await launchedRun(envId);
   await failWith(first, CREDIT_LOW);
   await sessionOpened(2);
@@ -380,9 +420,10 @@ test("with every key out of credit the run fails claude_unavailable with the swi
   // no fourth runner
   expect(wire.sessions).toHaveLength(3);
 
+  // the next launch finds the default subscription limited and every key out
   const next = await refused(envId);
   expect(next).toMatch(/^claude_unavailable: /);
-  expect(next).toContain("all Anthropic API keys are out of credit");
+  expect(next).toContain("API keys it falls back on are out of credit");
   expect(next.endsWith(`sky env set-runtime ${envId} codex`)).toBe(true);
   expect(wire.sessions).toHaveLength(3);
   const data = await credentialsOf();
@@ -392,7 +433,7 @@ test("with every key out of credit the run fails claude_unavailable with the swi
 });
 
 test("a retry skips a key its chain already tried, even once that key's mark is cleared", async () => {
-  const envId = readyEnv({ claudeCredential: "api-key" });
+  const envId = keyEnv();
   const first = await launchedRun(envId);
   expect(first.file.SKY_CLAUDE_API_KEY).toBe(PLAIN_KEY);
   await failWith(first, CREDIT_LOW);
@@ -413,7 +454,7 @@ test("a retry skips a key its chain already tried, even once that key's mark is 
 });
 
 test("a run finishing on a key does not clear its mark, and clear-credit clears only that key", async () => {
-  const envId = readyEnv({ claudeCredential: "api-key", concurrency: 2 });
+  const envId = keyEnv({ concurrency: 2 });
   const old = await launchedRun(envId);
   const failing = await launchedRun(envId);
   await postEvent(old.file.AGENT_TOKEN, {
@@ -468,7 +509,6 @@ test("clear-credit takes a named key by its bare name or its credential, and ref
   const envId = readyEnv({ claudeCredential: "api-key:backup" });
   const r = await launchedRun(envId);
   await failWith(r, CREDIT_LOW);
-  await sessionOpened(2);
   const marked = async () =>
     (await credentialsOf()).find((c) => c.name === "api-key:backup")
       ?.outOfCredit;
@@ -486,7 +526,7 @@ test("clear-credit takes a named key by its bare name or its credential, and ref
 });
 
 test("no API key value reaches an API response, a stored error or the log", async () => {
-  const envId = readyEnv({ claudeCredential: "api-key" });
+  const envId = keyEnv();
   const r = await launchedRun(envId);
   await failWith(r, `${CREDIT_LOW} (key ${BACKUP_KEY}, key ${SPARE_KEY})`);
   await sessionOpened(2);
@@ -544,18 +584,18 @@ test("the keys a Pool reaches come in the saved order, skipping one out of credi
 
 test("a credit failure retries on the next key in the saved order, skipping one out of credit", async () => {
   await putOrder(["default", "api-key:spare", "api-key:backup", "api-key"]);
-  // the fixed order would go to api-key
-  const onSpare = await launchedRun(
-    readyEnv({ claudeCredential: "api-key:spare" }),
-  );
+  // the Pool takes the keys in the saved order: spare first, where the fixed order would start on api-key
+  const onSpare = await launchedRun(keyEnv());
+  expect(keyOf(0)).toBe(SPARE_KEY);
   await failWith(onSpare, CREDIT_LOW);
   await sessionOpened(2);
   expect(keyOf(1)).toBe(BACKUP_KEY);
-  // spare is out of credit, so the next after api-key is backup
-  const onPlain = await launchedRun(readyEnv({ claudeCredential: "api-key" }));
-  await failWith(onPlain, CREDIT_LOW);
+  // spare is out of credit, so a new launch starts on backup, and its failure goes on to api-key
+  const onBackup = await launchedRun(keyEnv());
+  expect(keyOf(2)).toBe(BACKUP_KEY);
+  await failWith(onBackup, CREDIT_LOW);
   await sessionOpened(4);
-  expect(keyOf(3)).toBe(BACKUP_KEY);
+  expect(keyOf(3)).toBe(PLAIN_KEY);
 });
 
 test("a run that hits its limit retries on the next account with room, then on the keys in the saved order, skipping one out of credit", async () => {
@@ -574,16 +614,14 @@ test("a run that hits its limit retries on the next account with room, then on t
     "api-key:backup",
     "api-key",
   ]);
-  const onSpare = await launchedRun(
-    readyEnv({ claudeCredential: "api-key:spare" }),
-  );
+  // with work limited too, a launch goes on to the keys in the saved order: spare, then backup
+  markLimited(db, "work", new Date(Date.now() + 3_600_000));
+  const onSpare = await launchedRun(readyEnv());
+  expect(keyOf(2)).toBe(SPARE_KEY);
   await failWith(onSpare, CREDIT_LOW);
   await sessionOpened(4);
   // the fixed order would go to api-key
-  const onWork = await launchedRun(readyEnv({ claudeCredential: "work" }));
-  await failWith(onWork, fiveHourLimit().text);
-  await sessionOpened(6);
-  expect(keyOf(5)).toBe(BACKUP_KEY);
+  expect(keyOf(3)).toBe(BACKUP_KEY);
 });
 
 test("a key running out of credit, and its mark cleared, reach an admin's stream as credit changes", async () => {

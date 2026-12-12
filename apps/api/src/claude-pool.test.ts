@@ -2334,14 +2334,14 @@ test("off, in a pool, a key that runs out of credit moves to the next key in cre
   expect(tokenOfFile(envFileOf(wire, wire.sessions[1]))).toBe(BACKUP_KEY);
 });
 
-test("a non-pool environment on a key that runs out of credit moves to the next key, as before", async () => {
+test("an environment pinned to a key stays on it when it runs out of credit: the run fails, and no other key or subscription is tried", async () => {
   buildApp(KEYED);
-  // a ranked subscription below the key is not where a non-pool environment goes
   setOrder(db, ["api-key", "default", "personal", "work", "api-key:backup"]);
   setExhaustFirst(db, true);
   const r = await launchedRun(readyEnv({ claudeCredential: "api-key" }));
   expect(credentialsUsed()).toEqual(["api-key"]);
   await credit(r);
-  await sessionOpened(2);
-  expect(credentialsUsed()).toEqual(["api-key", "api-key:backup"]);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(wire.sessions).toHaveLength(1);
+  expect(credentialsUsed()).toEqual(["api-key"]);
 });

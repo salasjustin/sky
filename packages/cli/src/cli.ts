@@ -142,9 +142,10 @@ const help = (io: Io) => `Usage:
       environment holds their secret. Values are never printed. Needs the
       admin key.
   sky claude-credentials order <name>... [options]
-      Rank every credential, top first: each subscription, API key and
-      Google credential the server holds, once, by the name the list prints.
-      Sets their weights from the order. Needs the admin key.
+      Rank credentials, top first, each once, by the name the list prints.
+      The ones named take the top places in that order; any left out keep
+      their relative order after them. Sets the weights from the order.
+      Needs the admin key.
   sky claude-credentials exhaust-first <on|off> [options]
       The dashboard's "Use up before the others". On: a pool uses its
       top-ranked credential, an API key included where it is ranked, until it

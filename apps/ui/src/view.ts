@@ -1061,6 +1061,19 @@ function feedbackEl(
   );
 }
 
+/**
+ * An id built from an account's name, which may hold a space, brackets or an `@`: a character an id
+ * reference can't hold becomes `_` and its code point in hex, and `_` itself too, so no two names meet.
+ */
+export const safeId = (prefix: string, name: string) =>
+  `${prefix}-${[...name]
+    .map((ch) =>
+      /[A-Za-z0-9-]/.test(ch)
+        ? ch
+        : `_${(ch.codePointAt(0) ?? 0).toString(16)}_`,
+    )
+    .join("")}`;
+
 /** How a handle names its row: an API key says so, since its email may also name a subscription. */
 const moveName = (c: Credential) =>
   c.kind === "api-key" && c.email ? `API key ${c.email}` : accountName(c);
@@ -1076,11 +1089,13 @@ function subRow(
   const fb = v.rowFeedback?.name === c.name ? v.rowFeedback.feedback : null;
   const windows = windowsOf(c);
   const day = c.renewalDay ?? null;
-  const chips = c.environments ?? [];
+  // an environment with no account set counts under `default` for the server, but it chose nothing: no chip for it
+  const chips = c.name === "default" ? [] : (c.environments ?? []);
   // an API key with no renewal day, no environment and no switch has no details to open
   const detailed = !isKey || day !== null || chips.length > 0 || top;
   const open = detailed && v.open.has(c.name);
-  const bodyId = `body-${c.name}`;
+  const bodyId = safeId("body", c.name);
+  const accId = safeId("acc", c.name);
   const title = h(
     "span",
     { class: "ttl" },
@@ -1092,7 +1107,7 @@ function subRow(
     ),
     detailed ? icon("chevron", 16) : null,
   );
-  const tipId = `back-${c.name}`;
+  const tipId = safeId("back", c.name);
   const status = statusEl(c, v.now, detailed ? tipId : undefined);
   const describedBy = status?.querySelector(".tip") ? tipId : undefined;
   const headParts = [title, isKey ? null : summary(c, v.now), status];
@@ -1102,7 +1117,7 @@ function subRow(
         {
           type: "button",
           class: "acc",
-          id: `acc-${c.name}`,
+          id: accId,
           "aria-expanded": String(open),
           "aria-controls": bodyId,
           "aria-describedby": describedBy,
@@ -1152,7 +1167,7 @@ function subRow(
             "data-key": "body",
             id: bodyId,
             role: "group",
-            "aria-labelledby": `acc-${c.name}`,
+            "aria-labelledby": accId,
           },
           h(
             "div",

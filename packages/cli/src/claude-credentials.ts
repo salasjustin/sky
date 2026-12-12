@@ -150,7 +150,7 @@ export const claudeCredentials: AgentCommand = {
       if (!parsed.success) {
         throw new UsageError(
           rest.length === 0
-            ? "claude-credentials order takes every credential once, top first"
+            ? "claude-credentials order takes credentials top first, each once"
             : `claude-credentials order: ${parsed.error.issues[0]?.message}`,
           true,
         );
@@ -170,7 +170,7 @@ export const claudeCredentials: AgentCommand = {
           return out.fail(
             err.code,
             out.json ? err.message : `${err.message} (${err.code})`,
-            "sky claude-credentials order takes every credential once, top first, as sky claude-credentials lists them",
+            "sky claude-credentials order takes credentials top first, each once, as sky claude-credentials lists them",
           );
         }
       };

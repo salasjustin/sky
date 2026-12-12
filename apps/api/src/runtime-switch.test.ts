@@ -260,9 +260,6 @@ test("the switch command quotes an environment name a shell would split", () => 
 
 // --- named failures ------------------------------------------------------------------------------
 
-const RECOVERY =
-  "top the key up, then clear its mark with sky claude-credentials clear-credit default (or restart the API, which a new key secret does)";
-
 test("a run whose only API key is out of credit fails claude_unavailable with the switch command, and the next launch fails fast", async () => {
   const envId = readyEnv({ claudeCredential: "api-key" });
   const r = await launched(envId);
@@ -271,15 +268,16 @@ test("a run whose only API key is out of credit fails claude_unavailable with th
   await fail(r, CREDIT_LOW);
   const error = failureOf(r.run.id);
   expect(error).toMatch(/^claude_unavailable: /);
-  expect(error).toContain("all Anthropic API keys are out of credit");
+  expect(error).toContain("is out of credit");
+  expect(error).toContain('pinned to the Anthropic API key "api-key"');
   expect(error).toContain(
-    `${RECOVERY}; to run this environment on Codex instead: sky env set-runtime ${envId} codex`,
+    `clear-credit default; to run this environment on Codex instead: sky env set-runtime ${envId} codex`,
   );
 
   // no runner is started for a launch that would die the same way
   const next = await refused(envId);
   expect(next).toMatch(/^claude_unavailable: /);
-  expect(next).toContain("all Anthropic API keys are out of credit");
+  expect(next).toContain("pinned to the Anthropic API key");
   expect(next.endsWith(`sky env set-runtime ${envId} codex`)).toBe(true);
   expect(wire.sessions).toHaveLength(1);
 

@@ -5,6 +5,7 @@ import {
   AgentId,
   type AutoApprove,
   apiKeyCredential,
+  apiKeyNameOf,
   type BaseProfile,
   CODEX_GATEWAY_SECRET,
   type DrainStatus,
@@ -1066,7 +1067,10 @@ export function createLauncher({
     const env = assignmentOf(envId);
     if (env?.status !== "ready") return false;
     if (isApiKeyCredential(credential)) {
-      return pinnedToKey(env) || env.claudeFallback !== "none";
+      // a pinned key is the only key such an environment runs on
+      return pinnedToKey(env)
+        ? env.claudeCredential === credential
+        : env.claudeFallback !== "none";
     }
     if (env.claudeCredential === POOL_CREDENTIAL) {
       return poolMembers(config, env.claudePool).includes(credential);
@@ -1835,6 +1839,14 @@ export function createLauncher({
             tried,
           )
         : undefined;
+    // an environment pinned to a key stays on it: when it runs out of credit the run fails, it doesn't move to another key
+    if (env?.status === "ready" && pinnedToKey(env)) {
+      const pinned = env.claudeCredential ?? "";
+      return {
+        skip: "not retried: its environment is pinned to an API key that is out of credit",
+        unavailable: `${CLAUDE_UNAVAILABLE} this environment is pinned to the Anthropic API key ${JSON.stringify(pinned)}, which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit ${apiKeyNameOf(pinned)}`,
+      };
+    }
     const next =
       inPool ??
       nextApiKey(config, credit, tried, undefined, credentialWeights(db));

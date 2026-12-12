@@ -24,6 +24,8 @@ import {
   byRank,
   clearRenewalDay,
   clearWeight,
+  completeOrder,
+  credentialNameOf,
   DEFAULT_WEIGHT,
   geminiCredentials,
   geminiHolders,
@@ -58,9 +60,9 @@ const noCredential = (c: Context<AppEnv>, name: string) =>
   );
 
 /**
- * Refuses a `PUT /order` whose list doesn't rank exactly the credentials this server holds, a repeat
- * and an empty list included, as `invalid_order` naming which; a body that isn't a list of names is
- * left to the validator after it.
+ * Refuses a `PUT /order` that names a credential this server doesn't hold, or one twice, as
+ * `invalid_order` naming which; a list may leave credentials out. A body that isn't a list of names
+ * is left to the validator after it.
  */
 const ranksEveryCredential = factory.createMiddleware(async (c, next) => {
   const { order } = ((await c.req.json()) ?? {}) as { order?: unknown };
@@ -142,8 +144,7 @@ export function credentialList(
     provider: isGeminiCredential(name) ? "gemini" : "claude",
     renewalDay: renewals.get(name) ?? null,
     email: emails.emailOf(name),
-    // only the environments pinned to it: one on the default subscription chose nothing, so it
-    // shows under none; a Google row also shows the agy environments holding its secret that are pinned to no Google row
+    // the environments on it, an unset one counting as on `default`; a Google row lists the agy environments holding its secret that are pinned to no Google row
     environments: isGeminiCredential(name)
       ? (holders.get(name) ?? [])
           .filter((h) => {
@@ -157,7 +158,7 @@ export function credentialList(
           })
           .map(({ id, name }) => ({ id, name }))
       : assigned
-          .filter((e) => e.credential !== null && e.credential === name)
+          .filter((e) => credentialNameOf(e.credential) === name)
           .map(({ id, name }) => ({ id, name })),
     outOfCredit: kind === "api-key" && credit.outOfCredit(name),
     limitedUntil:
@@ -230,7 +231,18 @@ export function claudeCredentialRoutes(
       ranksEveryCredential,
       body(ClaudeOrderInput),
       (c) => {
-        const { order } = c.req.valid("json");
+        // a list that leaves rows out ranks the ones it names first; the rest keep their relative order after them
+        const weights = new Map(
+          [...storedWeights(c.var.db)].map(([name, { weight }]) => [
+            name,
+            weight,
+          ]),
+        );
+        const current = heldCredentials(c.var.config, c.var.db)
+          .map((name) => rankOf(name, weights))
+          .sort(byRank)
+          .map(({ name }) => name);
+        const order = completeOrder(c.req.valid("json").order, current);
         setOrder(c.var.db, order);
         liveEvents.credentialsChanged("order");
         return c.json({ order } satisfies ClaudeOrderSet, 200);

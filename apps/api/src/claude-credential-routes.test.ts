@@ -131,12 +131,36 @@ test.each<{
   },
 );
 
+test("an order that leaves credentials out ranks the ones it names first, and the rest keep their relative order after them", async () => {
+  // nothing ranked yet: config order, subscriptions then keys
+  const first = await putOrder(["work", "api-key"]);
+  expect(first.status).toBe(200);
+  const firstOrder = [
+    "work",
+    "api-key",
+    "default",
+    "personal",
+    "api-key:backup",
+  ];
+  expect(await first.json()).toEqual({ order: firstOrder });
+  expect(positions(await listed())).toEqual(
+    Object.fromEntries(firstOrder.map((name, i) => [name, i + 1])),
+  );
+  // a later partial order moves one row to the top and leaves the others where they stood
+  const second = await putOrder(["api-key:backup"]);
+  expect(await second.json()).toEqual({
+    order: ["api-key:backup", "work", "api-key", "default", "personal"],
+  });
+  expect(positions(await listed())).toMatchObject({
+    "api-key:backup": 1,
+    work: 2,
+    "api-key": 3,
+    default: 4,
+    personal: 5,
+  });
+});
+
 test.each([
-  {
-    case: "a credential left out",
-    order: ["default", "personal", "api-key", "api-key:backup"],
-    message: 'leaves out "work"',
-  },
   {
     case: "a name the server doesn't hold",
     order: [...ALL, "spare"],
@@ -146,12 +170,6 @@ test.each([
     case: "a name given twice",
     order: [...ALL, "work"],
     message: '"work" more than once',
-  },
-  {
-    case: "an empty list",
-    order: [],
-    message:
-      'leaves out "default", "personal", "work", "api-key", "api-key:backup"',
   },
 ])(
   "an order with $case is invalid_order naming it, and writes nothing",
@@ -166,6 +184,13 @@ test.each([
     expect(storedWeightsByName()).toEqual({});
   },
 );
+
+test("an empty order names nothing to rank and is invalid_body", async () => {
+  const res = await putOrder([]);
+  expect(res.status).toBe(400);
+  expect(await res.json()).toMatchObject({ error: { code: "invalid_body" } });
+  expect(storedWeightsByName()).toEqual({});
+});
 
 test("an order body that isn't a list of names is invalid_body", async () => {
   const res = await call(admin, "PUT", "/v1/claude-credentials/order", {
@@ -259,6 +284,7 @@ type Listed = {
   name: string;
   provider?: string;
   renewalDay?: number | null;
+  environments?: { id: string; name: string }[];
   weight: number | null;
   position: number | null;
   weightChangedAt: string | null;
@@ -428,15 +454,16 @@ test("the Google account and the Gemini key are rows once an environment holds t
   });
 });
 
-test("the Google rows take the order and weights like any other, and the order must name them", async () => {
+test("the Google rows take the order and weights like any other, and an order that leaves them out, as a script written before them does, still works", async () => {
   const kru = readyEnv({ name: "kru", runtime: "agy" });
   await putSecret(kru, "AGY_OAUTH_TOKEN");
   await putSecret(kru, "GEMINI_API_KEY");
-  const missing = await putOrder(ALL);
-  expect(missing.status).toBe(400);
-  expect(
-    ((await missing.json()) as { error: { message: string } }).error.message,
-  ).toContain('leaves out "google", "gemini-api-key"');
+  // the Claude rows only: the Google rows keep their relative order after them
+  const partial = await putOrder(ALL);
+  expect(partial.status).toBe(200);
+  expect(await partial.json()).toEqual({
+    order: [...ALL, "google", "gemini-api-key"],
+  });
   const order = [
     "gemini-api-key",
     "google",
@@ -455,6 +482,16 @@ test("the Google rows take the order and weights like any other, and the order m
   });
   expect(put.status).toBe(200);
   expect(positions(await listed()).google).toBe(1);
+});
+
+test("an environment with no credential set is listed under the default row, and one pinned elsewhere under its own", async () => {
+  const plain = readyEnv({ name: "plain" });
+  const pinned = readyEnv({ name: "pinned", claudeCredential: "work" });
+  const data = await listed();
+  const envsOf = (name: string) =>
+    data.find((c) => c.name === name)?.environments;
+  expect(envsOf("default")).toEqual([{ id: plain, name: "plain" }]);
+  expect(envsOf("work")).toEqual([{ id: pinned, name: "pinned" }]);
 });
 
 test("a Google row shows the email set for it, and the environments pinned to it", async () => {

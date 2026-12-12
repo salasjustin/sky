@@ -501,7 +501,7 @@ test("order with no names, or a name twice, is a usage error that sends nothing"
   );
   const none = await runCli(["claude-credentials", "order"]);
   expect(none.code).toBe(2);
-  expect(none.stderr).toContain("every credential once");
+  expect(none.stderr).toContain("takes credentials top first");
   const twice = await runCli(["claude-credentials", "order", "a", "b", "a"]);
   expect(twice.code).toBe(2);
   expect(twice.stderr).toContain("names a more than once");
@@ -516,7 +516,7 @@ test("order the server answers invalid_order for fails with its reason and how t
           error: {
             code: "invalid_order",
             message:
-              'the order leaves out "api-key"; list every credential this server holds: default, work, api-key',
+              'the order names "spare", which this server holds no credential for; it has: default, work, api-key',
           },
         },
         { status: 400 },
@@ -528,8 +528,8 @@ test("order the server answers invalid_order for fails with its reason and how t
   expect(r.stdout).toBe("");
   expect(r.stderr).toBe(
     [
-      'sky: the order leaves out "api-key"; list every credential this server holds: default, work, api-key (invalid_order)',
-      "  sky claude-credentials order takes every credential once, top first, as sky claude-credentials lists them",
+      'sky: the order names "spare", which this server holds no credential for; it has: default, work, api-key (invalid_order)',
+      "  sky claude-credentials order takes credentials top first, each once, as sky claude-credentials lists them",
       "",
     ].join("\n"),
   );

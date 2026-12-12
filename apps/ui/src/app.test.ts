@@ -759,7 +759,7 @@ test("a pick that fails goes back to what was checked, says Couldn't save, and T
   expect(radio("work").checked).toBe(true);
 });
 
-const press = (value: string, k: string) => {
+const pressOpt = (value: string, k: string) => {
   const event = new KeyboardEvent("keydown", {
     key: k,
     bubbles: true,
@@ -772,19 +772,19 @@ const press = (value: string, k: string) => {
 test("arrow keys on the options move focus around the group, wrapping, without checking or writing anything", async () => {
   const { calls } = await openControl();
   expect(document.activeElement).toBe(radio("default"));
-  expect(press("default", "ArrowDown").defaultPrevented).toBe(true);
+  expect(pressOpt("default", "ArrowDown").defaultPrevented).toBe(true);
   expect(document.activeElement).toBe(radio("proton"));
-  press("proton", "ArrowRight");
+  pressOpt("proton", "ArrowRight");
   expect(document.activeElement).toBe(radio("work"));
-  press("work", "ArrowUp");
+  pressOpt("work", "ArrowUp");
   expect(document.activeElement).toBe(radio("proton"));
-  press("proton", "ArrowLeft");
+  pressOpt("proton", "ArrowLeft");
   expect(document.activeElement).toBe(radio("default"));
-  press("default", "ArrowUp");
+  pressOpt("default", "ArrowUp");
   expect(document.activeElement).toBe(radio("pool"));
-  press("pool", "ArrowUp");
+  pressOpt("pool", "ArrowUp");
   expect(document.activeElement).toBe(radio("api-key"));
-  press("api-key", "ArrowDown");
+  pressOpt("api-key", "ArrowDown");
   expect(document.activeElement).toBe(radio("pool"));
   // the focus passed over every option and checked none of them
   expect(radio("default").checked).toBe(true);
@@ -794,23 +794,23 @@ test("arrow keys on the options move focus around the group, wrapping, without c
 
 test("Enter on the checked option writes nothing, and on an unchecked one saves it exactly once", async () => {
   const { calls } = await openControl();
-  expect(press("default", "Enter").defaultPrevented).toBe(true);
+  expect(pressOpt("default", "Enter").defaultPrevented).toBe(true);
   expect(envWrites(calls)).toEqual([]);
   radio("proton").focus();
-  press("proton", "Enter");
+  pressOpt("proton", "Enter");
   await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
   expect(envWrites(calls)).toEqual([
     { path: "/v1/environments/env_a", body: { claudeCredential: "proton" } },
   ]);
   expect(radio("proton").checked).toBe(true);
   // Enter on it again is on the checked option now
-  press("proton", "Enter");
+  pressOpt("proton", "Enter");
   expect(envWrites(calls)).toHaveLength(1);
 });
 
 test("Space on an unchecked option is left to the browser's own press and saves exactly once", async () => {
   const { calls } = await openControl();
-  const space = press("work", " ");
+  const space = pressOpt("work", " ");
   // not taken over: the browser's activation of a radio is what checks it
   expect(space.defaultPrevented).toBe(false);
   expect(envWrites(calls)).toEqual([]);
@@ -844,6 +844,136 @@ test("after Try again in the control the keyboard is on the option it writes, or
   click("retry-control");
   await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
   expect(document.activeElement).toBe(key("pool-keys"));
+});
+
+test("at phone width the sheet is modal: the page behind it is inert while it is open, Escape closes it, and focus returns to the name", async () => {
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        matches: query.includes("max-width: 907px"),
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }) as unknown as MediaQueryList,
+  );
+  await openControl();
+  const inert = (selector: string) => q(selector)?.hasAttribute("inert");
+  // the header, the pill strip and the rows around the sheet's own row are all out of reach
+  expect(inert(".top")).toBe(true);
+  expect(inert(".strip")).toBe(true);
+  expect(inert('[data-env="env_b"]')).toBe(true);
+  // the sheet, and the branch it sits in, are live
+  expect(q(".ctl")?.closest("[inert]")).toBeNull();
+  expect(inert('[data-env="env_a"]')).toBe(false);
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+  expect(q(".ctl")).toBeNull();
+  expect(root.querySelector("[inert]")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+/** Makes `.ctl` and its row's box stand where the test says, whatever the layout engine would do. */
+function placeAt(ctl: DOMRect | object, trigger: DOMRect | object) {
+  const rect = (r: object) => ({ x: 0, y: 0, toJSON: () => ({}), ...r });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      if (this.classList.contains("ctl")) return rect(ctl) as DOMRect;
+      if (this.classList.contains("envc")) return rect(trigger) as DOMRect;
+      return rect({
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+      }) as DOMRect;
+    },
+  );
+}
+
+test("the desktop popover slides left when its right edge would pass the window's, and stays where it is when it fits", async () => {
+  const wide = document.documentElement.clientWidth || window.innerWidth;
+  placeAt(
+    {
+      left: wide - 100,
+      right: wide + 320,
+      width: 420,
+      top: 200,
+      bottom: 400,
+      height: 200,
+    },
+    {
+      top: 150,
+      bottom: 180,
+      left: wide - 108,
+      right: wide - 20,
+      width: 88,
+      height: 30,
+    },
+  );
+  await openControl();
+  // 12px of margin from the right edge, from `left: -8px`
+  const shift = wide - 12 - (wide + 320);
+  expect(q(".ctl")?.style.left).toBe(`${-8 + shift}px`);
+  expect(q(".ctl")?.style.top).toBe("");
+});
+
+test("the desktop popover opens above its name when its bottom would pass the window's and there is room above, and scrolls into view when there isn't", async () => {
+  const high = window.innerHeight;
+  placeAt(
+    {
+      left: 40,
+      right: 460,
+      width: 420,
+      top: high - 100,
+      bottom: high + 300,
+      height: 400,
+    },
+    {
+      top: high - 130,
+      bottom: high - 100,
+      left: 48,
+      right: 200,
+      width: 150,
+      height: 30,
+    },
+  );
+  await openControl();
+  expect(q(".ctl")?.style.top).toBe("auto");
+  expect(q(".ctl")?.style.bottom).toBe("calc(100% + 8px)");
+  unmount?.();
+  vi.restoreAllMocks();
+  // no room above either: the page scrolls the rest of the popover into view
+  const scroll = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+  placeAt(
+    {
+      left: 40,
+      right: 460,
+      width: 420,
+      top: 60,
+      bottom: high + 300,
+      height: high + 240,
+    },
+    { top: 20, bottom: 50, left: 48, right: 200, width: 150, height: 30 },
+  );
+  root.replaceChildren();
+  await openControl();
+  expect(scroll).toHaveBeenCalled();
+});
+
+test("on a wide screen nothing is made inert behind the popover", async () => {
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        matches: false,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }) as unknown as MediaQueryList,
+  );
+  await openControl();
+  expect(root.querySelector("[inert]")).toBeNull();
 });
 
 test("a press outside the control closes it, and a press on the name closes it too", async () => {

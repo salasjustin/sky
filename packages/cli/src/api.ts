@@ -688,7 +688,7 @@ export function createApi(config: Config) {
       );
       return parseKey(ClaudePoolSet, status, json, "a pool setting");
     },
-    /** Admin only: ranks every credential, top first; 400 `invalid_order` unless it names each one the server holds once. */
+    /** Admin only: ranks the credentials it names top first, the rest keeping their relative order after them; 400 `invalid_order` for a name the server doesn't hold or one given twice. */
     async setOrder(order: string[]) {
       const { status, json } = await request(
         "PUT",

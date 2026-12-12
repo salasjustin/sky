@@ -10,6 +10,7 @@ import {
   environmentsView,
   h,
   loginView,
+  safeId,
   shell,
   subscriptionsView,
 } from "./view.js";
@@ -370,6 +371,29 @@ test("a row is an accordion, closed by default: a real button with aria-expanded
   expect(toggled).toEqual(["a"]);
 });
 
+test("ids built from account names stay valid for a name with a space or other characters an id can't hold, and no two names share one", () => {
+  const names = ["default (hi@)", "api-key:work", "a b", "a_b", "a_20_b"];
+  const page = subs(
+    names.map((n, i) =>
+      sub(n, {
+        limitedUntil: new Date(NOW + (i + 5) * MIN).toISOString(),
+        usage: { fiveHour: win(1, 600), sevenDay: win(0.2, 6000) },
+      }),
+    ),
+  );
+  const ids = [...page.querySelectorAll("[id]")].map((el) => el.id);
+  for (const id of ids) expect(id).toMatch(/^[A-Za-z][A-Za-z0-9_-]*$/);
+  expect(new Set(ids).size).toBe(ids.length);
+  // every reference resolves to exactly one element
+  for (const attr of ["aria-controls", "aria-labelledby", "aria-describedby"])
+    for (const el of page.querySelectorAll(`[${attr}]`)) {
+      const target = el.getAttribute(attr) ?? "";
+      expect(target).toMatch(/^[A-Za-z][A-Za-z0-9_-]*$/);
+      expect(page.querySelectorAll(`[id="${target}"]`)).toHaveLength(1);
+    }
+  expect(safeId("acc", "default (hi@)")).toBe("acc-default_20__28_hi_40__29_");
+});
+
 test("an open row says so, and its summary leaves with the stylesheet's closed-and-open rule", () => {
   const page = subs(
     [sub("a", { usage: { fiveHour: win(0.5), sevenDay: win(0.2) } })],
@@ -607,6 +631,18 @@ test("the environments assigned an account show as chips under it", () => {
       (c) => c.textContent,
     ),
   ).toEqual(["sky-dogfood4", "kru"]);
+});
+
+test("the default account shows no environment chips: the ones listed under it chose nothing", () => {
+  const page = subs([
+    sub("default", {
+      environments: [
+        { id: "env_1", name: "sky" },
+        { id: "env_2", name: "kru" },
+      ],
+    }),
+  ]);
+  expect(page.querySelector('[data-name="default"] .chips')).toBeNull();
 });
 
 test("no text on the page is joined by a dot", () => {
