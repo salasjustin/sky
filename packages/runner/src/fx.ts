@@ -1289,7 +1289,7 @@ export async function runAcpSession(
         warning(unreadable);
         return { allow: false, reason: unreadable };
       }
-      // a tool Sky has no reading of is judged under its own name; its name is said once, so a person
+      // a tool Sky doesn't know is judged under its own name; its name is said once, so a person
       // learns what agy calls
       if (!isKnownAgyTool(call.toolName) && !unknownTools.has(call.toolName)) {
         unknownTools.add(call.toolName);
@@ -1320,13 +1320,21 @@ export async function runAcpSession(
       );
       const { verdict } = result;
       if (verdict === "allow") return { allow: true };
+      if (verdict === "reject")
+        return {
+          allow: false,
+          reason:
+            result.reason ??
+            "Sky's approval request was denied with no reason given, so the call was not run",
+        };
+      // every wait that ends without a decision stops the session, except the hook's own giving up
       return {
         allow: false,
-        reason:
-          (verdict === "reject" ? result.reason : undefined) ??
-          (verdict === "cancel"
-            ? "no one answered in time"
-            : "The user denied this call."),
+        reason: !abortController.signal.aborted
+          ? "agy's hook stopped waiting for Sky's answer, so the call was not run"
+          : stopReason === "waiting_timeout"
+            ? "no one answered Sky's approval request in time, so the run is ending and the call was not run"
+            : "the run is ending, so the call was not run",
       };
     };
     server.onRequest = async (_id, method, params) => {
