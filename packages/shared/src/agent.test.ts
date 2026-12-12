@@ -121,8 +121,7 @@ test.each([
 ])("githubHrefOf serves %j as %j", (raw, href) => {
   expect(githubHrefOf(raw)).toBe(href);
   expect(
-    Agent.parse({ ...agent, pullRequest: { number: 7, url: raw } })
-      .pullRequest,
+    Agent.parse({ ...agent, pullRequest: { number: 7, url: raw } }).pullRequest,
   ).toEqual({ number: 7, url: href });
 });
 

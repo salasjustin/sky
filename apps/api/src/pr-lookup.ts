@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { agents, type Db } from "@sky/db";
-import { type EnvironmentId, githubHrefOf, PullRequestState } from "@sky/shared";
+import {
+  type EnvironmentId,
+  githubHrefOf,
+  PullRequestState,
+} from "@sky/shared";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -24,7 +28,7 @@ const RUNNER_OVERHEAD_MS = 3_000;
 // the runner's own cap on items
 const MAX_ITEMS = 50;
 const TAIL_CHARS = 2000;
-// a panel opened again within this answers from the last lookup rather than waking the sprite
+// a panel opened again within this of an ok lookup answers from it rather than waking the sprite
 const FRESH_FOR_MS = 60_000;
 
 const Timestamp = z.iso.datetime({ offset: true });
@@ -140,7 +144,7 @@ export function createPrLookup({
 }: Deps) {
   const inflight = new Map<EnvironmentId, Promise<LookupOutcome>>();
   const outcomes = new Map<EnvironmentId, LookupOutcome>();
-  const answeredAt = new Map<EnvironmentId, number>();
+  const okAt = new Map<EnvironmentId, number>();
 
   function apply(
     env: Env,
@@ -316,19 +320,21 @@ export function createPrLookup({
     /**
      * A caller arriving while a lookup is in flight shares its answer, and while one abandoned at
      * the time box is still ending, gets that `failed` at once rather than starting a second. Within
-     * 60 s of the last lookup's answer, a caller gets that answer again without one, unless `force`.
+     * 60 s of the last lookup's answer, if it was `ok`, a caller gets `ok` again without one, unless
+     * `force`; after a `failed` one the next caller asks again.
      */
     refresh(env: Env, { force = false } = {}): Promise<LookupOutcome> {
       const running = inflight.get(env.id);
       if (running) return running;
-      const last = answeredAt.get(env.id);
+      const last = okAt.get(env.id);
       if (!force && last !== undefined && Date.now() - last < FRESH_FOR_MS) {
-        return Promise.resolve(outcomes.get(env.id) ?? "ok");
+        return Promise.resolve("ok");
       }
       const { answer, settled } = timeBoxed(env);
       const refreshed = answer.then((outcome) => {
         outcomes.set(env.id, outcome);
-        answeredAt.set(env.id, Date.now());
+        if (outcome === "ok") okAt.set(env.id, Date.now());
+        else okAt.delete(env.id);
         return outcome;
       });
       inflight.set(env.id, refreshed);

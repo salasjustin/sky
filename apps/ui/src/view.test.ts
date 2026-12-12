@@ -1,11 +1,7 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  type AgentState,
-  type BuildingItem,
-  githubHrefOf,
-} from "@sky/shared";
+import { type AgentState, type BuildingItem, githubHrefOf } from "@sky/shared";
 import { expect, test, vi } from "vitest";
 import type { AgentRow, AgentRun, EnvironmentRow } from "./model.js";
 import { overview } from "./overview.js";

@@ -304,7 +304,6 @@ test("a rollup's published record may name the pull request the publish opened, 
   for (const bad of [
     { ...pullRequest, number: 0 },
     { ...pullRequest, number: 1.5 },
-    { ...pullRequest, url: "not a url" },
     { ...pullRequest, url: `https://github.com/${"x".repeat(500)}` },
   ]) {
     expect(
@@ -314,6 +313,16 @@ test("a rollup's published record may name the pull request the publish opened, 
       }).success,
     ).toBe(false);
   }
+  // a url that isn't one is dropped like any non-GitHub url, so a run's end never loses its rollup over it
+  expect(
+    RunRollup.parse({
+      ...rollup,
+      published: {
+        ...published,
+        pullRequest: { ...pullRequest, url: "not a url" },
+      },
+    }),
+  ).toEqual({ ...rollup, published });
 });
 
 test("a rollup's pull request whose url isn't a https://github.com one is dropped, and the rollup still parses", () => {
@@ -346,7 +355,10 @@ test("a rollup's pull request whose url isn't a https://github.com one is droppe
 test("a rollup's pull request url is kept as the URL parser normalizes it", () => {
   const published = { head: sha("c"), branch: "feature/x" };
   for (const [url, href] of [
-    ["https://github.com/org/repo/pull/7", "https://github.com/org/repo/pull/7"],
+    [
+      "https://github.com/org/repo/pull/7",
+      "https://github.com/org/repo/pull/7",
+    ],
     ["https://github.com", "https://github.com/"],
     ["https://github.com/o/r/../x", "https://github.com/o/x"],
   ]) {

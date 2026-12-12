@@ -868,14 +868,18 @@ test("a wait=true read within 60 s of the last lookup answers from stored state 
   const envId = readyEnv();
   await connect(envId);
   const agentId = seedAgent(envId, { status: "running" });
-  let answer = { exitCode: 1, stderr: "down\n" } as {
+  let answer = {
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [{ key: agentId, status: "none" }] })}\n`,
+  } as {
     exitCode: number;
     stdout?: string;
     stderr?: string;
   };
   const calls = lookupAnswers(() => answer);
   const first = await building(envId, "?wait=true");
-  expect(first.body.lookup).toBe("failed");
+  expect(first.body.lookup).toBe("ok");
+  expect(first.body.items[0]?.pr).toBeNull();
   const after = wire.calls.length;
 
   vi.setSystemTime(Date.now() + 59_000);
@@ -891,6 +895,91 @@ test("a wait=true read within 60 s of the last lookup answers from stored state 
   expect(calls).toHaveLength(2);
   expect(later.body.lookup).toBe("ok");
   expect(later.body.items[0]?.pr?.number).toBe(8);
+});
+
+test("a wait=true read 5 s after a failed lookup asks GitHub again, and wait=false still says failed meanwhile", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, { status: "running" });
+  let answer = { exitCode: 1, stderr: "down\n" } as {
+    exitCode: number;
+    stdout?: string;
+    stderr?: string;
+  };
+  const calls = lookupAnswers(() => answer);
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
+  expect((await building(envId)).body.lookup).toBe("failed");
+
+  answer = {
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
+  };
+  vi.setSystemTime(Date.now() + 5_000);
+  const again = await building(envId, "?wait=true");
+  expect(calls).toHaveLength(2);
+  expect(again.body.lookup).toBe("ok");
+  expect(again.body.items[0]?.pr?.number).toBe(8);
+});
+
+test("a wait=true read 5 s after a lookup that timed out asks GitHub again once that lookup has ended", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  app = buildApp(150);
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, { status: "running" });
+  wire.hangs = (call) => call.includes(" pr-lookup ");
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
+  await wire.hangsSettled();
+
+  wire.hangs = () => false;
+  const calls = lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
+  }));
+  vi.setSystemTime(Date.now() + 5_000);
+  await vi.waitFor(async () => {
+    expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+  });
+  expect(calls).toHaveLength(1);
+});
+
+test("a failed refresh=true after an ok lookup ends its reuse: the next wait=true read asks GitHub again", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, { status: "running" });
+  let answer = {
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
+  } as { exitCode: number; stdout?: string; stderr?: string };
+  const calls = lookupAnswers(() => answer);
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+  answer = { exitCode: 1, stderr: "down\n" };
+  vi.setSystemTime(Date.now() + 5_000);
+  expect((await building(envId, "?wait=true&refresh=true")).body.lookup).toBe(
+    "failed",
+  );
+  vi.setSystemTime(Date.now() + 5_000);
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
+  expect(calls).toHaveLength(3);
+});
+
+test("a not-ready environment's failed answer starts no reuse: once ready, a wait=true read asks GitHub", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const envId = readyEnv();
+  await connect(envId);
+  const agentId = seedAgent(envId, { status: "running" });
+  const calls = lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({ results: [found(agentId, 8, "open")] })}\n`,
+  }));
+  run("update environments set status = 'provisioning' where id = ?", envId);
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("failed");
+  run("update environments set status = 'ready' where id = ?", envId);
+  vi.setSystemTime(Date.now() + 5_000);
+  expect((await building(envId, "?wait=true")).body.lookup).toBe("ok");
+  expect(calls).toHaveLength(1);
 });
 
 test("refresh=true asks GitHub again however recent the last lookup, and concurrent ones still share one", async () => {

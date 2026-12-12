@@ -2231,7 +2231,10 @@ test("a stored pull request whose url isn't a https://github.com one is served b
     number: 7,
     url: "https://github.com/acme/kru/pull/7",
   });
-  for (const url of ["javascript:alert(1)", "https://evil.io/acme/kru/pull/7"]) {
+  for (const url of [
+    "javascript:alert(1)",
+    "https://evil.io/acme/kru/pull/7",
+  ]) {
     db.$client
       .prepare("update agents set pr_url = ? where id = ?")
       .run(url, agent.id);
