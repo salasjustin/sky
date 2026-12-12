@@ -1276,7 +1276,8 @@ section[data-fx-enter] {
   transform-origin: bottom left;
 }
 .tt:hover .tip,
-.tt:focus .tip {
+.tt:focus .tip,
+.acc:focus-visible .tt .tip {
   opacity: 1;
   transform: none;
 }

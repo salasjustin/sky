@@ -370,7 +370,14 @@ export function mountApp(root: HTMLElement, deps: AppDeps = {}) {
                       claudeFallback: on ? "api-key" : "none",
                     }),
                   onRetryControl: () => {
-                    if (retryEnv) void writeEnv(retryEnv.id, retryEnv.body);
+                    if (!retryEnv) return;
+                    // the retry's render removes Try again; focus moves to the choice it writes
+                    const { body } = retryEnv;
+                    pendingFocus =
+                      "claudeCredential" in body
+                        ? `opt-${body.claudeCredential}`
+                        : "pool-keys";
+                    void writeEnv(retryEnv.id, body);
                   },
                 }),
         });

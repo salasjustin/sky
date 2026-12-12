@@ -425,6 +425,36 @@ function optionDetail(c: Credential, now: number) {
   );
 }
 
+const STEPS: Record<string, number> = {
+  ArrowDown: 1,
+  ArrowRight: 1,
+  ArrowUp: -1,
+  ArrowLeft: -1,
+};
+
+/**
+ * Keys on an option. A native radio checks, and fires `change` for, every option an arrow passes,
+ * and each `change` is a write; so arrows only move focus here, wrapping at the ends, and Enter
+ * picks the focused option as Space and a press already do.
+ */
+function moveOrPick(event: KeyboardEvent) {
+  const input = event.currentTarget as HTMLInputElement;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    if (!input.checked) input.click();
+    return;
+  }
+  const step = STEPS[event.key];
+  if (step === undefined || event.altKey || event.ctrlKey || event.metaKey)
+    return;
+  event.preventDefault();
+  const box = input.closest('[role="radiogroup"]');
+  if (!box) return;
+  const group = [...box.querySelectorAll<HTMLInputElement>("input")];
+  const at = group.indexOf(input);
+  group[(at + step + group.length) % group.length]?.focus();
+}
+
 function optionRow(
   env: EnvironmentRow,
   option: Option,
@@ -439,6 +469,7 @@ function optionRow(
     checked,
     "data-key": `opt-${key}`,
     change: () => v.onPick(env, option.value),
+    keydown: (event) => moveOrPick(event as KeyboardEvent),
   }) as HTMLInputElement;
   // the attribute alone doesn't move a radio the user has since picked
   input.checked = checked;
@@ -850,6 +881,19 @@ const timed = (cls: string, text: string, exact: string) =>
     h("span", { class: "tip", role: "tooltip" }, exact),
   );
 
+/**
+ * The same time inside a button: no tab stop of its own, which would nest one control in another.
+ * Its tip shows on hover and while the button has focus, and is out of the button's name; the
+ * button takes its exact time as its description through `id`.
+ */
+const timedIn = (cls: string, text: string, exact: string, id: string) =>
+  h(
+    "span",
+    { class: `${cls} tt fig` },
+    h("span", { class: "lt" }, text),
+    h("span", { class: "tip", id, "aria-hidden": "true" }, exact),
+  );
+
 /** One usage window: its label, when it resets, a meter coloured by how full it is, and the percent. */
 function meter(w: UsageWindow, now: number) {
   const reset = w.window.resetsAt ? Date.parse(w.window.resetsAt) : null;
@@ -903,15 +947,16 @@ const notReported = () =>
 /** The small summary of a closed row: one short bar per window, coloured as the open meters are, and no text. */
 function summary(c: Credential, now: number) {
   const windows = windowsOf(c);
+  // spans: the summary sits inside the row's button, which takes phrasing content only
   return h(
-    "div",
+    "span",
     { class: "sumw" },
     // the inner box is what clips as the row opens, so the padding of the summary can close with it
     h(
-      "div",
+      "span",
       { class: "sumi" },
       h(
-        "div",
+        "span",
         { class: "sum", role: "img", "aria-label": summaryLabel(c, now) },
         ...(windows.length === 0
           ? [h("i", { class: "sb none" })]
@@ -934,8 +979,11 @@ function summary(c: Credential, now: number) {
   );
 }
 
-/** "Limited" with its glyph, "Out of credit" likewise; nothing for an account that is available. */
-function statusEl(c: Credential, now: number) {
+/**
+ * "Limited" with its glyph, "Out of credit" likewise; nothing for an account that is available.
+ * `tipId` is given when the status sits inside the row's button, for that button's description.
+ */
+function statusEl(c: Credential, now: number, tipId?: string) {
   const s = statusOf(c, now);
   if (s.kind === "limited") {
     // "Back in" is added only when the limit lifts at none of the resets the row already shows
@@ -943,6 +991,8 @@ function statusEl(c: Credential, now: number) {
       w.window.resetsAt ? [Date.parse(w.window.resetsAt)] : [],
     );
     const apart = shown.every((at) => Math.abs(at - s.until) > 60_000);
+    const back = resetsIn(s.until - now).replace(/^Resets/, "Back");
+    const exact = when(s.until, now);
     return h(
       "span",
       { class: "stt wait" },
@@ -952,11 +1002,9 @@ function statusEl(c: Credential, now: number) {
         { class: "sw" },
         h("b", {}, "Limited"),
         apart
-          ? timed(
-              "rem",
-              resetsIn(s.until - now).replace(/^Resets/, "Back"),
-              when(s.until, now),
-            )
+          ? tipId
+            ? timedIn("rem", back, exact, tipId)
+            : timed("rem", back, exact)
           : null,
       ),
     );
@@ -1044,7 +1092,9 @@ function subRow(
     ),
     detailed ? icon("chevron", 16) : null,
   );
-  const status = statusEl(c, v.now);
+  const tipId = `back-${c.name}`;
+  const status = statusEl(c, v.now, detailed ? tipId : undefined);
+  const describedBy = status?.querySelector(".tip") ? tipId : undefined;
   const headParts = [title, isKey ? null : summary(c, v.now), status];
   const head = detailed
     ? h(
@@ -1055,6 +1105,7 @@ function subRow(
           id: `acc-${c.name}`,
           "aria-expanded": String(open),
           "aria-controls": bodyId,
+          "aria-describedby": describedBy,
           "data-key": `acc-${c.name}`,
           click: () => v.onToggleRow(c.name),
         },
