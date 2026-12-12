@@ -313,7 +313,9 @@ describe("runAgySession", () => {
   let logFile: string;
   let events: RunnerEventPost[];
   let warnings: string[];
-  let decide: (request: { toolName?: string }) => "approve" | "deny" | "nobody" | "ended";
+  let decide: (request: {
+    toolName?: string;
+  }) => "approve" | "deny" | "nobody" | "ended";
   let hookRunner: string;
   let denyReason: string | undefined;
 
