@@ -169,6 +169,31 @@ export function hasConnectorSecret(
   return row?.kind === "connector";
 }
 
+/**
+ * The env's secrets among `vars` that output is redacted by: not a plain one, and not a value the
+ * repo rule leaves in the text (`KnownSecrets.isPublic`), as `KnownSecrets.values()` has it.
+ */
+export function redactableSecrets(
+  db: Db | Tx,
+  known: KnownSecrets,
+  envId: EnvironmentId,
+  vars: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const plain = new Set(
+    db
+      .select({ name: secrets.name })
+      .from(secrets)
+      .where(and(eq(secrets.envId, envId), eq(secrets.kind, "plain")))
+      .all()
+      .map((row) => row.name),
+  );
+  return new Map(
+    [...vars].filter(
+      ([name, value]) => !plain.has(name) && !known.isPublic(value),
+    ),
+  );
+}
+
 /** A run's envVars, decrypted; one purged after its TTL is gone. */
 export function openRunEnvVars(
   db: Db,

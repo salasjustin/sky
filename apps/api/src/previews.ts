@@ -26,13 +26,14 @@ import {
   WITH_PACKAGE_MANAGERS,
   WORKTREES_DIR,
 } from "./provision.js";
-import { cut, redact } from "./redact.js";
+import { cut, type KnownSecrets, redact } from "./redact.js";
 import type { BundleInstaller } from "./runner-bundle.js";
 import {
   CONNECTOR_NAMES,
   hasConnectorSecret,
   isReservedName,
   openEnvSecrets,
+  redactableSecrets,
 } from "./secrets.js";
 import {
   clientFor,
@@ -269,6 +270,8 @@ const present = (row: PreviewRow): PresentedPreview => ({
 type Deps = {
   db: Db;
   config: Config;
+  /** Redaction's registered values; its repo rule applies to the app's output too. */
+  secrets: KnownSecrets;
   sprites: SpriteOps;
   ensureBundle: BundleInstaller;
   log: (line: string) => void;
@@ -335,6 +338,7 @@ function unlessAborted<T>(
 export function createPreviews({
   db,
   config,
+  secrets: knownSecrets,
   sprites,
   ensureBundle,
   log,
@@ -391,8 +395,8 @@ export function createPreviews({
   /**
    * What the app's commands get, build and server alike: the environment's secrets and its profile's session
    * variables, in a production environment, never a Claude credential or one of Sky's tokens. `secretValues` are
-   * the secrets alone, what output is redacted by: the session variables are switches and `PORT` a number the
-   * output must keep.
+   * the secrets alone, less the plain ones and repo words, what output is redacted by: the session variables are
+   * switches and `PORT` a number the output must keep.
    */
   function appEnv(envId: EnvironmentId, base: string | null, port: number) {
     const profile = base ? config.baseProfiles[base] : undefined;
@@ -418,7 +422,9 @@ export function createPreviews({
         PORT: String(port),
         NODE_ENV: "production",
       },
-      secretValues: [...secrets.values()],
+      secretValues: [
+        ...redactableSecrets(db, knownSecrets, envId, secrets).values(),
+      ],
     };
   }
 

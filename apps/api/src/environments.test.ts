@@ -1277,7 +1277,7 @@ const ENV_FILES_RM = `rm -f ${REPO_ENV_FILE} ${STORE_ENV_FILE}`;
 /** The variables provisioning's store pull sources. */
 const storeEnv = () => envFileOf(wire, { env: { ENV_FILE: STORE_ENV_FILE } });
 
-type SecretInput = { value: string } | { connector: string };
+type SecretInput = { value: string; plain?: boolean } | { connector: string };
 const githubConnector = { GITHUB_CONNECTOR: { connector: "VPpb7x" } };
 
 /**
@@ -1705,6 +1705,29 @@ test("env secrets that fail to decrypt for the store step are logged and never f
   );
   expect(env).toMatchObject({ status: "ready", failure: null });
   expect(logged.join("\n")).toContain("checking out the store");
+});
+
+test("a store step's failure is logged with a plain setting left in and a value secret hidden", async () => {
+  const { env, logged } = await reprovisionWith(
+    {
+      ...githubConnector,
+      STAGE_NAME: { value: "checkout-staging", plain: true },
+      STAGE_KEY: { value: "stage-key-value-0001" },
+    },
+    "// runner",
+    () => {
+      wire.exec = (argv) =>
+        argv[0] === "bash" && argv[2]?.includes("setup.sh")
+          ? {
+              exitCode: 3,
+              stderr: "setup.sh: checkout-staging rejected stage-key-value-0001",
+            }
+          : { exitCode: 0 };
+    },
+  );
+  expect(env).toMatchObject({ status: "ready", failure: null });
+  expect(logged.join("\n")).toContain("checkout-staging rejected [redacted]");
+  expect(logged.join("\n")).not.toContain("stage-key-value-0001");
 });
 
 test("a store setup.sh that fails is logged and still leaves provisioning ready, with the env file removed", async () => {

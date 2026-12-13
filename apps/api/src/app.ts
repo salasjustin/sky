@@ -176,6 +176,7 @@ export function createApp({
   const previews = createPreviews({
     db,
     config,
+    secrets,
     sprites: spriteOps,
     ensureBundle,
     log,
