@@ -95,20 +95,20 @@ export function statusOf(c: Credential, now: number): Status {
   return { kind: "available" };
 }
 
-/** How full a window reads, rounded to a whole percent; a window whose reset has passed is empty. */
-export function percentOf(window: Window, now: number): number {
+/** How much of a window is left, as a whole percent from 0 to 100; a window whose reset has passed is whole again. */
+export function leftOf(window: Window, now: number): number {
   const reset = window.resetsAt ? Date.parse(window.resetsAt) : null;
-  if (reset !== null && reset <= now) return 0;
-  return Math.round(window.utilization * 100);
+  if (reset !== null && reset <= now) return 100;
+  return Math.min(100, Math.max(0, 100 - Math.round(window.utilization * 100)));
 }
 
-/** How a bar is coloured: ink under 80%, wait at 80% to 99%, fail at 100%. */
-export type Usage = "normal" | "near" | "used";
+/** How a bar is coloured by the share left: red under 20%, orange to 79%, green from 80%. */
+export type Left = "low" | "mid" | "full";
 
-export function usageTone(percent: number): Usage {
-  if (percent >= 100) return "used";
-  if (percent >= 80) return "near";
-  return "normal";
+export function leftTone(left: number): Left {
+  if (left < 20) return "low";
+  if (left < 80) return "mid";
+  return "full";
 }
 
 /** One usage window of an account, labelled as its provider labels it. */
@@ -132,10 +132,12 @@ export function windowsOf(c: Credential): UsageWindow[] {
   ].filter((w) => w !== null);
 }
 
-/** What a screen reader hears for the small summary of a row: each window and its percent. */
+/** What a screen reader hears for the small summary of a row: each window and its share left. */
 export function summaryLabel(c: Credential, now: number): string {
   const windows = windowsOf(c);
   return windows.length === 0
     ? "Usage not reported"
-    : windows.map((w) => `${w.label} ${percentOf(w.window, now)}%`).join(", ");
+    : windows
+        .map((w) => `${w.label} ${leftOf(w.window, now)}% left`)
+        .join(", ");
 }

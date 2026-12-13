@@ -632,10 +632,10 @@ test("every row starts closed, opens on its toggle with aria-expanded, shows its
   const toggle = () => key("acc-default (hi@)") as HTMLElement;
   expect(toggle().getAttribute("aria-expanded")).toBe("false");
   expect(q('[data-name="default (hi@)"]')?.className).toBe("srow");
-  // closed, the row shows its summary: one bar per window, named by its windows and percents
+  // closed, the row shows its summary: one bar per window, named by its windows and what is left
   expect(
     q('[data-name="default (hi@)"] .sum')?.getAttribute("aria-label"),
-  ).toBe("5-hour 63%, 7-day 41%");
+  ).toBe("5-hour 37% left, 7-day 59% left");
   toggle().click();
   expect(toggle().getAttribute("aria-expanded")).toBe("true");
   expect(q('[data-name="default (hi@)"]')?.className).toBe("srow open");
