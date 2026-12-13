@@ -127,7 +127,7 @@ test("usage colour by the share left: 0 and 19 are low, 20 and 79 are mid, 80 an
   expect(leftTone(79)).toBe("mid");
   expect(leftTone(80)).toBe("full");
   expect(leftTone(100)).toBe("full");
-  // 20.4% used rounds to 80% used, which leaves 20: mid
+  // 80.4% used rounds to 80% used, which leaves 20: mid
   expect(leftTone(leftOf(window(0.804), NOW))).toBe("mid");
   expect(leftTone(leftOf(window(0.806), NOW))).toBe("low");
   expect(leftTone(leftOf(window(0.2), NOW))).toBe("full");
