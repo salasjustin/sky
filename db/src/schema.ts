@@ -55,8 +55,8 @@ export const deliveryStatuses = ["pending", "delivered", "failed"] as const;
 // what a run waits on; the CHECK on `kind` spells the same list
 export const requestKinds = ["question", "approval"] as const;
 
-// a stored env value, or a Sprites connector whose connection id the runner gets under the name; the CHECK on `kind` spells the same list
-export const secretKinds = ["value", "connector"] as const;
+// a stored env value, a plain setting (sealed like a value but never hidden from output), or a Sprites connector whose connection id the runner gets under the name; the CHECK on `kind` spells the same list
+export const secretKinds = ["value", "plain", "connector"] as const;
 
 // a pull request's state as GitHub last showed it; no CHECK on `pr_state`, for the same reason as agents.archived_at
 export const pullRequestStates = ["open", "draft", "merged", "closed"] as const;
@@ -525,10 +525,10 @@ export const secrets = sqliteTable(
   (t) => [
     primaryKey({ columns: [t.envId, t.name] }),
     check("secrets_name", envVarName(t.name)),
-    check("secrets_kind", sql`${c(t.kind)} in ('value', 'connector')`),
+    check("secrets_kind", sql`${c(t.kind)} in ('value', 'plain', 'connector')`),
     check(
       "secrets_shape",
-      sql`(${c(t.kind)} = 'value' and ${c(t.connector)} is null
+      sql`(${c(t.kind)} in ('value', 'plain') and ${c(t.connector)} is null
           and ${c(t.ciphertext)} is not null and ${c(t.nonce)} is not null and ${c(t.keyVersion)} is not null)
         or (${c(t.kind)} = 'connector' and ${c(t.connector)} is not null and ${c(t.connector)} <> ''
           and ${c(t.ciphertext)} is null and ${c(t.nonce)} is null and ${c(t.keyVersion)} is null)`,

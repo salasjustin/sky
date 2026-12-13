@@ -371,6 +371,49 @@ test("secret list and delete usage errors exit 2 without a request", async () =>
   }
 });
 
+test("--plain sends the value as plain and prints its kind", async () => {
+  server.use(list, putSecret({ name: "STAGE", kind: "plain" }));
+  const r = await runCli(["secret", "set", "env_1", "STAGE", "--plain"], {
+    stdin: { readAll: async () => "staging\n" },
+  });
+  expect(r.code).toBe(0);
+  expect(puts).toEqual([
+    { path: "env_1/STAGE", body: { value: "staging", plain: true } },
+  ]);
+  expect(r.stdout).toBe("set STAGE (plain)\n");
+});
+
+test("--plain with --connector, or outside secret set, is a usage error with no request", async () => {
+  // the guard's own text: an unknown-option error from strict parsing would also name --plain
+  for (const [argv, message] of [
+    [
+      ["secret", "set", "env_1", "X", "--plain", "--connector=c1"],
+      "--plain and --connector can't be combined",
+    ],
+    [
+      ["secret", "list", "env_1", "--plain"],
+      "--plain only goes with secret set",
+    ],
+  ] as const) {
+    const r = await runCli([...argv]);
+    expect(r.code, argv.join(" ")).toBe(2);
+    expect(r.stderr).toContain(message);
+  }
+  expect(puts).toEqual([]);
+});
+
+test("secret list shows the plain kind", async () => {
+  server.use(
+    list,
+    http.get(`${apiUrl}/v1/environments/:id/secrets`, () =>
+      HttpResponse.json({ data: [{ name: "STAGE", kind: "plain" }] }),
+    ),
+  );
+  const r = await runCli(["secret", "list", "web"]);
+  expect(r.code).toBe(0);
+  expect(r.stdout).toBe("STAGE plain\n");
+});
+
 test("a value on argv is a usage error", async () => {
   for (const argv of [
     ["secret", "set", "env_1", "TOKEN", value],

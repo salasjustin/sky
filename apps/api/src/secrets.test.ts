@@ -1,13 +1,26 @@
 import { SpritesClient } from "@fly/sprites";
 import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
-import type { AgentId, EnvironmentId, RunId } from "@sky/shared";
+import {
+  AGY_CREDENTIAL_SECRETS,
+  type AgentId,
+  BaseProfiles,
+  type EnvironmentId,
+  FX_CREDENTIAL_SECRETS,
+  type RunId,
+  WEBHOOK_SECRET_NAME,
+} from "@sky/shared";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
 import { runEnvVarAad, seal } from "./crypto.js";
 import { KnownSecrets, redact } from "./redact.js";
-import { registerRunEnvVars, secretParts } from "./secrets.js";
+import {
+  CONNECTOR_NAMES,
+  openEnvSecrets,
+  registerRunEnvVars,
+  secretParts,
+} from "./secrets.js";
 import { spriteNameFor } from "./sprites.js";
 import { spritesToken, stubSprites, testConfig } from "./testing/sprites.js";
 
@@ -37,12 +50,12 @@ afterEach(() => {
 const auth = { Authorization: `Bearer ${apiKey}` };
 const json = { ...auth, "Content-Type": "application/json" };
 
-function env(id = "env_secrets"): EnvironmentId {
+function env(id = "env_secrets", repo = "acme/kru"): EnvironmentId {
   db.insert(environments)
     .values({
       id: id as EnvironmentId,
       name: id,
-      repo: "acme/kru",
+      repo,
       setup: "",
       status: "ready",
       spriteName: spriteNameFor(id),
@@ -488,4 +501,199 @@ test("the last of AGY_OAUTH_TOKEN and GEMINI_API_KEY can't be deleted while the 
     .where(eq(environments.id, envId))
     .run();
   expect((await del(envId, "GEMINI_API_KEY")).status).toBe(204);
+});
+
+describe("public repo names and plain settings", () => {
+  const prUrl =
+    "https://github.com/better-giving/better-giving-platform/pull/371";
+  const repo = "better-giving/better-giving-platform";
+  const liveApp = (appConfig = config) => {
+    const known = KnownSecrets.fromConfig(appConfig);
+    const live = createApp({
+      db,
+      config: appConfig,
+      sprites: new SpritesClient(spritesToken),
+      log: () => {},
+      nudgeDeliveries: () => {},
+      secrets: known,
+    });
+    const set = (envId: string, name: string, body: unknown) =>
+      live.request(`/v1/environments/${envId}/secrets/${name}`, {
+        method: "PUT",
+        headers: json,
+        body: JSON.stringify(body),
+      });
+    return { known, set, live };
+  };
+
+  test("a value secret that is part of the repo name stays in the text, and one that is not is hidden with its escaped forms", async () => {
+    const envId = env("env_public", repo);
+    const { known, set } = liveApp();
+    expect((await set(envId, "ORG", { value: "better-giving" })).status).toBe(
+      200,
+    );
+    const stage = 'stage "x"/y';
+    expect((await set(envId, "STAGE", { value: stage })).status).toBe(200);
+    expect(redact(prUrl, known.values())).toBe(prUrl);
+    expect(redact('{"cwd":"better-giving-platform"}', known.values())).toBe(
+      '{"cwd":"better-giving-platform"}',
+    );
+    expect(redact(`say ${stage}`, known.values())).toBe("say [redacted]");
+    expect(redact(JSON.stringify({ t: stage }), known.values())).toBe(
+      '{"t":"[redacted]"}',
+    );
+    // a restart keeps the rule: the repos come from the stored environments
+    const restarted = liveApp().known;
+    expect(redact(prUrl, restarted.values())).toBe(prUrl);
+    expect(restarted.values()).toContain(stage);
+  });
+
+  test("the repo rule matches whole words only: partial words and other separators stay hidden, other case and whole runs are public", async () => {
+    const envId = env("env_words", repo);
+    const { known, set } = liveApp();
+    const hidden = [
+      "better-givin",
+      "giving-plat",
+      "platformx",
+      "better_giving",
+    ];
+    const exposed = ["BETTER-GIVING", "Giving-Platform", repo];
+    for (const [i, value] of [...hidden, ...exposed].entries()) {
+      expect((await set(envId, `WORD_${i}`, { value })).status).toBe(200);
+    }
+    const scrubbed = known.values();
+    for (const value of hidden) expect(scrubbed).toContain(value);
+    for (const value of exposed) expect(scrubbed).not.toContain(value);
+  });
+
+  test("a plain value reaches the run's environment, lists as plain and never joins redaction", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    const slug = "checkout-staging";
+    const res = await set(envId, "STAGE_NAME", { value: slug, plain: true });
+    expect(await res.json()).toEqual({ name: "STAGE_NAME", kind: "plain" });
+    expect(known.values()).not.toContain(slug);
+    expect(redact(`deploy ${slug}`, known.values())).toBe(`deploy ${slug}`);
+    expect(
+      openEnvSecrets(db, config.secretEncryptionKey, envId).get("STAGE_NAME"),
+    ).toBe(slug);
+    expect((await list(envId)).body).toEqual({
+      data: [{ name: "STAGE_NAME", kind: "plain" }],
+    });
+    const sealed = rawSecrets()[0]?.ciphertext;
+    expect(sealed).toBeInstanceOf(Buffer);
+    const leaked = Buffer.from(sealed as Buffer).includes(slug);
+    expect(leaked, "sealed at rest").toBe(false);
+    // a restart doesn't register it
+    expect(liveApp().known.values()).not.toContain(slug);
+  });
+
+  test("switching a name between value and plain adds and removes it from redaction", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    const slug = "checkout-staging";
+    await set(envId, "STAGE_NAME", { value: slug });
+    expect(known.values()).toContain(slug);
+    await set(envId, "STAGE_NAME", { value: slug, plain: true });
+    expect(known.values()).not.toContain(slug);
+    expect((await list(envId)).body).toEqual({
+      data: [{ name: "STAGE_NAME", kind: "plain" }],
+    });
+    await set(envId, "STAGE_NAME", { value: slug });
+    expect(known.values()).toContain(slug);
+    expect((await list(envId)).body).toEqual({
+      data: [{ name: "STAGE_NAME", kind: "value" }],
+    });
+  });
+
+  test("a name reset as plain to a different string keeps its old value hidden until a restart", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    const old = "sk-old-live-value-0001";
+    await set(envId, "STAGE_NAME", { value: old });
+    await set(envId, "STAGE_NAME", { value: "checkout-staging", plain: true });
+    expect(known.values()).toContain(old);
+    expect(known.values()).not.toContain("checkout-staging");
+    expect(liveApp().known.values()).not.toContain(old);
+  });
+
+  test("a value set twice then made plain keeps the earlier value hidden, and unhides the one it now holds under every key", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    const earlier = "earlier-staging";
+    const slug = "checkout-staging";
+    await set(envId, "STAGE_NAME", { value: earlier });
+    await set(envId, "STAGE_NAME", { value: slug });
+    await set(envId, "STAGE_NAME", { value: slug });
+    await set(envId, "STAGE_NAME", { value: slug, plain: true });
+    expect(known.values()).toContain(earlier);
+    expect(known.values()).not.toContain(slug);
+    expect(redact(`deploy ${slug}`, known.values())).toBe(`deploy ${slug}`);
+  });
+
+  test("plain is refused with a connector and on a credential Sky reads", async () => {
+    const envId = env();
+    const { set } = liveApp();
+    const both = await set(envId, "X_NAME", { connector: "c1", plain: true });
+    expect(both.status).toBe(400);
+    for (const name of new Set([
+      ...AGY_CREDENTIAL_SECRETS,
+      ...FX_CREDENTIAL_SECRETS,
+      ...CONNECTOR_NAMES,
+      WEBHOOK_SECRET_NAME,
+    ])) {
+      const res = await set(envId, name, { value: "abcdefgh", plain: true });
+      expect(res.status, name).toBe(400);
+      expect(
+        ((await res.json()) as { error: { code: string } }).error.code,
+      ).toBe("plain_refused");
+    }
+    expect(rawSecrets()).toEqual([]);
+  });
+
+  test("plain is refused on a secret a base profile's MCP server reads", async () => {
+    const envId = env();
+    const baseProfiles = BaseProfiles.parse({
+      main: {
+        mcpServers: {
+          doop: { url: "https://doop.test/mcp", headers: { Key: "DOOP_KEY" } },
+          local: { command: "doop", env: { TOKEN: "LOCAL_TOKEN" } },
+        },
+      },
+    });
+    const { set } = liveApp({ ...config, baseProfiles });
+    for (const name of ["DOOP_KEY", "LOCAL_TOKEN"]) {
+      const res = await set(envId, name, { value: "abcdefgh", plain: true });
+      expect(res.status, name).toBe(400);
+    }
+    expect(rawSecrets()).toEqual([]);
+  });
+
+  test("a plain secret a base profile's MCP server now reads is hidden after a restart", async () => {
+    const envId = env();
+    const stored = liveApp();
+    const res = await stored.set(envId, "DOOP_KEY", {
+      value: "abcdefgh",
+      plain: true,
+    });
+    expect(res.status).toBe(200);
+    expect(liveApp().known.values()).not.toContain("abcdefgh");
+    const baseProfiles = BaseProfiles.parse({
+      main: {
+        mcpServers: {
+          doop: { url: "https://doop.test/mcp", headers: { Key: "DOOP_KEY" } },
+        },
+      },
+    });
+    const restarted = liveApp({ ...config, baseProfiles }).known;
+    expect(restarted.values()).toContain("abcdefgh");
+  });
+
+  test("a plain value equal to a connector's id doesn't unhide the id", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    await set(envId, "GH_CONN", { connector: "conn-id-0001" });
+    await set(envId, "GH_CONN", { value: "conn-id-0001", plain: true });
+    expect(known.values()).toContain("conn-id-0001");
+  });
 });

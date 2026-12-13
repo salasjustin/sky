@@ -157,6 +157,10 @@ sky secret set web NPM_TOKEN < token.txt
 
 Stores a secret on an environment; on a terminal it prompts without echo. `sky --help` lists the options, the config file location, and exit codes.
 
+**What redaction hides.** Sky replaces every stored secret value, and the token shapes it knows (`sk-…`, `ghp_…`, `eyJ…` and the rest), with `[redacted]` wherever they appear in a run's events, logs and API responses, on every environment. The one exception is a repo name: an environment's repo is stored as `owner/name`, and its owner, its name, `owner/name` and any word-run of them (`better-giving-platform` also gives `giving-platform`), compared ignoring case, are public. A secret that equals one of them stays stored and still reaches runs, but is left in the text, so a pull request link reads `https://github.com/acme/acme-app/pull/1` whole. The set follows environments as they are created, applied with a new repo and deleted, so a value that stops matching is hidden again without a restart.
+
+**`--plain`.** Ordinary settings that aren't credentials (a project slug, an app name, a stage, a URL with no credential in it) don't belong among hidden values, since a short common word replaced in every sentence makes output unreadable. Store them with `sky secret set <env> <NAME> --plain` (`{"value": "...", "plain": true}` over REST): the value is sealed at rest and reaches a run's environment like any secret, but is never hidden, and `sky secret list` shows its kind as `plain`. Setting a name again with or without `--plain` switches its kind. `--plain` can't go with `--connector`, and is refused for the credentials Sky itself reads (`AGY_OAUTH_TOKEN`, `GEMINI_API_KEY`, `AI_GATEWAY_API_KEY`, `FX_GOOGLE_AUTH_JSON`, `GITHUB_CONNECTOR`, `GITHUB_GATEWAY_URL` (its URL can carry a credential), `SKY_WEBHOOK_SECRET` (it signs the environment's webhook), and any secret a base profile's MCP server reads). Never store a key, token or password as plain. Launch `envVars` are always hidden, apart from the repo-name rule.
+
 ```
 sky secret list web             # names and kinds; values are never printed
 sky secret delete web NPM_TOKEN

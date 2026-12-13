@@ -38,15 +38,28 @@ const help = (io: Io) => `Usage:
   sky apply <env.yaml> [options]
       Create or update the environment env.yaml describes, wait until it's
       provisioned, and write sky-lock.json beside env.yaml.
-  sky secret set <env> <NAME> [--connector=<connection id>|-] [options]
+  sky secret set <env> <NAME> [--plain|--connector=<connection id>|-] [options]
       Store a secret on an environment (<env> is its id or name). The value
       is read from stdin, or prompted for without echo on a terminal. With
       --connector, agents get the Sprites connection id as $NAME instead;
       --connector=- reads that id the same way as a value, so it never
       shows in the process list.
+      Sky hides a secret's value wherever it appears in a run's output,
+      events and logs, on every environment, except a repo name: the owner,
+      the repo name, owner/name or any part of one of them, of any
+      environment's repo, is never hidden. A word that is not a credential
+      (a slug, an app name, a stage, a URL with no credential in it) should
+      be stored with --plain: it is sealed at rest and reaches runs like any
+      secret, but its value is not hidden from output. Never use --plain
+      for a key, token or password. Setting a name again with or without
+      --plain switches its kind. --plain can't go with --connector or on a
+      credential Sky itself reads: AGY_OAUTH_TOKEN, GEMINI_API_KEY,
+      AI_GATEWAY_API_KEY, FX_GOOGLE_AUTH_JSON, SKY_WEBHOOK_SECRET,
+      GITHUB_CONNECTOR, GITHUB_GATEWAY_URL and any secret a base profile's
+      MCP server reads.
   sky secret list <env> [options]
-      Print "<NAME> <kind>" per secret, kind being value or connector.
-      Values are never printed.
+      Print "<NAME> <kind>" per secret, kind being value, plain or
+      connector. Values are never printed.
   sky secret delete <env> <NAME> [options]
       Remove a secret from an environment.
   sky env list [options]
@@ -481,6 +494,7 @@ async function runSecret(args: string[], io: Io): Promise<number> {
   const { values, positionals } = parse(args, {
     ...commonOptions,
     connector: { type: "string" },
+    plain: { type: "boolean" },
   });
   if (values.help) {
     io.stdout(help(io));
@@ -497,6 +511,15 @@ async function runSecret(args: string[], io: Io): Promise<number> {
   }
   if (sub !== "set" && values.connector !== undefined) {
     throw new UsageError("--connector only goes with secret set", true);
+  }
+  if (sub !== "set" && values.plain === true) {
+    throw new UsageError("--plain only goes with secret set", true);
+  }
+  if (values.plain === true && values.connector !== undefined) {
+    throw new UsageError(
+      "--plain and --connector can't be combined: a connection id is always hidden",
+      true,
+    );
   }
   if (sub === "list") {
     if (envRef === undefined || name !== undefined) {
@@ -522,7 +545,14 @@ async function runSecret(args: string[], io: Io): Promise<number> {
     );
   }
   return await withApi(values, io, (api, out) =>
-    secretSet(envRef, name, values.connector, api, io, out),
+    secretSet(
+      envRef,
+      name,
+      { connector: values.connector, plain: values.plain === true },
+      api,
+      io,
+      out,
+    ),
   );
 }
 

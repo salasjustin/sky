@@ -84,14 +84,17 @@ export async function secretDelete(
 export async function secretSet(
   envRef: string,
   name: string,
-  connector: string | undefined,
+  { connector, plain }: { connector?: string | undefined; plain?: boolean },
   api: Api,
   io: Io,
   out: Output,
 ): Promise<number> {
   const body =
     connector === undefined
-      ? { value: await readValue(name, io) }
+      ? {
+          value: await readValue(name, io),
+          ...(plain === true ? { plain: true } : {}),
+        }
       : {
           connector:
             connector === CONNECTOR_FROM_STDIN
@@ -103,7 +106,7 @@ export async function secretSet(
   const result = await api.putSecret(envId, name, body);
   out.result(
     result,
-    `set ${name} (${"value" in body ? "value" : "connector"})`,
+    `set ${name} (${"value" in body ? (plain === true ? "plain" : "value") : "connector"})`,
   );
   return 0;
 }

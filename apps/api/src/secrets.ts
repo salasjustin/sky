@@ -3,9 +3,12 @@ import { type Db, environments, runEnvVars, runs, secrets } from "@sky/db";
 import {
   AGY_CREDENTIAL_SECRETS,
   AGY_OAUTH_SECRET,
+  type BaseProfiles,
   EnvironmentId,
+  FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
   type RunId,
+  WEBHOOK_SECRET_NAME,
 } from "@sky/shared";
 import { and, asc, eq, isNotNull, lte, notInArray } from "drizzle-orm";
 import type { Context } from "hono";
@@ -79,10 +82,38 @@ export const reservedName = (c: Context, name: string) =>
 const envSecretKey = (envId: string, name: string, nonce: Buffer) =>
   `${envSecretAad(envId, name)}:${nonce.toString("hex")}`;
 
+// `plain` stores the value like any other, but it is never hidden from output
 const SecretInput = z.union([
-  z.strictObject({ value: z.string().min(1) }),
+  z.strictObject({ value: z.string().min(1), plain: z.boolean().optional() }),
   z.strictObject({ connector: z.string().min(1) }),
 ]);
+
+/** Names Sky itself reads as a credential: they are always hidden, so `plain` is refused for them. */
+const credentialNames: ReadonlySet<string> = new Set([
+  ...AGY_CREDENTIAL_SECRETS,
+  ...FX_CREDENTIAL_SECRETS,
+  FX_GOOGLE_AUTH_SECRET,
+  AGY_OAUTH_SECRET,
+  WEBHOOK_SECRET_NAME,
+  // the gateway URL can carry a credential in its userinfo
+  ...CONNECTOR_NAMES,
+]);
+
+/** The env secrets a base profile's MCP servers read their `env` and `headers` values from. */
+const mcpSecretNames = (profiles: BaseProfiles): ReadonlySet<string> => {
+  const names = new Set<string>();
+  for (const profile of Object.values(profiles)) {
+    for (const server of Object.values(profile.mcpServers)) {
+      const refs = "env" in server ? server.env : server.headers;
+      for (const name of Object.values(refs)) names.add(name);
+    }
+  }
+  return names;
+};
+
+/** Names always hidden, whatever kind a stored row holds: one stored plain before it was refused. */
+const hiddenNames = (profiles: BaseProfiles): ReadonlySet<string> =>
+  new Set([...credentialNames, ...mcpSecretNames(profiles)]);
 
 type SecretRow = typeof secrets.$inferSelect;
 
@@ -155,6 +186,34 @@ export function hasConnectorSecret(
     .where(and(eq(secrets.envId, envId), eq(secrets.name, name)))
     .get();
   return row?.kind === "connector";
+}
+
+/**
+ * The env's secrets among `vars` that output is redacted by: not a plain one, and not a value the
+ * repo rule leaves in the text (`KnownSecrets.isPublic`), as `KnownSecrets.values()` has it.
+ */
+export function redactableSecrets(
+  db: Db | Tx,
+  known: KnownSecrets,
+  envId: EnvironmentId,
+  vars: ReadonlyMap<string, string>,
+  profiles: BaseProfiles,
+): Map<string, string> {
+  const hidden = hiddenNames(profiles);
+  const plain = new Set(
+    db
+      .select({ name: secrets.name })
+      .from(secrets)
+      .where(and(eq(secrets.envId, envId), eq(secrets.kind, "plain")))
+      .all()
+      .map((row) => row.name),
+  );
+  return new Map(
+    [...vars].filter(
+      ([name, value]) =>
+        (!plain.has(name) || hidden.has(name)) && !known.isPublic(value),
+    ),
+  );
 }
 
 /** A run's envVars, decrypted; one purged after its TTL is gone. */
@@ -320,17 +379,29 @@ export function purgeExpiredEnvVars(
   }
 }
 
-/** Registers every stored env value secret, connector secret's id and held run envVar with redaction. */
+/**
+ * Registers every stored env value secret (not a plain one), connector secret's id and held run envVar
+ * with redaction, and every environment's repo as public.
+ */
 export function registerStoredValues(
   db: Db,
   key: Buffer,
   known: KnownSecrets,
+  profiles: BaseProfiles,
 ): void {
+  for (const row of db
+    .select({ id: environments.id, repo: environments.repo })
+    .from(environments)
+    .all()) {
+    known.setRepo(row.id, row.repo);
+  }
+  const hidden = hiddenNames(profiles);
   const values = db
     .select()
     .from(secrets)
     .where(isNotNull(secrets.ciphertext))
-    .all();
+    .all()
+    .filter((row) => row.kind === "value" || hidden.has(row.name));
   for (const row of values) {
     const sealed = sealedOf(row);
     addWithParts(
@@ -405,6 +476,16 @@ export function secretRoutes() {
       }
       if (isReservedName(name)) return reservedName(c, name);
       const input = c.req.valid("json");
+      const plain = "value" in input && input.plain === true;
+      const hidden = hiddenNames(c.var.config.baseProfiles);
+      if (plain && hidden.has(name)) {
+        return apiError(
+          c,
+          400,
+          "plain_refused",
+          `${name} is a credential sky reads, so it is always hidden; store it without plain`,
+        );
+      }
       const db = c.var.db;
       if (!envExists(db, id)) return apiError(c, 404, "not_found", notFound);
       const sealed =
@@ -416,7 +497,11 @@ export function secretRoutes() {
             )
           : null;
       const fields = sealed
-        ? { kind: "value" as const, connector: null, ...sealed }
+        ? {
+            kind: plain ? ("plain" as const) : ("value" as const),
+            connector: null,
+            ...sealed,
+          }
         : {
             kind: "connector" as const,
             connector: "connector" in input ? input.connector : null,
@@ -433,7 +518,11 @@ export function secretRoutes() {
         })
         .returning()
         .get();
-      if (sealed && "value" in input) {
+      if (plain && "value" in input) {
+        // only this value stops being hidden: a different one set before stays scrubbed until a
+        // restart, like a deleted one, as a run started with it still holds it
+        c.var.secrets.removeValue(`${envSecretAad(id, name)}:`, input.value);
+      } else if (sealed && "value" in input) {
         addWithParts(
           c.var.secrets,
           envSecretKey(id, name, sealed.nonce),

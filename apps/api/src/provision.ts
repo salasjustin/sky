@@ -16,7 +16,11 @@ import { liveEvents } from "./live-events.js";
 import { type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import { cloneUrl } from "./remote.js";
 import type { BundleInstaller } from "./runner-bundle.js";
-import { hasConnectorSecret, openEnvSecrets } from "./secrets.js";
+import {
+  hasConnectorSecret,
+  openEnvSecrets,
+  redactableSecrets,
+} from "./secrets.js";
 import { createSemaphore } from "./semaphore.js";
 import {
   baseSpriteLabels,
@@ -534,11 +538,11 @@ export function createProvisioner({
       sprite: string,
       profile: BaseProfile | undefined,
     ): Promise<void> => {
-      let stored = new Map<string, string>();
+      let known: string[] = [];
       try {
         if (!profile?.storeRepo) return;
         if (!hasConnectorSecret(db, envId, "GITHUB_CONNECTOR")) return;
-        stored = openEnvSecrets(db, secretEncryptionKey, envId);
+        const stored = openEnvSecrets(db, secretEncryptionKey, envId);
         // the runner's own off switches, `KRU_NO_STORE_SYNC` being the earlier name, read from the same env on every run
         if (
           stored.get("SKY_NO_STORE_SYNC") ||
@@ -546,7 +550,14 @@ export function createProvisioner({
         ) {
           return;
         }
-        const known = secretValues(stored);
+        const redactable = redactableSecrets(
+          db,
+          secrets,
+          envId,
+          stored,
+          baseProfiles,
+        );
+        known = secretValues(redactable);
         await ensureBundle(sprite, `provision-${envId}`);
         await writeSpriteFile(
           sprites,
@@ -580,7 +591,7 @@ export function createProvisioner({
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         log(
-          `checking out the store in ${sprite} failed: ${redact(detail, [...secrets.values(), ...secretValues(stored)])}`,
+          `checking out the store in ${sprite} failed: ${redact(detail, [...secrets.values(), ...known])}`,
         );
       }
     };

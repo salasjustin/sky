@@ -24,6 +24,7 @@ import {
   PRUNE_TRASH,
   TRASH_KEEP,
 } from "./provision.js";
+import { KnownSecrets, redact } from "./redact.js";
 import { spriteNameFor } from "./sprites.js";
 import {
   envFileOf,
@@ -38,16 +39,20 @@ const apiKey = "k".repeat(40);
 let db: Db;
 let app: ReturnType<typeof createApp>;
 let wire: SpritesWire;
+let known: KnownSecrets;
 beforeEach(() => {
   db = openDb(":memory:");
   migrate(db);
   wire = stubSprites();
+  const config = testConfig({ baseProfiles: profiles });
+  known = KnownSecrets.fromConfig(config);
   app = createApp({
     db,
-    config: testConfig({ baseProfiles: profiles }),
+    config,
     sprites: new SpritesClient(spritesToken),
     log: () => {},
     nudgeDeliveries: () => {},
+    secrets: known,
   });
 });
 afterEach(() => {
@@ -1272,7 +1277,7 @@ const ENV_FILES_RM = `rm -f ${REPO_ENV_FILE} ${STORE_ENV_FILE}`;
 /** The variables provisioning's store pull sources. */
 const storeEnv = () => envFileOf(wire, { env: { ENV_FILE: STORE_ENV_FILE } });
 
-type SecretInput = { value: string } | { connector: string };
+type SecretInput = { value: string; plain?: boolean } | { connector: string };
 const githubConnector = { GITHUB_CONNECTOR: { connector: "VPpb7x" } };
 
 /**
@@ -1700,6 +1705,30 @@ test("env secrets that fail to decrypt for the store step are logged and never f
   );
   expect(env).toMatchObject({ status: "ready", failure: null });
   expect(logged.join("\n")).toContain("checking out the store");
+});
+
+test("a store step's failure is logged with a plain setting left in and a value secret hidden", async () => {
+  const { env, logged } = await reprovisionWith(
+    {
+      ...githubConnector,
+      STAGE_NAME: { value: "checkout-staging", plain: true },
+      STAGE_KEY: { value: "stage-key-value-0001" },
+    },
+    "// runner",
+    () => {
+      wire.exec = (argv) =>
+        argv[0] === "bash" && argv[2]?.includes("setup.sh")
+          ? {
+              exitCode: 3,
+              stderr:
+                "setup.sh: checkout-staging rejected stage-key-value-0001",
+            }
+          : { exitCode: 0 };
+    },
+  );
+  expect(env).toMatchObject({ status: "ready", failure: null });
+  expect(logged.join("\n")).toContain("checkout-staging rejected [redacted]");
+  expect(logged.join("\n")).not.toContain("stage-key-value-0001");
 });
 
 test("a store setup.sh that fails is logged and still leaves provisioning ready, with the env file removed", async () => {
@@ -3343,3 +3372,24 @@ test.each(pulls)(
     expect(gate.most()).toBe(2);
   },
 );
+
+test("the public repo names follow environment create, a repo change and delete", async () => {
+  const hidden = (word: string) =>
+    redact(`see ${word}`, known.values()) !== `see ${word}`;
+  known.add("SLUG", "acme-widgets");
+  expect(hidden("acme-widgets")).toBe(true);
+
+  const id = await ready({ ...kru, repo: "acme/acme-widgets" });
+  expect(hidden("acme-widgets")).toBe(false);
+
+  expect((await patch(id, { repo: "acme/other" })).status).toBe(202);
+  await settled(id);
+  expect(hidden("acme-widgets")).toBe(true);
+
+  expect((await patch(id, { repo: "acme/acme-widgets" })).status).toBe(202);
+  await settled(id);
+  expect(hidden("acme-widgets")).toBe(false);
+
+  expect((await del(id)).status).toBe(204);
+  expect(hidden("acme-widgets")).toBe(true);
+});

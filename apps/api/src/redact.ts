@@ -27,6 +27,8 @@ const tokenPatterns = [
 /** The exact secret values this process holds, which `redact` scrubs wherever they appear. */
 export class KnownSecrets {
   readonly #values = new Map<string, string>();
+  // each environment's lowercased `owner/name`
+  readonly #repos = new Map<string, string>();
 
   static fromConfig(
     config: Pick<
@@ -89,10 +91,56 @@ export class KnownSecrets {
     }
   }
 
+  /** Drops the values equal to `value` registered under a name that starts with `prefix`, keeping the rest. */
+  removeValue(prefix: string, value: string): void {
+    for (const [name, held] of this.#values) {
+      // a connector's id is always hidden, so its key is never the one dropped
+      if (name.includes(":connector:")) continue;
+      if (name.startsWith(prefix) && held === value) this.#values.delete(name);
+    }
+  }
+
+  /**
+   * Sets an environment's repo (`owner/name`, or none), whose owner, name and any part of them are public:
+   * a registered value that matches one stays registered but is left in the text by `redact`.
+   */
+  setRepo(envId: string, repo: string | null): void {
+    if (repo === null || repo === "") this.#repos.delete(envId);
+    else this.#repos.set(envId, repo.toLowerCase());
+  }
+
+  removeRepo(envId: string): void {
+    this.#repos.delete(envId);
+  }
+
+  /** Whether `value` is, ignoring case, a part of an environment's repo: whole, or a run of its `/`, `-`, `_`, `.` separated words. */
+  isPublic(value: string): boolean {
+    const wanted = value.toLowerCase();
+    for (const repo of this.#repos.values()) {
+      for (
+        let at = repo.indexOf(wanted);
+        at !== -1;
+        at = repo.indexOf(wanted, at + 1)
+      ) {
+        const end = at + wanted.length;
+        if (
+          (at === 0 || !wordChar.test(repo.charAt(at - 1))) &&
+          (end === repo.length || !wordChar.test(repo.charAt(end)))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** The values `redact` scrubs: every registered value that isn't part of an environment's repo name. */
   values(): string[] {
-    return [...this.#values.values()];
+    return [...this.#values.values()].filter((value) => !this.isPublic(value));
   }
 }
+
+const wordChar = /[0-9a-z]/i;
 
 // the characters Go's `encoding/json` escapes beyond `JSON.stringify`: `&`, `<`, `>`, U+2028 and U+2029
 const goEscapable = new RegExp(

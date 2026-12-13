@@ -1137,12 +1137,17 @@ test("a start refused because the sprite has no URL leaves the running preview r
   await untouched();
 });
 
-function seedSecret(envId: EnvironmentId, name: string, value: string) {
+function seedSecret(
+  envId: EnvironmentId,
+  name: string,
+  value: string,
+  kind: "value" | "plain" = "value",
+) {
   db.insert(secrets)
     .values({
       envId,
       name,
-      kind: "value",
+      kind,
       connector: null,
       ...seal(config.secretEncryptionKey, value, envSecretAad(envId, name)),
     })
@@ -1540,6 +1545,29 @@ test("an app that exits as it starts leaves the preview failed, read back 200 wi
   expect(detail).not.toContain("stripe-value-9f8e7d");
   expect(servicesOf(envId).size).toBe(0);
   expect(authOf(envId)).toEqual({ auth: "sprite" });
+});
+
+test("an app's failed output keeps a plain setting and hides a value secret", async () => {
+  const envId = readyEnv();
+  const agentId = seedAgent(envId);
+  seedSecret(envId, "STAGE_NAME", "checkout-staging", "plain");
+  seedSecret(envId, "STRIPE_KEY", "stripe-value-9f8e7d");
+  wire.serviceEvents = (_, service) =>
+    service === PREVIEW_APP_SERVICE
+      ? [
+          {
+            type: "stderr",
+            data: "checkout-staging refused key stripe-value-9f8e7d\n",
+            timestamp: 1,
+          },
+          { type: "exit", exit_code: 1, timestamp: 2 },
+        ]
+      : [{ type: "complete", timestamp: 1 }];
+  await startedBuilding(agentId);
+  await reaches(agentId, "failed");
+  const detail = (await stateBody(agentId)).body.preview?.detail ?? "";
+  expect(detail).toContain("checkout-staging refused key [redacted]");
+  expect(detail).not.toContain("stripe-value-9f8e7d");
 });
 
 test("an app that never listens fails the preview, read back 200 with the tail of its output", async () => {
