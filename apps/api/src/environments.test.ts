@@ -1720,7 +1720,8 @@ test("a store step's failure is logged with a plain setting left in and a value 
         argv[0] === "bash" && argv[2]?.includes("setup.sh")
           ? {
               exitCode: 3,
-              stderr: "setup.sh: checkout-staging rejected stage-key-value-0001",
+              stderr:
+                "setup.sh: checkout-staging rejected stage-key-value-0001",
             }
           : { exitCode: 0 };
     },
