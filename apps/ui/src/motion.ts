@@ -121,8 +121,12 @@ export function motionHooks(
         once(el.parentElement?.querySelector("svg") ?? null, "icon");
         return;
       }
-      if (el.matches(".pc")) return once(el, "fade");
-      if (el.matches(".left, .rem") && (cause === "tick" || cause === "data"))
+      if (el.matches(".pc") || el.matches(".an")) {
+        // a row's own account line fades on a change; a change from elsewhere flashes the row too
+        if (cause !== "data") return once(el, "fade");
+        if (el.matches(".pc")) return once(el, "fade");
+      }
+      if (el.matches(".lt") && (cause === "tick" || cause === "data"))
         return once(el, "tick");
       const status = el.closest(".srow .stt");
       if (status && (cause === "data" || cause === "tick")) {
@@ -153,7 +157,7 @@ export function motionHooks(
     },
     removing(node) {
       if (!(node instanceof Element)) return false;
-      if (node.matches(".lostwrap, .cfw")) {
+      if (node.matches(".lostwrap, .cfw, .ctlw")) {
         if (quiet) return false;
         leave(node);
         return true;

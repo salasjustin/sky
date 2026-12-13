@@ -11,6 +11,12 @@ export type EnvironmentRow = {
   createdAt: string;
   /** When the status last changed. */
   statusChangedAt?: string;
+  /** The runtime its runs use; null (or absent) is Claude Code. */
+  runtime?: "claude-code" | "codex" | "fx" | "agy" | null;
+  /** The account its runs use: a name, `pool`, or null for the default subscription. */
+  claudeCredential?: string | null;
+  /** Whether the pool may reach API key rows: `api-key` is on, `none` is off. */
+  claudeFallback?: "api-key" | "none";
 };
 
 export type AgentRun = {
@@ -24,6 +30,8 @@ export type AgentRun = {
   errorCode?: string | null;
   /** When the page saw the run begin waiting; the list doesn't carry it. */
   waitingSince?: string;
+  /** The account the run actually ran on; absent until the run's launch has picked one. */
+  claudeCredential?: string | null;
 };
 
 export type AgentRow = {

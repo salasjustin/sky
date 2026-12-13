@@ -40,6 +40,7 @@ type Values = {
   ttl?: string;
   stop?: boolean;
   yaml?: boolean;
+  clear?: boolean;
 };
 /** Makes the command's requests; everything argv can get wrong is already rejected. */
 type Action = (api: Api, io: Io, out: Output) => Promise<number>;

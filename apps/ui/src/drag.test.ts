@@ -313,3 +313,33 @@ test("a finger lifts the row after a 150ms hold without moving; a mouse needs it
     vi.useRealTimers();
   }
 });
+
+test("the placeholder stands as tall as the row it holds the place of, and the lifted card spans the header's name, summary and status", () => {
+  const head = document.createElement("div");
+  head.className = "shd";
+  const acc = document.createElement("button");
+  acc.className = "acc";
+  head.append(acc);
+  list.querySelector('[data-name="c"]')?.prepend(head);
+  vi.spyOn(acc, "getBoundingClientRect").mockReturnValue({
+    top: 300,
+    bottom: 340,
+    height: 40,
+    left: 120,
+    right: 760,
+    width: 640,
+    x: 120,
+    y: 300,
+    toJSON: () => ({}),
+  });
+  down("c", 350);
+  moveTo(300);
+  const lifted = list.querySelector<HTMLElement>(".lift");
+  // it ends at the header's right edge, not the whole row's
+  expect(lifted?.style.width).not.toBe("1024px");
+  expect(lifted?.style.width).toMatch(/^\d+px$/);
+  expect(list.querySelector<HTMLElement>(".ph")?.style.minHeight).toMatch(
+    /^\d+px$/,
+  );
+  up(300, 5000);
+});

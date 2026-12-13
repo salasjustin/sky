@@ -23,6 +23,10 @@ const FILES = new Map([
   ],
   ["sky-light.svg", { file: "sky-light.svg", type: "image/svg+xml" }],
   ["sky-dark.svg", { file: "sky-dark.svg", type: "image/svg+xml" }],
+  // the providers' own marks, in their own colours
+  ["claude.svg", { file: "claude.svg", type: "image/svg+xml" }],
+  ["gemini.svg", { file: "gemini.svg", type: "image/svg+xml" }],
+  ["openai.svg", { file: "openai.svg", type: "image/svg+xml" }],
 ]);
 
 /**

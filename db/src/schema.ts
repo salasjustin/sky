@@ -289,7 +289,7 @@ export const runs = sqliteTable(
     rollup: text({ mode: "json" }).$type<RunRollup>(),
     // names of the env secrets and envVars injected into the run; no CHECK, for the same reason as rollup
     secretNames: text("secret_names", { mode: "json" }).$type<string[]>(),
-    // the Claude credential the launch used, by name ("default", a subscription's name or "api-key"); null before it picks one. No CHECK, for the same reason as rollup
+    // the credential the launch used, by name ("default", a subscription's name or "api-key"; "google" or "gemini-api-key" for an agy run whose environment is assigned one); null before it picks one. No CHECK, for the same reason as rollup
     claudeCredential: text("claude_credential"),
     // the runtime ("claude-code", "codex", "fx" or "agy") the launch ran it on; null before it is resolved. No CHECK, for the same reason as rollup
     runtime: text({ enum: ["claude-code", "codex", "fx", "agy"] }),
@@ -579,6 +579,20 @@ export const claudeWeights = sqliteTable(
     check("claude_weights_weight", sql`${c(t.weight)} between 1 and 100`),
     check("claude_weights_created_at", isoUtc(t.createdAt)),
     check("claude_weights_updated_at", isoUtc(t.updatedAt)),
+  ],
+);
+
+// the day of the month an account renews on; no row means none is on file. Set through the API or the CLI only
+export const credentialRenewals = sqliteTable(
+  "credential_renewals",
+  {
+    credential: text().primaryKey(),
+    day: integer().notNull(),
+    updatedAt: stampedAt("updated_at"),
+  },
+  (t) => [
+    check("credential_renewals_day", sql`${c(t.day)} between 1 and 31`),
+    check("credential_renewals_updated_at", isoUtc(t.updatedAt)),
   ],
 );
 

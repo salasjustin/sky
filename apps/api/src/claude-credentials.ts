@@ -1,15 +1,29 @@
-import { claudeLimits, claudeWeights, type Db } from "@sky/db";
 import {
+  claudeLimits,
+  claudeWeights,
+  credentialRenewals,
+  type Db,
+  environments,
+  secrets,
+} from "@sky/db";
+import {
+  AGY_OAUTH_SECRET,
   API_KEY_CREDENTIAL,
   apiKeyCredential,
   apiKeyNameOf,
   type ClaudeFallback,
   DEFAULT_CLAUDE_CREDENTIAL,
+  type EnvironmentId,
+  GEMINI_API_SECRET,
+  GEMINI_KEY_CREDENTIAL,
+  GOOGLE_CREDENTIAL,
   isApiKeyCredential,
+  isGeminiCredential,
+  isKeyCredential,
   POOL_CREDENTIAL,
   weightForPosition,
 } from "@sky/shared";
-import { eq } from "drizzle-orm";
+import { asc, eq, inArray, sql } from "drizzle-orm";
 import type { Config } from "./config.js";
 import { liveEvents } from "./live-events.js";
 
@@ -91,6 +105,39 @@ export const apiKeyValue = (
     : config.anthropicApiKeys[name];
 };
 
+/** The secret an API key credential is read from. */
+const apiKeySecretOf = (credential: string): string =>
+  credential === API_KEY_CREDENTIAL
+    ? "SKY_ANTHROPIC_API_KEY"
+    : `SKY_ANTHROPIC_API_KEY_${(apiKeyNameOf(credential) ?? "").toUpperCase()}`;
+
+/** Why an environment pinned to the API key `name` can't launch while that key is out of credit. */
+export const pinnedKeyOutOfCredit = (name: string): string =>
+  `this environment is pinned to the Anthropic API key ${JSON.stringify(name)}, which is out of credit (Anthropic answered "Credit balance is too low"); top the key up, then clear its mark with sky claude-credentials clear-credit ${apiKeyNameOf(name)}`;
+
+/**
+ * The key a launch in an environment pinned to the API key `name` runs on. It never moves to another
+ * key: one this server no longer holds, or one out of credit, throws a `ClaudeCredentialError`.
+ */
+export function pinnedKeyAuth(
+  config: Config,
+  credit: ApiKeyCredit,
+  name: string,
+): ClaudeAuth {
+  const key = apiKeyValue(config, name);
+  if (!key) {
+    throw new ClaudeCredentialError(
+      `claude_credential_missing: this server has no ${apiKeySecretOf(name)} for the Anthropic API key ${JSON.stringify(name)} this environment is pinned to`,
+    );
+  }
+  if (credit.outOfCredit(name)) {
+    throw new ClaudeCredentialError(
+      `claude_unavailable: ${pinnedKeyOutOfCredit(name)}`,
+    );
+  }
+  return { kind: "api-key", credential: name, key };
+}
+
 /**
  * The first API key that has credit and isn't in `skip`, by the saved order (`byRank` over `weights`,
  * so with none stored, `apiKeyCredentials`' order); `preferred` goes first when it is held. Undefined
@@ -115,9 +162,54 @@ export function nextApiKey(
   return order.find((c) => !skipped.has(c) && !credit.outOfCredit(c));
 }
 
-/** `default` and unset are the same assignment. */
+/**
+ * `default` and unset are the same assignment, and so is a Google account or key: it serves agy runs
+ * only, and a Claude Code run on an environment that still names one uses the default subscription.
+ */
 export const credentialNameOf = (assigned: string | null) =>
-  assigned ?? DEFAULT_CLAUDE_CREDENTIAL;
+  assigned === null || isGeminiCredential(assigned)
+    ? DEFAULT_CLAUDE_CREDENTIAL
+    : assigned;
+
+/** The environments holding each Google credential's secret, by credential; one nobody holds has no entry. */
+export function geminiHolders(
+  db: Db,
+): Map<string, { id: EnvironmentId; name: string }[]> {
+  const rows = db
+    .select({
+      id: environments.id,
+      name: environments.name,
+      secret: secrets.name,
+    })
+    .from(secrets)
+    .innerJoin(environments, eq(secrets.envId, environments.id))
+    .where(inArray(secrets.name, [AGY_OAUTH_SECRET, GEMINI_API_SECRET]))
+    .orderBy(asc(environments.createdAt), asc(sql`${environments}.rowid`))
+    .all();
+  const held = new Map<string, { id: EnvironmentId; name: string }[]>();
+  for (const [secret, credential] of [
+    [AGY_OAUTH_SECRET, GOOGLE_CREDENTIAL],
+    [GEMINI_API_SECRET, GEMINI_KEY_CREDENTIAL],
+  ] as const) {
+    const holders = rows
+      .filter((r) => r.secret === secret)
+      .map(({ id, name }) => ({ id, name }));
+    if (holders.length > 0) held.set(credential, holders);
+  }
+  return held;
+}
+
+/** The Google credentials some environment holds a secret for: the account first, then the key. */
+export const geminiCredentials = (db: Db): string[] => [
+  ...geminiHolders(db).keys(),
+];
+
+/** Every credential this server can rank: subscriptions, Anthropic API keys, then the Google ones. */
+export const heldCredentials = (config: Config, db: Db): string[] => [
+  ...subscriptionNames(config),
+  ...apiKeyCredentials(config),
+  ...geminiCredentials(db),
+];
 
 /** The subscription names this server holds a token for, the default first. */
 export const subscriptionNames = (config: Config) => [
@@ -133,15 +225,15 @@ export function assignmentProblem(
   if (
     assigned === null ||
     assigned === DEFAULT_CLAUDE_CREDENTIAL ||
-    assigned === POOL_CREDENTIAL
+    assigned === POOL_CREDENTIAL ||
+    // a Google credential is held by the environment's own secret; whether the environment runs agy is the caller's to check
+    isGeminiCredential(assigned)
   ) {
     return undefined;
   }
   if (isApiKeyCredential(assigned)) {
     if (apiKeyValue(config, assigned)) return undefined;
-    return assigned === API_KEY_CREDENTIAL
-      ? "this server has no SKY_ANTHROPIC_API_KEY"
-      : `this server has no SKY_ANTHROPIC_API_KEY_${(apiKeyNameOf(assigned) ?? "").toUpperCase()}`;
+    return `this server has no ${apiKeySecretOf(assigned)}`;
   }
   return Object.hasOwn(config.claudeOauthTokens, assigned)
     ? undefined
@@ -197,13 +289,13 @@ export function credentialWeights(db: Db): Map<string, number> {
 }
 
 /**
- * What a credential weighs: its stored weight, else `DEFAULT_WEIGHT` for a subscription and 0 for an
- * API key, so an unranked key sits below every subscription.
+ * What a credential weighs: its stored weight, else `DEFAULT_WEIGHT` for an account and 0 for a key,
+ * so a key nobody ranked sits below every account. A ranked key weighs what its place says, like any row.
  */
 export const effectiveWeight = (
   credential: string,
   stored: number | undefined,
-): number => stored ?? (isApiKeyCredential(credential) ? 0 : DEFAULT_WEIGHT);
+): number => stored ?? (isKeyCredential(credential) ? 0 : DEFAULT_WEIGHT);
 
 /** What places a credential in the order: see `byRank`. */
 export type Rank = {
@@ -223,7 +315,7 @@ export const rankOf = (
     name,
     weight: effectiveWeight(name, stored),
     stored: stored !== undefined,
-    isKey: isApiKeyCredential(name),
+    isKey: isKeyCredential(name),
   };
 };
 
@@ -251,14 +343,20 @@ export function setWeight(db: Db, credential: string, weight: number): void {
 }
 
 /**
- * Why `order` can't rank this server's credentials: it must name every subscription and API key
- * it holds exactly once. Undefined when it can.
+ * Why `order` can't rank this server's credentials: each name must be a subscription, API key or
+ * Google credential it holds, and appear once; a credential it leaves out keeps its relative place
+ * after the ones named (see `completeOrder`). Undefined when it can.
  */
 export function orderProblem(
   config: Config,
   order: readonly string[],
+  google: readonly string[] = [],
 ): string | undefined {
-  const held = [...subscriptionNames(config), ...apiKeyCredentials(config)];
+  const held = [
+    ...subscriptionNames(config),
+    ...apiKeyCredentials(config),
+    ...google,
+  ];
   const quoted = (names: string[]) =>
     names.map((n) => JSON.stringify(n)).join(", ");
   const repeated = [
@@ -271,21 +369,35 @@ export function orderProblem(
   if (unknown.length > 0) {
     return `the order names ${quoted(unknown)}, which this server holds no credential for; it has: ${held.join(", ")}`;
   }
-  const missing = held.filter((name) => !order.includes(name));
-  if (missing.length > 0) {
-    return `the order leaves out ${quoted(missing)}; list every credential this server holds: ${held.join(", ")}`;
-  }
   return undefined;
 }
 
 /**
- * Ranks credentials top first: the one at index i of n gets `weightForPosition(i, n)`. Written in
- * one transaction, so a reader sees the old order or the new one whole.
+ * The whole order a partial one means: the credentials it names take the top places in that order,
+ * and every credential it leaves out keeps its place relative to the others, after them.
  */
-export function setOrder(db: Db, order: readonly string[]): void {
+export function completeOrder(
+  order: readonly string[],
+  current: readonly string[],
+): string[] {
+  const named = new Set(order);
+  return [...order, ...current.filter((name) => !named.has(name))];
+}
+
+/**
+ * Ranks credentials top first: the one at index i of n gets `weightForPosition(i, n)`. Written in
+ * one transaction, so a reader sees the old order or the new one whole. With `write`, only those
+ * credentials are stored: a credential outside it keeps its place in the order without a weight.
+ */
+export function setOrder(
+  db: Db,
+  order: readonly string[],
+  write?: ReadonlySet<string>,
+): void {
   const updatedAt = new Date().toISOString();
   db.transaction((tx) => {
     order.forEach((credential, index) => {
+      if (write && !write.has(credential)) return;
       const weight = weightForPosition(index, order.length);
       tx.insert(claudeWeights)
         .values({ credential, weight, updatedAt })
@@ -297,6 +409,39 @@ export function setOrder(db: Db, order: readonly string[]): void {
     });
   });
 }
+
+/** The day of the month each account renews on, by credential; one with none on file has no entry. */
+export function renewalDays(db: Db): Map<string, number> {
+  return new Map(
+    db
+      .select({
+        credential: credentialRenewals.credential,
+        day: credentialRenewals.day,
+      })
+      .from(credentialRenewals)
+      .all()
+      .map(({ credential, day }) => [credential, day]),
+  );
+}
+
+/** Stores the day of the month `credential` renews on, replacing one already stored. */
+export function setRenewalDay(db: Db, credential: string, day: number): void {
+  const updatedAt = new Date().toISOString();
+  db.insert(credentialRenewals)
+    .values({ credential, day, updatedAt })
+    .onConflictDoUpdate({
+      target: credentialRenewals.credential,
+      set: { day, updatedAt },
+    })
+    .run();
+}
+
+/** Deletes the stored renewal day; whether there was one. */
+export const clearRenewalDay = (db: Db, credential: string): boolean =>
+  db
+    .delete(credentialRenewals)
+    .where(eq(credentialRenewals.credential, credential))
+    .run().changes > 0;
 
 /** Takes a subscription back to `DEFAULT_WEIGHT`; whether it had one set. */
 export function clearWeight(db: Db, credential: string): boolean {
@@ -346,10 +491,10 @@ export function clearLimit(db: Db, credential: string): boolean {
 }
 
 /**
- * The credential a launch in an environment with this assignment runs on. The assigned
- * subscription, unless it is at its usage limit: then an API key with credit, when set and the env
- * allows it. Never another subscription. Throws a `ClaudeCredentialError` naming the reset time
- * when no credential is usable.
+ * The credential a launch in an environment pinned to one account runs on: that subscription, or
+ * that API key whatever the environment's key switch says. A subscription at its usage limit has no
+ * room, and the launch is the Pool's then (see `placedByPool`); asked directly, this throws a
+ * `ClaudeCredentialError` naming the reset time.
  */
 export function resolveClaudeAuth(
   db: Db,
@@ -363,10 +508,8 @@ export function resolveClaudeAuth(
   if (name === POOL_CREDENTIAL) {
     throw new Error("a pool assignment goes through resolvePoolAuth");
   }
-  const weights = credentialWeights(db);
-  if (isApiKeyCredential(name)) {
-    return apiKeyAuth(config, "the environment", credit, name, weights);
-  }
+  // a pinned key is the only key this environment runs on: unset or out of credit, the launch fails
+  if (isApiKeyCredential(name)) return pinnedKeyAuth(config, credit, name);
   const token = tokenOf(config, name);
   if (!token) {
     throw new ClaudeCredentialError(
@@ -375,25 +518,25 @@ export function resolveClaudeAuth(
   }
   const until = limitedUntil(db, name, now);
   if (!until) return { kind: "subscription", credential: name, token };
-  const resets = `resets ${until.toISOString()} (UTC)`;
-  const limited = `claude_unavailable: the Claude credential ${JSON.stringify(name)} is at its usage limit and ${resets}`;
-  if (env.claudeFallback === "none") {
-    throw new ClaudeCredentialError(
-      `${limited}; this environment's API key fallback is off, so launch again after the reset`,
-    );
-  }
-  if (apiKeyCredentials(config).length === 0) {
-    throw new ClaudeCredentialError(
-      `${limited}; this server has no SKY_ANTHROPIC_API_KEY to fall back on, so launch again after the reset`,
-    );
-  }
-  const key = nextApiKey(config, credit, [], undefined, weights);
-  if (!key) {
-    throw new ClaudeCredentialError(
-      `${limited}; the API keys it falls back on are out of credit, so launch again after the reset`,
-    );
-  }
-  return apiKeyAuth(config, "the fallback", credit, key);
+  // a launch whose pinned subscription has no room goes on to the Pool (`resolvePoolAuth`) before this
+  throw new ClaudeCredentialError(
+    `claude_unavailable: the Claude credential ${JSON.stringify(name)} is at its usage limit and resets ${until.toISOString()} (UTC)`,
+  );
+}
+
+/**
+ * Whether a launch in an environment with this assignment is the Pool's to place: it is assigned the
+ * Pool, or its pinned subscription (the default one, for none) is at its usage limit, so the run falls
+ * through to the Pool. An API key pinned directly stays on that key.
+ */
+export function placedByPool(
+  db: Db,
+  env: ClaudeAssignment,
+  now: Date = new Date(),
+): boolean {
+  const name = credentialNameOf(env.claudeCredential);
+  if (name === POOL_CREDENTIAL) return true;
+  return !isApiKeyCredential(name) && limitedUntil(db, name, now) !== undefined;
 }
 
 /** A subscription as a credential, by name; throws when this server holds no token for it. */

@@ -21,6 +21,7 @@ import {
   type RunId,
   type RunStatus,
 } from "@sky/shared";
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import type { AgentPage } from "./agent-list.js";
 import { createApp } from "./app.js";
@@ -233,6 +234,7 @@ test("each agent lists with its env, branch and latest run, newest activity firs
     endedAt: null,
     openRequests: 0,
     errorCode: null,
+    claudeCredential: null,
   });
   expect(p.data[2]?.run).toEqual({
     id: quiet.runIds[0],
@@ -243,6 +245,7 @@ test("each agent lists with its env, branch and latest run, newest activity firs
     endedAt: at(9),
     openRequests: 0,
     errorCode: null,
+    claudeCredential: null,
   });
 });
 
@@ -666,4 +669,15 @@ test("a runs key lists only its own agents; the admin key lists every agent", as
 test("the list needs a valid key", async () => {
   const res = await get("", "nope");
   expect(res.status).toBe(401);
+});
+
+test("a run lists the Claude credential it is on, a name the dashboard shows when it differs from its environment's", async () => {
+  const env = readyEnv("trail");
+  const a = seed(env, { runs: [{ status: "running", createdAt: 5 }] });
+  db.update(runs)
+    .set({ claudeCredential: "work" })
+    .where(eq(runs.id, a.runIds[0] as RunId))
+    .run();
+  const [row] = (await page()).data;
+  expect(row?.run).toMatchObject({ id: a.runIds[0], claudeCredential: "work" });
 });

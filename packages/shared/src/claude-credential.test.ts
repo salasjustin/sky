@@ -6,8 +6,13 @@ import {
   ClaudeCredentialName,
   ClaudeOrderInput,
   ClaudePoolInput,
+  ClaudeRenewalInput,
   ClaudeSubscriptionName,
+  GEMINI_KEY_CREDENTIAL,
+  GOOGLE_CREDENTIAL,
   isApiKeyCredential,
+  isGeminiCredential,
+  isKeyCredential,
   weightForPosition,
 } from "./claude-credential.js";
 import { Environment } from "./environment.js";
@@ -64,7 +69,31 @@ test("an invalid credential name lists every kind of name", () => {
   expect(
     ClaudeCredentialName.safeParse("Default").error?.issues[0]?.message,
   ).toBe(
-    "expected a credential name: a subscription (lowercase letters, digits, _), default, pool, api-key or api-key:<name>",
+    "expected a credential name: a subscription (lowercase letters, digits, _), default, pool, api-key, api-key:<name>, google or gemini-api-key",
+  );
+});
+
+test("the Google credentials are names an environment can be assigned, google is reserved, and the key counts as a key", () => {
+  for (const name of [GOOGLE_CREDENTIAL, GEMINI_KEY_CREDENTIAL]) {
+    expect(ClaudeCredentialName.safeParse(name).success).toBe(true);
+    expect(isGeminiCredential(name)).toBe(true);
+  }
+  expect(ClaudeSubscriptionName.safeParse("google").success).toBe(false);
+  expect(isKeyCredential(GEMINI_KEY_CREDENTIAL)).toBe(true);
+  expect(isKeyCredential("api-key:backup")).toBe(true);
+  expect(isKeyCredential(GOOGLE_CREDENTIAL)).toBe(false);
+  expect(isKeyCredential("personal")).toBe(false);
+});
+
+test("a renewal day is a day of the month, 1 to 31", () => {
+  for (const day of [1, 17, 31]) {
+    expect(ClaudeRenewalInput.safeParse({ day }).success).toBe(true);
+  }
+  for (const day of [0, 32, 1.5, "6"]) {
+    expect(ClaudeRenewalInput.safeParse({ day }).success).toBe(false);
+  }
+  expect(ClaudeRenewalInput.safeParse({ day: 6, extra: 1 }).success).toBe(
+    false,
   );
 });
 

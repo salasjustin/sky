@@ -126,7 +126,7 @@ type Subscription = Rank & {
   room: number;
 };
 
-/** What a pool environment may pick, its subscriptions apart from its API keys. */
+/** What a pool may pick, its subscriptions apart from its API keys, which share one weighted list. */
 type Candidates = { subscriptions: Subscription[]; keys: Rank[] };
 
 /**
@@ -168,21 +168,19 @@ function candidates(
 }
 
 /**
- * The best candidate. With `exhaustFirst` on, the top by `byRank` of subscriptions and keys
- * together, room never asked, so each is used until it is limited. Off, the subscription with the
- * highest weight times room, ties by `byRank`; an API key only when no subscription is left, the
- * top key by `byRank`, wherever the saved order puts it against the subscriptions.
+ * The best candidate of one weighted list, API keys ranked like any row. With `exhaustFirst` on, the
+ * top by `byRank`, room never asked, so each is used until it is limited. Off, the highest weight
+ * times room, ties by `byRank`; a key with credit has all its room, so its weight alone scores it.
  */
 function bestOf(
   { subscriptions, keys }: Candidates,
   exhaustFirst: boolean,
 ): Rank | undefined {
   if (exhaustFirst) return [...subscriptions, ...keys].sort(byRank)[0];
-  const score = (s: Subscription) => s.weight * s.room;
-  return (
-    [...subscriptions].sort((a, b) => score(b) - score(a) || byRank(a, b))[0] ??
-    [...keys].sort(byRank)[0]
-  );
+  const score = (c: Rank & { room?: number }) => c.weight * (c.room ?? 1);
+  return [...subscriptions, ...keys].sort(
+    (a, b) => score(b) - score(a) || byRank(a, b),
+  )[0];
 }
 
 /**
@@ -190,9 +188,9 @@ function bestOf(
  * is stale, limited ones too, so one whose limit has lifted rejoins at once. Of the subscriptions in
  * its pool that aren't limited, and the API keys with credit when the environment's fallback allows
  * them, the best by `bestOf` (a subscription with no weight set weighs 1, a key 0; see `setWeight`,
- * `setOrder`): with `exhaustsFirst` the top-ranked, subscription or key; else the subscription with
- * the highest weight times room, from usage no older than `USAGE_STALE_MS`, and a key only once no
- * subscription is left. One whose token the probe found refused is left out, like a limited one.
+ * `setOrder`): with `exhaustsFirst` the top-ranked, subscription or key; else the highest weight
+ * times room, from usage no older than `USAGE_STALE_MS`, a key counting as all room. One whose token
+ * the probe found refused is left out, like a limited one.
  * With nothing left, an error naming the earliest reset in UTC.
  */
 export async function resolvePoolAuth(
@@ -234,8 +232,7 @@ export async function resolvePoolAuth(
  * limited, whose token the probe didn't find refused, and the API keys with credit when the
  * environment's fallback allows them, less whatever the run's chain has tried, so none is tried
  * twice. The pick is `bestOf`'s, as at launch (see `resolvePoolAuth`): with `exhaustsFirst` the
- * top-ranked; else a subscription by weight times room, from the stored usage with no new probe,
- * and a key only once no subscription is left.
+ * top-ranked; else weight times room, from the stored usage with no new probe.
  */
 export function nextInPool(
   deps: { db: Db; config: Config; usage: UsageProbe; credit?: ApiKeyCredit },

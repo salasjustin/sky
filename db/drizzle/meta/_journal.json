@@ -253,6 +253,13 @@
       "when": 1796968598476,
       "tag": "0035_narrow_tigra",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1797076889868,
+      "tag": "0036_friendly_scalphunter",
+      "breakpoints": true
     }
   ]
 }

@@ -2,6 +2,8 @@ import { fileURLToPath } from "node:url";
 import {
   BaseProfiles,
   DEFAULT_CLAUDE_CREDENTIAL,
+  GEMINI_KEY_CREDENTIAL,
+  GOOGLE_CREDENTIAL,
   POOL_CREDENTIAL,
 } from "@sky/shared";
 import { z } from "zod";
@@ -163,7 +165,11 @@ function namedClaudeTokens(env: Env, pattern: RegExp = NAMED_TOKEN) {
     if (
       !/^[a-z0-9_]{1,64}$/.test(name) ||
       name === DEFAULT_CLAUDE_CREDENTIAL ||
-      name === POOL_CREDENTIAL
+      name === POOL_CREDENTIAL ||
+      // the Google account's credential name; a named API key may still be called google
+      (name === GOOGLE_CREDENTIAL &&
+        pattern !== NAMED_API_KEY &&
+        pattern !== NAMED_API_KEY_EMAIL)
     ) {
       invalid.push(variable);
     } else {
@@ -185,6 +191,11 @@ function accountEmails(env: Env) {
     emails[DEFAULT_CLAUDE_CREDENTIAL] = env.CLAUDE_OAUTH_EMAIL;
   if (env.SKY_ANTHROPIC_API_KEY_EMAIL) {
     emails["api-key"] = env.SKY_ANTHROPIC_API_KEY_EMAIL;
+  }
+  // the Google AI Ultra account agy signs in with, and the label of the Gemini key
+  if (env.SKY_GOOGLE_EMAIL) emails[GOOGLE_CREDENTIAL] = env.SKY_GOOGLE_EMAIL;
+  if (env.SKY_GEMINI_API_KEY_EMAIL) {
+    emails[GEMINI_KEY_CREDENTIAL] = env.SKY_GEMINI_API_KEY_EMAIL;
   }
   return { emails, invalid: [...subscriptions.invalid, ...keys.invalid] };
 }
@@ -269,7 +280,7 @@ export function loadConfig(
   problems.push(
     ...named.invalid.map(
       (variable) =>
-        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is CLAUDE_CODE_OAUTH_TOKEN) or "pool"`,
+        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is CLAUDE_CODE_OAUTH_TOKEN), "pool" or "google" (the Google account's)`,
     ),
   );
   problems.push(
@@ -281,7 +292,7 @@ export function loadConfig(
   problems.push(
     ...emails.invalid.map(
       (variable) =>
-        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is the variable without a name) or "pool"`,
+        `${variable} is invalid: a name is lowercase letters, digits and _ (up to 64), and not "default" (which is the variable without a name) or "pool", nor "google" (the Google account's) for a subscription`,
     ),
   );
   return { ok: false, message: `invalid config: ${problems.join("; ")}` };

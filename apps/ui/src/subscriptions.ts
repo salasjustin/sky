@@ -1,22 +1,44 @@
 export type Window = { utilization: number; resetsAt: string | null };
 
+/** Whose runs an account serves: Claude Code's, or agy's. */
+export type Provider = "claude" | "gemini";
+
 export type Credential = {
   name: string;
   kind: "subscription" | "api-key";
+  /** Whose runs it serves; a server that doesn't say serves Claude Code's. */
+  provider?: Provider;
   /** The account's email; null while the server knows none. */
   email: string | null;
   limitedUntil: string | null;
   outOfCredit: boolean;
   /** Where Sky uses it among every credential, from 1; null from a server that doesn't say. */
   position?: number | null;
-  usage: { fiveHour: Window | null; sevenDay: Window | null } | null;
+  /** The day of the month it renews on; null or absent when none is on file. */
+  renewalDay?: number | null;
+  /** The environments assigned this account. */
+  environments?: { id: string; name: string }[];
+  usage: {
+    fiveHour: Window | null;
+    sevenDay: Window | null;
+    daily?: Window | null;
+  } | null;
 };
 
 /** What `GET /v1/claude-credentials` answers. */
 export type CredentialList = { data: Credential[]; exhaustFirst?: boolean };
 
+export const providerOf = (c: Pick<Credential, "provider">): Provider =>
+  c.provider ?? "claude";
+
+/** The credential the Google account is listed under, and the Gemini API key. */
+const GOOGLE = "google";
+const GEMINI_KEY = "gemini-api-key";
+
 /** "default (hi@)" is shown as it is; an API key reads "API key" or "API key work". */
 export function displayName(c: Pick<Credential, "name" | "kind">) {
+  if (c.name === GOOGLE) return "Google account";
+  if (c.name === GEMINI_KEY) return "Gemini API key";
   if (c.kind !== "api-key") return c.name;
   const named = /^api-key:(.+)$/.exec(c.name)?.[1];
   return named ? `API key ${named}` : "API key";
@@ -25,6 +47,13 @@ export function displayName(c: Pick<Credential, "name" | "kind">) {
 /** How a row names a credential: its account's email, else its name. */
 export const accountName = (c: Pick<Credential, "name" | "kind" | "email">) =>
   c.email ?? displayName(c);
+
+/** The name on a row: an API key with no email shows its own name ("Default" for the plain key), since the tag beside it already says "API key". */
+export function rowName(c: Pick<Credential, "name" | "kind" | "email">) {
+  if (c.kind !== "api-key" || c.email) return accountName(c);
+  if (c.name === GEMINI_KEY) return "Gemini";
+  return /^api-key:(.+)$/.exec(c.name)?.[1] ?? "Default";
+}
 
 /** Every credential in the order Sky uses them: by the server's position, else as listed. */
 export function inOrder(list: Credential[]): Credential[] {
@@ -47,20 +76,13 @@ export function move<T>(order: readonly T[], from: number, to: number): T[] {
   return next;
 }
 
-/** The order split in two: subscriptions, then the API keys used once every subscription is out. */
-export function grouped(order: Credential[]) {
-  return {
-    subscriptions: order.filter((c) => c.kind !== "api-key"),
-    apiKeys: order.filter((c) => c.kind === "api-key"),
-  };
-}
-
 export const sameOrder = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((name, i) => name === b[i]);
 
 export const isLimited = (c: Credential, now: number) =>
   c.limitedUntil !== null && Date.parse(c.limitedUntil) > now;
 
+/** A status shows only when there is one: a row with none is available. */
 export type Status =
   | { kind: "available" }
   | { kind: "limited"; until: number }
@@ -73,24 +95,47 @@ export function statusOf(c: Credential, now: number): Status {
   return { kind: "available" };
 }
 
-/** The heading: the top row's name, which the page sets apart, and the words after it. */
-export function heading(
-  order: Credential[],
-  exhaustFirst: boolean,
-): { name: string | null; rest: string } {
-  const top = order[0];
-  if (!top) return { name: null, rest: "No credentials" };
-  if (exhaustFirst) return { name: accountName(top), rest: " is used first" };
-  // with the switch off an API key is the last resort, wherever it is ranked
-  return top.kind === "api-key"
-    ? { name: null, rest: "Subscriptions are preferred" }
-    : { name: accountName(top), rest: " is preferred" };
+/** How full a window reads, rounded to a whole percent; a window whose reset has passed is empty. */
+export function percentOf(window: Window, now: number): number {
+  const reset = window.resetsAt ? Date.parse(window.resetsAt) : null;
+  if (reset !== null && reset <= now) return 0;
+  return Math.round(window.utilization * 100);
 }
 
-/** The line under the switch, which sits on the top row and so needs no name. */
-export function switchNote(top: Credential, exhaustFirst: boolean) {
-  if (exhaustFirst) return "Used until it's limited, then the next";
-  return top.kind === "api-key"
-    ? "Subscriptions come first, spread by what each has left. API keys are used only once every subscription is out"
-    : "Use is spread by what each has left, and API keys are used only once every subscription is out";
+/** How a bar is coloured: ink under 80%, wait at 80% to 99%, fail at 100%. */
+export type Usage = "normal" | "near" | "used";
+
+export function usageTone(percent: number): Usage {
+  if (percent >= 100) return "used";
+  if (percent >= 80) return "near";
+  return "normal";
+}
+
+/** One usage window of an account, labelled as its provider labels it. */
+export type UsageWindow = {
+  key: "m5" | "m7" | "md";
+  label: string;
+  window: Window;
+};
+
+/**
+ * The windows an account reports, in the order they read; empty when it reports none, which the page
+ * shows as an empty dashed track. An API key has no windows to report.
+ */
+export function windowsOf(c: Credential): UsageWindow[] {
+  if (c.kind === "api-key" || !c.usage) return [];
+  const { fiveHour, sevenDay, daily } = c.usage;
+  return [
+    fiveHour ? { key: "m5" as const, label: "5-hour", window: fiveHour } : null,
+    sevenDay ? { key: "m7" as const, label: "7-day", window: sevenDay } : null,
+    daily ? { key: "md" as const, label: "Daily", window: daily } : null,
+  ].filter((w) => w !== null);
+}
+
+/** What a screen reader hears for the small summary of a row: each window and its percent. */
+export function summaryLabel(c: Credential, now: number): string {
+  const windows = windowsOf(c);
+  return windows.length === 0
+    ? "Usage not reported"
+    : windows.map((w) => `${w.label} ${percentOf(w.window, now)}%`).join(", ");
 }

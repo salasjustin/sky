@@ -2,6 +2,7 @@ import {
   type ClaudeCredentialSummary,
   ClaudeOrderInput,
   ClaudeWeight,
+  RenewalDay,
 } from "@sky/shared";
 import type { AgentCommand } from "./agent.js";
 import { ApiError } from "./api.js";
@@ -51,14 +52,46 @@ const credentialLine = (c: ClaudeCredentialSummary) =>
       ? "-"
       : c.poolEnvironments.map((e) => e.id).join(","),
     c.weight === null ? "-" : `weight=${c.weight}`,
+    c.renewalDay === null ? "-" : `renews=${c.renewalDay}`,
   ].join(" ");
 
 const onOff = (on: boolean) => (on ? "on" : "off");
 
 export const claudeCredentials: AgentCommand = {
-  options: {},
-  prepare(positionals) {
+  options: { clear: { type: "boolean" } },
+  prepare(positionals, values) {
     const [sub, ...rest] = positionals;
+    if (values.clear && sub !== "renewal") {
+      throw new UsageError(
+        "--clear only goes with claude-credentials renewal",
+        true,
+      );
+    }
+    if (sub === "renewal") {
+      const [name, raw, ...extra] = rest;
+      const usage =
+        "claude-credentials renewal takes <name> <day> (a whole number from 1 to 31), or <name> --clear";
+      if (name === undefined || extra.length > 0)
+        throw new UsageError(usage, true);
+      if (values.clear === true) {
+        if (raw !== undefined) throw new UsageError(usage, true);
+        return async (api, _io, out) => {
+          const cleared = await api.clearRenewalDay(name);
+          out.result(cleared, `${cleared.name}: renewal day cleared`);
+          return 0;
+        };
+      }
+      const day = raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (!RenewalDay.safeParse(day).success) throw new UsageError(usage, true);
+      return async (api, _io, out) => {
+        const set = await api.setRenewalDay(name, day);
+        out.result(
+          set,
+          `${set.name}: renews on day ${set.renewalDay} of the month`,
+        );
+        return 0;
+      };
+    }
     if (sub === "clear-credit") {
       const [name, ...extra] = rest;
       if (name === undefined || extra.length > 0) {
@@ -85,7 +118,7 @@ export const claudeCredentials: AgentCommand = {
         extra.length > 0
       ) {
         throw new UsageError(
-          "claude-credentials set-weight takes <name> <weight>: a subscription's name and a whole number from 1 to 100",
+          "claude-credentials set-weight takes <name> <weight>: a credential's name and a whole number from 1 to 100",
           true,
         );
       }
@@ -99,7 +132,7 @@ export const claudeCredentials: AgentCommand = {
       const [name, ...extra] = rest;
       if (name === undefined || extra.length > 0) {
         throw new UsageError(
-          "claude-credentials clear-weight takes <name>: a subscription's name, as sky claude-credentials lists it",
+          "claude-credentials clear-weight takes <name>: a credential's name, as sky claude-credentials lists it",
           true,
         );
       }
@@ -117,7 +150,7 @@ export const claudeCredentials: AgentCommand = {
       if (!parsed.success) {
         throw new UsageError(
           rest.length === 0
-            ? "claude-credentials order takes every credential once, top first"
+            ? "claude-credentials order takes credentials top first, each once"
             : `claude-credentials order: ${parsed.error.issues[0]?.message}`,
           true,
         );
@@ -137,7 +170,7 @@ export const claudeCredentials: AgentCommand = {
           return out.fail(
             err.code,
             out.json ? err.message : `${err.message} (${err.code})`,
-            "sky claude-credentials order takes every credential once, top first, as sky claude-credentials lists them",
+            "sky claude-credentials order takes credentials top first, each once, as sky claude-credentials lists them",
           );
         }
       };
@@ -158,7 +191,7 @@ export const claudeCredentials: AgentCommand = {
     }
     if (sub !== undefined) {
       throw new UsageError(
-        `unknown claude-credentials subcommand '${sub}'; they are clear-credit, set-weight, clear-weight, order and exhaust-first`,
+        `unknown claude-credentials subcommand '${sub}'; they are clear-credit, set-weight, clear-weight, renewal, order and exhaust-first`,
         true,
       );
     }

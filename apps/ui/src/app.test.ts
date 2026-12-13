@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import { type AppDeps, mountApp } from "./app.js";
 import { clock } from "./time.js";
 
@@ -36,6 +43,8 @@ type World = {
   envs: unknown[];
   lanes: unknown[];
   failCreds: boolean;
+  /** Environment writes answer 500 while set. */
+  failEnvWrite: boolean;
   streamOn: boolean;
   pipes: Pipe[];
 };
@@ -78,6 +87,7 @@ function makeWorld(): World {
     envs,
     lanes: [],
     failCreds: false,
+    failEnvWrite: false,
     streamOn: false,
     pipes: [],
     agents: [
@@ -126,6 +136,12 @@ const INFO: Record<string, object> = {
         resetsAt: new Date(NOW + 3 * 24 * 60 * MIN).toISOString(),
       },
     },
+  },
+  default: {
+    kind: "subscription",
+    email: "hi@justinsalas.dev",
+    limitedUntil: null,
+    usage: null,
   },
   proton: { kind: "subscription", limitedUntil: null, usage: null },
   work: {
@@ -179,6 +195,17 @@ function fakeFetch(w: World) {
       if (w.deny.has(path.split("?")[0] ?? path))
         return json({ error: { code: "forbidden", message: "no" } }, 403);
       if (path === "/v1/environments") return json({ data: w.envs });
+      if (path.startsWith("/v1/environments/") && method === "PATCH") {
+        if (w.failEnvWrite)
+          return json({ error: { code: "boom", message: "no" } }, 500);
+        const id = decodeURIComponent(path.slice("/v1/environments/".length));
+        const patch = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (patch.claudeCredential === "default") patch.claudeCredential = null;
+        const at = (w.envs as { id: string }[]).findIndex((e) => e.id === id);
+        const row = { ...(w.envs[at] as object), ...patch };
+        w.envs = w.envs.map((e, i) => (i === at ? row : e));
+        return json(row);
+      }
       if (path.startsWith("/v1/agents?")) return json({ data: w.agents });
       if (path === "/v1/lanes") return json({ data: w.lanes });
       if (path === "/v1/claude-credentials")
@@ -562,17 +589,583 @@ test("the Subscriptions tab lists every credential in the order Sky uses them, t
   click("tab-subscriptions");
   await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
   expect(rowNames()).toEqual(["default (hi@)", "proton", "work", "api-key"]);
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
-  expect(q("h1 span")?.textContent).toBe("justin@better.giving");
+  // the first row says which is used first, so the heading is for a reader only
+  expect(q("h1")?.textContent).toBe("Subscriptions");
+  expect(q("h1")?.className).toBe("sr");
   expect(q('[data-name="default (hi@)"] .nm')?.textContent).toBe(
     "justin@better.giving",
   );
-  expect(q('[data-name="work"] > .stt b')?.textContent).toBe("Limited");
+  expect(q('[data-name="work"] .stt b')?.textContent).toBe("Limited");
   expect(q('[data-name="api-key"]')?.textContent).toContain("Out of credit");
   expect(text()).not.toMatch(/Weight|1st|2nd|Save weights|Use first/);
   expect(grip("proton").getAttribute("aria-label")).toBe(
-    "Move proton, position 2 of 3",
+    "Move proton, position 2 of 4",
   );
+});
+
+test("every row starts closed, opens on its toggle with aria-expanded, shows its details, and closes again; nothing is remembered across a reload", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("tab-subscriptions")).not.toBeNull());
+  click("tab-subscriptions");
+  await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
+  const toggle = () => key("acc-default (hi@)") as HTMLElement;
+  expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  expect(q('[data-name="default (hi@)"]')?.className).toBe("srow");
+  // closed, the row shows its summary: one bar per window, named by its windows and percents
+  expect(
+    q('[data-name="default (hi@)"] .sum')?.getAttribute("aria-label"),
+  ).toBe("5-hour 63%, 7-day 41%");
+  toggle().click();
+  expect(toggle().getAttribute("aria-expanded")).toBe("true");
+  expect(q('[data-name="default (hi@)"]')?.className).toBe("srow open");
+  expect(q('[data-name="default (hi@)"] .use.m5 .lab')?.textContent).toBe(
+    "5-hour",
+  );
+  // one row opening leaves the others as they were
+  expect((key("acc-proton") as HTMLElement).getAttribute("aria-expanded")).toBe(
+    "false",
+  );
+  toggle().click();
+  expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  toggle().click();
+  expect(toggle().getAttribute("aria-expanded")).toBe("true");
+  // a reload starts closed again
+  unmount?.();
+  root.replaceChildren();
+  location.hash = "#/subscriptions";
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("acc-default (hi@)")).not.toBeNull());
+  expect(
+    (key("acc-default (hi@)") as HTMLElement).getAttribute("aria-expanded"),
+  ).toBe("false");
+  expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(
+    "acc-",
+  );
+});
+
+// the environment's subscription control -----------------------------------------
+
+const envWrites = (calls: Call[]) =>
+  calls
+    .filter(
+      (c) => c.path.startsWith("/v1/environments/") && c.method === "PATCH",
+    )
+    .map((c) => ({ path: c.path, body: JSON.parse(String(c.body)) }));
+const radio = (value: string) =>
+  q(`.ctl input[value="${value}"]`) as HTMLInputElement;
+const pick = (value: string) => {
+  const input = radio(value);
+  input.checked = true;
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+};
+
+async function openControl(w = makeWorld()) {
+  w.order = ["default", "proton", "work", "api-key"];
+  const calls = signedIn(w);
+  await vi.waitFor(() => expect(key("env-env_a")).not.toBeNull());
+  click("env-env_a");
+  await vi.waitFor(() => expect(q(".ctl")).not.toBeNull());
+  return { w, calls };
+}
+
+test("an environment's name opens its subscription control, with the default subscription checked when none is set, and Escape closes it and returns focus to the name", async () => {
+  await openControl();
+  expect(key("env-env_a")?.getAttribute("aria-expanded")).toBe("true");
+  expect(q(".ctl")?.getAttribute("aria-label")).toBe(
+    "Subscription for design-system",
+  );
+  expect(
+    [...root.querySelectorAll(".ctl .opt .nm")].map((n) => n.textContent),
+  ).toEqual(["Pool", "hi@justinsalas.dev", "proton", "work", "DefaultAPI key"]);
+  // null is the default subscription, not the pool
+  expect(radio("default").checked).toBe(true);
+  expect(radio("pool").checked).toBe(false);
+  // no pinned line: nothing was chosen
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+  expect(document.activeElement).toBe(radio("default"));
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+  expect(q(".ctl")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+test("each pick writes at once with no Save: the account shows under the name, the control says Saved, and Done closes it", async () => {
+  const { calls } = await openControl();
+  pick("proton");
+  // shown before the answer lands
+  expect(q('[data-env="env_a"] .sub')?.textContent).toBe("proton");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls)).toEqual([
+    { path: "/v1/environments/env_a", body: { claudeCredential: "proton" } },
+  ]);
+  expect(text()).not.toContain("Save ");
+  expect(radio("proton").checked).toBe(true);
+  expect(radio("default").checked).toBe(false);
+  click("control-done");
+  expect(q(".ctl")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+  // the pin stays after the control closes
+  expect(q('[data-env="env_a"] .sub')?.textContent).toBe("proton");
+});
+
+test("Pool and the default subscription are their own writes: pool, and default, which the server stores as null and the control reads back as checked", async () => {
+  const { w, calls } = await openControl();
+  pick("pool");
+  await vi.waitFor(() => expect(envWrites(calls)).toHaveLength(1));
+  expect(radio("pool").checked).toBe(true);
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+  pick("default");
+  await vi.waitFor(() => expect(envWrites(calls)).toHaveLength(2));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeCredential: "pool" },
+    { claudeCredential: "default" },
+  ]);
+  await vi.waitFor(() =>
+    expect((w.envs[0] as { claudeCredential: unknown }).claudeCredential).toBe(
+      null,
+    ),
+  );
+  expect(radio("default").checked).toBe(true);
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+});
+
+test("Pool may use API keys writes the fallback at once: off is none, on is api-key", async () => {
+  const { calls } = await openControl();
+  const sw = () => q('.ctl [role="switch"]');
+  expect(sw()?.getAttribute("aria-checked")).toBe("true");
+  click("pool-keys");
+  expect(sw()?.getAttribute("aria-checked")).toBe("false");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  click("pool-keys");
+  await vi.waitFor(() => expect(envWrites(calls)).toHaveLength(2));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeFallback: "none" },
+    { claudeFallback: "api-key" },
+  ]);
+  expect(sw()?.getAttribute("aria-checked")).toBe("true");
+});
+
+test("a pick that fails goes back to what was checked, says Couldn't save, and Try again writes it once more", async () => {
+  const { w, calls } = await openControl();
+  w.failEnvWrite = true;
+  pick("work");
+  await vi.waitFor(() =>
+    expect(q(".ctl .pf .sd.f")?.textContent).toBe("Couldn't save"),
+  );
+  expect(radio("default").checked).toBe(true);
+  expect(radio("work").checked).toBe(false);
+  expect(q('[data-env="env_a"] .sub')).toBeNull();
+  w.failEnvWrite = false;
+  click("retry-control");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeCredential: "work" },
+    { claudeCredential: "work" },
+  ]);
+  expect(radio("work").checked).toBe(true);
+});
+
+const pressOpt = (value: string, k: string) => {
+  const event = new KeyboardEvent("keydown", {
+    key: k,
+    bubbles: true,
+    cancelable: true,
+  });
+  radio(value).dispatchEvent(event);
+  return event;
+};
+
+test("arrow keys on the options move focus around the group, wrapping, without checking or writing anything", async () => {
+  const { calls } = await openControl();
+  expect(document.activeElement).toBe(radio("default"));
+  expect(pressOpt("default", "ArrowDown").defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(radio("proton"));
+  pressOpt("proton", "ArrowRight");
+  expect(document.activeElement).toBe(radio("work"));
+  pressOpt("work", "ArrowUp");
+  expect(document.activeElement).toBe(radio("proton"));
+  pressOpt("proton", "ArrowLeft");
+  expect(document.activeElement).toBe(radio("default"));
+  pressOpt("default", "ArrowUp");
+  expect(document.activeElement).toBe(radio("pool"));
+  pressOpt("pool", "ArrowUp");
+  expect(document.activeElement).toBe(radio("api-key"));
+  pressOpt("api-key", "ArrowDown");
+  expect(document.activeElement).toBe(radio("pool"));
+  // the focus passed over every option and checked none of them
+  expect(radio("default").checked).toBe(true);
+  expect(radio("proton").checked).toBe(false);
+  expect(envWrites(calls)).toEqual([]);
+});
+
+test("Enter on the checked option writes nothing, and on an unchecked one saves it exactly once", async () => {
+  const { calls } = await openControl();
+  expect(pressOpt("default", "Enter").defaultPrevented).toBe(true);
+  expect(envWrites(calls)).toEqual([]);
+  radio("proton").focus();
+  pressOpt("proton", "Enter");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls)).toEqual([
+    { path: "/v1/environments/env_a", body: { claudeCredential: "proton" } },
+  ]);
+  expect(radio("proton").checked).toBe(true);
+  // Enter on it again is on the checked option now
+  pressOpt("proton", "Enter");
+  expect(envWrites(calls)).toHaveLength(1);
+});
+
+test("Space on an unchecked option is left to the browser's own press and saves exactly once", async () => {
+  const { calls } = await openControl();
+  const space = pressOpt("work", " ");
+  // not taken over: the browser's activation of a radio is what checks it
+  expect(space.defaultPrevented).toBe(false);
+  expect(envWrites(calls)).toEqual([]);
+  radio("work").click();
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(envWrites(calls).map((c) => c.body)).toEqual([
+    { claudeCredential: "work" },
+  ]);
+});
+
+test("after Try again in the control the keyboard is on the option it writes, or on the Pool keys switch", async () => {
+  const { w } = await openControl();
+  w.failEnvWrite = true;
+  pick("work");
+  await vi.waitFor(() =>
+    expect(q(".ctl .pf .sd.f")?.textContent).toBe("Couldn't save"),
+  );
+  key("retry-control")?.focus();
+  w.failEnvWrite = false;
+  click("retry-control");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(document.activeElement).toBe(key("opt-work"));
+
+  w.failEnvWrite = true;
+  click("pool-keys");
+  await vi.waitFor(() =>
+    expect(q(".ctl .pf .sd.f")?.textContent).toBe("Couldn't save"),
+  );
+  key("retry-control")?.focus();
+  w.failEnvWrite = false;
+  click("retry-control");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(document.activeElement).toBe(key("pool-keys"));
+});
+
+/**
+ * Stands in for the stylesheet's 907px breakpoint: `phone` says which side of it the window is on,
+ * and `cross` moves the window across it, telling whoever listens as a browser would.
+ */
+function viewport(phone: boolean) {
+  const listeners = new Set<() => void>();
+  const breakpoint = {
+    get matches() {
+      return phone;
+    },
+    media: "(max-width: 907px)",
+    addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+    removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+  };
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      (query.includes("max-width: 907px")
+        ? breakpoint
+        : {
+            matches: false,
+            media: query,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+          }) as unknown as MediaQueryList,
+  );
+  return {
+    listeners,
+    cross(to: boolean) {
+      phone = to;
+      for (const fn of listeners) fn();
+    },
+  };
+}
+
+/** Elements made inert other than a node on its way out, which `leave()` makes inert itself. */
+const held = () => [...root.querySelectorAll("[inert]:not([data-fx-leave])")];
+
+const pressEscape = () =>
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+
+test("at phone width the sheet is modal: the page behind it is inert while it is open, Escape closes it, and focus returns to the name", async () => {
+  viewport(true);
+  await openControl();
+  const inert = (selector: string) => q(selector)?.hasAttribute("inert");
+  // the header, the pill strip and the rows around the sheet's own row are all out of reach
+  expect(inert(".top")).toBe(true);
+  expect(inert(".strip")).toBe(true);
+  expect(inert('[data-env="env_b"]')).toBe(true);
+  // the sheet, and the branch it sits in, are live
+  expect(q(".ctl")?.closest("[inert]")).toBeNull();
+  expect(inert('[data-env="env_a"]')).toBe(false);
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+  expect(q(".ctl")).toBeNull();
+  expect(root.querySelector("[inert]")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+test("a sheet closing while its exit animation runs leaves the page live and focus on the name", async () => {
+  viewport(true);
+  // as in a browser with the stylesheet, the sheet stays on the page through its exit
+  vi.spyOn(Element.prototype, "getAnimations").mockReturnValue([
+    {} as Animation,
+  ]);
+  await openControl();
+  expect(q(".top")?.hasAttribute("inert")).toBe(true);
+  pressEscape();
+  expect(q(".ctlw[data-fx-leave]")).not.toBeNull();
+  expect(held()).toEqual([]);
+  expect(q("[data-held]")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+test("a pick while the sheet is open keeps the page behind it inert, and Done then lets it all go", async () => {
+  viewport(true);
+  await openControl();
+  pick("proton");
+  await vi.waitFor(() => expect(q(".ctl .pf .sd")?.textContent).toBe("Saved"));
+  expect(q(".top")?.hasAttribute("inert")).toBe(true);
+  expect(q('[data-env="env_b"]')?.hasAttribute("inert")).toBe(true);
+  expect(q(".ctl")?.closest("[inert]")).toBeNull();
+  click("control-done");
+  expect(held()).toEqual([]);
+  expect(q("[data-held]")).toBeNull();
+  expect(document.activeElement).toBe(key("env-env_a"));
+});
+
+test("a press outside the sheet closes it with nothing behind it left inert", async () => {
+  viewport(true);
+  await openControl();
+  document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+  expect(q(".ctl")).toBeNull();
+  expect(held()).toEqual([]);
+  expect(q("[data-held]")).toBeNull();
+});
+
+test("the window widening past the breakpoint with the sheet open lets the page go, and narrowing again holds it", async () => {
+  const width = viewport(true);
+  await openControl();
+  width.cross(false);
+  expect(held()).toEqual([]);
+  expect(q(".ctl")).not.toBeNull();
+  width.cross(true);
+  expect(q(".top")?.hasAttribute("inert")).toBe(true);
+  expect(q(".ctl")?.closest("[inert]")).toBeNull();
+});
+
+test("tearing the page down with the sheet open leaves nothing inert and stops listening for the breakpoint", async () => {
+  const width = viewport(true);
+  await openControl();
+  expect(width.listeners.size).toBe(1);
+  unmount?.();
+  unmount = undefined;
+  expect(root.querySelector("[inert]")).toBeNull();
+  expect(q("[data-held]")).toBeNull();
+  expect(width.listeners.size).toBe(0);
+});
+
+/** The stylesheet's place for the popover against its name, which a slide is added to. */
+function popoverLeft(px: number) {
+  const style = document.createElement("style");
+  style.textContent = `.ctl { position: absolute; left: ${px}px; }`;
+  document.head.append(style);
+  onTestFinished(() => style.remove());
+}
+
+/** Makes `.ctl` and its row's box stand where the test says, whatever the layout engine would do. */
+function placeAt(ctl: DOMRect | object, trigger: DOMRect | object) {
+  const rect = (r: object) => ({ x: 0, y: 0, toJSON: () => ({}), ...r });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      if (this.classList.contains("ctl")) return rect(ctl) as DOMRect;
+      if (this.classList.contains("envc")) return rect(trigger) as DOMRect;
+      return rect({
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+      }) as DOMRect;
+    },
+  );
+}
+
+test("the desktop popover slides left when its right edge would pass the window's, and stays where it is when it fits", async () => {
+  const wide = document.documentElement.clientWidth || window.innerWidth;
+  placeAt(
+    {
+      left: wide - 100,
+      right: wide + 320,
+      width: 420,
+      top: 200,
+      bottom: 400,
+      height: 200,
+    },
+    {
+      top: 150,
+      bottom: 180,
+      left: wide - 108,
+      right: wide - 20,
+      width: 88,
+      height: 30,
+    },
+  );
+  popoverLeft(-10);
+  await openControl();
+  // 12px of margin from the right edge, from where the stylesheet puts it
+  const shift = wide - 12 - (wide + 320);
+  expect(q(".ctl")?.style.left).toBe(`${-10 + shift}px`);
+  expect(q(".ctl")?.style.top).toBe("");
+});
+
+test("a popover slid on desktop goes back to the sheet's own place when the window narrows past the breakpoint", async () => {
+  const wide = document.documentElement.clientWidth || window.innerWidth;
+  const width = viewport(false);
+  popoverLeft(-8);
+  placeAt(
+    {
+      left: wide - 100,
+      right: wide + 320,
+      width: 420,
+      top: 200,
+      bottom: 400,
+      height: 200,
+    },
+    { top: 150, bottom: 180, left: wide - 108, right: wide - 20 },
+  );
+  await openControl();
+  expect(q(".ctl")?.style.left).not.toBe("");
+  width.cross(true);
+  expect(q(".ctl")?.style.left).toBe("");
+  expect(q(".ctl")?.style.top).toBe("");
+  expect(q(".ctl")?.style.bottom).toBe("");
+});
+
+test("the desktop popover opens above its name when its bottom would pass the window's and there is room above", async () => {
+  const high = window.innerHeight;
+  placeAt(
+    {
+      left: 40,
+      right: 460,
+      width: 420,
+      top: high - 100,
+      bottom: high + 300,
+      height: 400,
+    },
+    {
+      top: high - 130,
+      bottom: high - 100,
+      left: 48,
+      right: 200,
+      width: 150,
+      height: 30,
+    },
+  );
+  await openControl();
+  expect(q(".ctl")?.style.top).toBe("auto");
+  expect(q(".ctl")?.style.bottom).toBe("calc(100% + 8px)");
+});
+
+test("with no room above its name, the page scrolls just the rest of the popover into view, 12px clear of the bottom", async () => {
+  const high = window.innerHeight;
+  const scroll = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+  placeAt(
+    {
+      left: 40,
+      right: 460,
+      width: 420,
+      top: high - 100,
+      bottom: high + 50,
+      height: 150,
+    },
+    { top: 20, bottom: 50, left: 48, right: 200, width: 150, height: 30 },
+  );
+  await openControl();
+  expect(q(".ctl")?.style.top).toBe("");
+  // 50px past the bottom edge, plus the 12px margin
+  expect(scroll).toHaveBeenLastCalledWith(0, 62);
+});
+
+test("a popover taller than the window scrolls only as far as its own top, 12px clear of the window's", async () => {
+  const high = window.innerHeight;
+  const scroll = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+  placeAt(
+    {
+      left: 40,
+      right: 460,
+      width: 420,
+      top: 60,
+      bottom: high + 300,
+      height: high + 240,
+    },
+    { top: 20, bottom: 50, left: 48, right: 200, width: 150, height: 30 },
+  );
+  await openControl();
+  // its bottom would need 312px; its heading leaves the window past 48
+  expect(scroll).toHaveBeenLastCalledWith(0, 48);
+});
+
+test("on a wide screen nothing is made inert behind the popover", async () => {
+  viewport(false);
+  await openControl();
+  expect(root.querySelector("[inert]")).toBeNull();
+});
+
+test("a press outside the control closes it, and a press on the name closes it too", async () => {
+  await openControl();
+  document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+  expect(q(".ctl")).toBeNull();
+  click("env-env_a");
+  await vi.waitFor(() => expect(q(".ctl")).not.toBeNull());
+  click("env-env_a");
+  expect(q(".ctl")).toBeNull();
+});
+
+test("a run that fell through to another account shows it under Running beside the pinned account", async () => {
+  const w = makeWorld();
+  w.order = ["default", "proton", "work", "api-key"];
+  w.envs = [
+    { ...(envs[1] as object), claudeCredential: "work" },
+    ...envs.slice(0, 1),
+    ...envs.slice(2),
+  ];
+  const run = (w.agents[1] as { run: Record<string, unknown> }).run;
+  run.claudeCredential = "proton";
+  // making progress, so the row is a running one and not a stalled one
+  run.lastEventAt = ago(1);
+  signedIn(w);
+  await vi.waitFor(() => expect(q('[data-env="env_b"]')).not.toBeNull());
+  await vi.waitFor(() =>
+    expect(q('[data-env="env_b"] .env .sub')?.textContent).toBe("work"),
+  );
+  expect(q('[data-env="env_b"] .st .acct')?.textContent).toBe("proton");
+  // the pinned account is limited: its line carries the clock
+  expect(
+    q('[data-env="env_b"] .env .sub .lim')?.getAttribute("aria-label"),
+  ).toBe("Limited");
+});
+
+test("a toggle keeps keyboard focus on itself, and the drag handle is a different control", async () => {
+  signedIn(makeWorld());
+  await vi.waitFor(() => expect(key("tab-subscriptions")).not.toBeNull());
+  click("tab-subscriptions");
+  await vi.waitFor(() => expect(rowNames()).toHaveLength(4));
+  const toggle = key("acc-proton") as HTMLElement;
+  toggle.focus();
+  toggle.click();
+  expect(document.activeElement).toBe(key("acc-proton"));
+  expect(toggle.contains(grip("proton"))).toBe(false);
 });
 
 test("a keyboard drop writes the whole order in one request, shows Saved with Undo, and Undo writes the previous order back", async () => {
@@ -584,7 +1177,6 @@ test("a keyboard drop writes the whole order in one request, shows Saved with Un
     ["proton", "default (hi@)", "work", "api-key"],
   ]);
   expect(rowNames()).toEqual(["proton", "default (hi@)", "work", "api-key"]);
-  expect(q("h1")?.textContent).toBe("proton is used first");
   expect(q('[data-name="proton"] [data-key="undo"]')?.textContent).toBe("Undo");
   expect(q('[data-name="proton"] .cf')?.textContent).toContain("Saved");
   expect(w.order[0]).toBe("proton");
@@ -596,7 +1188,6 @@ test("a keyboard drop writes the whole order in one request, shows Saved with Un
     ["default (hi@)", "proton", "work", "api-key"],
   ]);
   expect(text()).toContain("Saved");
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
 });
 
 test("a failed write says Couldn't save, puts the list back, and Try again writes the move once more", async () => {
@@ -609,7 +1200,6 @@ test("a failed write says Couldn't save, puts the list back, and Try again write
   expect(q('[data-name="proton"] [data-key="retry-save"]')?.textContent).toBe(
     "Try again",
   );
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
   w.failWrites = false;
   click("retry-save");
   await vi.waitFor(() => expect(text()).toContain("Saved"));
@@ -703,12 +1293,12 @@ test("two writes that cross: the page keeps the newer move's answer, and shows w
   await vi.waitFor(() => expect(rowNames()).toEqual(w.order));
 });
 
-test("the switch applies at once: the heading follows it, Saved shows beside it, and the write is one pool request", async () => {
+test("the switch applies at once, Saved shows beside it, and the write is one pool request", async () => {
   const w = makeWorld();
   const calls = await onSubscriptions(w);
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
   click("switch");
-  expect(q("h1")?.textContent).toBe("justin@better.giving is preferred");
+  expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
   await vi.waitFor(() =>
     expect(q('[data-name="default (hi@)"] .cf')?.textContent).toContain(
       "Saved",
@@ -721,9 +1311,6 @@ test("the switch applies at once: the heading follows it, Saved shows beside it,
       .map((c) => c.body),
   ).toEqual([JSON.stringify({ exhaustFirst: false })]);
   expect(w.exhaustFirst).toBe(false);
-  expect(text()).toContain(
-    "Use is spread by what each has left, and API keys are used only once every subscription is out",
-  );
 });
 
 test("a failed switch goes back, says Couldn't save beside it, and Try again writes it once more", async () => {
@@ -733,7 +1320,6 @@ test("a failed switch goes back, says Couldn't save beside it, and Try again wri
   click("switch");
   await vi.waitFor(() => expect(text()).toContain("Couldn't save"));
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
-  expect(q("h1")?.textContent).toBe("justin@better.giving is used first");
   w.failWrites = false;
   click("retry-switch");
   await vi.waitFor(() =>
@@ -1104,7 +1690,7 @@ test("a credentials frame replaces the list: names, order and the switch follow 
   expect(q('[data-name="proton"] .nm')?.textContent).toBe(
     "salasjustin@proton.me",
   );
-  expect(q("h1")?.textContent).toBe("salasjustin@proton.me is preferred");
+  expect(q('[data-name="proton"] [role="switch"]')).not.toBeNull();
   expect(q('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
 });
 
@@ -1168,13 +1754,13 @@ test("on each wall-clock minute the durations move in place: the same nodes, new
 test("a subscription's time left counts down on the minute, in place", async () => {
   let t = NOW;
   await onSubscriptions(makeWorld(), { now: () => t });
-  const left = q('[data-name="default (hi@)"] .m5 .left');
-  expect(left?.textContent).toBe("2h 40m left");
+  const left = q('[data-name="default (hi@)"] .m5 .left .lt');
+  expect(left?.textContent).toBe("Resets in 2h 40m");
   t += 60_000;
-  await vi.waitFor(() => expect(left?.textContent).toBe("2h 39m left"), {
+  await vi.waitFor(() => expect(left?.textContent).toBe("Resets in 2h 39m"), {
     timeout: 3_000,
   });
-  expect(q('[data-name="default (hi@)"] .m5 .left')).toBe(left);
+  expect(q('[data-name="default (hi@)"] .m5 .left .lt')).toBe(left);
 });
 
 test("a stream update keeps the focused control and the rows it didn't change as the same nodes", async () => {

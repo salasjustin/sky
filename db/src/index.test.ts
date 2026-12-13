@@ -114,6 +114,7 @@ const TABLES = [
   "claude_pool",
   "claude_usage",
   "claude_weights",
+  "credential_renewals",
   "environments",
   "events",
   "previews",
@@ -274,6 +275,7 @@ test("migrating a populated 0000 file keeps every row, cascade children included
       t !== "claude_pool" &&
       t !== "claude_usage" &&
       t !== "claude_weights" &&
+      t !== "credential_renewals" &&
       t !== "previews",
   );
   for (const table of atInit) expect([table, count(table)]).toEqual([table, 1]);
@@ -432,6 +434,23 @@ test("claude_weights accepts whole weights 1 to 100 and rejects 0, 101 and a fra
   expect(db.$client.prepare("select weight from claude_weights").all()).toEqual(
     [{ weight: 100 }],
   );
+});
+
+test("credential_renewals accepts a day of the month 1 to 31 and rejects 0, 32 and a fraction", () => {
+  migrate(db);
+  const insert = (day: number) =>
+    run(
+      "insert or replace into credential_renewals (credential, day) values ('work', ?)",
+      day,
+    );
+  for (const day of [1, 31]) expect(() => insert(day)).not.toThrow();
+  for (const day of [0, 32, 1.5])
+    expect(() => insert(day)).toThrow(
+      /CHECK constraint failed|cannot store REAL value in INTEGER column/,
+    );
+  expect(
+    db.$client.prepare("select day from credential_renewals").all(),
+  ).toEqual([{ day: 31 }]);
 });
 
 test("environment failure columns accept the provisioning steps and stderr up to 4000 chars", () => {
@@ -1742,7 +1761,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra, 0036_friendly_scalphunter needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 
