@@ -1762,21 +1762,32 @@ test("the State column: the status is the primary line beside its glyph, the acc
   );
 });
 
-test("an item's time column is never narrower than its time, so it can't run into the run state beside it", () => {
+test("a panel's items share one set of columns, so every row's states line up whatever its time's width", () => {
   // the formatter may wrap a long value over lines; the value is what counts
-  const columns = (text: string) =>
-    /(?:^|\n)\s*\.bi \{[^}]*grid-template-columns: ([^;]*);/
+  const columns = (text: string, selector: string) =>
+    new RegExp(
+      `(?:^|\\n)\\s*${selector.replace(".", "\\.")} \\{[^}]*grid-template-columns: ([^;]*);`,
+    )
       .exec(text)?.[1]
       ?.replace(/\s+/g, " ")
       .replace(/\( /g, "(")
       .replace(/,? \)/g, ")");
-  // the time's track starts at its text's width: the pull request's track takes free space before it does, up to 500px
-  expect(columns(css)).toBe(
+  // the list owns the tracks; the time's track starts at its text's width, and the pull request's takes free space before it, up to 500px
+  expect(columns(css, ".bl")).toBe(
     "292px minmax(0, 500px) 96px 190px minmax(max-content, 1fr)",
   );
+  // each item is a subgrid of the list's, never a grid with its own tracks
+  expect(columns(css, ".bi")).toBe("subgrid");
+  expect(css).toMatch(/(?:^|\n)\.bi \{[^}]*grid-column: 1 \/ -1;/);
   const at = css.indexOf("@media (min-width: 908px) and (max-width: 1199px) {");
   expect(at).toBeGreaterThan(-1);
-  expect(columns(css.slice(at))).toBe("200px minmax(0, 1fr) 84px 170px auto");
+  expect(columns(css.slice(at), ".bl")).toBe(
+    "200px minmax(0, 1fr) 84px 170px auto",
+  );
+  // the desktop tracks never reach a phone, which draws each item as its own three lines
+  const phone = css.indexOf("@media (max-width: 907px) {");
+  expect(phone).toBeGreaterThan(-1);
+  expect(css.slice(phone)).toMatch(/\n {2}\.bl \{\s*display: block;\s*\}/);
 });
 
 test("live glyphs breathe, the lookup's glyph turns and skeletons pulse, each from the stylesheet, and reduced motion stops every one", () => {

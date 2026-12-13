@@ -985,14 +985,20 @@ svg.i-play path {
   min-height: 56px;
   color: var(--color-ink-2);
 }
-/* one item: branch, pull request, its state, the run's state, when; every text edge 24px past its glyph's */
-.bi {
+/* the items share the list's columns, so every row's states line up whatever its time's width */
+.bl {
   display: grid;
   grid-template-columns: 292px minmax(0, 500px) 96px 190px minmax(
       max-content,
       1fr
     );
   column-gap: 24px;
+}
+/* one item: branch, pull request, its state, the run's state, when; every text edge 24px past its glyph's */
+.bi {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
   min-height: 40px;
   font-size: 13px;
@@ -1906,7 +1912,7 @@ span.pr:not(.wt),
   .act .btn {
     min-width: 0;
   }
-  .bi {
+  .bl {
     grid-template-columns: 200px minmax(0, 1fr) 84px 170px auto;
     column-gap: 16px;
   }
@@ -2146,6 +2152,9 @@ span.pr:not(.wt),
     font-size: 14px;
   }
   /* an item in three lines: number and title; branch and when; the PR's state and the run's */
+  .bl {
+    display: block;
+  }
   .bi {
     grid-template-columns: auto minmax(0, 1fr) auto;
     grid-template-areas: "pr pr pr" "br br when" "bps brs brs";
