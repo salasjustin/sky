@@ -111,6 +111,10 @@ const mcpSecretNames = (profiles: BaseProfiles): ReadonlySet<string> => {
   return names;
 };
 
+/** Names always hidden, whatever kind a stored row holds: one stored plain before it was refused. */
+const hiddenNames = (profiles: BaseProfiles): ReadonlySet<string> =>
+  new Set([...credentialNames, ...mcpSecretNames(profiles)]);
+
 type SecretRow = typeof secrets.$inferSelect;
 
 const present = (row: SecretRow) => ({
@@ -193,7 +197,9 @@ export function redactableSecrets(
   known: KnownSecrets,
   envId: EnvironmentId,
   vars: ReadonlyMap<string, string>,
+  profiles: BaseProfiles,
 ): Map<string, string> {
+  const hidden = hiddenNames(profiles);
   const plain = new Set(
     db
       .select({ name: secrets.name })
@@ -204,7 +210,8 @@ export function redactableSecrets(
   );
   return new Map(
     [...vars].filter(
-      ([name, value]) => !plain.has(name) && !known.isPublic(value),
+      ([name, value]) =>
+        (!plain.has(name) || hidden.has(name)) && !known.isPublic(value),
     ),
   );
 }
@@ -380,6 +387,7 @@ export function registerStoredValues(
   db: Db,
   key: Buffer,
   known: KnownSecrets,
+  profiles: BaseProfiles,
 ): void {
   for (const row of db
     .select({ id: environments.id, repo: environments.repo })
@@ -387,11 +395,13 @@ export function registerStoredValues(
     .all()) {
     known.setRepo(row.id, row.repo);
   }
+  const hidden = hiddenNames(profiles);
   const values = db
     .select()
     .from(secrets)
-    .where(and(isNotNull(secrets.ciphertext), eq(secrets.kind, "value")))
-    .all();
+    .where(isNotNull(secrets.ciphertext))
+    .all()
+    .filter((row) => row.kind === "value" || hidden.has(row.name));
   for (const row of values) {
     const sealed = sealedOf(row);
     addWithParts(
@@ -467,8 +477,8 @@ export function secretRoutes() {
       if (isReservedName(name)) return reservedName(c, name);
       const input = c.req.valid("json");
       const plain = "value" in input && input.plain === true;
-      const mcpNames = mcpSecretNames(c.var.config.baseProfiles);
-      if (plain && (credentialNames.has(name) || mcpNames.has(name))) {
+      const hidden = hiddenNames(c.var.config.baseProfiles);
+      if (plain && hidden.has(name)) {
         return apiError(
           c,
           400,

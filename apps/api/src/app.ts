@@ -108,7 +108,8 @@ export function createApp({
   health = createSpriteHealth({ db, secrets, log }),
   closing = new AbortController().signal,
 }: AppDeps) {
-  registerStoredValues(db, config.secretEncryptionKey, secrets);
+  const { baseProfiles } = config;
+  registerStoredValues(db, config.secretEncryptionKey, secrets, baseProfiles);
   const spriteOps: SpriteOps = {
     client: sprites,
     betaClient: spritesBeta,

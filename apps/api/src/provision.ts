@@ -550,7 +550,14 @@ export function createProvisioner({
         ) {
           return;
         }
-        known = secretValues(redactableSecrets(db, secrets, envId, stored));
+        const redactable = redactableSecrets(
+          db,
+          secrets,
+          envId,
+          stored,
+          baseProfiles,
+        );
+        known = secretValues(redactable);
         await ensureBundle(sprite, `provision-${envId}`);
         await writeSpriteFile(
           sprites,

@@ -669,6 +669,26 @@ describe("public repo names and plain settings", () => {
     expect(rawSecrets()).toEqual([]);
   });
 
+  test("a plain secret a base profile's MCP server now reads is hidden after a restart", async () => {
+    const envId = env();
+    const stored = liveApp();
+    const res = await stored.set(envId, "DOOP_KEY", {
+      value: "abcdefgh",
+      plain: true,
+    });
+    expect(res.status).toBe(200);
+    expect(liveApp().known.values()).not.toContain("abcdefgh");
+    const baseProfiles = BaseProfiles.parse({
+      main: {
+        mcpServers: {
+          doop: { url: "https://doop.test/mcp", headers: { Key: "DOOP_KEY" } },
+        },
+      },
+    });
+    const restarted = liveApp({ ...config, baseProfiles }).known;
+    expect(restarted.values()).toContain("abcdefgh");
+  });
+
   test("a plain value equal to a connector's id doesn't unhide the id", async () => {
     const envId = env();
     const { known, set } = liveApp();

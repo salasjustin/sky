@@ -423,7 +423,13 @@ export function createPreviews({
         NODE_ENV: "production",
       },
       secretValues: [
-        ...redactableSecrets(db, knownSecrets, envId, secrets).values(),
+        ...redactableSecrets(
+          db,
+          knownSecrets,
+          envId,
+          secrets,
+          config.baseProfiles,
+        ).values(),
       ],
     };
   }
