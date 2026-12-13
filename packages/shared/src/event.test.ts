@@ -10,6 +10,7 @@ import {
   Rollup,
   RUNNER_TEXT_MAX,
   RunnerEventPost,
+  RunRollup,
   TOOL_INPUT_MAX,
   TOOL_INPUT_POST_MAX,
   truncationMarker,
@@ -285,6 +286,92 @@ test("a rollup caps its commit list at 50 and each subject at 200 characters", (
     }).success,
   ).toBe(false);
   expect(Rollup.safeParse({ ...rollup.run, added: -1 }).success).toBe(false);
+});
+
+test("a rollup's published record may name the pull request the publish opened, and parses without one", () => {
+  const published = { head: sha("c"), branch: "feature/x" };
+  const pullRequest = {
+    number: 12,
+    url: "https://github.com/acme/app/pull/12",
+  };
+  expect(RunRollup.parse({ ...rollup, published })).toEqual({
+    ...rollup,
+    published,
+  });
+  expect(
+    RunRollup.parse({ ...rollup, published: { ...published, pullRequest } }),
+  ).toEqual({ ...rollup, published: { ...published, pullRequest } });
+  for (const bad of [
+    { ...pullRequest, number: 0 },
+    { ...pullRequest, number: 1.5 },
+    { ...pullRequest, url: `https://github.com/${"x".repeat(500)}` },
+  ]) {
+    expect(
+      RunRollup.safeParse({
+        ...rollup,
+        published: { ...published, pullRequest: bad },
+      }).success,
+    ).toBe(false);
+  }
+  // a url that isn't one is dropped like any non-GitHub url, so a run's end never loses its rollup over it
+  expect(
+    RunRollup.parse({
+      ...rollup,
+      published: {
+        ...published,
+        pullRequest: { ...pullRequest, url: "not a url" },
+      },
+    }),
+  ).toEqual({ ...rollup, published });
+});
+
+test("a rollup's pull request whose url isn't a https://github.com one is dropped, and the rollup still parses", () => {
+  const published = { head: sha("c"), branch: "feature/x" };
+  for (const url of [
+    "javascript:alert(1)",
+    "http://github.com/acme/app/pull/12",
+    "https://github.com.evil.io/acme/app/pull/12",
+    "https://github.com\\@evil.com/x",
+    "https:github.com/x",
+    "https://evil.com@github.com/x",
+    "https://github.com:8443/x",
+    "https://github.com:443/x",
+    " https://github.com/x",
+    "https://github.com/x\t",
+    "https://git\nhub.com/x",
+    "HTTPS://github.com/x",
+    "https://GitHub.com/x",
+    "https://github.com./x",
+  ]) {
+    expect(
+      RunRollup.parse({
+        ...rollup,
+        published: { ...published, pullRequest: { number: 12, url } },
+      }),
+    ).toEqual({ ...rollup, published });
+  }
+});
+
+test("a rollup's pull request url is kept as the URL parser normalizes it", () => {
+  const published = { head: sha("c"), branch: "feature/x" };
+  for (const [url, href] of [
+    [
+      "https://github.com/org/repo/pull/7",
+      "https://github.com/org/repo/pull/7",
+    ],
+    ["https://github.com", "https://github.com/"],
+    ["https://github.com/o/r/../x", "https://github.com/o/x"],
+  ]) {
+    expect(
+      RunRollup.parse({
+        ...rollup,
+        published: { ...published, pullRequest: { number: 7, url } },
+      }),
+    ).toEqual({
+      ...rollup,
+      published: { ...published, pullRequest: { number: 7, url: href } },
+    });
+  }
 });
 
 test("a stored event names its agent, so a run.waiting can be answered from the event alone", () => {

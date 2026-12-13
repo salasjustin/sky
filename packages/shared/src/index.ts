@@ -1,6 +1,7 @@
 export * from "./agent.js";
 export * from "./auto-approve.js";
 export * from "./base-profile.js";
+export * from "./building.js";
 export * from "./claude-credential.js";
 export * from "./drain.js";
 export * from "./environment.js";

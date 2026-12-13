@@ -8,6 +8,7 @@ import {
   vi,
 } from "vitest";
 import { type AppDeps, mountApp } from "./app.js";
+import { watchStyleAttribute } from "./csp.testing.js";
 import { clock } from "./time.js";
 
 const KEY = "sky-secret-key-0123456789abcdef0123456789";
@@ -47,6 +48,8 @@ type World = {
   failEnvWrite: boolean;
   streamOn: boolean;
   pipes: Pipe[];
+  /** What `GET /v1/environments/:id/building` answers; a throw is a 500, a `TypeError` the network failing, a thrown `Response` that response. */
+  building?: (id: string, wait: boolean) => unknown;
 };
 
 const envs = [
@@ -205,6 +208,24 @@ function fakeFetch(w: World) {
         const row = { ...(w.envs[at] as object), ...patch };
         w.envs = w.envs.map((e, i) => (i === at ? row : e));
         return json(row);
+      }
+      const building =
+        /^\/v1\/environments\/([^/]+)\/building\?wait=(true|false)(&refresh=true)?$/.exec(
+          path,
+        );
+      if (building && w.building) {
+        try {
+          return json(
+            await w.building(
+              decodeURIComponent(building[1] ?? ""),
+              building[2] === "true",
+            ),
+          );
+        } catch (e) {
+          if (e instanceof Response) return e;
+          if (e instanceof TypeError) throw e;
+          return json({ error: { code: "boom", message: "no" } }, 500);
+        }
       }
       if (path.startsWith("/v1/agents?")) return json({ data: w.agents });
       if (path === "/v1/lanes") return json({ data: w.lanes });
@@ -2004,4 +2025,573 @@ test("a pointer drop settles the row and reveals Saved and Undo under its name",
     ),
   );
   expect(q('[data-name="work"]')?.hasAttribute("data-fx-settle")).toBe(true);
+});
+
+// what each environment is building -------------------------------------------
+
+const prItem = (
+  n: number,
+  state: string,
+  pr: object | null,
+  landed = false,
+) => ({
+  agentId: `agt_${n}`,
+  branch: `bgp-${n}/work`,
+  branchUrl: `https://github.com/o/r/tree/bgp-${n}/work`,
+  run: { state, changedAt: ago(6 * n) },
+  pr:
+    pr === null
+      ? null
+      : {
+          number: 350 + n,
+          url: `https://github.com/o/r/pull/${350 + n}`,
+          title: `Title ${n}`,
+          state: "open",
+          mergedAt: null,
+          closedAt: null,
+          ...pr,
+        },
+  landed,
+});
+
+const building = (
+  items: object[],
+  lookup = "ok",
+  lookedUpAt: string | null = ago(15),
+) => ({
+  items,
+  lookedUpAt,
+  lookup,
+});
+
+/** The world with counts on design-system (3) and trail (2, idle); `answer` is what each lookup gives. */
+function countedWorld(answer: (id: string, wait: boolean) => unknown) {
+  const w = makeWorld();
+  w.envs = envs.map((e) => ({
+    ...e,
+    buildingCount: e.id === "env_a" ? 3 : e.id === "env_c" ? 2 : 0,
+    hasGithub: true,
+  }));
+  w.building = answer;
+  return w;
+}
+
+const lookups = (calls: Call[]) =>
+  calls
+    .filter((c) => c.path.includes("/building"))
+    .map((c) => c.path.replace("/v1/environments/", ""));
+
+const panel = (id: string) => q(`#bld-${id}:not([aria-hidden])`);
+
+test("a chip opens its panel: Sky's answer at once with GitHub still checking, then GitHub's, which sets the chip's count", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const items = [
+    prItem(1, "waiting_approval", {}),
+    prItem(2, "running", { state: "draft" }),
+    prItem(4, "finished", { state: "merged", mergedAt: ago(180) }, true),
+  ];
+  const w = countedWorld(async (_id, wait) => {
+    if (wait) await held;
+    return building(items);
+  });
+  const calls = signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")?.textContent).toBe("3"));
+  expect(key("cnt-env_a")?.getAttribute("aria-expanded")).toBe("false");
+  click("cnt-env_a");
+  expect(key("cnt-env_a")?.getAttribute("aria-expanded")).toBe("true");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(2),
+  );
+  expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+    "Checking GitHub",
+  );
+  expect(lookups(calls)).toEqual([
+    "env_a/building?wait=false",
+    "env_a/building?wait=true",
+  ]);
+  release();
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+      "Checked just now",
+    ),
+  );
+  // the landed item comes in below, and the chip counts what isn't landed
+  expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(3);
+  expect(key("cnt-env_a")?.textContent).toBe("2");
+  expect(key("cnt-env_a")?.getAttribute("aria-label")).toBe(
+    "2 building on design-system",
+  );
+  click("cnt-env_a");
+  expect(panel("env_a")).toBeNull();
+  expect(key("cnt-env_a")?.getAttribute("aria-expanded")).toBe("false");
+  expect(key("cnt-env_a")?.textContent).toBe("2");
+});
+
+test("panels open one or several at a time, as the person chooses", async () => {
+  const w = countedWorld(() => building([prItem(1, "running", {})]));
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_c")).not.toBeNull());
+  click("cnt-env_a");
+  click("cnt-env_c");
+  await vi.waitFor(() =>
+    expect(panel("env_c")?.querySelector(".pst")?.textContent).toBe(
+      "Checked just now",
+    ),
+  );
+  expect(panel("env_a")).not.toBeNull();
+  // the idle panel follows its name
+  expect(key("idle-env_c")?.nextElementSibling?.querySelector("section")).toBe(
+    panel("env_c"),
+  );
+});
+
+test.each([
+  ["wide", false],
+  ["phone", true],
+])(
+  "at %s width a panel is a region holding its own list, spanning the table under a row",
+  async (_, phone) => {
+    viewport(phone);
+    const w = countedWorld(() =>
+      building([prItem(1, "running", {}), prItem(2, "finished", {})]),
+    );
+    signedIn(w);
+    await vi.waitFor(() => expect(key("cnt-env_c")).not.toBeNull());
+    click("cnt-env_a");
+    click("cnt-env_c");
+    await vi.waitFor(() =>
+      expect(panel("env_c")?.querySelectorAll(".bi")).toHaveLength(2),
+    );
+    for (const id of ["env_a", "env_c"]) {
+      const region = panel(id);
+      expect(region?.getAttribute("role")).toBe("region");
+      expect(region?.getAttribute("aria-label")).toMatch(/^Building on /);
+      expect(key(`cnt-${id}`)?.getAttribute("aria-controls")).toBe(region?.id);
+      expect(region?.querySelectorAll('[role="list"] > li.bi')).toHaveLength(2);
+    }
+    const cell = panel("env_a")?.parentElement;
+    expect(cell?.getAttribute("role")).toBe("cell");
+    expect(cell?.getAttribute("aria-colspan")).toBe(
+      String(document.querySelectorAll('[role="columnheader"]').length),
+    );
+    expect(panel("env_c")?.closest('[role="row"], [role="cell"]')).toBeNull();
+  },
+);
+
+test("GitHub unreachable keeps the last known items with their time, and Try again asks again", async () => {
+  let fail = true;
+  const w = countedWorld((_id, wait) =>
+    building(
+      [prItem(1, "running", {})],
+      wait && fail ? "failed" : "ok",
+      ago(15),
+    ),
+  );
+  const calls = signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toContain(
+      "Couldn't reach GitHub",
+    ),
+  );
+  expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toContain(
+    "Last known 15 min ago",
+  );
+  expect(panel("env_a")?.textContent).not.toContain("from Sky");
+  fail = false;
+  click("retry-env_a");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+      "Checked just now",
+    ),
+  );
+  expect(lookups(calls).filter((l) => l.endsWith("true"))).toHaveLength(2);
+  // the press took its button away; the keyboard lands back on the chip
+  expect(document.activeElement).toBe(key("cnt-env_a"));
+});
+
+const failures = [
+  ["an HTTP error", () => new Error("down")],
+  ["a network error", () => new TypeError("fetch failed")],
+] as const;
+
+const SKY_LINE = "Couldn't load this from Sky";
+
+test.each(failures)(
+  "Sky's own read failing with %s says Sky couldn't load it, waits for nothing from GitHub, and Try again starts over from Sky's read",
+  async (_, error) => {
+    let fail = true;
+    const w = countedWorld((_id, wait) => {
+      if (fail && !wait) throw error();
+      return building([prItem(1, "running", {})]);
+    });
+    const calls = signedIn(w);
+    await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+    click("cnt-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toBe(
+        SKY_LINE,
+      ),
+    );
+    expect(panel("env_a")?.textContent).not.toContain("GitHub");
+    expect(key("retry-env_a")?.textContent).toBe("Try again");
+    expect(lookups(calls)).toEqual(["env_a/building?wait=false"]);
+    fail = false;
+    click("retry-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+        "Checked just now",
+      ),
+    );
+    expect(lookups(calls)).toEqual([
+      "env_a/building?wait=false",
+      "env_a/building?wait=false",
+      "env_a/building?wait=true",
+    ]);
+    expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(1);
+  },
+);
+
+test.each(failures)(
+  "the lookup call failing with %s after Sky's own read is GitHub's failure over Sky's items, and Try again asks GitHub again",
+  async (_, error) => {
+    let fail = true;
+    const w = countedWorld((_id, wait) => {
+      if (fail && wait) throw error();
+      return building([prItem(1, "running", {})]);
+    });
+    const calls = signedIn(w);
+    await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+    click("cnt-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst .m")?.textContent).toContain(
+        "Couldn't reach GitHub",
+      ),
+    );
+    expect(panel("env_a")?.textContent).not.toContain(SKY_LINE);
+    // what Sky already had stays
+    expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(1);
+    fail = false;
+    click("retry-env_a");
+    await vi.waitFor(() =>
+      expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+        "Checked just now",
+      ),
+    );
+    expect(lookups(calls)).toEqual([
+      "env_a/building?wait=false",
+      "env_a/building?wait=true",
+      "env_a/building?wait=true&refresh=true",
+    ]);
+  },
+);
+
+test("the refresh button and Try again after a failed lookup ask past Sky's stored answer; opening a panel does not", async () => {
+  let fail = false;
+  const w = countedWorld((_id, wait) =>
+    building([prItem(1, "running", {})], wait && fail ? "failed" : "ok"),
+  );
+  const calls = signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() => expect(key("check-env_a")).not.toBeNull());
+  expect(lookups(calls)).toEqual([
+    "env_a/building?wait=false",
+    "env_a/building?wait=true",
+  ]);
+  fail = true;
+  click("check-env_a");
+  await vi.waitFor(() => expect(key("retry-env_a")).not.toBeNull());
+  fail = false;
+  click("retry-env_a");
+  await vi.waitFor(() => expect(key("check-env_a")).not.toBeNull());
+  expect(lookups(calls).slice(2)).toEqual([
+    "env_a/building?wait=true&refresh=true",
+    "env_a/building?wait=true&refresh=true",
+  ]);
+});
+
+test("a key refused while a panel asks Sky returns to sign-in, not to a panel saying Sky failed", async () => {
+  const w = countedWorld((_id, wait) => {
+    if (wait)
+      throw json({ error: { code: "unauthorized", message: "no" } }, 401);
+    return building([prItem(1, "running", {})]);
+  });
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(text()).toContain("The key was refused. Sign in again."),
+  );
+  expect(q("input[type=password]")).not.toBeNull();
+  expect(text()).not.toContain("Couldn't");
+});
+
+test("the panel's live line is one node from Checking GitHub to its failure, outside the busy list", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const w = countedWorld(async (_id, wait) => {
+    if (wait) await held;
+    return building([prItem(1, "running", {})], wait ? "failed" : "ok");
+  });
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  const line = () => panel("env_a")?.querySelector('[role="status"]');
+  await vi.waitFor(() => expect(line()?.textContent).toBe("Checking GitHub"));
+  const first = line();
+  expect(first?.closest("[aria-busy]")).toBeNull();
+  release();
+  await vi.waitFor(() =>
+    expect(line()?.textContent).toBe("Couldn't reach GitHub"),
+  );
+  expect(line()).toBe(first);
+  expect(panel("env_a")?.querySelectorAll('[role="status"]')).toHaveLength(1);
+});
+
+test("an environment with no connector asks GitHub nothing, and says what it needs", async () => {
+  const w = countedWorld(() =>
+    building([prItem(1, "running", null)], "no-connector", null),
+  );
+  const calls = signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+      "PR details need the GitHub connector",
+    ),
+  );
+  expect(lookups(calls)).toEqual(["env_a/building?wait=false"]);
+});
+
+test("a count that fell to nothing reads 0 while its panel is open, and the row is quiet once it closes", async () => {
+  const w = countedWorld(() => building([]));
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".nil")?.textContent).toBe(
+      "Nothing building",
+    ),
+  );
+  expect(key("cnt-env_a")?.textContent).toBe("0");
+  click("cnt-env_a");
+  expect(key("cnt-env_a")).toBeNull();
+});
+
+test("a panel reopened while its last one is still fading out is the only element with its id", async () => {
+  // the stylesheet's exit runs, so a closed panel stays a while on its way out
+  vi.spyOn(Element.prototype, "getAnimations").mockReturnValue([
+    {} as Animation,
+  ]);
+  const w = countedWorld(() => building([prItem(1, "running", {})]));
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() => expect(q("#bld-env_a .bi")).not.toBeNull());
+  click("cnt-env_a");
+  expect(root.querySelector(".pnw[data-fx-leave]")).not.toBeNull();
+  click("cnt-env_a");
+  const named = root.querySelectorAll("#bld-env_a");
+  expect(named).toHaveLength(1);
+  expect(named[0]?.closest("[data-fx-leave]")).toBeNull();
+  expect(key("cnt-env_a")?.getAttribute("aria-controls")).toBe("bld-env_a");
+});
+
+test("closing a panel from its zero chip keeps focus on the chip, which goes once focus moves on", async () => {
+  const w = countedWorld(() => building([]));
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() => expect(key("cnt-env_a")?.textContent).toBe("0"));
+  const chip = key("cnt-env_a") as HTMLElement;
+  chip.focus();
+  chip.click();
+  expect(panel("env_a")).toBeNull();
+  expect(key("cnt-env_a")).toBe(chip);
+  expect(document.activeElement).toBe(chip);
+  expect(chip.getAttribute("aria-expanded")).toBe("false");
+  // another chip pressed from the keyboard takes focus; the next render drops the zero one
+  const other = key("cnt-env_c") as HTMLElement;
+  other.focus();
+  other.click();
+  expect(key("cnt-env_a")).toBeNull();
+  expect(document.activeElement).toBe(other);
+});
+
+test("a pull request's number focused while GitHub is checked keeps focus on its link when the answer lands", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const w = countedWorld(async (_id, wait) => {
+    if (wait) await held;
+    return building([prItem(1, "running", {})]);
+  });
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  const number = () => panel("env_a")?.querySelector<HTMLElement>(".pr.wt a.n");
+  await vi.waitFor(() => expect(number()).not.toBeNull());
+  number()?.focus();
+  release();
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector("a.pr .t")?.textContent).toBe(
+      "Title 1",
+    ),
+  );
+  expect(document.activeElement).toBe(panel("env_a")?.querySelector("a.pr"));
+});
+
+test("a run ending re-reads the environments, so the chip follows its new count", async () => {
+  const w = countedWorld(() => building([]));
+  await streaming(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")?.textContent).toBe("3"));
+  w.envs = (w.envs as object[]).map((e) =>
+    (e as { id: string }).id === "env_a" ? { ...e, buildingCount: 2 } : e,
+  );
+  w.pipes[0]?.push(
+    sse({
+      id: "e9",
+      agentId: "agt_a",
+      environmentId: "env_a",
+      runId: "run_a",
+      ts: new Date(NOW).toISOString(),
+      type: "run.finished",
+      payload: {},
+    }),
+  );
+  await vi.waitFor(() => expect(key("cnt-env_a")?.textContent).toBe("2"));
+});
+
+test("a live count change flashes the chip once and refreshes its open panel from Sky", async () => {
+  let items = [prItem(1, "running", {}), prItem(2, "running", {})];
+  const w = countedWorld(() => building(items));
+  const calls = await streaming(w);
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+      "Checked just now",
+    ),
+  );
+  items = [prItem(1, "running", {})];
+  w.pipes[0]?.push(
+    liveFrame({
+      type: "environment.updated",
+      environmentId: "env_a",
+      environment: { ...(w.envs[0] as object), buildingCount: 1 },
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelectorAll(".bi")).toHaveLength(1),
+  );
+  expect(key("cnt-env_a")?.textContent).toBe("1");
+  expect(key("cnt-env_a")?.hasAttribute("data-fx-flash")).toBe(true);
+  // Sky's own answer, without asking GitHub again; the line still says when GitHub was asked
+  expect(lookups(calls).slice(-1)).toEqual(["env_a/building?wait=false"]);
+  expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+    "Checked just now",
+  );
+});
+
+test("on a phone an opened panel brings its row to the top of the window; on a wide screen nothing scrolls", async () => {
+  const scrolled: string[] = [];
+  vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+    function (this: HTMLElement, arg?: boolean | ScrollIntoViewOptions) {
+      expect(arg).toMatchObject({ block: "start" });
+      scrolled.push(this.dataset.env ?? this.dataset.key ?? "");
+    },
+  );
+  const phone = viewport(true);
+  signedIn(countedWorld(() => building([])));
+  await vi.waitFor(() => expect(key("cnt-env_c")).not.toBeNull());
+  click("cnt-env_a");
+  click("cnt-env_c");
+  expect(scrolled).toEqual(["env_a", "idle-env_c"]);
+  phone.cross(false);
+  click("cnt-env_a");
+  click("cnt-env_a");
+  expect(scrolled).toHaveLength(2);
+});
+
+test("no render or re-render of the page writes a style attribute, which the page's CSP refuses", async () => {
+  const style = watchStyleAttribute();
+  onTestFinished(style.stop);
+  let t = NOW;
+  const w = countedWorld(() =>
+    building([
+      prItem(1, "running", {}),
+      prItem(2, "waiting_approval", { state: "draft" }),
+    ]),
+  );
+  signedIn(w, { now: () => t });
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  const bar = q('[data-env="env_a"] .b');
+  const left = bar?.style.left;
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+      "Checked just now",
+    ),
+  );
+  // the minute moves every bar and hour mark along its lane, in place
+  t += 60_000;
+  await vi.waitFor(() => expect(bar?.style.left).not.toBe(left), {
+    timeout: 3_000,
+  });
+  expect(q('[data-env="env_a"] .b')).toBe(bar);
+  expect(style.writes).toEqual([]);
+});
+
+test("after every render each live glyph's pulse, a panel's too, is set on the page's one clock", async () => {
+  const anims = new Map<Element, Animation>();
+  vi.spyOn(Element.prototype, "getAnimations").mockImplementation(function (
+    this: Element,
+  ) {
+    if (!this.matches(".ic.running, .ic.waiting")) return [];
+    let anim = anims.get(this);
+    if (!anim) {
+      const delay = Number.parseFloat(
+        (this as SVGElement).style.animationDelay,
+      );
+      anim = {
+        animationName: this.matches(".running") ? "live-run" : "live-wait",
+        startTime: performance.now(),
+        effect: { getTiming: () => ({ delay }) },
+      } as unknown as Animation;
+      anims.set(this, anim);
+    }
+    return [anim];
+  });
+  const w = countedWorld(() =>
+    building([
+      prItem(1, "running", {}),
+      prItem(2, "waiting_approval", { state: "draft" }),
+    ]),
+  );
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector(".pst")?.textContent).toBe(
+      "Checked just now",
+    ),
+  );
+  const glyphs = [...root.querySelectorAll(".ic.running, .ic.waiting")];
+  expect(panel("env_a")?.querySelectorAll(".ic.running")).toHaveLength(1);
+  expect(panel("env_a")?.querySelectorAll(".ic.waiting")).toHaveLength(1);
+  // where each pulse's cycle began, which is the clock's start for every one on the beat
+  const origins = glyphs.map((g) => {
+    const anim = anims.get(g);
+    return Number(anim?.startTime) + Number(anim?.effect?.getTiming().delay);
+  });
+  expect(origins.every(Number.isFinite)).toBe(true);
+  // alignLive leaves a pulse within 1ms of the clock where it is, and `start + delay` rounds as a float, so equal means within 2ms
+  expect(Math.max(...origins) - Math.min(...origins)).toBeLessThan(2);
 });

@@ -16,6 +16,45 @@ export type Cause = "user" | "data" | "link" | "tick" | "silent";
 /** A node on its way out is removed after this, should its exit animation never end. */
 const LEAVE_MS = 1_000;
 
+/** A live run glyph's cycle: `--duration-run` and `--duration-wait` in the stylesheet. */
+const LIVE_PERIOD = { running: 2_000, waiting: 3_600 } as const;
+
+// the one clock every live glyph keeps time by, started once when the page loads
+const LIVE_ORIGIN = performance.now();
+
+/**
+ * The `animation-delay` for a live glyph made now: negative, so it starts at the point in its cycle
+ * every glyph of its state made earlier has reached, and all of them pulse as one.
+ */
+export function livePhase(state: keyof typeof LIVE_PERIOD) {
+  const period = LIVE_PERIOD[state];
+  const into = (((performance.now() - LIVE_ORIGIN) % period) + period) % period;
+  return `${-into}ms`;
+}
+
+/**
+ * Puts every live glyph's pulse in `scope` on the page's one clock. The delay `livePhase` gives times
+ * a glyph from when it was built, but its animation starts when it goes into the page (a panel's
+ * glyphs later than the render that built them), and starts over when it is moved where the browser
+ * has no `moveBefore`; so after each render the animation itself is set on the clock. Under reduced
+ * motion a glyph has no animation, and nothing is done.
+ */
+export function alignLive(scope: ParentNode) {
+  for (const el of scope.querySelectorAll(".ic.running, .ic.waiting"))
+    for (const anim of el.getAnimations?.() ?? []) {
+      if (!(anim as CSSAnimation).animationName?.startsWith("live-")) continue;
+      const delay = Number(anim.effect?.getTiming().delay ?? 0);
+      // its active time, `now - startTime - delay`, becomes `now - LIVE_ORIGIN`: the clock's own
+      const start = LIVE_ORIGIN - delay;
+      // one already on the clock is left alone: a write re-times a running animation
+      if (
+        anim.startTime === null ||
+        Math.abs(Number(anim.startTime) - start) >= 1
+      )
+        anim.startTime = start;
+    }
+}
+
 export const reducedMotion = () =>
   typeof matchMedia === "function" &&
   matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -33,8 +72,9 @@ export function mark(el: Element, name: string) {
 
 /**
  * Marks `node` as leaving: patching leaves it alone, and it goes when its exit ends. It can't be
- * reached meanwhile, and none of its controls answer to their key. Where no exit animation runs
- * (reduced to nothing, or no animation support) it goes at once.
+ * reached meanwhile, none of its controls answer to their key, and it gives up its ids to whatever
+ * takes its place during the exit. Where no exit animation runs (reduced to nothing, or no animation
+ * support) it goes at once.
  */
 function leave(node: Element) {
   node.setAttribute("data-fx-leave", "");
@@ -42,6 +82,9 @@ function leave(node: Element) {
   node.setAttribute("aria-hidden", "true");
   for (const keyed of node.querySelectorAll("[data-key]"))
     keyed.removeAttribute("data-key");
+  node.removeAttribute("id");
+  for (const named of node.querySelectorAll("[id]"))
+    named.removeAttribute("id");
   if (!(node.getAnimations?.().length ?? 0)) {
     node.remove();
     return;
@@ -100,6 +143,12 @@ export function motionHooks(
   return {
     changed(el, before) {
       if (quiet) return;
+      // a chip's count that moved under it flashes the chip, not its row
+      const chip = el.closest(".cnt");
+      if (chip) {
+        if (cause === "data") once(chip, "flash");
+        return;
+      }
       const live = el.closest(".live");
       if (live) return once(live, "fade");
       if (el.matches(".pill b")) {
@@ -149,7 +198,16 @@ export function motionHooks(
         once(parent.closest(ROW), "flash");
         return;
       }
-      if (node.matches(".lostwrap")) mark(node, "enter");
+      if (node.matches(".lostwrap, .pnw")) mark(node, "enter");
+      else if (cause === "data" && node.matches(".cnt")) mark(node, "flash");
+      // what an answer brings into a panel (its first items, an item, a title or a state where a skeleton was) fades in
+      else if (
+        cause === "data" &&
+        node.matches(".bl, .bi, .pr, .bps") &&
+        parent instanceof Element &&
+        parent.closest(".pn")
+      )
+        mark(node, "fade");
       else if (node.matches(".cfw")) {
         if (o.reveal) mark(node, "enter");
       } else if (cause === "data" && node.matches(`${ROW}, ${GROUP}`))
@@ -157,7 +215,7 @@ export function motionHooks(
     },
     removing(node) {
       if (!(node instanceof Element)) return false;
-      if (node.matches(".lostwrap, .cfw, .ctlw")) {
+      if (node.matches(".lostwrap, .cfw, .ctlw, .pnw")) {
         if (quiet) return false;
         leave(node);
         return true;

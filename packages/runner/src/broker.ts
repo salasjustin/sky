@@ -12,6 +12,7 @@ import {
   filesBetween,
   PublishError,
   type PublishPlan,
+  type PublishResult,
   publishWith,
   REMOTE_BRANCH_KEY,
   subjectsOf,
@@ -545,6 +546,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
           });
         }
         let sent: PublishPlan | undefined;
+        let pullRequest: PublishResult["pullRequest"] | undefined;
         const code = await (deps.publishRun ?? publishWith)(
           values,
           deps.env,
@@ -555,6 +557,9 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
               await ask(publishAsk(plan));
               sent = plan;
             },
+            onPublished: (result) => {
+              pullRequest = result.pullRequest;
+            },
           },
         );
         // what a rebuild of this sprite checks the branch's commits against; the publish stands without it
@@ -562,6 +567,7 @@ export async function startBroker(deps: BrokerDeps): Promise<Broker> {
           await recordPublished(deps.cwd, sent.localBranch, {
             head: sent.head,
             branch: sent.branch,
+            ...(pullRequest && { pullRequest }),
           }).catch((error: unknown) => {
             deps.warn(
               `runner: noting what was published failed: ${error instanceof Error ? error.message : String(error)}`,

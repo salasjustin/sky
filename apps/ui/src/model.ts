@@ -17,6 +17,10 @@ export type EnvironmentRow = {
   claudeCredential?: string | null;
   /** Whether the pool may reach API key rows: `api-key` is on, `none` is off. */
   claudeFallback?: "api-key" | "none";
+  /** Its agents with an active run or an open or draft pull request, from Sky's stored state. */
+  buildingCount?: number;
+  /** Whether it has a GitHub connector, without which no pull request can be looked up. */
+  hasGithub?: boolean;
 };
 
 export type AgentRun = {

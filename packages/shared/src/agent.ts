@@ -48,6 +48,40 @@ export const BranchName = z
   });
 export type BranchName = z.infer<typeof BranchName>;
 
+// the authority must be literally `github.com`: no userinfo, no port, no case or trailing-dot variant
+const GITHUB_ORIGIN = /^https:\/\/github\.com(?:[/?#]|$)/;
+// the URL parser drops tabs and newlines, trims edge controls and reads `\` as `/`, so any of them can move the host it reports
+const UNSAFE_IN_URL = /[\s\p{Cc}\\]/u;
+
+/**
+ * `raw` as the URL parser serializes it (its `href`) when it is a plain `https://github.com/…` link;
+ * null for any other scheme, host, userinfo or port, or one holding whitespace, a control character or `\`.
+ */
+export function githubHrefOf(raw: string): string | null {
+  if (!GITHUB_ORIGIN.test(raw) || UNSAFE_IN_URL.test(raw)) return null;
+  try {
+    return new URL(raw).href;
+  } catch {
+    return null;
+  }
+}
+
+/** A `https://github.com/…` URL, output as its `href`: the only kind a pull request or branch link may be, so no other href is served. */
+export const GithubUrl = z
+  .string()
+  .refine((raw) => githubHrefOf(raw) !== null, {
+    message:
+      "expected an https://github.com/ URL with no userinfo, port, whitespace, control characters or '\\'",
+  })
+  .overwrite((raw) => githubHrefOf(raw) ?? raw);
+
+/** The pull request an agent's publish opened or found, or a lookup found from its branch. */
+export const AgentPullRequest = z.object({
+  number: z.int().positive(),
+  url: GithubUrl,
+});
+export type AgentPullRequest = z.infer<typeof AgentPullRequest>;
+
 export const Agent = z
   .object({
     id: AgentId,
@@ -57,6 +91,7 @@ export const Agent = z
     branch: z.templateLiteral(["claude/", AgentId]),
     /** The existing GitHub branch this agent works on and publishes to; null when it publishes its own `branch`. */
     remoteBranch: BranchName.nullable(),
+    pullRequest: AgentPullRequest.nullable(),
     status: AgentStatus,
     /** When the agent was archived; an archived agent takes no more runs. */
     archivedAt: z.iso.datetime().nullable(),

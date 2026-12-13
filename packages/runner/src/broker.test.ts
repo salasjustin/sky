@@ -1212,7 +1212,7 @@ test("a title, subject, path or branch with line breaks stays on its own line in
   expect(JSON.parse(publish.toolInput).title).toBe(title);
 });
 
-test("a publish that went through notes its head and branch for a rebuild to compare against; one that sent nothing notes nothing", async () => {
+test("a publish that went through notes its head, branch and pull request for a rebuild to compare against; one that sent nothing notes nothing", async () => {
   const gh = github();
   writeFileSync(join(work, "a.txt"), "first\n");
   commit("Add a");
@@ -1231,6 +1231,10 @@ test("a publish that went through notes its head and branch for a rebuild to com
   expect(await readPublished(work, "claude/agt_1")).toEqual({
     head: landedSha(gh.commits),
     branch: "claude/agt_1",
+    pullRequest: {
+      number: 7,
+      url: "https://github.com/acme/widgets/pull/7",
+    },
   });
 });
 

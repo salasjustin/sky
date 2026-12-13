@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RunRollup } from "@sky/shared";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { recordPublished } from "./published.js";
 import { commitAll, diffRollup, ensureWorktree, headSha } from "./worktree.js";
@@ -283,6 +284,32 @@ test("a rollup carries what was last published, for a rebuild to compare the bra
   expect((await diffRollup({ cwd: path, since })).published).toEqual({
     head: first,
     branch: "feature/a",
+  });
+});
+
+test("a rollup carries the pull request the last publish recorded, in the shape the API accepts", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
+  const since = await headSha(path);
+  writeFileSync(join(path, "a.txt"), "1\n");
+  const first = commit(path, "add a");
+  const pullRequest = {
+    number: 7,
+    url: "https://github.com/acme/app/pull/7",
+  };
+  await recordPublished(path, "claude/agt_1", {
+    head: first,
+    branch: "feature/a",
+    pullRequest,
+  });
+  const rollup = await diffRollup({ cwd: path, since });
+  expect(RunRollup.parse(rollup).published).toEqual({
+    head: first,
+    branch: "feature/a",
+    pullRequest,
   });
 });
 

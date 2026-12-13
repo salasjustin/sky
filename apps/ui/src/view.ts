@@ -1,3 +1,4 @@
+import type { AgentState, BuildingItem, PullRequestState } from "@sky/shared";
 import {
   markOf,
   type Option,
@@ -11,6 +12,7 @@ import {
   selectedValue,
 } from "./accounts.js";
 import type { EnvironmentRow } from "./model.js";
+import { livePhase } from "./motion.js";
 import type { Item, Mark, Overview, Segment } from "./overview.js";
 import { WINDOW_MS } from "./overview.js";
 import { listen } from "./patch.js";
@@ -27,7 +29,7 @@ import {
   usageTone,
   windowsOf,
 } from "./subscriptions.js";
-import { clock, renewal, resetsIn, when } from "./time.js";
+import { ago, clock, renewal, resetsIn, when } from "./time.js";
 
 type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | boolean | EventListener | undefined>;
@@ -39,6 +41,8 @@ export function h(tag: string, attrs: Attrs = {}, ...children: Child[]) {
     if (value === undefined || value === false) continue;
     if (typeof value === "function") listen(el, name, value);
     else if (value === true) el.setAttribute(name, "");
+    // through the CSSOM: the page's `style-src 'self'` refuses a written style attribute
+    else if (name === "style") el.style.cssText = value;
     else el.setAttribute(name, value);
   }
   for (const child of children) {
@@ -68,14 +72,47 @@ const ICONS = {
   grip: [
     "M8 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m6-14a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0m0 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0",
   ],
+  "git-branch": [
+    "M5 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0M5 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0m10 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 8v8m2 2h6a2 2 0 0 0 2-2v-5",
+    "m14 14l3-3l3 3",
+  ],
+  "git-pull-request": [
+    "M4 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0M4 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0m12 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M6 8v8",
+    "M11 6h5a2 2 0 0 1 2 2v8",
+    "m14 9l-3-3l3-3",
+  ],
+  "git-pull-request-draft": [
+    "M4 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0M4 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0m12 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M6 8v8m12-5h.01M18 6h.01",
+  ],
+  "git-pull-request-closed": [
+    "M4 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0M4 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0m12 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M6 8v8m12-5v5M16 4l4 4m0-4l-4 4",
+  ],
+  "git-merge": [
+    "M5 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0M5 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0m10 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 8v8",
+    "M7 8a4 4 0 0 0 4 4h4",
+  ],
+  refresh: [
+    "M20 11A8.1 8.1 0 0 0 4.5 9M4 5v4h4m-4 4a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4",
+  ],
+  "alert-triangle": [
+    "M12 9v4m-1.637-9.409L2.257 17.125a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636-2.87L13.637 3.59a1.914 1.914 0 0 0-3.274 0M12 16h.01",
+  ],
+  "player-stop": [
+    "M5 7a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z",
+  ],
 } as const;
 export type IconName = keyof typeof ICONS;
 
-export function icon(name: IconName, size?: number) {
+/** A glyph that is live: running pulses, waiting breathes, spin turns; the stylesheet stops each under reduced motion. */
+export type Live = "running" | "waiting" | "spin";
+
+export function icon(name: IconName, size?: number, live?: Live) {
   const el = document.createElementNS(SVG, "svg");
   el.setAttribute("viewBox", "0 0 24 24");
-  el.setAttribute("class", "ic");
+  el.setAttribute("class", `ic i-${name}${live ? ` ${live}` : ""}`);
   el.setAttribute("aria-hidden", "true");
+  if (live === "running" || live === "waiting")
+    el.style.animationDelay = livePhase(live);
   if (size) {
     el.setAttribute("width", String(size));
     el.setAttribute("height", String(size));
@@ -363,6 +400,30 @@ export type EnvView = {
   onPick: (env: EnvironmentRow, value: string) => void;
   onPoolKeys: (env: EnvironmentRow, on: boolean) => void;
   onRetryControl: () => void;
+  /** The open building panels, by environment id; one or several, as the person chooses. */
+  building: ReadonlyMap<string, BuildingPanel>;
+  /** The figure an environment's chip shows: the last answer's count, else the row's own. */
+  countOf: (env: EnvironmentRow) => number;
+  onToggleBuilding: (envId: string) => void;
+  /** The `data-key` of the control holding focus: a count chip at zero stays while it holds it. */
+  focusKey?: string;
+  /** Asks again: the refresh glyph and Try again (GitHub's, or Sky's, which starts over from Sky's own read). */
+  onCheckBuilding: (envId: string) => void;
+};
+
+/**
+ * One open panel. `checking` while a GitHub lookup is out, its items Sky's own until it answers
+ * (null before the first answer); then how the lookup went: `failed` is GitHub's failure (an answer
+ * whose lookup failed, or a lookup call that errored after Sky's own read), `unloaded` Sky's own
+ * (Sky's own read errored, so there are no items).
+ */
+export type BuildingPanel = {
+  status: "checking" | "checked" | "failed" | "unloaded" | "no-connector";
+  items: BuildingItem[] | null;
+  /** The last good lookup's time, for "Last known". */
+  lookedUpAt: string | null;
+  /** When this page's last lookup answered, for "Checked just now". */
+  checkedAt: number | null;
 };
 
 /** A provider's mark: its own file, in its own colours, named for a screen reader. */
@@ -632,6 +693,372 @@ function envName(env: EnvironmentRow, v: EnvView) {
         )
       : name,
     mark ? logo(mark, 16, "rtm") : null,
+    countChip(env, v),
+  );
+}
+
+/** Environment ids hold only letters, digits and `_`, which an id reference takes as they are. */
+export const panelId = (envId: string) => `bld-${envId}`;
+
+/**
+ * The building count after a name: a disclosure for its panel. A zero shows nothing, unless its panel
+ * is open or the chip holds focus, as it does just after closing that panel.
+ */
+function countChip(env: EnvironmentRow, v: EnvView) {
+  const open = v.building.has(env.id);
+  const count = v.countOf(env);
+  const key = `cnt-${env.id}`;
+  if (count === 0 && !open && v.focusKey !== key) return null;
+  return h(
+    "button",
+    {
+      type: "button",
+      class: "cnt fig",
+      "aria-expanded": String(open),
+      "aria-controls": panelId(env.id),
+      "aria-label": `${count} building on ${env.name}`,
+      "data-key": key,
+      click: () => v.onToggleBuilding(env.id),
+    },
+    icon("git-branch"),
+    String(count),
+  );
+}
+
+type Glyphed = { label: string; glyph: IconName };
+
+const RUN: Record<
+  AgentState,
+  Glyphed & { tone?: "wait" | "fail"; live?: Live }
+> = {
+  queued: { label: "Queued", glyph: "hourglass" },
+  starting: { label: "Starting", glyph: "hourglass" },
+  running: { label: "Running", glyph: "play", live: "running" },
+  waiting_approval: {
+    label: "Waiting on approval",
+    glyph: "clock",
+    tone: "wait",
+    live: "waiting",
+  },
+  waiting_answer: {
+    label: "Waiting on answer",
+    glyph: "clock",
+    tone: "wait",
+    live: "waiting",
+  },
+  finished: { label: "Finished", glyph: "check" },
+  failed: { label: "Failed", glyph: "circle-x", tone: "fail" },
+  stopped: { label: "Stopped", glyph: "player-stop" },
+};
+
+const PR_STATE: Record<PullRequestState, Glyphed> = {
+  open: { label: "Open", glyph: "git-pull-request" },
+  draft: { label: "Draft", glyph: "git-pull-request-draft" },
+  merged: { label: "Merged", glyph: "git-merge" },
+  closed: { label: "Closed", glyph: "git-pull-request-closed" },
+};
+
+// the authority must be literally `github.com`: no userinfo, no port, no case or trailing-dot variant
+const GITHUB_ORIGIN = /^https:\/\/github\.com(?:[/?#]|$)/;
+// the URL parser drops tabs and newlines, trims edge controls and reads `\` as `/`, so any of them can move the host it reports
+const UNSAFE_IN_URL = /[\s\p{Cc}\\]/u;
+
+/** Whether `githubHrefOf` in `@sky/shared` serves `url`; that package can't be bundled into the page, as it also holds Node-only code. */
+export function isGithubUrl(url: string) {
+  return (
+    GITHUB_ORIGIN.test(url) && !UNSAFE_IN_URL.test(url) && URL.canParse(url)
+  );
+}
+
+/** A link to GitHub, opened in a new tab; any other URL leaves the same text unlinked, untitled: no keyboard or touch reaches a span's title. */
+const gitHubLink = (
+  cls: string,
+  href: string,
+  title: string | undefined,
+  ...children: Child[]
+) =>
+  isGithubUrl(href)
+    ? h(
+        "a",
+        {
+          class: cls,
+          href,
+          title,
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        ...children,
+      )
+    : h("span", { class: cls }, ...children);
+
+const skeleton = (cls: string) =>
+  h("i", { class: `sk ${cls}`, "aria-hidden": "true" });
+
+/**
+ * `el`, keyed by its column and item: cells pair by key, so one whose tag changes can't shift the rest
+ * onto the wrong cell.
+ */
+const cell = <E extends Element>(key: string, el: E) => {
+  el.setAttribute("data-key", key);
+  return el;
+};
+
+/**
+ * One item: branch, pull request, its state, the run's state, and when. While GitHub is being asked,
+ * or for a pull request no lookup has seen, the number alone is the link.
+ */
+function buildingItem(it: BuildingItem, checking: boolean, now: number) {
+  const pr = it.pr;
+  const titled = pr !== null && pr.title !== null && !checking;
+  const run = RUN[it.run.state];
+  // a landed item's time is when it landed
+  const at = Date.parse(
+    (it.landed ? (pr?.mergedAt ?? pr?.closedAt) : null) ?? it.run.changedAt,
+  );
+  const prState = pr?.state ? PR_STATE[pr.state] : null;
+  const id = it.agentId;
+  return h(
+    "li",
+    {
+      class: `bi${it.landed ? " ld" : ""}${pr ? "" : " np"}`,
+      "data-key": `it-${id}`,
+    },
+    cell(
+      `br-${id}`,
+      gitHubLink(
+        "br",
+        it.branchUrl,
+        undefined,
+        icon("git-branch"),
+        h("span", { class: "tx", title: it.branch }, it.branch),
+      ),
+    ),
+    pr === null
+      ? null
+      : titled
+        ? cell(
+            `pr-${id}`,
+            gitHubLink(
+              "pr",
+              pr.url,
+              `#${pr.number} ${pr.title}`,
+              h("span", { class: "n fig" }, `#${pr.number}`),
+              "\u00a0",
+              h("span", { class: "t" }, pr.title),
+            ),
+          )
+        : // the number link carries the titled link's key: focus on it moves to that link when the title lands
+          cell(
+            `prw-${id}`,
+            h(
+              "span",
+              { class: "pr wt" },
+              cell(
+                `pr-${id}`,
+                gitHubLink("n fig", pr.url, undefined, `#${pr.number}`),
+              ),
+              checking ? skeleton("sk-t") : null,
+            ),
+          ),
+    pr === null
+      ? null
+      : checking
+        ? // keyed apart from the state it waits for, so the answer's state comes in as a new node
+          h("span", { class: "bps", "data-key": "ps-wait" }, skeleton("sk-s"))
+        : prState
+          ? h(
+              "span",
+              { class: "bps", "data-key": `ps-${id}` },
+              icon(prState.glyph),
+              prState.label,
+            )
+          : null,
+    h(
+      "span",
+      { class: run.tone ? `brs ${run.tone}` : "brs", "data-key": `rs-${id}` },
+      icon(run.glyph, undefined, run.live),
+      run.label,
+    ),
+    cell(`at-${id}`, timed("when", ago(now - at), when(at, now))),
+  );
+}
+
+const CHECKING = "Checking GitHub";
+const GITHUB_FAILED = "Couldn't reach GitHub";
+const SKY_FAILED = "Couldn't load this from Sky";
+
+/**
+ * What a panel's live line says. A reader speaks a live region's text when it changes, not when the
+ * region arrives already holding it, so the line is empty until Sky's first answer and "Checking
+ * GitHub" comes in as a change. A checked panel's line clears: its time moves with the clock.
+ */
+function spoken(p: BuildingPanel) {
+  switch (p.status) {
+    case "checking":
+      return p.items === null ? "" : CHECKING;
+    case "failed":
+      return GITHUB_FAILED;
+    case "unloaded":
+      return SKY_FAILED;
+    default:
+      return "";
+  }
+}
+
+/**
+ * The line at the top of every panel: how fresh its items are, and the way to ask again. Its
+ * checking and failure words are the live line's to speak, so a reader hears them once.
+ */
+function statusLine(env: EnvironmentRow, p: BuildingPanel, v: EnvView) {
+  const again = () => v.onCheckBuilding(env.id);
+  if (p.status === "checking")
+    return h(
+      "div",
+      { class: "pst" },
+      h(
+        "span",
+        { class: "lbl", "aria-hidden": "true" },
+        icon("refresh", undefined, "spin"),
+        CHECKING,
+      ),
+    );
+  if (p.status === "no-connector")
+    return h(
+      "div",
+      { class: "pst" },
+      h(
+        "span",
+        { class: "lbl" },
+        icon("git-pull-request"),
+        "PR details need the GitHub connector",
+      ),
+    );
+  if (p.status === "failed" || p.status === "unloaded") {
+    // only GitHub's failure has a last good lookup to show
+    const last =
+      p.status === "unloaded" || p.lookedUpAt === null
+        ? null
+        : Date.parse(p.lookedUpAt);
+    return h(
+      "div",
+      { class: "pst f" },
+      h(
+        "div",
+        { class: "m" },
+        h(
+          "span",
+          { class: "lbl", "aria-hidden": "true" },
+          icon("alert-triangle"),
+          p.status === "unloaded" ? SKY_FAILED : GITHUB_FAILED,
+        ),
+        last === null
+          ? null
+          : h(
+              "span",
+              { class: "lk" },
+              "Last known ",
+              timed("at", ago(v.now - last), when(last, v.now)),
+            ),
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "btn",
+          "data-key": `retry-${env.id}`,
+          click: again,
+        },
+        icon("refresh"),
+        "Try again",
+      ),
+    );
+  }
+  return h(
+    "div",
+    { class: "pst" },
+    h(
+      "span",
+      { class: "fig" },
+      p.checkedAt === null ? "Checked" : `Checked ${ago(v.now - p.checkedAt)}`,
+    ),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "gb",
+        "aria-label": "Refresh from GitHub",
+        "data-key": `check-${env.id}`,
+        click: again,
+      },
+      icon("refresh"),
+    ),
+  );
+}
+
+/**
+ * An environment's open panel: a region named for it, its status line, then its items as the API
+ * orders them, as a list of their own. Landed ones wait for GitHub's answer; an answer with nothing
+ * says so. Under a table row (`columns` given) it is a row whose one cell spans every column, so it
+ * reads as its own content rather than as table data; in the idle names it is a plain block. The
+ * wrapper's one grid row is what opens and closes its height.
+ */
+function buildingPanel(env: EnvironmentRow, v: EnvView, columns?: number) {
+  const p = v.building.get(env.id);
+  if (!p) return null;
+  const checking = p.status === "checking";
+  const items = (p.items ?? []).filter((i) => !(checking && i.landed));
+  const inRow = columns !== undefined;
+  return h(
+    inRow ? "li" : "div",
+    {
+      class: "pnw",
+      role: inRow ? "row" : undefined,
+      "data-key": `pn-${env.id}`,
+    },
+    h(
+      "div",
+      {
+        class: "pni",
+        role: inRow ? "cell" : undefined,
+        "aria-colspan": inRow ? String(columns) : undefined,
+      },
+      h(
+        "section",
+        {
+          class: "pn",
+          id: panelId(env.id),
+          role: "region",
+          "aria-label": `Building on ${env.name}`,
+        },
+        // one live line for the panel's life, outside the busy list: its text changes, the node stays
+        h(
+          "span",
+          {
+            class: "sr",
+            role: "status",
+            "aria-live": "polite",
+            "data-key": `say-${env.id}`,
+          },
+          spoken(p),
+        ),
+        statusLine(env, p, v),
+        p.items !== null && !checking && items.length === 0
+          ? h("p", { class: "nil" }, "Nothing building")
+          : null,
+        // role="list" kept explicit: Safari drops list semantics from a list styled without markers
+        items.length > 0
+          ? h(
+              "ul",
+              {
+                class: "bl",
+                role: "list",
+                "aria-busy": checking ? "true" : undefined,
+              },
+              ...items.map((i) => buildingItem(i, checking, v.now)),
+            )
+          : null,
+      ),
+    ),
   );
 }
 
@@ -717,7 +1144,15 @@ function itemRow(item: Item, v: EnvView) {
     h(
       "div",
       { class: `st ${item.tone}`, role: "cell" },
-      icon(item.icon),
+      icon(
+        item.icon,
+        undefined,
+        item.kind === "running"
+          ? "running"
+          : item.kind === "waiting"
+            ? "waiting"
+            : undefined,
+      ),
       h(
         "div",
         {},
@@ -769,21 +1204,24 @@ export function environmentsView(v: EnvView) {
   // and the lane (a drawing) stays out of it, its header too
   const head = (text: string, cls = "") =>
     h("div", { class: cls, role: "columnheader" }, text);
+  const heads = [
+    head("Environment"),
+    head("PM"),
+    head("State"),
+    head("For", "r"),
+    h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
+    head("Actions", "sr"),
+  ];
+  // what an open panel's one cell spans
+  const columns = heads.filter(
+    (e) => e.getAttribute("role") === "columnheader",
+  ).length;
   const table =
     showBlocked || showRunning
       ? h(
           "div",
           { role: "table", "aria-label": "Environments", "data-key": "table" },
-          h(
-            "div",
-            { class: "grid cols", role: "row" },
-            head("Environment"),
-            head("PM"),
-            head("State"),
-            head("For", "r"),
-            h("div", { "aria-hidden": "true" }, axis(v.now, v.offline, "axis")),
-            head("Actions", "sr"),
-          ),
+          h("div", { class: "grid cols", role: "row" }, ...heads),
           showBlocked
             ? h(
                 "ul",
@@ -793,7 +1231,10 @@ export function environmentsView(v: EnvView) {
                   "aria-label": "Blocked or not running",
                   "data-key": "blocked",
                 },
-                ...overview.blocked.map((i) => itemRow(i, v)),
+                ...overview.blocked.flatMap((i) => [
+                  itemRow(i, v),
+                  buildingPanel(i.env, v, columns),
+                ]),
               )
             : null,
           showRunning
@@ -808,7 +1249,10 @@ export function environmentsView(v: EnvView) {
                 h(
                   "ul",
                   { class: "rows", role: "presentation" },
-                  ...overview.running.map((i) => itemRow(i, v)),
+                  ...overview.running.flatMap((i) => [
+                    itemRow(i, v),
+                    buildingPanel(i.env, v, columns),
+                  ]),
                 ),
               )
             : null,
@@ -829,7 +1273,8 @@ export function environmentsView(v: EnvView) {
           h(
             "div",
             { class: "names" },
-            ...overview.idle.map((e) =>
+            // an open panel follows its name, breaking the names' flow
+            ...overview.idle.flatMap((e) => [
               h(
                 "span",
                 { class: "idl", "data-key": `idle-${e.id}` },
@@ -840,7 +1285,8 @@ export function environmentsView(v: EnvView) {
                   v.control?.envId === e.id ? control(e, v) : null,
                 ),
               ),
-            ),
+              buildingPanel(e, v),
+            ]),
           ),
         )
       : null,

@@ -1,14 +1,19 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "vitest";
-import type { AgentRow, EnvironmentRow } from "./model.js";
+import { type AgentState, type BuildingItem, githubHrefOf } from "@sky/shared";
+import { expect, test, vi } from "vitest";
+import type { AgentRow, AgentRun, EnvironmentRow } from "./model.js";
 import { overview } from "./overview.js";
+import { patch } from "./patch.js";
 import type { Credential } from "./subscriptions.js";
 import {
+  type BuildingPanel,
   type EnvView,
   environmentsView,
   h,
+  icon,
+  isGithubUrl,
   loginView,
   safeId,
   shell,
@@ -53,6 +58,10 @@ function render(
     onPick: () => {},
     onPoolKeys: () => {},
     onRetryControl: () => {},
+    building: new Map(),
+    countOf: (e) => e.buildingCount ?? 0,
+    onToggleBuilding: () => {},
+    onCheckBuilding: () => {},
     ...more,
   });
 }
@@ -1186,4 +1195,757 @@ test("the motion curves and the flash colour are tokens, and reduced motion drop
   // movement goes; the opacity cue stays
   for (const block of keyframes(reduced))
     expect(block).not.toMatch(/translate|scale\(0|scale\(2|blur/);
+});
+
+// what each environment is building -------------------------------------------
+
+const counted = (name: string, buildingCount: number): EnvironmentRow => ({
+  ...env(name),
+  buildingCount,
+  hasGithub: true,
+});
+
+test("a count chip follows the name, idle names too; a zero shows nothing", () => {
+  const page = render(
+    [counted("a", 3), counted("trail", 2), counted("quiet", 0)],
+    [waiting],
+  );
+  const chip = page.querySelector<HTMLButtonElement>(
+    '[data-env="env_a"] .en .cnt',
+  );
+  expect(chip?.tagName).toBe("BUTTON");
+  expect(chip?.getAttribute("type")).toBe("button");
+  expect(chip?.textContent).toBe("3");
+  expect(chip?.getAttribute("aria-label")).toBe("3 building on a");
+  expect(chip?.getAttribute("aria-expanded")).toBe("false");
+  expect(chip?.getAttribute("aria-controls")).toBe("bld-env_a");
+  // the branch glyph is decoration beside the figure
+  expect(chip?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+  const idle = page.querySelector('[data-key="idle-env_trail"] .cnt');
+  expect(idle?.getAttribute("aria-label")).toBe("2 building on trail");
+  expect(page.querySelector('[data-key="idle-env_quiet"] .cnt')).toBeNull();
+});
+
+test("a zero chip stays while it holds focus, closed, so closing its panel from the keyboard keeps focus on it", () => {
+  const quiet = [counted("quiet", 0), counted("other", 0)];
+  const page = render(quiet, [], false, { focusKey: "cnt-env_quiet" });
+  const chip = page.querySelector('[data-key="cnt-env_quiet"]');
+  expect(chip?.tagName).toBe("BUTTON");
+  expect(chip?.textContent).toBe("0");
+  expect(chip?.getAttribute("aria-expanded")).toBe("false");
+  expect(page.querySelector('[data-key="cnt-env_other"]')).toBeNull();
+});
+
+test("pressing a chip asks to open or close that environment's panel", () => {
+  const toggled: string[] = [];
+  const page = render([counted("trail", 2)], [], false, {
+    onToggleBuilding: (id) => toggled.push(id),
+  });
+  page.querySelector<HTMLButtonElement>(".cnt")?.click();
+  expect(toggled).toEqual(["env_trail"]);
+});
+
+const item = (
+  n: number,
+  state: AgentState,
+  pr: Partial<NonNullable<BuildingItem["pr"]>> | null,
+  landed = false,
+): BuildingItem => ({
+  agentId: `agt_${n}` as BuildingItem["agentId"],
+  branch: `bgp-${n}/branch-${n}`,
+  branchUrl: `https://github.com/o/r/tree/bgp-${n}/branch-${n}`,
+  run: { state, changedAt: ago(6 * n) },
+  pr:
+    pr === null
+      ? null
+      : {
+          number: 350 + n,
+          url: `https://github.com/o/r/pull/${350 + n}`,
+          title: `Title ${n}`,
+          state: "open",
+          mergedAt: null,
+          closedAt: null,
+          ...pr,
+        },
+  landed,
+});
+
+const ITEMS = [
+  item(1, "waiting_approval", {}),
+  item(2, "running", { state: "draft" }),
+  item(3, "finished", {}),
+  item(4, "finished", { state: "merged", mergedAt: ago(180) }, true),
+];
+
+const opened = (panel: Partial<BuildingPanel>, name = "a") =>
+  new Map([
+    [
+      `env_${name}`,
+      {
+        status: "checked" as const,
+        items: ITEMS,
+        lookedUpAt: ago(15),
+        checkedAt: NOW,
+        ...panel,
+      },
+    ],
+  ]);
+
+const panelOf = (page: HTMLElement) =>
+  page.querySelector<HTMLElement>("#bld-env_a");
+
+test("an open panel sits right under its row, the width of the table, and its chip says it is open", () => {
+  const page = render([counted("a", 3), counted("b", 1)], [waiting], false, {
+    building: opened({}),
+  });
+  const row = page.querySelector('[data-env="env_a"]');
+  const wrap = row?.nextElementSibling;
+  expect(wrap?.classList.contains("pnw")).toBe(true);
+  expect(wrap?.querySelector("section")).toBe(panelOf(page));
+  expect(panelOf(page)?.getAttribute("aria-label")).toBe("Building on a");
+  expect(row?.querySelector(".cnt")?.getAttribute("aria-expanded")).toBe(
+    "true",
+  );
+});
+
+test.each([
+  ["checked", "checked"],
+  ["checking", "checking"],
+] as const)(
+  "a branch or pull request whose URL isn't GitHub's shows its text unlinked, %s",
+  (_, status) => {
+    const unsafe = {
+      ...item(1, "running", { url: "javascript:alert(1)" }),
+      branchUrl: "javascript:alert(2)",
+    };
+    const page = render([counted("a", 2)], [waiting], false, {
+      building: opened({ status, items: [unsafe, item(2, "running", {})] }),
+    });
+    const [bad, good] = panelOf(page)?.querySelectorAll(".bi") ?? [];
+    expect(bad?.querySelector("a")).toBeNull();
+    expect(bad?.querySelector(".br")?.textContent).toBe("bgp-1/branch-1");
+    expect(bad?.textContent).toContain("#351");
+    // a span's title reaches no keyboard or touch, so the unlinked pull request carries none
+    expect(bad?.querySelector(".pr")?.tagName).toBe("SPAN");
+    expect(bad?.querySelector(".pr")?.hasAttribute("title")).toBe(false);
+    expect(bad?.querySelector(".br")?.hasAttribute("title")).toBe(false);
+    expect(good?.querySelector("a.br")?.getAttribute("href")).toBe(
+      "https://github.com/o/r/tree/bgp-2/branch-2",
+    );
+    expect(good?.querySelector("a[href$='/pull/352']")).not.toBeNull();
+  },
+);
+
+// `@sky/shared` serves a GitHub URL when `githubHrefOf` returns one
+const sharedIsGithubUrl = (url: string) => githubHrefOf(url) !== null;
+
+// the literal verdicts, so both sides accepting or both rejecting a wrong input still fails
+const GITHUB_URL_VERDICTS: [string, boolean][] = [
+  ["https://github.com/o/r/pull/1", true],
+  ["https://github.com/o/r/tree/a/b", true],
+  ["https://github.com/org/repo/pull/7", true],
+  ["https://github.com", true],
+  ["https://github.com/o/r/../x", true],
+  ["https://github.com?q=1", true],
+  ["https://github.com\\@evil.com/x", false],
+  ["https:github.com/x", false],
+  ["https://evil.com@github.com/x", false],
+  ["https://u@github.com/x", false],
+  ["https://@github.com/x", false],
+  ["https://github.com:8443/x", false],
+  ["https://github.com:443/x", false],
+  [" https://github.com/x", false],
+  ["https://github.com/x ", false],
+  ["\thttps://github.com/x", false],
+  ["https://github.com/x\n", false],
+  ["https://git\thub.com/x", false],
+  ["https://github.com/a b", false],
+  ["https://github.com./x", false],
+  ["https://user@github.com/o/r", false],
+  ["http://github.com/o/r", false],
+  ["https://github.com.evil.example/o/r", false],
+  ["https://evil.example/github.com/", false],
+  ["https://api.github.com/repos/o/r", false],
+  ["javascript:alert(1)", false],
+  ["//github.com/o/r", false],
+  ["github.com/o/r", false],
+  ["", false],
+];
+
+test("the page's GitHub URL check gives the verdicts the shared check does", () => {
+  const urls = GITHUB_URL_VERDICTS.map(([url]) => url);
+  const verdicts = GITHUB_URL_VERDICTS.map(([, ok]) => ok);
+  expect(urls.map(sharedIsGithubUrl)).toEqual(verdicts);
+  expect(urls.map(isGithubUrl)).toEqual(verdicts);
+});
+
+// githubHrefOf is case-sensitive on `https://github.com`
+test("the page's GitHub URL check refuses an upper-case scheme or host, as the shared one does", () => {
+  expect(isGithubUrl("HTTPS://github.com/x")).toBe(false);
+  expect(isGithubUrl("https://GitHub.com/x")).toBe(false);
+  expect(isGithubUrl("HTTPS://GITHUB.COM/o/r")).toBe(false);
+});
+
+/** The panel a screen reader meets: a region named for its environment, the chip pointing at it, its items its own list. */
+function expectRegion(page: HTMLElement, name: string, items: number) {
+  const region = page.querySelector<HTMLElement>(`#bld-env_${name}`);
+  expect(region?.getAttribute("role")).toBe("region");
+  expect(region?.getAttribute("aria-label")).toBe(`Building on ${name}`);
+  const chip = page.querySelector(`[data-key="cnt-env_${name}"]`);
+  expect(chip?.getAttribute("aria-expanded")).toBe("true");
+  expect(chip?.getAttribute("aria-label")).toMatch(
+    new RegExp(`^\\d+ building on ${name}$`),
+  );
+  expect(page.querySelector(`#${chip?.getAttribute("aria-controls")}`)).toBe(
+    region,
+  );
+  const lists = region?.querySelectorAll('[role="list"]');
+  expect(lists).toHaveLength(1);
+  const list = lists?.[0];
+  expect(list?.tagName).toBe("UL");
+  expect([...(list?.children ?? [])].map((i) => i.tagName)).toEqual(
+    Array(items).fill("LI"),
+  );
+  expect(region?.querySelectorAll(".bi")).toHaveLength(items);
+  expect(region?.querySelector('[role="row"], [role="cell"]')).toBeNull();
+}
+
+test("under a table row the panel is one row whose one cell spans every column, holding a labelled region with its own list", () => {
+  const page = render([counted("a", 3), counted("b", 1)], [waiting], false, {
+    building: opened({}),
+  });
+  const columns = page.querySelectorAll('[role="columnheader"]').length;
+  expect(columns).toBe(5);
+  const wrap = page.querySelector('[data-env="env_a"]')?.nextElementSibling;
+  expect(wrap?.getAttribute("role")).toBe("row");
+  const cells = wrap?.querySelectorAll('[role="cell"]');
+  expect(cells).toHaveLength(1);
+  expect(cells?.[0]?.getAttribute("aria-colspan")).toBe(String(columns));
+  expect(cells?.[0]?.firstElementChild).toBe(panelOf(page));
+  expectRegion(page, "a", 4);
+});
+
+test("an idle name's panel is the same region and list, with no table row or cell around it", () => {
+  const page = render([counted("a", 2), counted("b", 0)], [], false, {
+    building: opened({}),
+  });
+  const wrap = page.querySelector(
+    '[data-key="idle-env_a"]',
+  )?.nextElementSibling;
+  expect(wrap?.hasAttribute("role")).toBe(false);
+  expect(wrap?.querySelector("[role]")).toBe(panelOf(page));
+  expectRegion(page, "a", 4);
+});
+
+test("an idle name's panel follows its name in the names list, breaking the flow", () => {
+  const page = render([counted("a", 2), counted("b", 0)], [], false, {
+    building: opened({}),
+  });
+  const name = page.querySelector('[data-key="idle-env_a"]');
+  expect(name?.nextElementSibling?.classList.contains("pnw")).toBe(true);
+  expect(name?.nextElementSibling?.parentElement?.className).toBe("names");
+  expect(
+    name?.nextElementSibling?.nextElementSibling?.getAttribute("data-key"),
+  ).toBe("idle-env_b");
+});
+
+test("items keep the API's order, and a landed one reads a step lighter", () => {
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({}),
+  });
+  const items = [...(panelOf(page)?.querySelectorAll(".bi") ?? [])];
+  expect(items.map((i) => i.querySelector(".br .tx")?.textContent)).toEqual([
+    "bgp-1/branch-1",
+    "bgp-2/branch-2",
+    "bgp-3/branch-3",
+    "bgp-4/branch-4",
+  ]);
+  expect(items.map((i) => i.classList.contains("ld"))).toEqual([
+    false,
+    false,
+    false,
+    true,
+  ]);
+  expect(items.map((i) => i.querySelector(".bps")?.textContent)).toEqual([
+    "Open",
+    "Draft",
+    "Open",
+    "Merged",
+  ]);
+  expect(items.map((i) => i.querySelector(".brs")?.textContent)).toEqual([
+    "Waiting on approval",
+    "Running",
+    "Finished",
+    "Finished",
+  ]);
+});
+
+test("a pull request's number and title are one link to GitHub in a new tab, with a non-breaking space between", () => {
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({}),
+  });
+  const first = panelOf(page)?.querySelector(".bi");
+  const pr = first?.querySelector<HTMLAnchorElement>("a.pr");
+  expect(pr?.getAttribute("href")).toBe("https://github.com/o/r/pull/351");
+  expect(pr?.textContent).toBe("#351 Title 1");
+  expect(pr?.getAttribute("target")).toBe("_blank");
+  expect(pr?.getAttribute("rel")).toBe("noopener noreferrer");
+  expect(pr?.querySelectorAll("a")).toHaveLength(0);
+  const links = [...(first?.querySelectorAll("a") ?? [])];
+  expect(links.filter((a) => a.href.includes("/pull/"))).toHaveLength(1);
+  const branch = first?.querySelector<HTMLAnchorElement>("a.br");
+  expect(branch?.getAttribute("href")).toBe(
+    "https://github.com/o/r/tree/bgp-1/branch-1",
+  );
+  expect(branch?.getAttribute("target")).toBe("_blank");
+});
+
+test("branch and title truncate on one line with the full text as their title; number and states never do", () => {
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({}),
+  });
+  const first = panelOf(page)?.querySelector(".bi");
+  expect(first?.querySelector(".br .tx")?.getAttribute("title")).toBe(
+    "bgp-1/branch-1",
+  );
+  expect(first?.querySelector(".pr")?.getAttribute("title")).toBe(
+    "#351 Title 1",
+  );
+  expect(css).toMatch(
+    /\.tx \{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/,
+  );
+  expect(css).toMatch(
+    /\.pr \{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/,
+  );
+  expect(css).toMatch(/\.bps,\n\.brs \{[^}]*white-space: nowrap;/);
+});
+
+test("each item's time is relative, with the exact time on hover or focus", () => {
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({}),
+  });
+  const when = panelOf(page)?.querySelector(".bi .when");
+  expect(when?.querySelector(".lt")?.textContent).toBe("6 min ago");
+  expect(when?.querySelector(".tip")?.textContent).toBe("10:38");
+  expect(when?.getAttribute("tabindex")).toBe("0");
+});
+
+test("checked: the status line says so, with a bare refresh glyph that asks GitHub again", () => {
+  const asked: string[] = [];
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({}),
+    onCheckBuilding: (id) => asked.push(id),
+  });
+  const line = panelOf(page)?.querySelector(".pst");
+  expect(line?.textContent).toBe("Checked just now");
+  const again = line?.querySelector<HTMLButtonElement>("button.gb");
+  expect(again?.getAttribute("aria-label")).toBe("Refresh from GitHub");
+  expect(again?.textContent).toBe("");
+  again?.click();
+  expect(asked).toEqual(["env_a"]);
+  const later = render([counted("a", 3)], [waiting], false, {
+    building: opened({ checkedAt: NOW - 5 * MIN }),
+  });
+  expect(panelOf(later)?.querySelector(".pst")?.textContent).toBe(
+    "Checked 5 min ago",
+  );
+});
+
+test("checking: a turning glyph, branches, run states and numbers at once, skeletons for titles and PR states, and no landed rows yet", () => {
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({ status: "checking" }),
+  });
+  const panel = panelOf(page);
+  // the list is what is busy; the panel's live line sits outside it
+  expect(panel?.querySelector(".bl")?.getAttribute("aria-busy")).toBe("true");
+  expect(panel?.querySelectorAll("[aria-busy]")).toHaveLength(1);
+  expect(panel?.hasAttribute("aria-busy")).toBe(false);
+  expect(panel?.querySelector(".pst")?.textContent).toBe("Checking GitHub");
+  expect(panel?.querySelector(".pst svg")?.classList.contains("spin")).toBe(
+    true,
+  );
+  const items = [...(panel?.querySelectorAll(".bi") ?? [])];
+  expect(items).toHaveLength(3);
+  const first = items[0];
+  // only the number is a link while the title is unknown
+  expect(first?.querySelector("a.n")?.textContent).toBe("#351");
+  expect(first?.querySelector(".pr .t")).toBeNull();
+  expect(first?.querySelectorAll(".sk")).toHaveLength(2);
+  expect(first?.querySelector(".brs")?.textContent).toBe("Waiting on approval");
+  // before Sky's own answer there is only the line
+  const empty = render([counted("a", 3)], [waiting], false, {
+    building: opened({ status: "checking", items: null }),
+  });
+  expect(panelOf(empty)?.querySelectorAll(".bi")).toHaveLength(0);
+});
+
+test("when GitHub's answer lands, an item's run state and time are the nodes already there, so a focused time keeps focus", () => {
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({ status: "checking" }),
+  });
+  document.body.replaceChildren(page);
+  const first = panelOf(page)?.querySelector(".bi");
+  const run = first?.querySelector(".brs");
+  const time = first?.querySelector<HTMLElement>(".when");
+  time?.focus();
+  expect(document.activeElement).toBe(time);
+  // the pull request cell changes tag and its state's placeholder is keyed apart: neither throws off the cells after them
+  patch(
+    page,
+    render([counted("a", 3)], [waiting], false, { building: opened({}) }),
+  );
+  const answered = panelOf(page)?.querySelector(".bi");
+  expect(answered).toBe(first);
+  expect(answered?.querySelector("a.pr .t")?.textContent).toBe("Title 1");
+  expect(answered?.querySelector(".brs")).toBe(run);
+  expect(answered?.querySelector(".when")).toBe(time);
+  expect(document.activeElement).toBe(time);
+  document.body.replaceChildren();
+});
+
+test("failed: Couldn't reach GitHub, the last good lookup's time, and Try again", () => {
+  const asked: string[] = [];
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({ status: "failed" }),
+    onCheckBuilding: (id) => asked.push(id),
+  });
+  const line = panelOf(page)?.querySelector(".pst");
+  expect(line?.querySelector(".m")?.textContent).toBe(
+    "Couldn't reach GitHub" + "Last known 15 min ago" + "10:29",
+  );
+  const retry = line?.querySelector<HTMLButtonElement>("button.btn");
+  expect(retry?.textContent).toBe("Try again");
+  retry?.click();
+  expect(asked).toEqual(["env_a"]);
+  // the items stay as last known
+  expect(panelOf(page)?.querySelectorAll(".bi")).toHaveLength(4);
+});
+
+test.each([
+  [
+    "checking before Sky's first answer",
+    { status: "checking", items: null },
+    "",
+  ],
+  ["checking with Sky's items", { status: "checking" }, "Checking GitHub"],
+  ["GitHub failing", { status: "failed" }, "Couldn't reach GitHub"],
+  [
+    "Sky failing",
+    { status: "unloaded", items: null },
+    "Couldn't load this from Sky",
+  ],
+  ["checked", {}, ""],
+] as const)(
+  "%s: the panel's one live line is first in it, outside anything busy, and says it once",
+  (_, panel, said) => {
+    const page = render([counted("a", 3)], [waiting], false, {
+      building: opened(panel),
+    });
+    const lines = panelOf(page)?.querySelectorAll('[role="status"]');
+    expect(lines).toHaveLength(1);
+    const line = lines?.[0];
+    expect(line).toBe(panelOf(page)?.firstElementChild);
+    expect(line?.getAttribute("aria-live")).toBe("polite");
+    expect(line?.getAttribute("data-key")).toBe("say-env_a");
+    expect(line?.closest("[aria-busy]")).toBeNull();
+    expect(line?.textContent).toBe(said);
+    // the words a reader hears from the live line are hidden where they also show
+    if (said) {
+      const shown = [
+        ...(panelOf(page)?.querySelectorAll(".pst .lbl") ?? []),
+      ].find((lbl) => lbl.textContent === said);
+      expect(shown?.getAttribute("aria-hidden")).toBe("true");
+    }
+  },
+);
+
+test("no connector: the line names it once, and each branch takes the title's place", () => {
+  const page = render([counted("a", 1)], [waiting], false, {
+    building: opened({
+      status: "no-connector",
+      items: [item(5, "running", null)],
+      lookedUpAt: null,
+    }),
+  });
+  const panel = panelOf(page);
+  expect(panel?.querySelector(".pst")?.textContent).toBe(
+    "PR details need the GitHub connector",
+  );
+  const only = panel?.querySelector(".bi");
+  expect(only?.classList.contains("np")).toBe(true);
+  expect(only?.querySelector(".pr, .bps")).toBeNull();
+  expect(only?.querySelector(".brs")?.textContent).toBe("Running");
+});
+
+test("empty: checked with nothing building says so, and the chip reads 0 while the panel is open", () => {
+  const page = render([counted("a", 0)], [waiting], false, {
+    building: opened({ items: [] }),
+    countOf: () => 0,
+  });
+  expect(panelOf(page)?.querySelector(".nil")?.textContent).toBe(
+    "Nothing building",
+  );
+  expect(page.querySelector('[data-env="env_a"] .cnt')?.textContent).toBe("0");
+});
+
+test("a live run state carries its class on the glyph, in the State column and in the panel", () => {
+  const running: AgentRow = {
+    ...waiting,
+    id: "agt_b",
+    envId: "env_b",
+    run: {
+      ...(waiting.run as AgentRun),
+      id: "run_b",
+      status: "running",
+      state: "running",
+      lastEventAt: ago(1),
+    },
+  };
+  const page = render(
+    [counted("a", 3), counted("b", 1)],
+    [waiting, running],
+    false,
+    {
+      building: opened({}),
+    },
+  );
+  expect(
+    page
+      .querySelector('[data-env="env_a"] .st > svg')
+      ?.classList.contains("waiting"),
+  ).toBe(true);
+  expect(
+    page
+      .querySelector('[data-env="env_b"] .st > svg')
+      ?.classList.contains("running"),
+  ).toBe(true);
+  const states = [...(panelOf(page)?.querySelectorAll(".brs svg") ?? [])].map(
+    (s) => [...s.classList].filter((c) => c === "running" || c === "waiting"),
+  );
+  expect(states).toEqual([["waiting"], ["running"], [], []]);
+});
+
+test("the State column: the status is the primary line beside its glyph, the account under it is secondary", () => {
+  const pinnedWork = { ...counted("a", 1), claudeCredential: "work" };
+  const run: AgentRow = {
+    id: "agt_a",
+    envId: "env_a",
+    archivedAt: null,
+    run: {
+      id: "run_a",
+      status: "running",
+      state: "running",
+      createdAt: ago(58),
+      lastEventAt: ago(1),
+      endedAt: null,
+      claudeCredential: "proton",
+    },
+  };
+  const st = render([pinnedWork], [run], false, {
+    creds: accounts,
+  }).querySelector('[data-env="env_a"] .st');
+  const [glyph, text] = [...(st?.children ?? [])];
+  expect(glyph?.tagName.toLowerCase()).toBe("svg");
+  expect(text?.firstElementChild?.tagName).toBe("B");
+  expect(text?.firstElementChild?.textContent).toBe("Running");
+  expect(text?.lastElementChild?.classList.contains("acct")).toBe(true);
+  // 12px on a 16px line in ink-3, the mark 11px at 55%
+  expect(css).toMatch(
+    /\.sub,\n\.st \.acct \{[^}]*font-size: 12px;[^}]*line-height: 16px;[^}]*color: var\(--color-ink-3\);/,
+  );
+  expect(css).toMatch(
+    /\.sub \.lm,\n\.acct \.lm \{[^}]*width: 11px;[^}]*height: 11px;[^}]*opacity: 0\.55;/,
+  );
+  // a failure's reason stays 13px ink-2
+  expect(css).toMatch(
+    /\.st small \{[^}]*font-size: 13px;[^}]*color: var\(--color-ink-2\);/,
+  );
+});
+
+test("a panel's items share one set of columns, so every row's states line up whatever its time's width", () => {
+  // the formatter may wrap a long value over lines; the value is what counts
+  const columns = (text: string, selector: string) =>
+    new RegExp(
+      `(?:^|\\n)\\s*${selector.replace(".", "\\.")} \\{[^}]*grid-template-columns: ([^;]*);`,
+    )
+      .exec(text)?.[1]
+      ?.replace(/\s+/g, " ")
+      .replace(/\( /g, "(")
+      .replace(/,? \)/g, ")");
+  // the list owns the tracks; the time's track starts at its text's width, and the pull request's takes free space before it, up to 500px
+  expect(columns(css, ".bl")).toBe(
+    "292px minmax(0, 500px) 96px 190px minmax(max-content, 1fr)",
+  );
+  // each item is a subgrid of the list's, never a grid with its own tracks
+  expect(columns(css, ".bi")).toBe("subgrid");
+  expect(css).toMatch(/(?:^|\n)\.bi \{[^}]*grid-column: 1 \/ -1;/);
+  const at = css.indexOf("@media (min-width: 908px) and (max-width: 1199px) {");
+  expect(at).toBeGreaterThan(-1);
+  expect(columns(css.slice(at), ".bl")).toBe(
+    "200px minmax(0, 1fr) 84px 170px auto",
+  );
+  // the desktop tracks never reach a phone, which draws each item as its own three lines
+  const phone = css.indexOf("@media (max-width: 907px) {");
+  expect(phone).toBeGreaterThan(-1);
+  expect(css.slice(phone)).toMatch(/\n {2}\.bl \{\s*display: block;\s*\}/);
+});
+
+test("live glyphs breathe, the lookup's glyph turns and skeletons pulse, each from the stylesheet, and reduced motion stops every one", () => {
+  expect(css).toMatch(
+    /\.ic\.running \{\s*animation: live-run var\(--duration-run\) ease-in-out infinite;/,
+  );
+  expect(css).toMatch(
+    /\.ic\.waiting \{\s*animation: live-wait var\(--duration-wait\) ease-in-out infinite;/,
+  );
+  expect(css).toMatch(
+    /\.ic\.spin \{\s*animation: spin var\(--duration-spin\) linear infinite;/,
+  );
+  expect(css).toMatch(
+    /animation: pulse var\(--duration-pulse\) ease-in-out infinite;/,
+  );
+  expect(css).toContain("--duration-run: 2000ms;");
+  expect(css).toContain("--duration-wait: 3600ms;");
+  expect(css).toContain("--duration-spin: 1200ms;");
+  expect(css).toContain("--duration-pulse: 1200ms;");
+  const reduced =
+    /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\n\}/.exec(css)?.[0] ??
+    "";
+  expect(reduced).toMatch(
+    /\.ic\.running,\n\s*\.ic\.waiting,\n\s*\.ic\.spin,\n\s*\.sk \{\s*animation: none;/,
+  );
+  // the panel's height snaps; only its opacity moves
+  expect(reduced).toMatch(
+    /@keyframes fx-enter--panel \{\s*from \{\s*opacity: 0;\s*\}/,
+  );
+  expect(reduced).toMatch(
+    /@keyframes fx-leave--panel \{\s*to \{\s*opacity: 0;\s*\}/,
+  );
+});
+
+test("a name's hover chevron sits out of flow, so the mark, the chip and the next idle name keep their places at rest, hovered, focused and open", () => {
+  /** The declarations of `selector`'s rule in `text`, as one string. */
+  const rule = (text: string, selector: string) =>
+    new RegExp(
+      `(?:^|\\n)\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`,
+    ).exec(text)?.[1] ?? "";
+  const block = (query: string) => {
+    const at = css.indexOf(`@media ${query} {`);
+    expect(at).toBeGreaterThan(-1);
+    const end = css.indexOf("\n}\n", at);
+    return css.slice(at, end);
+  };
+  // the button's padding past the name spaces the in-flow chevron from the next item
+  const nb = rule(css, ".nb");
+  expect(nb).toContain("padding: 2px 6px 2px 8px;");
+  expect(nb).toContain("margin: -2px 0 0 -8px;");
+  // in a row the mark sits 10px after the name and the chip 12px; in the idle list both 8px, names 28px apart
+  expect(rule(css, ".en")).toContain("gap: 10px;");
+  expect(rule(css, ".cnt")).toContain("margin: -1px 0 0 2px;");
+  // the 8px is for wide screens with a hovering fine pointer only: touch, a phone's included, keeps the row's 10px
+  expect(rule(css, ".idl .en")).not.toMatch(/gap/);
+  expect(
+    rule(
+      block("(min-width: 908px) and (hover: hover) and (pointer: fine)"),
+      ".idl .en",
+    ),
+  ).toContain("gap: 8px;");
+  expect(rule(css, ".idl .cnt")).toContain("margin: 0;");
+  expect(rule(css, ".names")).toContain("gap: 8px 28px;");
+
+  // with a pointer that hovers, the chevron is placed after the name's last item and takes no room
+  const fine = block("(hover: hover) and (pointer: fine)");
+  const en = rule(fine, ".en");
+  expect(en).toContain("position: relative;");
+  expect(en).toContain("width: fit-content;");
+  // with the chevron out of flow that padding is drawn, not spaced: every gap after it starts at the name
+  expect(rule(fine, ".nb")).toContain("margin-right: -6px;");
+  const rest = rule(fine, ".nb .ic");
+  expect(rest).toContain("position: absolute;");
+  expect(rest).toContain("left: calc(100% + 6px);");
+  expect(rest).toContain("opacity: 0;");
+  expect(rest).toContain("top: calc(0.5lh - 7px);");
+  // a mark, not a target: hidden or shown it takes neither click nor hover past the button's own box
+  expect(rest).toContain("pointer-events: none;");
+  const idleIc = rule(fine, ".idl .nb .ic");
+  expect(idleIc).toContain("margin-block: auto;");
+  expect(rest).not.toMatch(/width|margin-left/);
+  // its 20px overhang fits a row's 24px column gap; where the gap is 16px a full name cell stops 8px short
+  const mid = block("(min-width: 908px) and (max-width: 1199px)");
+  expect(rule(mid, ".grid")).toContain("column-gap: 16px;");
+  expect(mid).toMatch(
+    /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.env \.en \{\s*max-width: calc\(100% - 8px\);/,
+  );
+  const shown =
+    /\.nb:hover \.ic,\s*\.nb:focus-visible \.ic,\s*\.nb\.open \.ic \{([^}]*)\}/.exec(
+      fine,
+    )?.[1];
+  expect(shown).toContain("opacity: 1;");
+
+  // no rule keyed on the button's hover, focus or open state changes a box: only paint moves
+  const stateRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+    ([, selector]) =>
+      /\.nb(?::hover|:focus-visible|\.open)/.test(selector ?? ""),
+  );
+  expect(stateRules.length).toBeGreaterThanOrEqual(3);
+  for (const [, selector, body] of stateRules) {
+    const props = [...(body ?? "").matchAll(/([a-z-]+):/g)].map((m) => m[1]);
+    expect({ selector: selector?.trim(), props }).toEqual({
+      selector: selector?.trim(),
+      props: props.filter((p) =>
+        ["opacity", "transform", "background", "color"].includes(p ?? ""),
+      ),
+    });
+  }
+
+  // a phone, which has no hover, always shows it in its own room after the name
+  const narrow = block("(max-width: 907px)");
+  const phone = rule(narrow, ".nb .ic");
+  expect(phone).toContain("opacity: 1;");
+  expect(phone).toContain("position: static;");
+  // and the button's padding spaces it again, a narrow window with a fine pointer included
+  expect(rule(narrow, ".nb")).toContain("margin-right: 0;");
+});
+
+test("live glyphs keep one beat per state: a glyph made later starts where one made earlier already is", () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  try {
+    for (const [live, period] of [
+      ["running", 2_000],
+      ["waiting", 3_600],
+    ] as const) {
+      // where a glyph is in its cycle `ran` ms after it was made
+      const phase = (el: SVGElement, ran: number) => {
+        const delay = Number.parseFloat(el.style.animationDelay);
+        expect(delay).toBeLessThanOrEqual(0);
+        expect(delay).toBeGreaterThan(-period);
+        return (-delay + ran) % period;
+      };
+      const first = icon("play", undefined, live);
+      vi.advanceTimersByTime(5_300);
+      const later = icon("clock", undefined, live);
+      expect(phase(later, 0)).toBeCloseTo(phase(first, 5_300));
+    }
+    // only the run states share a beat
+    expect(icon("refresh", undefined, "spin").style.animationDelay).toBe("");
+    expect(icon("check").style.animationDelay).toBe("");
+    // a paused glyph would fall off the beat a glyph made later joins
+    expect(css).not.toMatch(/\[data-hidden\] \.ic\.(running|waiting)/);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the panel opens in 200ms and closes in 150ms on its height and opacity, and the chip's hover is gated to a pointer that hovers", () => {
+  expect(css).toMatch(
+    /\.pnw\[data-fx-enter\] \{\s*animation: fx-enter--panel var\(--duration-enter\) var\(--ease-out\);/,
+  );
+  expect(css).toMatch(
+    /\.pnw\[data-fx-leave\] \{\s*animation: fx-leave--panel var\(--duration-fade\) var\(--ease-out\) forwards;/,
+  );
+  expect(css).toContain("--duration-enter: 200ms;");
+  expect(css).toContain("--duration-fade: 150ms;");
+  expect(css).toMatch(/@media \(hover: hover\) \{\s*\.cnt:hover \{/);
+  expect(css).toMatch(
+    /\.cnt\[aria-expanded="true"\] \{\s*background: var\(--color-line\);/,
+  );
 });

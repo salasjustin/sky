@@ -19,6 +19,7 @@ import {
   DEFAULT_CLAUDE_CREDENTIAL,
   describeUnpublished,
   Environment,
+  type EnvironmentBuilding,
   type EnvironmentHealth,
   EnvironmentId,
   type EnvironmentMemory,
@@ -35,7 +36,14 @@ import {
 } from "@sky/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
-import { adminOnly, canUseEnv } from "./auth.js";
+import { adminOnly, canUseEnv, ownAgents } from "./auth.js";
+import {
+  agentFactsIn,
+  type BuildingSummary,
+  buildingItems,
+  buildingSummaries,
+  buildingSummaryOf,
+} from "./building.js";
 import { assignmentProblem } from "./claude-credentials.js";
 import { poolProblem } from "./claude-pool.js";
 import { applyEnvWebhook } from "./environment-webhook.js";
@@ -43,6 +51,7 @@ import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
 import { mintId } from "./ids.js";
 import { liveEvents } from "./live-events.js";
+import type { PrLookup } from "./pr-lookup.js";
 import type { Previews } from "./previews.js";
 import {
   ensureAgy,
@@ -54,7 +63,7 @@ import {
 import { redact } from "./redact.js";
 import { activeRunStatuses, type Tx } from "./runs.js";
 import { runtimeName } from "./runtime.js";
-import { hasSecret } from "./secrets.js";
+import { hasConnectorSecret, hasSecret } from "./secrets.js";
 import {
   destroySprite,
   NO_BETA_TOKEN,
@@ -188,11 +197,15 @@ const webhookOf = (db: Db | Tx, row: EnvRow): Environment["webhook"] => {
     : null;
 };
 
-/** One environment as `GET /v1/environments` lists it. */
+/**
+ * One environment as `GET /v1/environments` lists it; `summary` is read for it alone when not given,
+ * counting every owner's agents as the admin sees them.
+ */
 export const presentEnvironment = (
   db: Db | Tx,
   row: EnvRow,
   serverMemoryLimitMb: number,
+  summary: BuildingSummary = buildingSummaryOf(db, row.id),
 ) => ({
   ...({
     id: row.id,
@@ -245,6 +258,9 @@ export const presentEnvironment = (
       ? null
       : { step: row.failureStep, stderr: row.failureStderr ?? "" },
   createdAt: row.createdAt,
+  // from stored state only: a lookup refreshes it through `GET /:id/building?wait=true`
+  buildingCount: summary.buildingCount,
+  hasGithub: summary.hasGithub,
 });
 
 const unknownBase = (base: string, known: string[]) =>
@@ -356,6 +372,29 @@ const envParam = zValidator(
   },
 );
 
+const buildingQuery = zValidator(
+  "query",
+  z.object({
+    wait: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((wait) => wait === "true"),
+    /**
+     * Asks GitHub even when an ok lookup answered in the last 60 s; implies
+     * `wait`.
+     */
+    refresh: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((refresh) => refresh === "true"),
+  }),
+  (result, c) => {
+    if (!result.success) {
+      return apiError(c, 400, "invalid_query", z.prettifyError(result.error));
+    }
+  },
+);
+
 /**
  * Publishes the environment a write route on `/:id` changed. Each write here answers 2xx only after its
  * change commits, and refuses with anything else before writing, so the answer says whether to. A
@@ -378,6 +417,7 @@ export function environmentRoutes(
   sprites: SpriteOps,
   log: (line: string) => void,
   previews: Previews,
+  prLookup: PrLookup,
 ) {
   return (
     factory
@@ -401,6 +441,11 @@ export function environmentRoutes(
           // ties within a millisecond go by insert order (rowid); ids are random
           .orderBy(asc(environments.createdAt), asc(sql`rowid`))
           .all();
+        const summaries = buildingSummaries(
+          c.var.db,
+          rows.map((row) => row.id),
+          ownAgents(principal),
+        );
         return c.json(
           {
             data: rows.map((row) =>
@@ -408,6 +453,7 @@ export function environmentRoutes(
                 c.var.db,
                 row,
                 c.var.config.spriteMemoryLimitMb,
+                summaries.get(row.id),
               ),
             ),
           },
@@ -520,7 +566,36 @@ export function environmentRoutes(
           : undefined;
         if (!row) return apiError(c, 404, "not_found", notFound);
         return c.json(
-          presentEnvironment(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          presentEnvironment(
+            c.var.db,
+            row,
+            c.var.config.spriteMemoryLimitMb,
+            buildingSummaryOf(c.var.db, id, ownAgents(c.var.principal)),
+          ),
+          200,
+        );
+      })
+      .get("/:id/building", envParam, buildingQuery, async (c) => {
+        const { id } = c.req.valid("param");
+        const { wait, refresh } = c.req.valid("query");
+        const { db, principal } = c.var;
+        const row = canUseEnv(principal, id) ? findEnv(db, id) : undefined;
+        if (!row) return apiError(c, 404, "not_found", notFound);
+        const lookup = !hasConnectorSecret(db, id, "GITHUB_CONNECTOR")
+          ? "no-connector"
+          : !wait && !refresh
+            ? prLookup.lastOutcome(id)
+            : row.status !== "ready"
+              ? "failed"
+              : await prLookup.refresh(row, { force: refresh });
+        return c.json(
+          {
+            ...buildingItems(
+              agentFactsIn(db, [id], ownAgents(principal)),
+              row.repo,
+            ),
+            lookup,
+          } satisfies EnvironmentBuilding,
           200,
         );
       })

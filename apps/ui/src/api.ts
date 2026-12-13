@@ -1,3 +1,4 @@
+import type { EnvironmentBuilding } from "@sky/shared";
 import type { AgentRow, EnvironmentRow, LaneEnv } from "./model.js";
 import type { CredentialList } from "./subscriptions.js";
 
@@ -58,6 +59,15 @@ export function createApi(
     },
     /** Every environment's runs in the last four hours, for the lanes. */
     lanes: async () => (await call<{ data: LaneEnv[] }>("/v1/lanes")).data,
+    /**
+     * What an environment is building: with `wait`, after asking GitHub; without, from what Sky already
+     * has. A `wait` within a minute of the last `ok` lookup gets that lookup's answer unless `refresh` is set;
+     * after a failed one it asks GitHub again.
+     */
+    building: (id: string, wait: boolean, refresh = false) =>
+      call<EnvironmentBuilding>(
+        `/v1/environments/${encodeURIComponent(id)}/building?wait=${wait}${refresh ? "&refresh=true" : ""}`,
+      ),
     credentials: () => call<CredentialList>("/v1/claude-credentials"),
     /** Ranks the credentials named, top first, the rest keeping their order after them; the server derives the weights. */
     setOrder: (order: string[]) =>
