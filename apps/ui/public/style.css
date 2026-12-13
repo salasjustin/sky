@@ -735,7 +735,7 @@ section[data-fx-enter] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin: -2px -6px 0 -8px;
+  margin: -2px 0 0 -8px;
   padding: 2px 6px 2px 8px;
   border-radius: var(--radius);
   font: inherit;
@@ -765,6 +765,10 @@ section[data-fx-enter] {
   .en {
     position: relative;
     width: fit-content;
+  }
+  /* with the chevron out of flow the padding past the name is drawn, not spaced: the next item's gap starts at the name */
+  .nb {
+    margin-right: -6px;
   }
   .nb .ic {
     position: absolute;
@@ -2095,6 +2099,9 @@ span.pr:not(.wt),
   }
   .names {
     gap: 8px 20px;
+  }
+  .nb {
+    margin-right: 0;
   }
   .nb .ic {
     position: static;

@@ -1781,10 +1781,10 @@ test("a name's hover chevron sits out of flow, so the mark, the chip and the nex
     const end = css.indexOf("\n}\n", at);
     return css.slice(at, end);
   };
-  // the button's own padding past the name is drawn, not spaced: every gap after it starts at the name
+  // the button's padding past the name spaces the in-flow chevron from the next item
   const nb = rule(css, ".nb");
   expect(nb).toContain("padding: 2px 6px 2px 8px;");
-  expect(nb).toContain("margin: -2px -6px 0 -8px;");
+  expect(nb).toContain("margin: -2px 0 0 -8px;");
   // in a row the mark sits 10px after the name and the chip 12px; in the idle list both 8px, names 28px apart
   expect(rule(css, ".en")).toContain("gap: 10px;");
   expect(rule(css, ".cnt")).toContain("margin: -1px 0 0 2px;");
@@ -1799,6 +1799,8 @@ test("a name's hover chevron sits out of flow, so the mark, the chip and the nex
   const en = rule(fine, ".en");
   expect(en).toContain("position: relative;");
   expect(en).toContain("width: fit-content;");
+  // with the chevron out of flow that padding is drawn, not spaced: every gap after it starts at the name
+  expect(rule(fine, ".nb")).toContain("margin-right: -6px;");
   const rest = rule(fine, ".nb .ic");
   expect(rest).toContain("position: absolute;");
   expect(rest).toContain("left: calc(100% + 6px);");
@@ -1838,9 +1840,12 @@ test("a name's hover chevron sits out of flow, so the mark, the chip and the nex
   }
 
   // a phone, which has no hover, always shows it in its own room after the name
-  const phone = rule(block("(max-width: 907px)"), ".nb .ic");
+  const narrow = block("(max-width: 907px)");
+  const phone = rule(narrow, ".nb .ic");
   expect(phone).toContain("opacity: 1;");
   expect(phone).toContain("position: static;");
+  // and the button's padding spaces it again, a narrow window with a fine pointer included
+  expect(rule(narrow, ".nb")).toContain("margin-right: 0;");
 });
 
 test("live glyphs keep one beat per state: a glyph made later starts where one made earlier already is", () => {
