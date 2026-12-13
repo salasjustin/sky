@@ -489,6 +489,29 @@ test("a closed row's summary is one short bar per window, coloured by the share 
   ).toEqual(["0%", "12%", "80%"]);
 });
 
+test("a summary bar is red under 20 left, orange to 79, green from 80, each tone with its own colour", () => {
+  const page = subs([
+    sub("a", { usage: { fiveHour: win(0.81), sevenDay: win(0.8) } }),
+    sub("b", { usage: { fiveHour: win(0.21), sevenDay: win(0.2) } }),
+  ]);
+  const tones = (n: string) =>
+    [...page.querySelectorAll(`[data-name="${n}"] .sum .sb`)].map(
+      (b) => b.className,
+    );
+  expect(tones("a")).toEqual(["sb low", "sb mid"]);
+  expect(tones("b")).toEqual(["sb mid", "sb full"]);
+  for (const [tone, color] of [
+    ["low", "fail"],
+    ["mid", "wait"],
+    ["full", "ok"],
+  ])
+    expect(css).toMatch(
+      new RegExp(
+        `\\.sb\\.${tone} i \\{[^}]*background: var\\(--color-${color}\\);[^}]*inset 0 0 0 1px var\\(--color-${color}-text\\)`,
+      ),
+    );
+});
+
 test("a row with no usage data shows the empty dashed track in its summary and its details, named Usage not reported", () => {
   const page = subs([sub("google", { provider: "gemini" })], {
     open: new Set(["google"]),
@@ -578,7 +601,9 @@ test("a meter is coloured by the share left: red under 20, orange to 79, green f
   expect(fills("b")).toEqual(["mid", "full"]);
   // the headline and the percent keep ink and ink-2
   expect(
-    page.querySelector(".left.low, .left.mid, .pc.low, .pc.mid"),
+    page.querySelector(
+      ".left.low, .left.mid, .left.full, .pc.low, .pc.mid, .pc.full",
+    ),
   ).toBeNull();
   for (const [tone, color] of [
     ["low", "fail"],
@@ -592,6 +617,14 @@ test("a meter is coloured by the share left: red under 20, orange to 79, green f
     );
 });
 
+test("a meter at 79 left is still orange", () => {
+  const page = subs([
+    sub("a", { usage: { fiveHour: win(0.21), sevenDay: win(0.81) } }),
+  ]);
+  expect(page.querySelector(".use.m5 .meter i")?.className).toBe("mid");
+  expect(page.querySelector(".use.m7 .meter i")?.className).toBe("low");
+});
+
 test("a window whose reset has passed shows no time and a full bar", () => {
   const page = subs([
     sub("a", { usage: { fiveHour: win(0.9, -5), sevenDay: win(0.1) } }),
@@ -600,6 +633,41 @@ test("a window whose reset has passed shows no time and a full bar", () => {
   expect(five?.querySelector(".left")?.textContent).toBe("");
   expect(five?.querySelector(".pc")?.textContent).toBe("100% left");
   expect(five?.querySelector(".meter i")?.className).toBe("full");
+});
+
+test("a window whose reset has passed fills its summary bar and reads 100% left", () => {
+  const page = subs([
+    sub("a", { usage: { fiveHour: win(1, -5), sevenDay: win(0.5) } }),
+  ]);
+  const summary = page.querySelector('[data-name="a"] .sum');
+  expect(summary?.getAttribute("aria-label")).toBe(
+    "5-hour 100% left, 7-day 50% left",
+  );
+  const bars = [...(summary?.querySelectorAll(".sb") ?? [])];
+  expect(bars.map((b) => b.className)).toEqual(["sb full", "sb mid"]);
+  expect(
+    bars.map((b) => b.querySelector<HTMLElement>("i")?.style.width),
+  ).toEqual(["100%", "50%"]);
+});
+
+test("a utilization outside 0 to 1 is clamped in the meter and the summary bar", () => {
+  const page = subs([
+    sub("a", { usage: { fiveHour: win(1.4), sevenDay: win(-0.2) } }),
+  ]);
+  const meter = (sel: string) => page.querySelector(`${sel} [role="meter"]`);
+  const clip = (sel: string) =>
+    page
+      .querySelector<HTMLElement>(`${sel} .meter i`)
+      ?.style.getPropertyValue("clip-path");
+  expect(meter(".use.m5")?.getAttribute("aria-valuenow")).toBe("0");
+  expect(clip(".use.m5")).toBe("inset(0 100% 0 0 round 4px)");
+  expect(meter(".use.m7")?.getAttribute("aria-valuenow")).toBe("100");
+  expect(clip(".use.m7")).toBe("inset(0 0% 0 0 round 4px)");
+  expect(
+    [...page.querySelectorAll('[data-name="a"] .sum .sb i')].map(
+      (i) => (i as HTMLElement).style.width,
+    ),
+  ).toEqual(["0%", "100%"]);
 });
 
 test("a limited account shows Limited with its glyph, and Back in only when the limit lifts at none of the resets shown", () => {
@@ -718,7 +786,7 @@ const accounts: Credential[] = [
     position: 3,
     usage: { fiveHour: win(0.33), sevenDay: win(0.21) },
   }),
-  claude("near", {
+  claude("almost-out", {
     position: 4,
     usage: { fiveHour: win(0.99), sevenDay: win(0.5) },
   }),
@@ -777,7 +845,7 @@ test("the control offers Pool, then every account that fits the runtime in weigh
     "hi@justinsalas.dev",
     "work@x.dev",
     "proton@x.dev",
-    "near@x.dev",
+    "almost-out@x.dev",
     "justin@better.givingAPI key",
     "hi@justinsalas.devAPI key",
   ]);
@@ -831,13 +899,41 @@ test("a limited account shows a clock, the rest their lowest share left in the t
   expect(detail("work")?.textContent).toBe("");
   expect(detail("proton")?.textContent).toBe("67% left");
   expect(detail("proton")?.className).toBe("dt fig wait");
-  expect(detail("near")?.textContent).toBe("1% left");
-  expect(detail("near")?.className).toBe("dt fig fail");
+  expect(detail("almost-out")?.textContent).toBe("1% left");
+  expect(detail("almost-out")?.className).toBe("dt fig fail");
   expect(detail("api-key:gone")?.className).toBe("dt fail");
   expect(detail("api-key:gone")?.getAttribute("aria-label")).toBe(
     "Out of credit",
   );
   expect(detail("api-key")).toBeNull();
+});
+
+test("an option's figure is green from 80 left, orange from 20 to 79, red under 20, and an expired window counts as 100 left", () => {
+  const one = (name: string, fiveHour: ReturnType<typeof win>) =>
+    claude(name, { usage: { fiveHour, sevenDay: win(0) } });
+  const page = withControl({ ...env("a"), claudeCredential: "e80" }, false, {
+    creds: [
+      one("e80", win(0.2)),
+      one("e79", win(0.21)),
+      one("e20", win(0.8)),
+      one("e19", win(0.81)),
+      one("expired", win(1, -5)),
+    ],
+  });
+  const detail = (n: string) =>
+    page
+      .querySelector(`.ctl input[value="${n}"]`)
+      ?.closest(".opt")
+      ?.querySelector(".dt");
+  const read = (n: string) => [
+    detail(n)?.className,
+    detail(n)?.textContent,
+  ];
+  expect(read("e80")).toEqual(["dt fig ok", "80% left"]);
+  expect(read("e79")).toEqual(["dt fig wait", "79% left"]);
+  expect(read("e20")).toEqual(["dt fig wait", "20% left"]);
+  expect(read("e19")).toEqual(["dt fig fail", "19% left"]);
+  expect(read("expired")).toEqual(["dt fig ok", "100% left"]);
 });
 
 test("the order of use is the pinned account, then Pool, with the pinned mark decorative; a pool pin has no chain", () => {
