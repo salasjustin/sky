@@ -20,13 +20,13 @@ import {
   accountName,
   type Credential,
   isLimited,
-  percentOf,
+  leftOf,
+  leftTone,
   providerOf,
   rowName,
   statusOf,
   summaryLabel,
   type UsageWindow,
-  usageTone,
   windowsOf,
 } from "./subscriptions.js";
 import { ago, clock, renewal, resetsIn, when } from "./time.js";
@@ -458,7 +458,7 @@ function accountLine(c: Credential, now: number, cls = "sub") {
   );
 }
 
-/** The figure beside an option: a clock for a limited account, the percent used otherwise, coloured as the page colours use. */
+/** The figure beside an option: a clock for a limited account, the lowest share left otherwise, coloured as the page colours use. */
 function optionDetail(c: Credential, now: number) {
   const status = statusOf(c, now);
   if (status.kind === "limited")
@@ -473,16 +473,16 @@ function optionDetail(c: Credential, now: number) {
       { class: "dt fail", role: "img", "aria-label": "Out of credit" },
       icon("circle-x"),
     );
-  const used = windowsOf(c).map((w) => percentOf(w.window, now));
-  if (used.length === 0) return null;
-  const top = Math.max(...used);
-  const tone = usageTone(top);
+  const left = windowsOf(c).map((w) => leftOf(w.window, now));
+  if (left.length === 0) return null;
+  const lowest = Math.min(...left);
+  const tone = leftTone(lowest);
   return h(
     "span",
     {
-      class: `dt fig${tone === "near" ? " wait" : tone === "used" ? " fail" : ""}`,
+      class: `dt fig ${tone === "low" ? "fail" : tone === "mid" ? "wait" : "ok"}`,
     },
-    `${top}%`,
+    `${lowest}% left`,
   );
 }
 
@@ -1340,20 +1340,14 @@ const timedIn = (cls: string, text: string, exact: string, id: string) =>
     h("span", { class: "tip", id, "aria-hidden": "true" }, exact),
   );
 
-/** One usage window: its label, when it resets, a meter coloured by how full it is, and the percent. */
+/** One usage window: its label, when it resets, a meter coloured by how much is left, and the percent. */
 function meter(w: UsageWindow, now: number) {
   const reset = w.window.resetsAt ? Date.parse(w.window.resetsAt) : null;
   const running = reset !== null && reset > now;
-  const value = percentOf(w.window, now);
-  const tone = usageTone(value);
-  const fill = h("i", {
-    class: tone === "near" ? "n" : tone === "used" ? "o" : undefined,
-  });
-  // one fill across the whole track, clipped back to the share used
-  fill.style.setProperty(
-    "clip-path",
-    `inset(0 ${100 - Math.min(100, value)}% 0 0 round 4px)`,
-  );
+  const value = leftOf(w.window, now);
+  const fill = h("i", { class: leftTone(value) });
+  // one fill across the whole track, clipped back from the right by the share used
+  fill.style.setProperty("clip-path", `inset(0 ${100 - value}% 0 0 round 4px)`);
   return h(
     "div",
     { class: `use ${w.key}` },
@@ -1366,14 +1360,14 @@ function meter(w: UsageWindow, now: number) {
       {
         class: "meter",
         role: "meter",
-        "aria-label": `${w.label} use`,
+        "aria-label": `${w.label} left`,
         "aria-valuemin": "0",
         "aria-valuemax": "100",
         "aria-valuenow": String(value),
       },
       fill,
     ),
-    h("span", { class: "pc fig" }, `${value}%`),
+    h("span", { class: "pc fig" }, `${value}% left`),
   );
 }
 
@@ -1407,18 +1401,10 @@ function summary(c: Credential, now: number) {
         ...(windows.length === 0
           ? [h("i", { class: "sb none" })]
           : windows.map((w) => {
-              const value = percentOf(w.window, now);
-              const tone = usageTone(value);
+              const value = leftOf(w.window, now);
               const fill = h("i", {});
-              fill.style.setProperty("width", `${Math.min(100, value)}%`);
-              return h(
-                "i",
-                {
-                  class:
-                    tone === "near" ? "sb n" : tone === "used" ? "sb o" : "sb",
-                },
-                fill,
-              );
+              fill.style.setProperty("width", `${value}%`);
+              return h("i", { class: `sb ${leftTone(value)}` }, fill);
             })),
       ),
     ),

@@ -5,13 +5,13 @@ import {
   displayName,
   inOrder,
   isLimited,
+  leftOf,
+  leftTone,
   move,
-  percentOf,
   rowName,
   sameOrder,
   statusOf,
   summaryLabel,
-  usageTone,
   windowsOf,
 } from "./subscriptions.js";
 
@@ -120,25 +120,30 @@ test("a status is available, limited until a moment, or out of credit", () => {
   expect(isLimited(cred("a", { limitedUntil: until }), NOW)).toBe(true);
 });
 
-test("usage colour: under 80% is normal, 80 to 99% is near, 100% is used up, by the rounded whole percent", () => {
-  expect(usageTone(0)).toBe("normal");
-  expect(usageTone(79)).toBe("normal");
-  expect(usageTone(80)).toBe("near");
-  expect(usageTone(99)).toBe("near");
-  expect(usageTone(100)).toBe("used");
-  expect(usageTone(140)).toBe("used");
-  // 79.6% rounds to 80, which is near
-  expect(usageTone(percentOf(window(0.796), NOW))).toBe("near");
-  expect(usageTone(percentOf(window(0.994), NOW))).toBe("near");
-  expect(usageTone(percentOf(window(0.996), NOW))).toBe("used");
+test("usage colour by the share left: 0 and 19 are low, 20 and 79 are mid, 80 and 100 are full", () => {
+  expect(leftTone(0)).toBe("low");
+  expect(leftTone(19)).toBe("low");
+  expect(leftTone(20)).toBe("mid");
+  expect(leftTone(79)).toBe("mid");
+  expect(leftTone(80)).toBe("full");
+  expect(leftTone(100)).toBe("full");
+  // 20.4% used rounds to 80% used, which leaves 20: mid
+  expect(leftTone(leftOf(window(0.804), NOW))).toBe("mid");
+  expect(leftTone(leftOf(window(0.806), NOW))).toBe("low");
+  expect(leftTone(leftOf(window(0.2), NOW))).toBe("full");
+  expect(leftTone(leftOf(window(0.21), NOW))).toBe("mid");
 });
 
-test("a window whose reset has passed reads empty", () => {
+test("the share left is 100 minus the rounded share used, clamped; a window whose reset has passed reads 100% left", () => {
   const past = new Date(NOW - 60_000).toISOString();
-  expect(percentOf(window(0.9, past), NOW)).toBe(0);
-  expect(
-    percentOf(window(0.9, new Date(NOW + 60_000).toISOString()), NOW),
-  ).toBe(90);
+  expect(leftOf(window(0.9, past), NOW)).toBe(100);
+  expect(leftOf(window(0.9, new Date(NOW + 60_000).toISOString()), NOW)).toBe(
+    10,
+  );
+  expect(leftOf(window(0), NOW)).toBe(100);
+  expect(leftOf(window(1), NOW)).toBe(0);
+  expect(leftOf(window(1.4), NOW)).toBe(0);
+  expect(leftOf(window(-0.2), NOW)).toBe(100);
 });
 
 test("an account's windows read as its provider labels them, and an API key or an unreported usage has none", () => {
@@ -155,11 +160,11 @@ test("an account's windows read as its provider labels them, and an API key or a
   expect(windowsOf(key("api-key"))).toEqual([]);
 });
 
-test("the small summary names each window and its percent, or says the usage isn't reported", () => {
+test("the small summary names each window and what is left, or says the usage isn't reported", () => {
   const claude = cred("a", {
-    usage: { fiveHour: window(1), sevenDay: window(0.61), daily: null },
+    usage: { fiveHour: window(0.4), sevenDay: window(0.88), daily: null },
   });
-  expect(summaryLabel(claude, NOW)).toBe("5-hour 100%, 7-day 61%");
+  expect(summaryLabel(claude, NOW)).toBe("5-hour 60% left, 7-day 12% left");
   expect(summaryLabel(cred("google", { provider: "gemini" }), NOW)).toBe(
     "Usage not reported",
   );

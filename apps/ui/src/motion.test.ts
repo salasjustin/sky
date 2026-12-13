@@ -116,8 +116,8 @@ test("Copy message to Copied cross-fades the label and morphs the icon, even as 
 });
 
 test("a changed percentage cross-fades", () => {
-  root.append(h("span", { class: "pc" }, "12% used"));
-  update(h("span", { class: "pc" }, "13% used"), "data");
+  root.append(h("span", { class: "pc" }, "12% left"));
+  update(h("span", { class: "pc" }, "13% left"), "data");
   expect(has(".pc", "fade")).toBe(true);
 });
 
