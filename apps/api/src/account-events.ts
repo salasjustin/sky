@@ -16,6 +16,7 @@ import { and, asc, eq, gt, inArray, max } from "drizzle-orm";
 import type { Context } from "hono";
 import { z } from "zod";
 import { canUseEnv, ownAgents, type Principal } from "./auth.js";
+import { buildingSummaryOf } from "./building.js";
 import { presentEnvironment } from "./environments.js";
 import { apiError } from "./errors.js";
 import { type AppEnv, factory } from "./factory.js";
@@ -135,7 +136,12 @@ function liveSource(
       return frame({
         type,
         environmentId,
-        environment: presentEnvironment(db, row, config.spriteMemoryLimitMb),
+        environment: presentEnvironment(
+          db,
+          row,
+          config.spriteMemoryLimitMb,
+          buildingSummaryOf(db, environmentId, ownAgents(principal)),
+        ),
       });
     };
     const unsubscribe = liveEvents.subscribe((signal) => {

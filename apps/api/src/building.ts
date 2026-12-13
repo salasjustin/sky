@@ -5,7 +5,7 @@ import type {
   BuildingItem,
   EnvironmentId,
 } from "@sky/shared";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
 import {
   lastEventAt,
   latestRunRowid,
@@ -50,8 +50,15 @@ const publishedBranch = sql<
   string | null
 >`(select json_extract(r.rollup, '$.published.branch') from runs r where r.agent_id = ${agents.id} and json_extract(r.rollup, '$.published.branch') is not null order by r.created_at desc, r.rowid desc limit 1)`;
 
-/** Every unarchived agent of `envIds` with its latest run's state and its stored pull request, in one read. */
-export function agentFactsIn(db: Db | Tx, envIds: EnvironmentId[]) {
+/**
+ * Every unarchived agent of `envIds` that `visible` admits (`ownAgents` of the reader; all when undefined)
+ * with its latest run's state and its stored pull request, in one read.
+ */
+export function agentFactsIn(
+  db: Db | Tx,
+  envIds: EnvironmentId[],
+  visible?: SQL,
+) {
   if (envIds.length === 0) return [];
   return db
     .select({
@@ -72,7 +79,9 @@ export function agentFactsIn(db: Db | Tx, envIds: EnvironmentId[]) {
     })
     .from(agents)
     .leftJoin(runs, sql`${runs}.rowid = ${latestRunRowid}`)
-    .where(and(inArray(agents.envId, envIds), isNull(agents.archivedAt)))
+    .where(
+      and(inArray(agents.envId, envIds), isNull(agents.archivedAt), visible),
+    )
     .all();
 }
 export type AgentFacts = ReturnType<typeof agentFactsIn>[number];
@@ -91,17 +100,21 @@ const kindOf = (agent: AgentFacts, now: number) =>
 
 export type BuildingSummary = { buildingCount: number; hasGithub: boolean };
 
-/** Each of `envIds`' building count and whether it has a GitHub connector, in two reads whatever their number. */
+/**
+ * Each of `envIds`' count of building agents `visible` admits, and whether it has a GitHub connector,
+ * in two reads whatever their number.
+ */
 export function buildingSummaries(
   db: Db | Tx,
   envIds: EnvironmentId[],
+  visible?: SQL,
   now = Date.now(),
 ): Map<EnvironmentId, BuildingSummary> {
   const summaries = new Map<EnvironmentId, BuildingSummary>(
     envIds.map((id) => [id, { buildingCount: 0, hasGithub: false }]),
   );
   if (envIds.length === 0) return summaries;
-  for (const agent of agentFactsIn(db, envIds)) {
+  for (const agent of agentFactsIn(db, envIds, visible)) {
     const summary = summaries.get(agent.envId);
     if (summary && kindOf(agent, now) === "building") summary.buildingCount++;
   }
@@ -126,8 +139,9 @@ export function buildingSummaries(
 export const buildingSummaryOf = (
   db: Db | Tx,
   envId: EnvironmentId,
+  visible?: SQL,
 ): BuildingSummary =>
-  buildingSummaries(db, [envId]).get(envId) ?? {
+  buildingSummaries(db, [envId], visible).get(envId) ?? {
     buildingCount: 0,
     hasGithub: false,
   };

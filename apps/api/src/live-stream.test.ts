@@ -288,6 +288,41 @@ test("a key revoked while its stream is open gets no environment frame after", a
   expect(await framesWithin(s, 300)).toEqual([]);
 });
 
+test("an issued key's environment frame counts only its own building agents; the admin's counts every owner's", async () => {
+  const envId = readyEnv();
+  const res = await call("POST", "/v1/keys", {
+    name: "ci",
+    role: "runs",
+    environmentIds: [envId],
+  });
+  const key = CreatedApiKey.parse(await res.json());
+  for (const ownerKeyId of [key.id, null, null]) {
+    const n = Math.random().toString(36).slice(2);
+    const agentId = `agt_${n}` as AgentId;
+    db.insert(agents)
+      .values({
+        id: agentId,
+        envId,
+        branch: `claude/${agentId}`,
+        status: "running",
+        ownerKeyId,
+      })
+      .run();
+    db.insert(runs)
+      .values({ id: `run_${n}` as RunId, agentId, status: "running" })
+      .run();
+  }
+  const issued = await open("", `Bearer ${key.secret}`);
+  const all = await open();
+  await call("PATCH", `/v1/environments/${envId}`, { owner: "Ada" });
+  expect(
+    (await nextOf(issued, "environment.updated")).event.environment,
+  ).toMatchObject({ buildingCount: 1 });
+  expect(
+    (await nextOf(all, "environment.updated")).event.environment,
+  ).toMatchObject({ buildingCount: 3 });
+});
+
 // --- credentials ----------------------------------------------------------------------------------------
 
 const credentials = async () =>

@@ -110,6 +110,8 @@ type Seed = {
   archived?: boolean;
   /** When the agent was created, in minutes ago; now when absent. */
   createdAt?: number;
+  /** The issued key that created the agent; the admin when absent. */
+  owner?: ApiKeyId;
 };
 
 let seq = 0;
@@ -119,11 +121,12 @@ function seedAgent(envId: EnvironmentId, seed: Seed) {
   const agentId = `agt_s${seq}` as AgentId;
   const runId = `run_s${seq}`;
   run(
-    `insert into agents (id, env_id, branch, status, remote_branch, archived_at, pr_number, pr_url, pr_title, pr_state, pr_closed_at, pr_looked_up_at)
-     values (?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `insert into agents (id, env_id, branch, status, owner_key_id, remote_branch, archived_at, pr_number, pr_url, pr_title, pr_state, pr_closed_at, pr_looked_up_at)
+     values (?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     agentId,
     envId,
     `claude/${agentId}`,
+    seed.owner ?? null,
     seed.remoteBranch ?? null,
     seed.archived ? ago(1) : null,
     seed.pr?.number ?? null,
@@ -470,6 +473,94 @@ const found = (
   state,
   mergedAt: state === "merged" ? closedAt : null,
   closedAt,
+});
+
+/** An issued key that may use `envIds`, written straight to the database; its id and auth header. */
+function issuedKey(name: string, envIds: EnvironmentId[]) {
+  const id = `key_${name}` as ApiKeyId;
+  const secret = `sky_runs_key_${name}`;
+  db.insert(apiKeys)
+    .values({
+      id,
+      name,
+      keyHash: keyHashOf(secret),
+      role: "runs",
+      environmentIds: envIds,
+    })
+    .run();
+  return { id, headers: { Authorization: `Bearer ${secret}` } };
+}
+
+test("an issued key's building list, count and environment GET hold only its own agents; the admin's hold every owner's", async () => {
+  const envId = readyEnv();
+  const mine = issuedKey("mine", [envId]);
+  const theirs = issuedKey("theirs", [envId]);
+  const own = seedAgent(envId, { status: "running", owner: mine.id });
+  const other = seedAgent(envId, {
+    status: "finished",
+    pr: { number: 7, state: "open", title: "Their work" },
+    owner: theirs.id,
+  });
+  const admins = seedAgent(envId, { status: "waiting", request: "question" });
+  const itemIds = (body: EnvironmentBuilding) =>
+    body.items.map((item) => item.agentId).sort();
+  const count = async (headers: Record<string, string>) => {
+    const res = await app.request(`/v1/environments/${envId}`, { headers });
+    return ((await res.json()) as Listed).buildingCount;
+  };
+
+  const seen = await building(envId, "", mine.headers);
+  expect(seen.status).toBe(200);
+  expect(itemIds(seen.body)).toEqual([own]);
+  expect(JSON.stringify(seen.body)).not.toContain("Their work");
+  expect((await listEnvironments(mine.headers))[0]?.buildingCount).toBe(1);
+  expect(await count(mine.headers)).toBe(1);
+
+  expect(itemIds((await building(envId, "", theirs.headers)).body)).toEqual([
+    other,
+  ]);
+  expect(await count(theirs.headers)).toBe(1);
+
+  expect(itemIds((await building(envId)).body)).toEqual(
+    [own, other, admins].sort(),
+  );
+  expect((await listEnvironments())[0]?.buildingCount).toBe(3);
+  expect(await count(auth)).toBe(3);
+});
+
+test("an issued key's wait=true still looks up every agent of the environment, and answers with its own", async () => {
+  const envId = readyEnv();
+  await connect(envId);
+  const mine = issuedKey("mine", [envId]);
+  const theirs = issuedKey("theirs", [envId]);
+  const own = seedAgent(envId, {
+    status: "finished",
+    pr: { number: 1 },
+    owner: mine.id,
+  });
+  const other = seedAgent(envId, {
+    status: "finished",
+    pr: { number: 2 },
+    owner: theirs.id,
+  });
+  const calls = lookupAnswers(() => ({
+    exitCode: 0,
+    stdout: `${JSON.stringify({
+      results: [found(own, 1, "open"), found(other, 2, "open")],
+    })}\n`,
+  }));
+
+  const { status, body } = await building(envId, "?wait=true", mine.headers);
+  expect(status).toBe(200);
+  const asked = calls.flatMap((c) => c.input.items.map((i) => i.key));
+  expect(asked.sort()).toEqual([own, other].sort());
+  expect(body.lookup).toBe("ok");
+  expect(body.items.map((item) => item.agentId)).toEqual([own]);
+  // the other key's pull request was looked up and stored too
+  const theirsSeen = await building(envId, "", theirs.headers);
+  expect(theirsSeen.body.items).toMatchObject([
+    { agentId: other, pr: { number: 2, title: "PR 2", state: "open" } },
+  ]);
 });
 
 test("wait=true asks about every agent in ONE exec, writes what it found, and answers from it", async () => {

@@ -36,7 +36,7 @@ import {
 } from "@sky/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
-import { adminOnly, canUseEnv } from "./auth.js";
+import { adminOnly, canUseEnv, ownAgents } from "./auth.js";
 import {
   agentFactsIn,
   type BuildingSummary,
@@ -197,7 +197,10 @@ const webhookOf = (db: Db | Tx, row: EnvRow): Environment["webhook"] => {
     : null;
 };
 
-/** One environment as `GET /v1/environments` lists it; `summary` is read for it alone when not given. */
+/**
+ * One environment as `GET /v1/environments` lists it; `summary` is read for it alone when not given,
+ * counting every owner's agents as the admin sees them.
+ */
 export const presentEnvironment = (
   db: Db | Tx,
   row: EnvRow,
@@ -441,6 +444,7 @@ export function environmentRoutes(
         const summaries = buildingSummaries(
           c.var.db,
           rows.map((row) => row.id),
+          ownAgents(principal),
         );
         return c.json(
           {
@@ -562,15 +566,20 @@ export function environmentRoutes(
           : undefined;
         if (!row) return apiError(c, 404, "not_found", notFound);
         return c.json(
-          presentEnvironment(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+          presentEnvironment(
+            c.var.db,
+            row,
+            c.var.config.spriteMemoryLimitMb,
+            buildingSummaryOf(c.var.db, id, ownAgents(c.var.principal)),
+          ),
           200,
         );
       })
       .get("/:id/building", envParam, buildingQuery, async (c) => {
         const { id } = c.req.valid("param");
         const { wait, refresh } = c.req.valid("query");
-        const { db } = c.var;
-        const row = canUseEnv(c.var.principal, id)
+        const { db, principal } = c.var;
+        const row = canUseEnv(principal, id)
           ? findEnv(db, id)
           : undefined;
         if (!row) return apiError(c, 404, "not_found", notFound);
@@ -583,7 +592,10 @@ export function environmentRoutes(
               : await prLookup.refresh(row, { force: refresh });
         return c.json(
           {
-            ...buildingItems(agentFactsIn(db, [id]), row.repo),
+            ...buildingItems(
+              agentFactsIn(db, [id], ownAgents(principal)),
+              row.repo,
+            ),
             lookup,
           } satisfies EnvironmentBuilding,
           200,
