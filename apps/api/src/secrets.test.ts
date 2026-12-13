@@ -3,6 +3,7 @@ import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
 import {
   AGY_CREDENTIAL_SECRETS,
   type AgentId,
+  BaseProfiles,
   type EnvironmentId,
   FX_CREDENTIAL_SECRETS,
   type RunId,
@@ -506,11 +507,11 @@ describe("public repo names and plain settings", () => {
   const prUrl =
     "https://github.com/better-giving/better-giving-platform/pull/371";
   const repo = "better-giving/better-giving-platform";
-  const liveApp = () => {
-    const known = KnownSecrets.fromConfig(config);
+  const liveApp = (appConfig = config) => {
+    const known = KnownSecrets.fromConfig(appConfig);
     const live = createApp({
       db,
-      config,
+      config: appConfig,
       sprites: new SpritesClient(spritesToken),
       log: () => {},
       nudgeDeliveries: () => {},
@@ -648,5 +649,31 @@ describe("public repo names and plain settings", () => {
       ).toBe("plain_refused");
     }
     expect(rawSecrets()).toEqual([]);
+  });
+
+  test("plain is refused on a secret a base profile's MCP server reads", async () => {
+    const envId = env();
+    const baseProfiles = BaseProfiles.parse({
+      main: {
+        mcpServers: {
+          doop: { url: "https://doop.test/mcp", headers: { Key: "DOOP_KEY" } },
+          local: { command: "doop", env: { TOKEN: "LOCAL_TOKEN" } },
+        },
+      },
+    });
+    const { set } = liveApp({ ...config, baseProfiles });
+    for (const name of ["DOOP_KEY", "LOCAL_TOKEN"]) {
+      const res = await set(envId, name, { value: "abcdefgh", plain: true });
+      expect(res.status, name).toBe(400);
+    }
+    expect(rawSecrets()).toEqual([]);
+  });
+
+  test("a plain value equal to a connector's id doesn't unhide the id", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    await set(envId, "GH_CONN", { connector: "conn-id-0001" });
+    await set(envId, "GH_CONN", { value: "conn-id-0001", plain: true });
+    expect(known.values()).toContain("conn-id-0001");
   });
 });

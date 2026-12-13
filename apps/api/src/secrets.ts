@@ -3,6 +3,7 @@ import { type Db, environments, runEnvVars, runs, secrets } from "@sky/db";
 import {
   AGY_CREDENTIAL_SECRETS,
   AGY_OAUTH_SECRET,
+  type BaseProfiles,
   EnvironmentId,
   FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
@@ -97,6 +98,18 @@ const credentialNames: ReadonlySet<string> = new Set([
   // the gateway URL can carry a credential in its userinfo
   ...CONNECTOR_NAMES,
 ]);
+
+/** The env secrets a base profile's MCP servers read their `env` and `headers` values from. */
+const mcpSecretNames = (profiles: BaseProfiles): ReadonlySet<string> => {
+  const names = new Set<string>();
+  for (const profile of Object.values(profiles)) {
+    for (const server of Object.values(profile.mcpServers)) {
+      const refs = "env" in server ? server.env : server.headers;
+      for (const name of Object.values(refs)) names.add(name);
+    }
+  }
+  return names;
+};
 
 type SecretRow = typeof secrets.$inferSelect;
 
@@ -454,7 +467,8 @@ export function secretRoutes() {
       if (isReservedName(name)) return reservedName(c, name);
       const input = c.req.valid("json");
       const plain = "value" in input && input.plain === true;
-      if (plain && credentialNames.has(name)) {
+      const mcpNames = mcpSecretNames(c.var.config.baseProfiles);
+      if (plain && (credentialNames.has(name) || mcpNames.has(name))) {
         return apiError(
           c,
           400,

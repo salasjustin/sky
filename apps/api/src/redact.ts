@@ -94,6 +94,8 @@ export class KnownSecrets {
   /** Drops the values equal to `value` registered under a name that starts with `prefix`, keeping the rest. */
   removeValue(prefix: string, value: string): void {
     for (const [name, held] of this.#values) {
+      // a connector's id is always hidden, so its key is never the one dropped
+      if (name.includes(":connector:")) continue;
       if (name.startsWith(prefix) && held === value) this.#values.delete(name);
     }
   }
