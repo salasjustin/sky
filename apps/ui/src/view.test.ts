@@ -925,10 +925,7 @@ test("an option's figure is green from 80 left, orange from 20 to 79, red under 
       .querySelector(`.ctl input[value="${n}"]`)
       ?.closest(".opt")
       ?.querySelector(".dt");
-  const read = (n: string) => [
-    detail(n)?.className,
-    detail(n)?.textContent,
-  ];
+  const read = (n: string) => [detail(n)?.className, detail(n)?.textContent];
   expect(read("e80")).toEqual(["dt fig ok", "80% left"]);
   expect(read("e79")).toEqual(["dt fig wait", "79% left"]);
   expect(read("e20")).toEqual(["dt fig wait", "20% left"]);
