@@ -1762,6 +1762,18 @@ test("the State column: the status is the primary line beside its glyph, the acc
   );
 });
 
+test("an item's time column is never narrower than its time, so it can't run into the run state beside it", () => {
+  const columns = (text: string) =>
+    /(?:^|\n)\s*\.bi \{[^}]*grid-template-columns: ([^;]*);/.exec(text)?.[1];
+  // the time's track starts at its text's width: the pull request's track takes free space before it does, up to 500px
+  expect(columns(css)).toBe(
+    "292px minmax(0, 500px) 96px 190px minmax(max-content, 1fr)",
+  );
+  const at = css.indexOf("@media (min-width: 908px) and (max-width: 1199px) {");
+  expect(at).toBeGreaterThan(-1);
+  expect(columns(css.slice(at))).toBe("200px minmax(0, 1fr) 84px 170px auto");
+});
+
 test("live glyphs breathe, the lookup's glyph turns and skeletons pulse, each from the stylesheet, and reduced motion stops every one", () => {
   expect(css).toMatch(
     /\.ic\.running \{\s*animation: live-run var\(--duration-run\) ease-in-out infinite;/,
