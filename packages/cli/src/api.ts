@@ -101,7 +101,10 @@ const AgentList = z.object({
 /** Not loose, unlike the others: parsing strips every field but name and kind, so no value can reach output. */
 const SecretList = z.object({
   data: z.array(
-    z.object({ name: z.string(), kind: z.enum(["value", "connector"]) }),
+    z.object({
+      name: z.string(),
+      kind: z.enum(["value", "plain", "connector"]),
+    }),
   ),
 });
 export type SecretSummary = z.infer<typeof SecretList>["data"][number];

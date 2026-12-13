@@ -4,6 +4,7 @@ import {
   AGY_CREDENTIAL_SECRETS,
   AGY_OAUTH_SECRET,
   EnvironmentId,
+  FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
   type RunId,
 } from "@sky/shared";
@@ -79,9 +80,18 @@ export const reservedName = (c: Context, name: string) =>
 const envSecretKey = (envId: string, name: string, nonce: Buffer) =>
   `${envSecretAad(envId, name)}:${nonce.toString("hex")}`;
 
+// `plain` stores the value like any other, but it is never hidden from output
 const SecretInput = z.union([
-  z.strictObject({ value: z.string().min(1) }),
+  z.strictObject({ value: z.string().min(1), plain: z.boolean().optional() }),
   z.strictObject({ connector: z.string().min(1) }),
+]);
+
+/** Names Sky itself reads as a credential: they are always hidden, so `plain` is refused for them. */
+const credentialNames: ReadonlySet<string> = new Set([
+  ...AGY_CREDENTIAL_SECRETS,
+  ...FX_CREDENTIAL_SECRETS,
+  FX_GOOGLE_AUTH_SECRET,
+  AGY_OAUTH_SECRET,
 ]);
 
 type SecretRow = typeof secrets.$inferSelect;
@@ -320,16 +330,25 @@ export function purgeExpiredEnvVars(
   }
 }
 
-/** Registers every stored env value secret, connector secret's id and held run envVar with redaction. */
+/**
+ * Registers every stored env value secret (not a plain one), connector secret's id and held run envVar
+ * with redaction, and every environment's repo as public.
+ */
 export function registerStoredValues(
   db: Db,
   key: Buffer,
   known: KnownSecrets,
 ): void {
+  for (const row of db
+    .select({ id: environments.id, repo: environments.repo })
+    .from(environments)
+    .all()) {
+    known.setRepo(row.id, row.repo);
+  }
   const values = db
     .select()
     .from(secrets)
-    .where(isNotNull(secrets.ciphertext))
+    .where(and(isNotNull(secrets.ciphertext), eq(secrets.kind, "value")))
     .all();
   for (const row of values) {
     const sealed = sealedOf(row);
@@ -405,6 +424,15 @@ export function secretRoutes() {
       }
       if (isReservedName(name)) return reservedName(c, name);
       const input = c.req.valid("json");
+      const plain = "value" in input && input.plain === true;
+      if (plain && credentialNames.has(name)) {
+        return apiError(
+          c,
+          400,
+          "plain_refused",
+          `${name} is a credential sky reads, so it is always hidden; store it without plain`,
+        );
+      }
       const db = c.var.db;
       if (!envExists(db, id)) return apiError(c, 404, "not_found", notFound);
       const sealed =
@@ -416,7 +444,11 @@ export function secretRoutes() {
             )
           : null;
       const fields = sealed
-        ? { kind: "value" as const, connector: null, ...sealed }
+        ? {
+            kind: plain ? ("plain" as const) : ("value" as const),
+            connector: null,
+            ...sealed,
+          }
         : {
             kind: "connector" as const,
             connector: "connector" in input ? input.connector : null,
@@ -424,6 +456,13 @@ export function secretRoutes() {
             nonce: null,
             keyVersion: null,
           };
+      const before = plain
+        ? db
+            .select({ kind: secrets.kind, nonce: secrets.nonce })
+            .from(secrets)
+            .where(and(eq(secrets.envId, id), eq(secrets.name, name)))
+            .get()
+        : undefined;
       const row = db
         .insert(secrets)
         .values({ envId: id, name, ...fields })
@@ -433,7 +472,14 @@ export function secretRoutes() {
         })
         .returning()
         .get();
-      if (sealed && "value" in input) {
+      if (plain) {
+        // a value set before is a plain setting now, so it stops being hidden
+        if (before?.kind === "value" && before.nonce) {
+          const key = envSecretKey(id, name, before.nonce);
+          c.var.secrets.remove(key);
+          c.var.secrets.removePrefix(`${key}#part`);
+        }
+      } else if (sealed && "value" in input) {
         addWithParts(
           c.var.secrets,
           envSecretKey(id, name, sealed.nonce),

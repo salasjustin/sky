@@ -24,6 +24,7 @@ import {
   PRUNE_TRASH,
   TRASH_KEEP,
 } from "./provision.js";
+import { KnownSecrets, redact } from "./redact.js";
 import { spriteNameFor } from "./sprites.js";
 import {
   envFileOf,
@@ -38,16 +39,20 @@ const apiKey = "k".repeat(40);
 let db: Db;
 let app: ReturnType<typeof createApp>;
 let wire: SpritesWire;
+let known: KnownSecrets;
 beforeEach(() => {
   db = openDb(":memory:");
   migrate(db);
   wire = stubSprites();
+  const config = testConfig({ baseProfiles: profiles });
+  known = KnownSecrets.fromConfig(config);
   app = createApp({
     db,
-    config: testConfig({ baseProfiles: profiles }),
+    config,
     sprites: new SpritesClient(spritesToken),
     log: () => {},
     nudgeDeliveries: () => {},
+    secrets: known,
   });
 });
 afterEach(() => {
@@ -3343,3 +3348,24 @@ test.each(pulls)(
     expect(gate.most()).toBe(2);
   },
 );
+
+test("the public repo names follow environment create, a repo change and delete", async () => {
+  const hidden = (word: string) =>
+    redact(`see ${word}`, known.values()) !== `see ${word}`;
+  known.add("SLUG", "acme-widgets");
+  expect(hidden("acme-widgets")).toBe(true);
+
+  const id = await ready({ ...kru, repo: "acme/acme-widgets" });
+  expect(hidden("acme-widgets")).toBe(false);
+
+  expect((await patch(id, { repo: "acme/other" })).status).toBe(202);
+  await settled(id);
+  expect(hidden("acme-widgets")).toBe(true);
+
+  expect((await patch(id, { repo: "acme/acme-widgets" })).status).toBe(202);
+  await settled(id);
+  expect(hidden("acme-widgets")).toBe(false);
+
+  expect((await del(id)).status).toBe(204);
+  expect(hidden("acme-widgets")).toBe(true);
+});

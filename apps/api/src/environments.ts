@@ -550,6 +550,7 @@ export function environmentRoutes(
         if ("kind" in row) {
           return apiError(c, 409, "name_taken", nameTakenMessage);
         }
+        c.var.secrets.setRepo(id, row.repo);
         // before the start, whose first updates can publish without an await
         liveEvents.environmentChanged(id, "created");
         provisioner.start(row);
@@ -770,6 +771,7 @@ export function environmentRoutes(
               `changing repo, setup or base replaces every agent's worktree and branch; archive agents ${outcome.agentIds.join(", ")} first`,
             );
         }
+        c.var.secrets.setRepo(id, outcome.row.repo);
         // what a webhook in the body did, so `sky apply` can tell a change from a no-op
         const presented = {
           ...presentEnvironment(
@@ -1101,6 +1103,7 @@ export function environmentRoutes(
           },
           { behavior: "immediate" },
         );
+        c.var.secrets.removeRepo(id);
         return c.body(null, 204);
       })
   );

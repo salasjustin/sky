@@ -267,6 +267,13 @@
       "when": 1797092895137,
       "tag": "0037_salty_monster_badoon",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1797172236624,
+      "tag": "0038_lethal_tiger_shark",
+      "breakpoints": true
     }
   ]
 }

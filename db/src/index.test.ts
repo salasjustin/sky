@@ -821,13 +821,16 @@ const insertSecret = (
 test("a value secret carries ciphertext, nonce and key version; a connector secret carries only its connector", () => {
   migrate(db);
   seedRun();
-  expect(secretKinds).toEqual(["value", "connector"]);
+  expect(secretKinds).toEqual(["value", "plain", "connector"]);
   expect(() => insertSecret("A", "value", null, true)).not.toThrow();
+  expect(() => insertSecret("P", "plain", null, true)).not.toThrow();
   expect(() => insertSecret("B", "connector", "github", false)).not.toThrow();
 
   for (const [kind, connector, sealed] of [
     ["value", null, false],
     ["value", "github", true],
+    ["plain", null, false],
+    ["plain", "github", true],
     ["connector", null, false],
     ["connector", "", false],
     ["connector", "github", true],
@@ -1763,9 +1766,9 @@ const bytesOf = (table: string) =>
     .pluck()
     .get(table) as number;
 
-// 0031 rebuilds both, so migrating any file older than it is charged for them
+// 0031 rebuilds the first two and 0038 the secrets, so migrating any file older than them is charged for them
 const environmentsAndWeights = () =>
-  bytesOf("environments") + bytesOf("claude_weights");
+  bytesOf("environments") + bytesOf("claude_weights") + bytesOf("secrets");
 
 const freePageBytes = () =>
   (db.$client.pragma("freelist_count", { simple: true }) as number) *
@@ -1834,7 +1837,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra, 0036_friendly_scalphunter, 0037_salty_monster_badoon needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra, 0036_friendly_scalphunter, 0037_salty_monster_badoon, 0038_lethal_tiger_shark needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 
