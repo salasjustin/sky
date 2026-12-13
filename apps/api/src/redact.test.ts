@@ -177,7 +177,7 @@ describe("JSON escape forms from other encoders", () => {
     );
   });
 
-  test("lists each distinct form once, never the raw value", () => {
+  test("lists each distinct escaped form once, single and double, never the raw value", () => {
     expect(escapedForms("plain-secret-value")).toEqual([]);
     expect(escapedForms(url)).toEqual([
       goUrl,

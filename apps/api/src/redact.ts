@@ -107,11 +107,13 @@ const unicodeEscape = (c: string) =>
   `${"\\"}u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
 
 /**
- * The ways `secret` reads inside JSON text, without the quotes: `JSON.stringify`'s (`"`, `\` and control
- * characters escaped), then those plus what other common encoders add: Go's HTML-safe escapes, ASCII-only
- * `\uXXXX` for every non-ASCII code unit (Python's default), and `\/` (PHP's default, which also writes the
- * ASCII-only form, so that pair is listed together too), and each of those escaped once more, for output
- * that was wrapped in JSON again (a tool's `{"stdout": ...}` response). Deduplicated.
+ * The forms `secret` takes inside JSON text, without the surrounding quotes, other than the raw value:
+ * - `JSON.stringify`'s: `"`, `\` and control characters escaped
+ * - Go's: those plus `&`, `<`, `>`, U+2028 and U+2029 as `\uXXXX`
+ * - Python's default: every non-ASCII code unit as `\uXXXX`
+ * - PHP's default: `/` as `\/`, together with the ASCII-only escapes
+ * Each of these also appears escaped a second time, when a tool's response (`{"stdout": ...}`) is
+ * stringified into the event's output. Duplicates are dropped.
  */
 export function escapedForms(secret: string): string[] {
   const base = JSON.stringify(secret).slice(1, -1);
@@ -123,8 +125,7 @@ export function escapedForms(secret: string): string[] {
     base.replaceAll("/", String.raw`\/`),
     ascii.replaceAll("/", String.raw`\/`),
   ];
-  // a tool's output reaches the event wrapped in JSON once more (`{"stdout": ...}` stringified), so every
-  // backslash in these forms is doubled there
+  // escaping once more doubles every backslash in these forms
   const forms = new Set([
     ...once,
     ...once.map((form) => JSON.stringify(form).slice(1, -1)),
