@@ -384,13 +384,20 @@ test("--plain sends the value as plain and prints its kind", async () => {
 });
 
 test("--plain with --connector, or outside secret set, is a usage error with no request", async () => {
-  for (const argv of [
-    ["secret", "set", "env_1", "X", "--plain", "--connector=c1"],
-    ["secret", "list", "env_1", "--plain"],
-  ]) {
-    const r = await runCli(argv);
+  // the guard's own text: an unknown-option error from strict parsing would also name --plain
+  for (const [argv, message] of [
+    [
+      ["secret", "set", "env_1", "X", "--plain", "--connector=c1"],
+      "--plain and --connector can't be combined",
+    ],
+    [
+      ["secret", "list", "env_1", "--plain"],
+      "--plain only goes with secret set",
+    ],
+  ] as const) {
+    const r = await runCli([...argv]);
     expect(r.code, argv.join(" ")).toBe(2);
-    expect(r.stderr).toContain("--plain");
+    expect(r.stderr).toContain(message);
   }
   expect(puts).toEqual([]);
 });
