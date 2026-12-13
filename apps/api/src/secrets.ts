@@ -456,13 +456,6 @@ export function secretRoutes() {
             nonce: null,
             keyVersion: null,
           };
-      const before = plain
-        ? db
-            .select({ kind: secrets.kind, nonce: secrets.nonce })
-            .from(secrets)
-            .where(and(eq(secrets.envId, id), eq(secrets.name, name)))
-            .get()
-        : undefined;
       const row = db
         .insert(secrets)
         .values({ envId: id, name, ...fields })
@@ -472,13 +465,10 @@ export function secretRoutes() {
         })
         .returning()
         .get();
-      if (plain) {
-        // a value set before is a plain setting now, so it stops being hidden
-        if (before?.kind === "value" && before.nonce) {
-          const key = envSecretKey(id, name, before.nonce);
-          c.var.secrets.remove(key);
-          c.var.secrets.removePrefix(`${key}#part`);
-        }
+      if (plain && "value" in input) {
+        // only this value stops being hidden: a different one set before stays scrubbed until a
+        // restart, like a deleted one, as a run started with it still holds it
+        c.var.secrets.removeValue(`${envSecretAad(id, name)}:`, input.value);
       } else if (sealed && "value" in input) {
         addWithParts(
           c.var.secrets,

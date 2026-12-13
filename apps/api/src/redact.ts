@@ -91,6 +91,13 @@ export class KnownSecrets {
     }
   }
 
+  /** Drops the values equal to `value` registered under a name that starts with `prefix`, keeping the rest. */
+  removeValue(prefix: string, value: string): void {
+    for (const [name, held] of this.#values) {
+      if (name.startsWith(prefix) && held === value) this.#values.delete(name);
+    }
+  }
+
   /**
    * Sets an environment's repo (`owner/name`, or none), whose owner, name and any part of them are public:
    * a registered value that matches one stays registered but is left in the text by `redact`.

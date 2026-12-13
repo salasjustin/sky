@@ -572,6 +572,31 @@ describe("public repo names and plain settings", () => {
     });
   });
 
+  test("a name reset as plain to a different string keeps its old value hidden until a restart", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    const old = "sk-old-live-value-0001";
+    await set(envId, "STAGE_NAME", { value: old });
+    await set(envId, "STAGE_NAME", { value: "checkout-staging", plain: true });
+    expect(known.values()).toContain(old);
+    expect(known.values()).not.toContain("checkout-staging");
+    expect(liveApp().known.values()).not.toContain(old);
+  });
+
+  test("a value set twice then made plain keeps the earlier value hidden, and unhides the one it now holds under every key", async () => {
+    const envId = env();
+    const { known, set } = liveApp();
+    const earlier = "earlier-staging";
+    const slug = "checkout-staging";
+    await set(envId, "STAGE_NAME", { value: earlier });
+    await set(envId, "STAGE_NAME", { value: slug });
+    await set(envId, "STAGE_NAME", { value: slug });
+    await set(envId, "STAGE_NAME", { value: slug, plain: true });
+    expect(known.values()).toContain(earlier);
+    expect(known.values()).not.toContain(slug);
+    expect(redact(`deploy ${slug}`, known.values())).toBe(`deploy ${slug}`);
+  });
+
   test("plain is refused with a connector and on a credential Sky reads", async () => {
     const envId = env();
     const { set } = liveApp();
