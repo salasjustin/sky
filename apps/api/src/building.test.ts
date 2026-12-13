@@ -593,7 +593,7 @@ test("wait=true asks about every agent in ONE exec, writes what it found, and an
     pr: { number: 26, state: "merged", closedAt: ago(10) },
   });
   seedAgent(envId, { status: "finished" });
-  const mergedAt = "2026-12-12T09:30:00Z";
+  const mergedAt = ago(60);
   const calls = lookupAnswers(() => ({
     exitCode: 0,
     stdout: `${JSON.stringify({
@@ -627,8 +627,8 @@ test("wait=true asks about every agent in ONE exec, writes what it found, and an
     landed: true,
     pr: {
       state: "merged",
-      mergedAt: "2026-12-12T09:30:00.000Z",
-      closedAt: "2026-12-12T09:30:00.000Z",
+      mergedAt,
+      closedAt: mergedAt,
     },
   });
   expect(byId.get(running)).toMatchObject({
