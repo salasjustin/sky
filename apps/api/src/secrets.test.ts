@@ -579,12 +579,10 @@ describe("public repo names and plain settings", () => {
     expect((await list(envId)).body).toEqual({
       data: [{ name: "STAGE_NAME", kind: "plain" }],
     });
-    const [row] = rawSecrets();
-    expect(row?.ciphertext).toBeInstanceOf(Buffer);
-    expect(
-      (row?.ciphertext as Buffer).includes(Buffer.from(slug)),
-      "sealed at rest",
-    ).toBe(false);
+    const sealed = rawSecrets()[0]?.ciphertext;
+    expect(sealed).toBeInstanceOf(Buffer);
+    const leaked = Buffer.from(sealed as Buffer).includes(slug);
+    expect(leaked, "sealed at rest").toBe(false);
     // a restart doesn't register it
     expect(liveApp().known.values()).not.toContain(slug);
   });
