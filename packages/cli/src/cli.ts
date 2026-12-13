@@ -54,8 +54,8 @@ const help = (io: Io) => `Usage:
       for a key, token or password. Setting a name again with or without
       --plain switches its kind. --plain can't go with --connector or on a
       credential Sky itself reads: AGY_OAUTH_TOKEN, GEMINI_API_KEY,
-      AI_GATEWAY_API_KEY, FX_GOOGLE_AUTH_JSON, GITHUB_CONNECTOR and
-      GITHUB_GATEWAY_URL.
+      AI_GATEWAY_API_KEY, FX_GOOGLE_AUTH_JSON, SKY_WEBHOOK_SECRET,
+      GITHUB_CONNECTOR and GITHUB_GATEWAY_URL.
   sky secret list <env> [options]
       Print "<NAME> <kind>" per secret, kind being value, plain or
       connector. Values are never printed.

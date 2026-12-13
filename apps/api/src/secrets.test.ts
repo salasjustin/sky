@@ -6,6 +6,7 @@ import {
   type EnvironmentId,
   FX_CREDENTIAL_SECRETS,
   type RunId,
+  WEBHOOK_SECRET_NAME,
 } from "@sky/shared";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -635,6 +636,7 @@ describe("public repo names and plain settings", () => {
       ...AGY_CREDENTIAL_SECRETS,
       ...FX_CREDENTIAL_SECRETS,
       ...CONNECTOR_NAMES,
+      WEBHOOK_SECRET_NAME,
     ])) {
       const res = await set(envId, name, { value: "abcdefgh", plain: true });
       expect(res.status, name).toBe(400);

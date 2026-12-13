@@ -7,6 +7,7 @@ import {
   FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
   type RunId,
+  WEBHOOK_SECRET_NAME,
 } from "@sky/shared";
 import { and, asc, eq, isNotNull, lte, notInArray } from "drizzle-orm";
 import type { Context } from "hono";
@@ -92,6 +93,7 @@ const credentialNames: ReadonlySet<string> = new Set([
   ...FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
   AGY_OAUTH_SECRET,
+  WEBHOOK_SECRET_NAME,
   // the gateway URL can carry a credential in its userinfo
   ...CONNECTOR_NAMES,
 ]);
