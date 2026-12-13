@@ -579,9 +579,7 @@ export function environmentRoutes(
         const { id } = c.req.valid("param");
         const { wait, refresh } = c.req.valid("query");
         const { db, principal } = c.var;
-        const row = canUseEnv(principal, id)
-          ? findEnv(db, id)
-          : undefined;
+        const row = canUseEnv(principal, id) ? findEnv(db, id) : undefined;
         if (!row) return apiError(c, 404, "not_found", notFound);
         const lookup = !hasConnectorSecret(db, id, "GITHUB_CONNECTOR")
           ? "no-connector"

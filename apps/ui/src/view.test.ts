@@ -1763,8 +1763,13 @@ test("the State column: the status is the primary line beside its glyph, the acc
 });
 
 test("an item's time column is never narrower than its time, so it can't run into the run state beside it", () => {
+  // the formatter may wrap a long value over lines; the value is what counts
   const columns = (text: string) =>
-    /(?:^|\n)\s*\.bi \{[^}]*grid-template-columns: ([^;]*);/.exec(text)?.[1];
+    /(?:^|\n)\s*\.bi \{[^}]*grid-template-columns: ([^;]*);/
+      .exec(text)?.[1]
+      ?.replace(/\s+/g, " ")
+      .replace(/\( /g, "(")
+      .replace(/,? \)/g, ")");
   // the time's track starts at its text's width: the pull request's track takes free space before it does, up to 500px
   expect(columns(css)).toBe(
     "292px minmax(0, 500px) 96px 190px minmax(max-content, 1fr)",
@@ -1825,9 +1830,14 @@ test("a name's hover chevron sits out of flow, so the mark, the chip and the nex
   // in a row the mark sits 10px after the name and the chip 12px; in the idle list both 8px, names 28px apart
   expect(rule(css, ".en")).toContain("gap: 10px;");
   expect(rule(css, ".cnt")).toContain("margin: -1px 0 0 2px;");
-  // the 8px is for wide screens only: a phone's Idle list keeps the row's 10px
+  // the 8px is for wide screens with a hovering fine pointer only: touch, a phone's included, keeps the row's 10px
   expect(rule(css, ".idl .en")).not.toMatch(/gap/);
-  expect(rule(block("(min-width: 908px)"), ".idl .en")).toContain("gap: 8px;");
+  expect(
+    rule(
+      block("(min-width: 908px) and (hover: hover) and (pointer: fine)"),
+      ".idl .en",
+    ),
+  ).toContain("gap: 8px;");
   expect(rule(css, ".idl .cnt")).toContain("margin: 0;");
   expect(rule(css, ".names")).toContain("gap: 8px 28px;");
 

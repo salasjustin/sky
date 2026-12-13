@@ -839,8 +839,8 @@ section[data-fx-enter] {
 .idl .en {
   align-items: center;
 }
-/* the Idle list's mark and chip sit 8px after the name; a phone keeps the 10px it had */
-@media (min-width: 908px) {
+/* the Idle list's mark and chip sit 8px after the name where a pointer hovers; touch keeps the 10px it had */
+@media (min-width: 908px) and (hover: hover) and (pointer: fine) {
   .idl .en {
     gap: 8px;
   }
@@ -988,7 +988,10 @@ svg.i-play path {
 /* one item: branch, pull request, its state, the run's state, when; every text edge 24px past its glyph's */
 .bi {
   display: grid;
-  grid-template-columns: 292px minmax(0, 500px) 96px 190px minmax(max-content, 1fr);
+  grid-template-columns: 292px minmax(0, 500px) 96px 190px minmax(
+      max-content,
+      1fr
+    );
   column-gap: 24px;
   align-items: center;
   min-height: 40px;
