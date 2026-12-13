@@ -796,7 +796,7 @@ const skeleton = (cls: string) =>
 
 /**
  * `el`, keyed by its column and item: cells pair by key, so one whose tag changes can't shift the rest
- * onto the wrong cell, and a focused cell a patch replaces can't hand its focus to another item's.
+ * onto the wrong cell.
  */
 const cell = <E extends Element>(key: string, el: E) => {
   el.setAttribute("data-key", key);
@@ -835,24 +835,31 @@ function buildingItem(it: BuildingItem, checking: boolean, now: number) {
     ),
     pr === null
       ? null
-      : cell(
-          `pr-${id}`,
-          titled
-            ? gitHubLink(
-                "pr",
-                pr.url,
-                `#${pr.number} ${pr.title}`,
-                h("span", { class: "n fig" }, `#${pr.number}`),
-                "\u00a0",
-                h("span", { class: "t" }, pr.title),
-              )
-            : h(
-                "span",
-                { class: "pr wt" },
+      : titled
+        ? cell(
+            `pr-${id}`,
+            gitHubLink(
+              "pr",
+              pr.url,
+              `#${pr.number} ${pr.title}`,
+              h("span", { class: "n fig" }, `#${pr.number}`),
+              "\u00a0",
+              h("span", { class: "t" }, pr.title),
+            ),
+          )
+        : // the number link carries the titled link's key: focus on it moves to that link when the title lands
+          cell(
+            `prw-${id}`,
+            h(
+              "span",
+              { class: "pr wt" },
+              cell(
+                `pr-${id}`,
                 gitHubLink("n fig", pr.url, undefined, `#${pr.number}`),
-                checking ? skeleton("sk-t") : null,
               ),
-        ),
+              checking ? skeleton("sk-t") : null,
+            ),
+          ),
     pr === null
       ? null
       : checking

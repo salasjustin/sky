@@ -2425,6 +2425,31 @@ test("closing a panel from its zero chip keeps focus on the chip, which goes onc
   expect(document.activeElement).toBe(other);
 });
 
+test("a pull request's number focused while GitHub is checked keeps focus on its link when the answer lands", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const w = countedWorld(async (_id, wait) => {
+    if (wait) await held;
+    return building([prItem(1, "running", {})]);
+  });
+  signedIn(w);
+  await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
+  click("cnt-env_a");
+  const number = () =>
+    panel("env_a")?.querySelector<HTMLElement>(".pr.wt a.n");
+  await vi.waitFor(() => expect(number()).not.toBeNull());
+  number()?.focus();
+  release();
+  await vi.waitFor(() =>
+    expect(panel("env_a")?.querySelector("a.pr .t")?.textContent).toBe(
+      "Title 1",
+    ),
+  );
+  expect(document.activeElement).toBe(panel("env_a")?.querySelector("a.pr"));
+});
+
 test("a run ending re-reads the environments, so the chip follows its new count", async () => {
   const w = countedWorld(() => building([]));
   await streaming(w);
