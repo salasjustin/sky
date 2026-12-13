@@ -94,15 +94,55 @@ export class KnownSecrets {
   }
 }
 
+// the characters Go's `encoding/json` escapes beyond `JSON.stringify`: `&`, `<`, `>`, U+2028 and U+2029
+const goEscapable = new RegExp(
+  `[&<>${String.fromCharCode(0x2028, 0x2029)}]`,
+  "g",
+);
+const nonAscii = new RegExp(
+  `[${String.fromCharCode(0x80)}-${String.fromCharCode(0xffff)}]`,
+  "g",
+);
+const unicodeEscape = (c: string) =>
+  `${"\\"}u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+
+/**
+ * The forms `secret` takes inside JSON text, without the surrounding quotes, other than the raw value:
+ * - `JSON.stringify`'s: `"`, `\` and control characters escaped
+ * - Go's: those plus `&`, `<`, `>`, U+2028 and U+2029 as `\uXXXX`
+ * - Python's default: every non-ASCII code unit as `\uXXXX`
+ * - PHP's default: `/` as `\/`, together with the ASCII-only escapes
+ * Each of these also appears escaped a second time, when a tool's response (`{"stdout": ...}`) is
+ * stringified into the event's output. Duplicates are dropped.
+ */
+export function escapedForms(secret: string): string[] {
+  const base = JSON.stringify(secret).slice(1, -1);
+  const ascii = base.replace(nonAscii, unicodeEscape);
+  const once = [
+    base,
+    base.replace(goEscapable, unicodeEscape),
+    ascii,
+    base.replaceAll("/", String.raw`\/`),
+    ascii.replaceAll("/", String.raw`\/`),
+  ];
+  // escaping once more doubles every backslash in these forms
+  const forms = new Set([
+    ...once,
+    ...once.map((form) => JSON.stringify(form).slice(1, -1)),
+  ]);
+  forms.delete(secret);
+  return [...forms];
+}
+
 /** Scrubs credential-shaped strings and every `known` value from text bound for storage, an API response or a log. */
 export function redact(text: string, known: readonly string[]): string {
   let out = text;
   for (const secret of known) {
     if (!secret) continue;
     out = out.split(secret).join(REDACTED);
-    // as it appears inside JSON text, such as a tool's `input`: `"`, `\` and control characters escaped
-    const escaped = JSON.stringify(secret).slice(1, -1);
-    if (escaped !== secret) out = out.split(escaped).join(REDACTED);
+    for (const form of escapedForms(secret)) {
+      out = out.split(form).join(REDACTED);
+    }
   }
   for (const pattern of tokenPatterns) out = out.replace(pattern, REDACTED);
   return out;
