@@ -795,6 +795,15 @@ const skeleton = (cls: string) =>
   h("i", { class: `sk ${cls}`, "aria-hidden": "true" });
 
 /**
+ * `el`, keyed by its column and item: cells pair by key, so one whose tag changes can't shift the rest
+ * onto the wrong cell, and a focused cell a patch replaces can't hand its focus to another item's.
+ */
+const cell = <E extends Element>(key: string, el: E) => {
+  el.setAttribute("data-key", key);
+  return el;
+};
+
+/**
  * One item: branch, pull request, its state, the run's state, and when. While GitHub is being asked,
  * or for a pull request no lookup has seen, the number alone is the link.
  */
@@ -807,51 +816,63 @@ function buildingItem(it: BuildingItem, checking: boolean, now: number) {
     (it.landed ? (pr?.mergedAt ?? pr?.closedAt) : null) ?? it.run.changedAt,
   );
   const prState = pr?.state ? PR_STATE[pr.state] : null;
+  const id = it.agentId;
   return h(
     "li",
     {
       class: `bi${it.landed ? " ld" : ""}${pr ? "" : " np"}`,
-      "data-key": `it-${it.agentId}`,
+      "data-key": `it-${id}`,
     },
-    gitHubLink(
-      "br",
-      it.branchUrl,
-      undefined,
-      icon("git-branch"),
-      h("span", { class: "tx", title: it.branch }, it.branch),
+    cell(
+      `br-${id}`,
+      gitHubLink(
+        "br",
+        it.branchUrl,
+        undefined,
+        icon("git-branch"),
+        h("span", { class: "tx", title: it.branch }, it.branch),
+      ),
     ),
     pr === null
       ? null
-      : titled
-        ? gitHubLink(
-            "pr",
-            pr.url,
-            `#${pr.number} ${pr.title}`,
-            h("span", { class: "n fig" }, `#${pr.number}`),
-            "\u00a0",
-            h("span", { class: "t" }, pr.title),
-          )
-        : h(
-            "span",
-            { class: "pr wt" },
-            gitHubLink("n fig", pr.url, undefined, `#${pr.number}`),
-            checking ? skeleton("sk-t") : null,
-          ),
+      : cell(
+          `pr-${id}`,
+          titled
+            ? gitHubLink(
+                "pr",
+                pr.url,
+                `#${pr.number} ${pr.title}`,
+                h("span", { class: "n fig" }, `#${pr.number}`),
+                "\u00a0",
+                h("span", { class: "t" }, pr.title),
+              )
+            : h(
+                "span",
+                { class: "pr wt" },
+                gitHubLink("n fig", pr.url, undefined, `#${pr.number}`),
+                checking ? skeleton("sk-t") : null,
+              ),
+        ),
     pr === null
       ? null
       : checking
         ? // keyed apart from the state it waits for, so the answer's state comes in as a new node
           h("span", { class: "bps", "data-key": "ps-wait" }, skeleton("sk-s"))
         : prState
-          ? h("span", { class: "bps" }, icon(prState.glyph), prState.label)
+          ? h(
+              "span",
+              { class: "bps", "data-key": `ps-${id}` },
+              icon(prState.glyph),
+              prState.label,
+            )
           : null,
     h(
       "span",
-      { class: run.tone ? `brs ${run.tone}` : "brs" },
+      { class: run.tone ? `brs ${run.tone}` : "brs", "data-key": `rs-${id}` },
       icon(run.glyph, undefined, run.live),
       run.label,
     ),
-    timed("when", ago(now - at), when(at, now)),
+    cell(`at-${id}`, timed("when", ago(now - at), when(at, now))),
   );
 }
 

@@ -5,6 +5,7 @@ import { type AgentState, type BuildingItem, githubHrefOf } from "@sky/shared";
 import { expect, test, vi } from "vitest";
 import type { AgentRow, AgentRun, EnvironmentRow } from "./model.js";
 import { overview } from "./overview.js";
+import { patch } from "./patch.js";
 import type { Credential } from "./subscriptions.js";
 import {
   type BuildingPanel,
@@ -1576,6 +1577,30 @@ test("checking: a turning glyph, branches, run states and numbers at once, skele
     building: opened({ status: "checking", items: null }),
   });
   expect(panelOf(empty)?.querySelectorAll(".bi")).toHaveLength(0);
+});
+
+test("when GitHub's answer lands, an item's run state and time are the nodes already there, so a focused time keeps focus", () => {
+  const page = render([counted("a", 3)], [waiting], false, {
+    building: opened({ status: "checking" }),
+  });
+  document.body.replaceChildren(page);
+  const first = panelOf(page)?.querySelector(".bi");
+  const run = first?.querySelector(".brs");
+  const time = first?.querySelector<HTMLElement>(".when");
+  time?.focus();
+  expect(document.activeElement).toBe(time);
+  // the pull request cell changes tag and its state's placeholder is keyed apart: neither throws off the cells after them
+  patch(
+    page,
+    render([counted("a", 3)], [waiting], false, { building: opened({}) }),
+  );
+  const answered = panelOf(page)?.querySelector(".bi");
+  expect(answered).toBe(first);
+  expect(answered?.querySelector("a.pr .t")?.textContent).toBe("Title 1");
+  expect(answered?.querySelector(".brs")).toBe(run);
+  expect(answered?.querySelector(".when")).toBe(time);
+  expect(document.activeElement).toBe(time);
+  document.body.replaceChildren();
 });
 
 test("failed: Couldn't reach GitHub, the last good lookup's time, and Try again", () => {
