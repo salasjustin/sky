@@ -2437,8 +2437,7 @@ test("a pull request's number focused while GitHub is checked keeps focus on its
   signedIn(w);
   await vi.waitFor(() => expect(key("cnt-env_a")).not.toBeNull());
   click("cnt-env_a");
-  const number = () =>
-    panel("env_a")?.querySelector<HTMLElement>(".pr.wt a.n");
+  const number = () => panel("env_a")?.querySelector<HTMLElement>(".pr.wt a.n");
   await vi.waitFor(() => expect(number()).not.toBeNull());
   number()?.focus();
   release();
