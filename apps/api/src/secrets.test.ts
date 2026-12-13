@@ -549,7 +549,12 @@ describe("public repo names and plain settings", () => {
   test("the repo rule matches whole words only: partial words and other separators stay hidden, other case and whole runs are public", async () => {
     const envId = env("env_words", repo);
     const { known, set } = liveApp();
-    const hidden = ["bett", "giving-plat", "platformx", "better_giving"];
+    const hidden = [
+      "better-givin",
+      "giving-plat",
+      "platformx",
+      "better_giving",
+    ];
     const exposed = ["BETTER-GIVING", "Giving-Platform", repo];
     for (const [i, value] of [...hidden, ...exposed].entries()) {
       expect((await set(envId, `WORD_${i}`, { value })).status).toBe(200);
