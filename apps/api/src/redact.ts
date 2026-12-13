@@ -110,17 +110,24 @@ const unicodeEscape = (c: string) =>
  * The ways `secret` reads inside JSON text, without the quotes: `JSON.stringify`'s (`"`, `\` and control
  * characters escaped), then those plus what other common encoders add: Go's HTML-safe escapes, ASCII-only
  * `\uXXXX` for every non-ASCII code unit (Python's default), and `\/` (PHP's default, which also writes the
- * ASCII-only form, so that pair is listed together too). Deduplicated.
+ * ASCII-only form, so that pair is listed together too), and each of those escaped once more, for output
+ * that was wrapped in JSON again (a tool's `{"stdout": ...}` response). Deduplicated.
  */
 export function escapedForms(secret: string): string[] {
   const base = JSON.stringify(secret).slice(1, -1);
   const ascii = base.replace(nonAscii, unicodeEscape);
-  const forms = new Set([
+  const once = [
     base,
     base.replace(goEscapable, unicodeEscape),
     ascii,
     base.replaceAll("/", String.raw`\/`),
     ascii.replaceAll("/", String.raw`\/`),
+  ];
+  // a tool's output reaches the event wrapped in JSON once more (`{"stdout": ...}` stringified), so every
+  // backslash in these forms is doubled there
+  const forms = new Set([
+    ...once,
+    ...once.map((form) => JSON.stringify(form).slice(1, -1)),
   ]);
   forms.delete(secret);
   return [...forms];

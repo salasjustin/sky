@@ -116,6 +116,7 @@ describe("JSON escape forms from other encoders", () => {
   const u = (...hex: string[]) => hex.map((h) => `${"\\"}u${h}`).join("");
   const slash = `${"\\"}/`;
   const url = "postgresql://u:p@h/db?sslmode=require&channel_binding=require";
+  const wrapped = (s: string) => JSON.stringify(s).slice(1, -1);
   const goUrl = `postgresql://u:p@h/db?sslmode=require${u("0026")}channel_binding=require`;
 
   test("scrubs a value Go's encoder wrote with & escaped", () => {
@@ -162,11 +163,29 @@ describe("JSON escape forms from other encoders", () => {
     });
   });
 
+  test("scrubs forms inside tool output that is itself stringified JSON", () => {
+    const goOutput = JSON.stringify({ stdout: `{"DB":"${goUrl}"}` });
+    expect(redact(goOutput, [url])).toBe(
+      `{"stdout":"{\\"DB\\":\\"[redacted]\\"}"}`,
+    );
+    const value = "https://user:pw@host/path/db";
+    const phpOutput = JSON.stringify({
+      stdout: `{"v":"https:${slash}${slash}user:pw@host${slash}path${slash}db"}`,
+    });
+    expect(redact(phpOutput, [value])).toBe(
+      `{"stdout":"{\\"v\\":\\"[redacted]\\"}"}`,
+    );
+  });
+
   test("lists each distinct form once, never the raw value", () => {
     expect(escapedForms("plain-secret-value")).toEqual([]);
     expect(escapedForms(url)).toEqual([
       goUrl,
       `postgresql:${slash}${slash}u:p@h${slash}db?sslmode=require&channel_binding=require`,
+      wrapped(goUrl),
+      wrapped(
+        `postgresql:${slash}${slash}u:p@h${slash}db?sslmode=require&channel_binding=require`,
+      ),
     ]);
   });
 
