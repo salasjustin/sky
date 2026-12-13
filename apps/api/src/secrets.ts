@@ -92,6 +92,8 @@ const credentialNames: ReadonlySet<string> = new Set([
   ...FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
   AGY_OAUTH_SECRET,
+  // the gateway URL can carry a credential in its userinfo
+  ...CONNECTOR_NAMES,
 ]);
 
 type SecretRow = typeof secrets.$inferSelect;

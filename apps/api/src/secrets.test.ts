@@ -1,13 +1,24 @@
 import { SpritesClient } from "@fly/sprites";
 import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
-import type { AgentId, EnvironmentId, RunId } from "@sky/shared";
+import {
+  AGY_CREDENTIAL_SECRETS,
+  type AgentId,
+  type EnvironmentId,
+  FX_CREDENTIAL_SECRETS,
+  type RunId,
+} from "@sky/shared";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { mintAgentToken } from "./agent-token.js";
 import { createApp } from "./app.js";
 import { runEnvVarAad, seal } from "./crypto.js";
 import { KnownSecrets, redact } from "./redact.js";
-import { openEnvSecrets, registerRunEnvVars, secretParts } from "./secrets.js";
+import {
+  CONNECTOR_NAMES,
+  openEnvSecrets,
+  registerRunEnvVars,
+  secretParts,
+} from "./secrets.js";
 import { spriteNameFor } from "./sprites.js";
 import { spritesToken, stubSprites, testConfig } from "./testing/sprites.js";
 
@@ -602,12 +613,11 @@ describe("public repo names and plain settings", () => {
     const { set } = liveApp();
     const both = await set(envId, "X_NAME", { connector: "c1", plain: true });
     expect(both.status).toBe(400);
-    for (const name of [
-      "AGY_OAUTH_TOKEN",
-      "GEMINI_API_KEY",
-      "AI_GATEWAY_API_KEY",
-      "FX_GOOGLE_AUTH_JSON",
-    ]) {
+    for (const name of new Set([
+      ...AGY_CREDENTIAL_SECRETS,
+      ...FX_CREDENTIAL_SECRETS,
+      ...CONNECTOR_NAMES,
+    ])) {
       const res = await set(envId, name, { value: "abcdefgh", plain: true });
       expect(res.status, name).toBe(400);
       expect(
