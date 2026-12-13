@@ -7,8 +7,8 @@ export const PullRequestState = z.enum(["open", "draft", "merged", "closed"]);
 export type PullRequestState = z.infer<typeof PullRequestState>;
 
 /**
- * One agent an environment is building (its latest run is active, or its branch has an open or draft
- * pull request), or one whose pull request landed in the last 24 hours (`landed`, never counted).
+ * One agent an environment is building (its latest run is active, or its pull request is open, draft
+ * or never looked up), or one whose pull request landed in the last 24 hours (`landed`, never counted).
  */
 export const BuildingItem = z.object({
   agentId: AgentId,
