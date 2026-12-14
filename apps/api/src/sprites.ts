@@ -350,17 +350,18 @@ export type V2ServiceDefinition = {
 /**
  * How much of a v2 service log's NDJSON is read, from its end, in characters (1 MiB only for ASCII). The
  * spec gives the logs route only `follow` and `timeout_ms`, so Sky sends no line limit, and an app's
- * retained log can be any size: the reader keeps the last `V2_LOG_READ_MAX` characters itself. A `log`
- * line's JSON around its data is about 95 characters, so even a log of one-character lines leaves more
- * than the `OUTPUT_TAIL + REDACTION_MARGIN` characters a preview's `redactedTail` windows: the read's cut
- * falls before that window, and a secret it splits never reaches the tail.
+ * retained log can be any size: the reader keeps the last `V2_LOG_READ_MAX` characters itself, and says
+ * when it cut, so a preview drops a margin of entries from the front of a cut read.
  */
 export const V2_LOG_READ_MAX = 1_048_576;
 
-// the last `max` characters of a body, read as a stream so at most twice that and one chunk is held; the
-// first line is dropped when anything was cut, since the cut may go through it
-async function lastLines(res: Response, max: number): Promise<string> {
-  if (!res.body) return "";
+// the last `max` characters of a body, read as a stream so at most twice that and one chunk is held, and
+// whether anything before them was cut; the first line is dropped when it was, since the cut may go through it
+async function lastLines(
+  res: Response,
+  max: number,
+): Promise<{ text: string; cut: boolean }> {
+  if (!res.body) return { text: "", cut: false };
   const decoder = new TextDecoder();
   let text = "";
   let cut = false;
@@ -376,9 +377,9 @@ async function lastLines(res: Response, max: number): Promise<string> {
     text = text.slice(-max);
     cut = true;
   }
-  if (!cut) return text;
+  if (!cut) return { text, cut };
   const newline = text.indexOf("\n");
-  return newline < 0 ? "" : text.slice(newline + 1);
+  return { text: newline < 0 ? "" : text.slice(newline + 1), cut };
 }
 
 // a reply's JSON, parsed. `JSON.parse`'s own error quotes the text around where it failed, which can be
@@ -391,26 +392,51 @@ function parseReply(text: string, what: string): unknown {
   }
 }
 
-// an NDJSON body's lines, parsed; with `max`, only those in its last `max` characters. Sprites 2 reports an
-// operation that failed after its stream started as an `error` line under a 200, which throws here
+/**
+ * An NDJSON body's lines, parsed; with `max`, only those in its last `max` characters, and `cut` says
+ * whether anything before them was. A line that isn't valid JSON is skipped and counted, so the rest still
+ * reads, and `ops.log` says how many were skipped and where the first was (its line in what was read and
+ * its byte offset), never what it held. Sprites 2 reports an operation that failed after its stream
+ * started as an `error` line under a 200, which throws here.
+ */
 async function v2Events(
+  ops: SpriteOps,
+  name: string,
   res: Response,
   what: string,
   max?: number,
-): Promise<Record<string, unknown>[]> {
-  const events = (
-    max === undefined ? await res.text() : await lastLines(res, max)
-  )
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => parseReply(line, what) as Record<string, unknown>);
+): Promise<{ events: Record<string, unknown>[]; cut: boolean }> {
+  const { text, cut } =
+    max === undefined
+      ? { text: await res.text(), cut: false }
+      : await lastLines(res, max);
+  const events: Record<string, unknown>[] = [];
+  let skipped = 0;
+  let first: { line: number; byte: number } | undefined;
+  let byte = 0;
+  for (const [i, line] of text.split("\n").entries()) {
+    if (line.trim()) {
+      try {
+        events.push(JSON.parse(line) as Record<string, unknown>);
+      } catch {
+        skipped += 1;
+        first ??= { line: i + 1, byte };
+      }
+    }
+    byte += Buffer.byteLength(line) + 1;
+  }
+  if (first) {
+    ops.log(
+      `sprite ${name} ${what}: skipped ${skipped === 1 ? "1 line that wasn't" : `${skipped} lines that weren't`} valid JSON, the first at line ${first.line} (byte ${first.byte}) of what was read`,
+    );
+  }
   const failed = events.find((e) => e.type === "error");
   if (failed) {
     const error = failed.error as { code?: string; message?: string } | null;
     const reason = [error?.code, error?.message].filter(Boolean).join(": ");
     throw new Error(`${what} failed: ${reason || "no reason given"}`);
   }
-  return events;
+  return { events, cut };
 }
 
 const v2ServicePath = (service: string) =>
@@ -435,7 +461,7 @@ export async function putV2Service(
     signal,
     known: [...ops.secrets.values(), ...known],
   });
-  await v2Events(res, `creating service ${service}`);
+  await v2Events(ops, name, res, `creating service ${service}`);
 }
 
 /**
@@ -473,24 +499,33 @@ export async function v2ServiceRuntime(
     : {};
 }
 
+/** The most of a v2 runtime's own `status` or `state` string that is passed on. */
+export const V2_STATUS_MAX = 64;
+
 /**
  * How a v2 service is doing, from its `runtime`: `missing` when there is no such service, `running` or
- * `stopped` from a boolean `running`, else a `status` or `state` string as given, else `unknown`.
+ * `stopped` from a boolean `running`, else a `status` or `state` string, redacted by `known` and cut to
+ * `V2_STATUS_MAX` characters, else `unknown`. The string is the sprite's and reaches the status route's
+ * body and a failed start's detail.
  */
 export function v2ServiceStatus(
   runtime: Record<string, unknown> | undefined,
+  known: readonly string[] = [],
 ): string {
   if (!runtime) return "missing";
   if (typeof runtime.running === "boolean") {
     return runtime.running ? "running" : "stopped";
   }
   const status = runtime.status ?? runtime.state;
-  return typeof status === "string" ? status : "unknown";
+  return typeof status === "string"
+    ? redact(status, known).slice(0, V2_STATUS_MAX)
+    : "unknown";
 }
 
 /**
- * The output a v2 service's log holds, line by line: no follow, so the answer is what is buffered, and only
- * the lines in its last `V2_LOG_READ_MAX` characters of NDJSON are parsed. `known`, with the server's
+ * The output a v2 service's log holds, one entry per `log` event, its trailing newline dropped: no follow,
+ * so the answer is what is buffered, and only the events in its last `V2_LOG_READ_MAX` characters of
+ * NDJSON are parsed. `cut` says whether the read dropped any before them. `known`, with the server's
  * secrets, is kept out of a failed read's error.
  */
 export async function v2ServiceLogs(
@@ -499,17 +534,26 @@ export async function v2ServiceLogs(
   service: string,
   signal: AbortSignal,
   known: readonly string[] = [],
-): Promise<string> {
+): Promise<{ lines: string[]; cut: boolean }> {
   const res = await v2Request(clientFor(ops, name), name, {
     path: `${v2ServicePath(service)}/logs`,
     method: "GET",
     signal,
     known: [...ops.secrets.values(), ...known],
   });
-  return (await v2Events(res, `reading the log of ${service}`, V2_LOG_READ_MAX))
-    .filter((e) => e.type === "log" && typeof e.data === "string")
-    .map((e) => String(e.data).replace(/\n$/, ""))
-    .join("\n");
+  const { events, cut } = await v2Events(
+    ops,
+    name,
+    res,
+    `reading the log of ${service}`,
+    V2_LOG_READ_MAX,
+  );
+  return {
+    lines: events
+      .filter((e) => e.type === "log" && typeof e.data === "string")
+      .map((e) => String(e.data).replace(/\n$/, "")),
+    cut,
+  };
 }
 
 export type ExecOutcome = { exitCode: number; stdout: string; stderr: string };

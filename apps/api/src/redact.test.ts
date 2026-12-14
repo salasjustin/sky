@@ -407,7 +407,7 @@ describe("redactionSteps", () => {
     const quoted = String.raw`qu"o\te-val`;
     const tokenStart = String.raw`(?:(?<![0-9A-Za-z_])|(?<=\\[nrt]))`;
     const token = (body: string) => new RegExp(tokenStart + body, "g");
-    expect([...redactionSteps(["ab3", quoted, "a-longer-value"])]).toEqual([
+    expect([...redactionSteps([quoted, "ab3", "a-longer-value"])]).toEqual([
       "a-longer-value",
       quoted,
       String.raw`qu\"o\\te-val`,
@@ -428,13 +428,17 @@ describe("redactionSteps", () => {
     const password = "hunter2hunter2";
     const url = `postgres://app:${password}@db.internal:5432/app`;
     const text = `connecting to ${url} as app (password ${password})`;
-    // the shorter value first, as an environment may list them
-    const out = redact(text, [password, url]);
-    expect(out).toBe("connecting to [redacted] as app (password [redacted])");
-    expect(out).not.toContain(password);
-    expect(out).not.toContain("postgres://");
-    expect(redactAt(text, [password, url], text.indexOf(" as app")).text).toBe(
-      out,
-    );
+    // in either order an environment may list them: the shorter first fails with no sort, the longer first
+    // fails with the order reversed
+    for (const known of [
+      [password, url],
+      [url, password],
+    ]) {
+      const out = redact(text, known);
+      expect(out).toBe("connecting to [redacted] as app (password [redacted])");
+      expect(out).not.toContain(password);
+      expect(out).not.toContain("postgres://");
+      expect(redactAt(text, known, text.indexOf(" as app")).text).toBe(out);
+    }
   });
 });

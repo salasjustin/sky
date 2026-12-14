@@ -318,22 +318,54 @@ function failureOf(
   return redact(`${service} ${how}${tail}`, known);
 }
 
-/** How many lines of a Sprites 1 service log the port wait reads, from its end. */
+/** How many entries of a Sprites 1 service log the port wait asks for, from its end (the SDK's `lines`). */
 const V1_LOG_READ_LINES = 200;
 /**
- * The margin of a Sprites 1 log read, in lines: a multi-line secret the read's cut splits (a PEM key is a
- * line per 64 characters) leaves its remaining lines at the read's start, and the tail never starts before
- * the end of this many. 160 covers a key past `REDACTION_MARGIN` characters, and leaves the last 40 lines
- * to show.
+ * The margin of a service log read the sprite cut, in the read's own entries: a multi-line secret the cut
+ * splits (a PEM key printed a line at a time is an entry a line) leaves its remaining entries at the read's
+ * start, and the tail never starts before the end of this many. 160 covers a key past `REDACTION_MARGIN`
+ * characters, and leaves the last 40 entries of a Sprites 1 read to show.
  */
-const V1_LOG_MARGIN_LINES = 160;
+const LOG_MARGIN_ENTRIES = 160;
 
 /**
- * How output was cut before Sky read it, which sets the unit its margin is counted in: `bytes` for a log's
- * tail `tail -c` kept on the sprite (`REDACTION_MARGIN` bytes), `lines` for a Sprites 1 service log read by
- * its last lines (`V1_LOG_MARGIN_LINES` lines).
+ * How output was cut before Sky read it, which sets where its margin ends: `bytes` for a log's tail that
+ * `tail -c` kept on the sprite, whose margin is its first `REDACTION_MARGIN` bytes; or, for a service log
+ * the sprite cut to its last entries, the offset in the output where the read's first `LOG_MARGIN_ENTRIES`
+ * entries end, measured as the read was put together.
  */
-export type PriorCut = "bytes" | "lines";
+export type PriorCut = "bytes" | { marginEnd: number };
+
+/**
+ * A service log read's text, from its entries in the order the sprite sent them (each one's output, or
+ * `undefined` for an entry that isn't output, such as `started` or `exit`), joined with `separator`; and,
+ * when the sprite cut the read, where its first `LOG_MARGIN_ENTRIES` entries end in that text. Every entry
+ * counts toward the margin, as the sprite counts it toward the read, and the end is recorded as the text is
+ * built rather than worked out from it afterwards.
+ */
+export function logRead(
+  entries: readonly (string | undefined)[],
+  cut: boolean,
+  separator: string,
+): { text: string; priorCut?: PriorCut } {
+  const parts: string[] = [];
+  let length = 0;
+  // where the first output past the margin's entries starts, the separator before it included
+  let marginEnd: number | undefined;
+  for (const [i, entry] of entries.entries()) {
+    if (entry === undefined) continue;
+    const before = parts.length > 0 ? separator : "";
+    if (i >= LOG_MARGIN_ENTRIES && marginEnd === undefined) {
+      marginEnd = length + before.length;
+    }
+    parts.push(`${before}${entry}`);
+    length += before.length + entry.length;
+  }
+  return {
+    text: parts.join(""),
+    priorCut: cut ? { marginEnd: marginEnd ?? length } : undefined,
+  };
+}
 
 // the length of the shortest prefix of `text` holding at least `bytes` bytes of UTF-8, or all of it
 function charsCoveringBytes(text: string, bytes: number): number {
@@ -348,17 +380,6 @@ function charsCoveringBytes(text: string, bytes: number): number {
   return at;
 }
 
-// the length of `text`'s first `lines` lines, each with its newline, or all of it
-function charsCoveringLines(text: string, lines: number): number {
-  let at = 0;
-  for (let i = 0; i < lines; i++) {
-    const newline = text.indexOf("\n", at);
-    if (newline < 0) return text.length;
-    at = newline + 1;
-  }
-  return at;
-}
-
 /**
  * The last `OUTPUT_TAIL` characters of `output`, taken after it is redacted: a raw cut can split a secret,
  * and the fragment it leaves no longer matches `known`. Only a window of the last `OUTPUT_TAIL +
@@ -367,12 +388,13 @@ function charsCoveringLines(text: string, lines: number): number {
  * When the output was cut, a secret the cut split leaves its fragment in a margin at the front, and the
  * tail must not start before the margin's end. When the window cut it, the margin is the window's first
  * `REDACTION_MARGIN` characters. When it was cut before Sky read it (`priorCut`), the margin is counted in
- * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, or its first
- * `V1_LOG_MARGIN_LINES` lines. Redaction moves that end: secrets inside the margin shrink it, or grow it
- * when a value is shorter than `[redacted]`. Secrets after the margin shrink the window, which can pull a
- * tail taken from the end back into the margin. So the window is redacted once, the margin's end is mapped
- * through that same redaction, and the tail starts at that end or `OUTPUT_TAIL` from the end, whichever is
- * later. A secret that crosses the margin's end becomes one `[redacted]`, which the tail keeps.
+ * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, or the read's first
+ * `LOG_MARGIN_ENTRIES` entries, where the read measured them. Redaction moves that end: secrets inside the
+ * margin shrink it, or grow it when a value is shorter than `[redacted]`. Secrets after the margin shrink
+ * the window, which can pull a tail taken from the end back into the margin. So the window is redacted
+ * once, the margin's end is mapped through that same redaction, and the tail starts at that end or
+ * `OUTPUT_TAIL` from the end, whichever is later. A secret that crosses the margin's end becomes one
+ * `[redacted]`, which the tail keeps.
  */
 export const redactedTail = (
   output: string,
@@ -382,12 +404,13 @@ export const redactedTail = (
   const text = output.trim();
   const window = text.slice(-(OUTPUT_TAIL + REDACTION_MARGIN));
   const dropped = text.length - window.length;
-  // where the prior cut's margin ends in `text`
+  // where the prior cut's margin ends in `text`, which starts after `output`'s leading whitespace
+  const leading = output.length - output.trimStart().length;
   const priorEnd =
     priorCut === "bytes"
       ? charsCoveringBytes(text, REDACTION_MARGIN)
-      : priorCut === "lines"
-        ? charsCoveringLines(text, V1_LOG_MARGIN_LINES)
+      : priorCut
+        ? Math.max(0, priorCut.marginEnd - leading)
         : 0;
   const margin = Math.min(
     window.length,
@@ -436,6 +459,10 @@ export function createPreviews({
   readyTimeoutMs = READY_TIMEOUT_MS,
   readyPollMs = READY_POLL_MS,
 }: Deps) {
+  /** Logs `line`, an error's text included, redacted by the server's secrets and `known`. */
+  const logRedacted = (line: string, known: readonly string[] = []) =>
+    log(redact(line, [...knownSecrets.values(), ...known]));
+
   /** The agent and its env, when `principal` may act on it. */
   const find = (agentId: AgentId, principal: Principal) => {
     const found = db
@@ -516,7 +543,7 @@ export function createPreviews({
         return v2ServiceRuntime(sprites, spriteName, service, signal, known);
       },
     );
-    const status = v2ServiceStatus(runtime);
+    const status = v2ServiceStatus(runtime, known);
     // `unknown` is a runtime `v2ServiceStatus` can't read; the wait for the app's port still fails an app
     // that never listens
     if (["running", "starting", "unknown"].includes(status)) return;
@@ -524,13 +551,24 @@ export function createPreviews({
       sprites,
       spriteName,
       { op: "service-logs", known },
-      (signal) => v2ServiceLogs(sprites, spriteName, service, signal, known),
-    ).catch(() => "");
+      async (signal) => {
+        const { lines, cut } = await v2ServiceLogs(
+          sprites,
+          spriteName,
+          service,
+          signal,
+          known,
+        );
+        return logRead(lines, cut, "\n");
+      },
+    ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
     const reason =
       typeof runtime?.error === "string" && runtime.error
         ? ` (${runtime.error})`
         : "";
-    const tail = output.trim() ? `: ${redactedTail(output, known)}` : "";
+    const tail = output.text.trim()
+      ? `: ${redactedTail(output.text, known, output.priorCut)}`
+      : "";
     const failure = redact(
       `${service} ${status === "missing" ? "was gone" : `was ${status}`} within ${WATCH} of starting${reason}${tail}`,
       known,
@@ -749,36 +787,31 @@ export function createPreviews({
       s.spriteName,
       { op: "service-logs", known: s.known },
       async (signal): Promise<{ text: string; priorCut?: PriorCut }> => {
-        // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` lines.
-        // A v2 read's own cut falls before `redactedTail`'s window, so it needs no margin of its own
+        // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` lines
         if (spriteVersionOf(s.spriteName) === "v2") {
-          return {
-            text: await v2ServiceLogs(
-              sprites,
-              s.spriteName,
-              PREVIEW_APP_SERVICE,
-              signal,
-              s.known,
-            ),
-          };
+          const { lines, cut } = await v2ServiceLogs(
+            sprites,
+            s.spriteName,
+            PREVIEW_APP_SERVICE,
+            signal,
+            s.known,
+          );
+          return logRead(lines, cut, "\n");
         }
         const stream = await clientFor(sprites, s.spriteName)
           .sprite(s.spriteName)
           .getServiceLogs(PREVIEW_APP_SERVICE, { lines: V1_LOG_READ_LINES });
-        let out = "";
+        // every entry the sprite sent, output or not, as it counts them toward the `lines` it was asked for:
+        // a read that holds all it asked for may have been cut
+        const entries: (string | undefined)[] = [];
         for await (const event of stream) {
-          if (event.type === "stdout" || event.type === "stderr") {
-            out += event.data ?? "";
-          }
+          entries.push(
+            event.type === "stdout" || event.type === "stderr"
+              ? (event.data ?? "")
+              : undefined,
+          );
         }
-        // the sprite counts the read's lines, and may count what Sky doesn't (a `started` or `exit` entry,
-        // output with no newline), so a read is taken as cut once it holds more lines than the margin: a
-        // short log of 161 to 199 lines then loses lines it didn't need to, and a cut one never keeps any
-        const lines = out ? out.replace(/\n$/, "").split("\n").length : 0;
-        return {
-          text: out,
-          priorCut: lines > V1_LOG_MARGIN_LINES ? "lines" : undefined,
-        };
+        return logRead(entries, entries.length >= V1_LOG_READ_LINES, "");
       },
     ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
     return redactedTail(text, s.known, priorCut);
@@ -861,8 +894,9 @@ export function createPreviews({
       log(`the preview of ${s.agentId} failed (${failure}): ${detail}`);
       // taken down first, so nothing stays public; a failed teardown is the sweep's to retry once the row expires
       await takeDown(sprites, s).catch((downErr: unknown) => {
-        log(
+        logRedacted(
           `taking down the failed preview of ${s.agentId} failed: ${downErr}`,
+          s.known,
         );
       });
       setState(s.envId, s.tokenHash, {
@@ -941,7 +975,7 @@ export function createPreviews({
           try {
             await endPreview(db, sprites, current);
           } catch (err) {
-            log(
+            logRedacted(
               `ending the preview of ${current.agentId} to start ${agentId}'s failed: ${err}`,
             );
             return { kind: "replace_failed" };
@@ -1038,7 +1072,10 @@ export function createPreviews({
             tokenHash,
             spriteName,
           }).catch((endErr: unknown) => {
-            log(`ending the failed preview of ${agentId} failed: ${endErr}`);
+            logRedacted(
+              `ending the failed preview of ${agentId} failed: ${endErr}`,
+              known,
+            );
           });
           return { kind: "failed", detail: cut(detail, 2000) };
         }
@@ -1060,7 +1097,7 @@ export function createPreviews({
             expiresAt,
             signal: abort.signal,
           }).catch((err: unknown) => {
-            log(`the preview job of ${agentId} failed: ${err}`);
+            logRedacted(`the preview job of ${agentId} failed: ${err}`, known);
           }),
         };
         jobs.set(agent.envId, job);
@@ -1151,6 +1188,7 @@ export function createPreviews({
                       signal,
                       known,
                     ),
+                    known,
                   ),
               ),
             );
@@ -1167,8 +1205,7 @@ export function createPreviews({
           };
         },
       ).catch((err: unknown) => {
-        // the SDK's v1 list error quotes the whole reply, which `spriteCall`'s own line redacted but this
-        // one would not
+        // the SDK's v1 list error quotes the whole reply; `spriteCall` redacts its own log line, not this one
         log(
           redact(
             `listing the services of ${found.spriteName} failed: ${err}`,
@@ -1253,7 +1290,12 @@ export async function sweepExpiredPreviews(
           ended += 1;
           log(`preview of ${row.agentId} ended: its TTL passed`);
         } catch (err) {
-          log(`ending the expired preview of ${row.agentId} failed: ${err}`);
+          log(
+            redact(
+              `ending the expired preview of ${row.agentId} failed: ${err}`,
+              [...sprites.secrets.values()],
+            ),
+          );
         }
       }),
     ),

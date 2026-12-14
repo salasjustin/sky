@@ -626,12 +626,25 @@ test.each([
   expect(v2ServiceStatus(runtime)).toBe(status);
 });
 
+test("a v2 runtime's own status string is redacted, then cut to 64 characters", () => {
+  const secret = "q7Zr2mK9vX-preview-secret-value";
+  expect(v2ServiceStatus({ status: `crashed: ${secret}` }, [secret])).toBe(
+    "crashed: [redacted]",
+  );
+  // redacted before it is cut: a secret across the cut leaves no fragment
+  expect(
+    v2ServiceStatus({ status: `${"s".repeat(60)}${secret}` }, [secret]),
+  ).toBe(`${"s".repeat(60)}[red`);
+  expect(v2ServiceStatus({ state: "x".repeat(500) })).toBe("x".repeat(64));
+});
+
 test("a v2 service's log is its log lines joined, one per line; an error event under a 200 throws", async () => {
   wire.sprites.add(v2);
   wire.serviceLogs = () => ["first\n", "second", "third\n"];
-  expect(await v2ServiceLogs(opsFor(), v2, "web", never)).toBe(
-    "first\nsecond\nthird",
-  );
+  expect(await v2ServiceLogs(opsFor(), v2, "web", never)).toEqual({
+    lines: ["first", "second", "third"],
+    cut: false,
+  });
   server.use(
     http.get(
       `${SERVICES}/web/logs`,
@@ -690,22 +703,75 @@ test("a v2 log read parses only the lines in its last 1 MiB of NDJSON, dropping 
     ...Array.from({ length: 12_000 }, (_, i) => `line ${i} ${"z".repeat(90)}`),
   ];
   wire.serviceLogs = () => lines;
-  const log = await v2ServiceLogs(opsFor(), v2, "web", never);
-  expect(log).not.toContain("FIRST-LINE");
-  expect(log.endsWith(`line 11999 ${"z".repeat(90)}`)).toBe(true);
+  const { lines: read, cut } = await v2ServiceLogs(opsFor(), v2, "web", never);
+  expect(cut).toBe(true);
+  expect(read).not.toContain("FIRST-LINE");
+  expect(read.at(-1)).toBe(`line 11999 ${"z".repeat(90)}`);
   // whole lines only: the first one kept is one the cut didn't touch
-  expect(log.split("\n")[0]).toMatch(/^line \d+ z{90}$/);
-  expect(log.split("\n").length).toBeLessThan(lines.length);
+  expect(read[0]).toMatch(/^line \d+ z{90}$/);
+  expect(read.length).toBeLessThan(lines.length);
 });
 
-test("a v2 log of one-character lines cut at 1 MiB still holds more than a preview's redaction window", async () => {
+test("a v2 log read says when it cut, whatever the lines hold, and not when it didn't", async () => {
   wire.sprites.add(v2);
+  // one-character lines: the most JSON around the least output
   wire.serviceLogs = () => Array.from({ length: 30_000 }, () => "x");
-  const log = await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never);
-  expect(log.split("\n").length).toBeLessThan(30_000);
-  // a preview's tail redacts a window of the log's last 1,500 + 8,192 characters; with more than that kept, the
-  // read's cut falls before the window, so a secret the cut splits never reaches the tail
-  expect(log.length).toBeGreaterThan(1_500 + 8_192);
+  const cut = await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never);
+  expect(cut.cut).toBe(true);
+  expect(cut.lines.length).toBeLessThan(30_000);
+  wire.serviceLogs = () => Array.from({ length: 100 }, () => "x");
+  expect(await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never)).toEqual({
+    lines: Array.from({ length: 100 }, () => "x"),
+    cut: false,
+  });
+});
+
+test("a v2 log line that isn't valid JSON is skipped and counted, by its position, and the rest still reads", async () => {
+  wire.sprites.add(v2);
+  const logged: string[] = [];
+  const ops = { ...opsFor(), log: (line: string) => logged.push(line) };
+  const secret = "MYSECRETVALUE-0123456789";
+  const good = (data: string) => JSON.stringify({ type: "log", data });
+  server.use(
+    http.get(
+      `${SERVICES}/web/logs`,
+      () =>
+        new HttpResponse(
+          [
+            good("one"),
+            `{"type":"log","data":${secret}`,
+            good("two"),
+            `{"type":"log","data":"${secret}`,
+            good("three"),
+          ].join("\n"),
+        ),
+    ),
+  );
+  expect(await v2ServiceLogs(ops, v2, "web", never)).toEqual({
+    lines: ["one", "two", "three"],
+    cut: false,
+  });
+  // the first bad line is the read's second, after the first line's bytes and its newline
+  expect(logged).toContain(
+    `sprite ${v2} reading the log of web: skipped 2 lines that weren't valid JSON, the first at line 2 (byte ${Buffer.byteLength(good("one")) + 1}) of what was read`,
+  );
+  expect(logged.join("\n")).not.toContain(secret);
+});
+
+test("a v2 service PUT whose stream holds a line that isn't valid JSON still creates, and says it skipped one", async () => {
+  wire.sprites.add(v2);
+  const logged: string[] = [];
+  const ops = { ...opsFor(), log: (line: string) => logged.push(line) };
+  server.use(
+    http.put(
+      `${SERVICES}/web`,
+      () => new HttpResponse(`not json\n{"type":"sprite","name":"x"}\n`),
+    ),
+  );
+  await putV2Service(ops, v2, "web", { process: { argv: ["x"] } }, never);
+  expect(logged).toContain(
+    `sprite ${v2} creating service web: skipped 1 line that wasn't valid JSON, the first at line 1 (byte 0) of what was read`,
+  );
 });
 
 // a preview build's tail: 1,500 characters to show and the 8,192-byte margin
@@ -769,8 +835,10 @@ test("a short log whose bytes aren't valid UTF-8 is not read as cut", async () =
   expect(out.tail).toBe(bytes.toString("utf8"));
 });
 
-test("a v2 service PUT whose reply isn't valid JSON fails with a fixed message, quoting none of the reply", async () => {
+test("a v2 service PUT whose reply isn't valid JSON is skipped by its position, quoting none of the reply", async () => {
   wire.sprites.add(v2);
+  const logged: string[] = [];
+  const ops = { ...opsFor(), log: (line: string) => logged.push(line) };
   const secret = "MYSECRETVALUE-0123456789";
   server.use(
     http.put(
@@ -781,20 +849,18 @@ test("a v2 service PUT whose reply isn't valid JSON fails with a fixed message, 
         }),
     ),
   );
-  const err = await putV2Service(
-    opsFor(),
+  await putV2Service(
+    ops,
     v2,
     "web",
     { process: { argv: ["x"], env: { KEY: secret } } },
     never,
     [secret],
-  ).then(
-    () => undefined,
-    (e: unknown) => e as Error,
   );
-  expect(err?.message).toBe(
-    "creating service web failed: the sprite replied with invalid JSON",
+  expect(logged).toContain(
+    `sprite ${v2} creating service web: skipped 1 line that wasn't valid JSON, the first at line 1 (byte 0) of what was read`,
   );
+  expect(logged.join("\n")).not.toContain("MYSECRET");
 });
 
 test("a v2 runtime read whose reply isn't valid JSON fails with a fixed message, quoting none of the reply", async () => {

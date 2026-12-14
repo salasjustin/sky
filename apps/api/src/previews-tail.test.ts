@@ -1,8 +1,8 @@
 import { expect, test, vi } from "vitest";
-import { redactedTail } from "./previews.js";
-import { redactAt } from "./redact.js";
+import { logRead, redactedTail } from "./previews.js";
+import { redact, redactAt } from "./redact.js";
 
-// the real `redactAt`, watched, so a test can see how much text it was given
+// the real `redact` and `redactAt`, watched, so a test can see what each was given
 vi.mock(import("./redact.js"), { spy: true });
 
 // a preview keeps the last 1,500 characters of output
@@ -51,9 +51,12 @@ test("a whole service log is redacted only in its window, its secret included", 
   lines.splice(-3, 0, `connecting with ${secret}`);
   const log = `${lines.join("\n")}\n`;
   vi.mocked(redactAt).mockClear();
+  vi.mocked(redact).mockClear();
   const tail = redactedTail(log, known);
+  // one redaction, of the window alone, and none of anything else
   const given = vi.mocked(redactAt).mock.calls.map(([text]) => text.length);
   expect(given).toEqual([TAIL + MARGIN]);
+  expect(vi.mocked(redact)).not.toHaveBeenCalled();
   // the window was cut, so the tail never reaches back past the margin: it is the last 1,500 raw
   // characters, redacted, and 21 shorter for the secret in them
   expect(tail).toBe(log.trim().slice(-TAIL).replace(secret, "[redacted]"));
@@ -95,8 +98,9 @@ test("a value shorter than [redacted] grows the margin, and the tail starts past
   );
 });
 
-test("a log read by its last lines, cut through a multi-line key, drops the key's lines in its line margin", () => {
-  // a 52-line PEM key, as a 4096-bit key prints; the read's 200 lines start 45 lines before the key's end
+test("a log read the sprite cut through a multi-line key drops the key's lines in the read's entry margin", () => {
+  // a 52-line PEM key, as a 4096-bit key prints; the read's 200 entries start 45 lines before the key's
+  // end, and the read measured where its first 160 entries end
   const pem = [
     "-----BEGIN PRIVATE KEY-----",
     ...Array.from({ length: 50 }, (_, i) =>
@@ -109,36 +113,43 @@ test("a log read by its last lines, cut through a multi-line key, drops the key'
   // the last 1,500 characters reach back into the key's lines, so only the margin keeps them out
   const text = `${read.join("\n")}\n`;
   expect(text.length - TAIL).toBeLessThan(45 * 65);
-  expect(redactedTail(text, [pem.join("\n")], "lines")).toBe(
+  // the 161st entry starts after the first 160 and the newline that joins them to it
+  const marginEnd = read.slice(0, 160).join("\n").length + 1;
+  expect(redactedTail(text, [pem.join("\n")], { marginEnd })).toBe(
     Array.from({ length: 40 }, () => "ok").join("\n"),
   );
 });
 
-test("an astral character across a byte margin's end is kept whole, and the tail starts after it", () => {
-  // 8,190 bytes, then a 4-byte 😀 (two UTF-16 units) holding the 8,191st to 8,194th: the margin ends after
-  // it, and the 1,000 characters past it show, not a lone half of it
-  const kept = `${"x".repeat(8_190)}😀${"y".repeat(1_000)}`;
-  expect(redactedTail(kept, [], "bytes")).toBe("y".repeat(1_000));
+test("a byte margin counts astral characters by their bytes, not their UTF-16 units or code points", () => {
+  // 2,000 😀 (U+1F600: 4 bytes, 2 UTF-16 units, 1 code point) are 8,000 bytes, so the margin's 8,192 bytes
+  // end 192 characters into the `x` run: 4,192 UTF-16 units in. Counting units or code points as bytes,
+  // the margin would hold all 5,300 units and show nothing
+  const kept = `${"😀".repeat(2_000)}${"x".repeat(300)}${"y".repeat(1_000)}`;
+  expect(redactedTail(kept, [], "bytes")).toBe(
+    `${"x".repeat(108)}${"y".repeat(1_000)}`,
+  );
 });
 
-test("invalid UTF-8 past the margin still leaves the split key's fragment out, counted as it decodes", () => {
-  // as `execLogged` decodes a kept tail: the split key's last 100 bytes, then 8,300 bytes that aren't
-  // UTF-8, each now one 3-byte U+FFFD, then 1,293 `z`. The margin's 8,192 bytes hold the fragment and the
-  // first 2,698 replacement characters
+test("invalid UTF-8 in a byte margin leaves the split key's fragment out, the margin counted as it decodes", () => {
+  // as `execLogged` decodes a kept tail of 9,693 bytes: the split key's last 100, then 501 that aren't
+  // UTF-8, each now one 3-byte U+FFFD, then 4,546 two-byte é. That is 5,147 characters, under the window,
+  // so the byte margin alone sets the tail's start: 100 + 1,503 + 6,590 bytes, which end after 3,295 é,
+  // leaving 1,251 to show
   const fragment = key.slice(-100);
   const kept = Buffer.concat([
     Buffer.from(fragment),
-    Buffer.alloc(8_300, 0xff),
-    Buffer.from("z".repeat(1_293)),
+    Buffer.alloc(501, 0xff),
+    Buffer.from("é".repeat(4_546)),
   ]);
   expect(kept).toHaveLength(TAIL + MARGIN + 1);
-  const tail = redactedTail(kept.toString("utf8"), [key], "bytes");
-  expect(tail).toBe(`${"�".repeat(207)}${"z".repeat(1_293)}`);
+  const text = kept.toString("utf8");
+  expect(text.length).toBeLessThan(TAIL + MARGIN);
+  expect(redactedTail(text, [key], "bytes")).toBe("é".repeat(1_251));
 });
 
-test("a line margin past the window's own margin starts the tail where the lines end, counted in the window", () => {
+test("a read's entry margin past the window's own margin starts the tail where the entries end, counted in the window", () => {
   // 160 lines of 100 characters, then 40 short ones: the window (the last 9,692 characters) starts inside
-  // the long lines, and the line margin ends 9,462 characters into it, past the window's own 8,192
+  // the long lines, and the line margin ends 9,463 characters into it, past the window's own 8,192
   const long = Array.from(
     { length: 160 },
     (_, i) => `${"l".repeat(96)}${String(i).padStart(3, "0")}`,
@@ -146,7 +157,16 @@ test("a line margin past the window's own margin starts the tail where the lines
   const short = Array.from({ length: 40 }, (_, i) => `ok ${i}`);
   const text = `${[...long, ...short].join("\n")}\n`;
   expect(text.trim().length - (TAIL + MARGIN)).toBeGreaterThan(0);
-  expect(redactedTail(text, [], "lines")).toBe(short.join("\n"));
+  const marginEnd = 160 * 100;
+  expect(redactedTail(text, [], { marginEnd })).toBe(short.join("\n"));
+});
+
+test("a read's entry margin is measured in the output as read, before its leading whitespace is trimmed", () => {
+  // 3 blank lines lead the read, and its first 5 entries end after `secret-tail`: trimmed, the text starts
+  // 3 characters later, and so does the margin's end in it
+  const text = "\n\n\nsecret-tail\nshown 1\nshown 2";
+  const marginEnd = "\n\n\nsecret-tail\n".length;
+  expect(redactedTail(text, [], { marginEnd })).toBe("shown 1\nshown 2");
 });
 
 test("output shorter than the window, not cut, keeps its whole redacted tail", () => {
@@ -154,4 +174,27 @@ test("output shorter than the window, not cut, keeps its whole redacted tail", (
   expect(redactedTail(`compiling\n${secret} rejected\n`, [secret])).toBe(
     "compiling\n[redacted] rejected",
   );
+});
+
+test("a cut read's margin ends where its 161st entry starts, the separator before it included", () => {
+  // as Sprites 2 sends them: one entry per `log` event, joined with a newline
+  const entries = Array.from({ length: 170 }, (_, i) => `e${i}`);
+  const read = logRead(entries, true, "\n");
+  expect(read.text).toBe(entries.join("\n"));
+  expect(read.priorCut).toEqual({ marginEnd: read.text.indexOf("e160") });
+  expect(redactedTail(read.text, [], read.priorCut)).toBe(
+    entries.slice(160).join("\n"),
+  );
+});
+
+test("a cut read's margin counts the entries that aren't output, and a read that wasn't cut has none", () => {
+  // as Sprites 1 sends them: output carrying its own newlines, and entries such as `started` or `exit`
+  const entries = [
+    ...Array.from({ length: 150 }, (_, i) => `o${i}\n`),
+    ...Array.from({ length: 10 }, () => undefined),
+    ...Array.from({ length: 5 }, (_, i) => `p${i}\n`),
+  ];
+  const read = logRead(entries, true, "");
+  expect(read.priorCut).toEqual({ marginEnd: read.text.indexOf("p0") });
+  expect(logRead(entries, false, "").priorCut).toBeUndefined();
 });

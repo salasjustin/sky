@@ -44,6 +44,7 @@ import { RUNNER } from "./provision.js";
 import { KnownSecrets } from "./redact.js";
 import { LOGGED_EXEC, spriteNameFor, spriteNameIn } from "./sprites.js";
 import {
+  type ServiceLogEntry,
   type ServiceRecord,
   type SpritesWire,
   spritesBetaToken,
@@ -2617,15 +2618,15 @@ test.each([
     155,
     (ok: string[]) => ok.slice(-40).join("\n"),
   ],
-  // the key's 52 lines, a `started` entry, then 157: the sprite counts the entry as one of the 200 lines,
-  // so the read holds the key's last 42 lines and 199 lines of output, one short of what Sky asked for.
-  // It is still taken as cut, and the margin's 160 lines leave the last 39 to show
+  // the key's 52 lines, a `started` entry, then 157: the sprite counts the entry as one of the 200 it was
+  // asked for, so the read holds the key's last 42 lines, the entry, and 157 lines of output. Sky counts
+  // the entry too: the read is cut, and its margin's 160 entries leave the last 40 to show
   [
     "split by a read that counts a started entry",
     0,
     true,
     157,
-    (ok: string[]) => ok.slice(-39).join("\n"),
+    (ok: string[]) => ok.slice(-40).join("\n"),
   ],
 ] as const)(
   "a Sprites 1 app that never listens, its log holding a multi-line key %s, shows none of the key",
@@ -2641,7 +2642,9 @@ test.each([
         ...Array.from({ length: before }, (_, i) => `line ${i}`),
         ...lines,
       ].map((line) => `${line}\n`),
-      ...(started ? [{ type: "started", timestamp: 1 }] : []),
+      ...(started
+        ? [{ type: "started", timestamp: 1 } as ServiceLogEntry]
+        : []),
       ...ok.map((line) => `${line}\n`),
     ];
     await startedBuilding(agentId, {
@@ -2655,6 +2658,96 @@ test.each([
     );
   },
 );
+
+/** Waits for a Sprites 1 preview whose app never listens, and returns what its detail shows of the log. */
+async function v1PortWaitShows(
+  entries: (string | ServiceLogEntry)[],
+  key?: string,
+) {
+  const envId = readyEnv();
+  const agentId = seedAgent(envId);
+  if (key) seedSecret(envId, "DEPLOY_KEY", key);
+  appUp = false;
+  wire.serviceLogs = () => entries;
+  await startedBuilding(agentId, {
+    build: "none",
+    start: "pnpm start",
+    port: 5173,
+  });
+  await reaches(agentId, "failed");
+  const detail = rowOf(agentId)?.detail ?? "";
+  const prefix = "the app didn't listen on port 5173 within 0.4s of starting: ";
+  expect(detail.startsWith(prefix)).toBe(true);
+  return detail.slice(prefix.length);
+}
+
+test.each([
+  // a read the sprite answered with fewer entries than Sky asked for was not cut: all of it shows
+  ["6", 6, false],
+  ["161", 161, false],
+  ["199, one short of the 200 asked for,", 199, false],
+  // a read that holds all 200 may have been cut, so its first 160 entries are its margin
+  ["200, exactly the 200 asked for,", 200, true],
+  ["230, cut to the last 200 by the read,", 230, true],
+] as const)(
+  "a Sprites 1 log of %s lines (%i) is taken as cut: %s",
+  async (_, count, cut) => {
+    const lines = Array.from({ length: count }, (_, i) => `l${i}`);
+    const shown = await v1PortWaitShows(lines.map((line) => `${line}\n`));
+    expect(shown).toBe((cut ? lines.slice(-40) : lines).join("\n"));
+  },
+);
+
+/** A 5-line EC key, as `openssl ec` prints it, one log line each, and the key as one value. */
+function ecKeyLines() {
+  const lines = [
+    "-----BEGIN EC PRIVATE KEY-----",
+    "MHcCAQEEIBqE7rZ0kT3x5vYwQm2cJ8fHn4pLsA1uX9oVdRtKgWbNoAoGCCqGSM49",
+    "AwEHoUQDQgAE5d3Kq0vY8sP1mZx7RbT2nLwJ4hFcA9eU6iOgK3yVtQpXsMzD1fHb",
+    "N8rW2uE7lYkJ5aG0cT4vS6xPqZ3mB9nR1dKoLiUwAhFeVjCsDtXyMgQ==",
+    "-----END EC PRIVATE KEY-----",
+  ];
+  return { lines, key: lines.join("\n") };
+}
+
+test("a Sprites 1 crash loop, its started and exit entries in the read, shows none of a key the read's cut split", async () => {
+  // 14 lines, then 28 crashes, each a started entry, the key printed, an error and an exit entry, then 4
+  // lines: the read's 200 entries start on the key's fourth line, and only 151 of them are lines of output
+  const { lines, key } = ecKeyLines();
+  const crash: (string | ServiceLogEntry)[] = [
+    { type: "started", timestamp: 1 },
+    ...lines.map((line) => `${line}\n`),
+    "Error: boom\n",
+    { type: "exit", exit_code: 1, timestamp: 2 },
+  ];
+  const retries = Array.from({ length: 4 }, (_, i) => `retry ${i}`);
+  const shown = await v1PortWaitShows(
+    [
+      ...Array.from({ length: 14 }, (_, i) => `boot ${i}\n`),
+      ...Array.from({ length: 28 }, () => crash).flat(),
+      ...retries.map((line) => `${line}\n`),
+    ],
+    key,
+  );
+  // the margin's 160 entries end inside the 24th crash's key, which shows as one [redacted]
+  expect(shown).toBe(
+    `${"[redacted]\nError: boom\n".repeat(5)}${retries.join("\n")}`,
+  );
+});
+
+test("a Sprites 1 progress bar, its writes ending in no newline, shows none of a key the read's cut split", async () => {
+  // the key's 5 lines, then 198 dots written one at a time: the read's 200 entries start on the key's
+  // fourth line, and the dots are one line of output
+  const { lines, key } = ecKeyLines();
+  const shown = await v1PortWaitShows(
+    [
+      ...lines.map((line) => `${line}\n`),
+      ...Array.from({ length: 198 }, () => "."),
+    ],
+    key,
+  );
+  expect(shown).toBe(".".repeat(40));
+});
 
 test.each([
   ["a v1 app that exits in the watch", "v1", "watch"],

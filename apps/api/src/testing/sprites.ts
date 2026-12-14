@@ -98,8 +98,14 @@ const invalidName = () =>
     { status: 400 },
   );
 
-/** A Sprites 1 service log entry that is not output, such as `{ type: "started" }`; a log read counts it as a line. */
-export type ServiceLogEntry = { type: string; [key: string]: unknown };
+/**
+ * A Sprites 1 service log entry that is not output: one of the types the SDK's `ServiceLogEvent` lists
+ * besides `stdout` and `stderr`. A log read counts it as one of the lines it was asked for.
+ */
+export type ServiceLogEntry = {
+  type: "exit" | "error" | "complete" | "started" | "stopping" | "stopped";
+  [key: string]: unknown;
+};
 
 /**
  * A service as the Sprites API holds it: the request body of the PUT that made it. Sprites 1's carries
@@ -255,8 +261,9 @@ export function stubSprites() {
       | ((sprite: string, service: string) => object[])
       | undefined,
     /**
-     * What a service's log holds, for `GET …/services/:name/logs`; none unless set. A string is output, one or
-     * more lines; an object is a Sprites 1 entry that is not output, such as `{ type: "started" }`.
+     * What a service's log holds, for `GET …/services/:name/logs`; none unless set. A string is output: on
+     * Sprites 1, each newline-ended line of it is one entry, and so is a last piece with no newline, as a
+     * progress bar writes. An object is a Sprites 1 entry that is not output, such as `{ type: "exit" }`.
      */
     serviceLogs: undefined as
       | ((sprite: string, service: string) => (string | ServiceLogEntry)[])
@@ -838,8 +845,8 @@ export function stubSprites() {
             { type: "logs_status", service, status: "complete" },
           ];
         } else {
-          // Sprites 1 answers `?lines=N` with the log's last N lines: each newline-ended piece of output is
-          // one, and so is an entry that is not output
+          // Sprites 1 answers `?lines=N` with the log's last N entries: each newline-ended piece of output is
+          // one, so is a piece with no newline, and so is an entry that is not output
           const lines = held.flatMap<string | ServiceLogEntry>((entry) =>
             typeof entry === "string"
               ? [...(entry.match(/[^\n]*\n|[^\n]+$/g) ?? [])]
