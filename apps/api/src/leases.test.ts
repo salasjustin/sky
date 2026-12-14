@@ -6,7 +6,9 @@ import { SpritesClient } from "@fly/sprites";
 import { type Db, environments, migrate, openDb, runs } from "@sky/db";
 import type { EnvironmentId, RunId } from "@sky/shared";
 import { eq } from "drizzle-orm";
+import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import { RUNNER_ENV_NAMES, V2_RUNNER_START } from "./launch.js";
 import { createLeases, LEASE_MS, type Leases } from "./leases.js";
@@ -383,35 +385,62 @@ test("a v1 sprite under the floor is refused on the first read, with no second o
 });
 
 // what `sky-v2-test`, an idle 16 GB v2 sprite, printed: `free -m` all but full, its processes nearly idle
-const MEASURED_FREE = `               total        used        free      shared  buff/cache   available
-Mem:           16015       15000         643           3         723        1015
+const freeRow = (availableMb: number) =>
+  `               total        used        free      shared  buff/cache   available
+Mem:           16015       15000         643           3         723        ${availableMb}
 Swap:              0           0           0
 `;
-const committedOutput = (committedKb: number) =>
+const MEASURED_FREE = freeRow(1015);
+const MiB = 1024 * 1024;
+/** The committed read's output: meminfo and `memory.current` as measured, `memory.stat` with no file cache unless given. */
+const committedOutput = ({
+  committedKb = 427_328,
+  current = 41_029_632,
+  stat = "file 0\nshmem 0\nfile_dirty 0\nfile_writeback 0",
+  max = "max",
+}: {
+  committedKb?: number;
+  current?: number;
+  stat?: string;
+  max?: string;
+} = {}) =>
   `== meminfo
 MemTotal:       16400128 kB
 MemAvailable:    5239856 kB
 Committed_AS:     ${committedKb} kB
-== memory.current
-41029632
+== memory.current and memory.stat
+${current}
+${stat}
 == memory.max
-max
+${max}
 `;
 
-/** `free -m` prints the measured reading, and the committed read `committed` (a nonzero exit when undefined). */
-const measuredSprite = (committed: string | undefined) => {
+type Answer = string | { exitCode: number; stderr: string };
+
+/**
+ * `free -m` prints `free` (the measured reading by default), and the committed read answers each of
+ * `committed` in turn, then the last one for good: a string as its stdout, or an exit as given.
+ */
+const measuredSprite = ({
+  free = MEASURED_FREE,
+  committed,
+}: {
+  free?: string;
+  committed: Answer[];
+}) => {
   const exec = wire.exec;
   const reads = { free: 0, committed: 0 };
   wire.exec = (argv, sprite) => {
     if (argv[0] === "free") {
       reads.free++;
-      return { exitCode: 0, stdout: MEASURED_FREE };
+      return { exitCode: 0, stdout: free };
     }
     if (argv[0] === "bash" && argv[2]?.includes("== meminfo")) {
-      reads.committed++;
-      return committed === undefined
-        ? { exitCode: 1, stderr: "cat: /proc/meminfo: Permission denied\n" }
-        : { exitCode: 0, stdout: committed };
+      const answer =
+        committed[Math.min(reads.committed++, committed.length - 1)] ?? "";
+      return typeof answer === "string"
+        ? { exitCode: 0, stdout: answer }
+        : answer;
     }
     return exec(argv, sprite);
   };
@@ -434,70 +463,181 @@ const failed = (runId: RunId) =>
     ).toEqual({ status: "failed" }),
   );
 
+const FREE_ONLY = (sprite: string) =>
+  `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB), below the 1024 MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`;
+
 test("a v2 sprite whose free -m is under the floor but whose processes committed 427 MB with no cgroup limit launches, logging both figures", async () => {
   const { envId, sprite } = readyEnv("v2");
-  const reads = measuredSprite(committedOutput(427_328));
+  const reads = measuredSprite({ committed: [committedOutput()] });
   const { run } = await launch(envId);
   await sessionOpened();
   expect(reads).toEqual({ free: 1, committed: 1 });
   expect(logs).toContain(
-    `launching ${run.id}: ${sprite} has 1015 MB of memory available (of 16015 MB) by free -m, below the 1024 MB floor, but 15597 MB left by what it has committed (418 MB of 16015 MB); launching`,
+    `launching ${run.id}: ${sprite} has 1015 MB of memory available (of 16015 MB) by free -m, below the 1024 MB floor, but 15597 MB left after 418 MB committed (Committed_AS) of its 16015 MB MemTotal; launching`,
   );
 });
 
 test("a v2 sprite under the floor by free -m and by what it has committed is refused, the message naming both", async () => {
   const { envId, sprite } = readyEnv("v2");
   // 16,015 MB less 15,137 MB committed leaves 878 MB
-  const reads = measuredSprite(committedOutput(15_500_000));
+  const reads = measuredSprite({
+    committed: [committedOutput({ committedKb: 15_500_000 })],
+  });
   const { run } = await launch(envId);
   await failed(run.id);
-  expect(failureOf(run.id)).toContain(
-    `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB) and 878 MB left by what it has committed (15137 MB of 16015 MB), both below the 1024 MB floor`,
+  expect(failureOf(run.id)).toBe(
+    `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB) and 878 MB left after 15137 MB committed (Committed_AS) of its 16015 MB MemTotal, both below the 1024 MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
   );
   expect(reads.committed).toBeGreaterThan(1);
   expect(wire.sessions).toHaveLength(0);
 });
 
-test("a v2 sprite whose committed memory can't be read falls back to free -m and is refused as before", async () => {
-  const { envId, sprite } = readyEnv("v2");
-  const reads = measuredSprite(undefined);
-  const { run } = await launch(envId);
-  await failed(run.id);
-  expect(failureOf(run.id)).toContain(
-    `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB), below the 1024 MB floor;`,
-  );
-  expect(reads.committed).toBeGreaterThan(0);
+test("a v2 sprite low by both that recovers by what it has committed on a later read launches", async () => {
+  const { envId } = readyEnv("v2");
+  const reads = measuredSprite({
+    committed: [
+      committedOutput({ committedKb: 15_500_000 }),
+      committedOutput(),
+    ],
+  });
+  await launch(envId);
+  await sessionOpened();
+  expect(reads).toEqual({ free: 2, committed: 2 });
 });
 
-test("a v2 sprite whose committed read is unrecognised also falls back to free -m", async () => {
-  const { envId } = readyEnv("v2");
-  measuredSprite("== meminfo\n== memory.current\n== memory.max\n");
-  const { run } = await launch(envId);
+test("the floor is inclusive: free -m at 1024 MB launches without the committed read, at 1023 MB it reads it", async () => {
+  const at = readyEnv("v2");
+  const atReads = measuredSprite({
+    free: freeRow(1024),
+    committed: [committedOutput({ committedKb: 15_500_000 })],
+  });
+  await launch(at.envId);
+  await sessionOpened();
+  expect(atReads).toEqual({ free: 1, committed: 0 });
+
+  const under = readyEnv("v2");
+  const underReads = measuredSprite({
+    free: freeRow(1023),
+    committed: [committedOutput({ committedKb: 15_500_000 })],
+  });
+  const { run } = await launch(under.envId);
   await failed(run.id);
-  expect(failureOf(run.id)).toMatch(
-    /sprite_low_memory: sprite \S+ has 1015 MB of memory available \(of 16015 MB\), below the 1024 MB floor;/,
-  );
+  expect(underReads.committed).toBeGreaterThan(0);
 });
 
-test("a v2 sprite where neither free -m nor the committed figures can be read launches", async () => {
+test("a committed headroom of exactly the floor launches", async () => {
   const { envId } = readyEnv("v2");
-  const exec = wire.exec;
-  wire.exec = (argv, sprite) =>
-    argv[0] === "free" || argv[2]?.includes("== meminfo")
-      ? { exitCode: 1 }
-      : exec(argv, sprite);
+  // 16,015 MB less 14,991 MB committed leaves 1,024 MB
+  measuredSprite({
+    committed: [committedOutput({ committedKb: 14_991 * 1024 })],
+  });
   await launch(envId);
   await sessionOpened();
 });
 
-test("a v1 sprite under the floor is refused by free -m alone, as before, with no committed read", async () => {
-  const { envId, sprite } = readyEnv("v1");
-  const reads = measuredSprite(committedOutput(427_328));
+test("against a numeric memory.max, a cgroup holding more than Committed_AS decides, and the message names memory.current and memory.max", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  measuredSprite({
+    committed: [
+      committedOutput({ current: 7500 * MiB, max: String(8192 * MiB) }),
+    ],
+  });
   const { run } = await launch(envId);
   await failed(run.id);
   expect(failureOf(run.id)).toContain(
-    `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB), below the 1024 MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
+    `sprite ${sprite} has 1015 MB of memory available (of 16015 MB) and 692 MB left after 7500 MB held by its cgroup (memory.current less file cache) of its 8192 MB memory.max, both below the 1024 MB floor`,
   );
+});
+
+test("a cgroup whose memory.current is mostly file cache launches: the cache isn't counted against it", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  // after a clone and a build: 15,000 MB charged, 14,000 MB of it file cache, 100 MB of that shmem and 50 dirty
+  measuredSprite({
+    committed: [
+      committedOutput({
+        current: 15_000 * MiB,
+        stat: `file ${14_000 * MiB}\nshmem ${100 * MiB}\nfile_dirty ${50 * MiB}\nfile_writeback 0`,
+      }),
+    ],
+  });
+  const { run } = await launch(envId);
+  await sessionOpened();
+  expect(logs).toContain(
+    `launching ${run.id}: ${sprite} has 1015 MB of memory available (of 16015 MB) by free -m, below the 1024 MB floor, but 14865 MB left after 1150 MB held by its cgroup (memory.current less file cache) of its 16015 MB MemTotal; launching`,
+  );
+});
+
+test("a v2 sprite whose committed read exits nonzero falls back to free -m, logging the exit and its stderr", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  const reads = measuredSprite({
+    committed: [
+      { exitCode: 1, stderr: "cat: /proc/meminfo: Permission denied\n" },
+    ],
+  });
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toBe(FREE_ONLY(sprite));
+  expect(reads.committed).toBeGreaterThan(0);
+  expect(logs).toContain(
+    `launching ${run.id}: the committed memory of ${sprite} could not be used, exit 1: "cat: /proc/meminfo: Permission denied"; free -m alone decides`,
+  );
+});
+
+test("a v2 sprite whose committed read is unrecognised falls back to free -m, logging what came back", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  // as on a root cgroup, which has no memory.current or memory.max
+  const out = "== meminfo\n== memory.current and memory.stat\n== memory.max\n";
+  const reads = measuredSprite({ committed: [out] });
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toBe(FREE_ONLY(sprite));
+  expect(reads.committed).toBeGreaterThan(0);
+  expect(logs).toContain(
+    `launching ${run.id}: the committed memory of ${sprite} could not be used, unrecognised output: ${JSON.stringify(out.trim())}; free -m alone decides`,
+  );
+});
+
+test("a v2 sprite whose committed read fails at the Sprites API falls back to free -m, logging the failure", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  measuredSprite({ committed: [committedOutput()] });
+  server.use(
+    http.post("https://api.sprites.dev/v1/sprites/:name/exec", ({ request }) =>
+      new URL(request.url).searchParams
+        .getAll("cmd")
+        .some((c) => c.includes("== meminfo"))
+        ? HttpResponse.json({ error: "upstream unavailable" }, { status: 503 })
+        : undefined,
+    ),
+  );
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toBe(FREE_ONLY(sprite));
+  expect(
+    logs.some((l) =>
+      l.startsWith(
+        `launching ${run.id}: reading the committed memory of ${sprite} failed: `,
+      ),
+    ),
+  ).toBe(true);
+});
+
+test("a v2 sprite whose free -m can't be read launches without reading the committed figures", async () => {
+  const { envId } = readyEnv("v2");
+  const reads = measuredSprite({ committed: [committedOutput()] });
+  const exec = wire.exec;
+  wire.exec = (argv, sprite) =>
+    argv[0] === "free" ? { exitCode: 1 } : exec(argv, sprite);
+  await launch(envId);
+  await sessionOpened();
+  expect(reads.committed).toBe(0);
+});
+
+test("a v1 sprite under the floor is refused by free -m alone, as before, with no committed read", async () => {
+  const { envId, sprite } = readyEnv("v1");
+  const reads = measuredSprite({ committed: [committedOutput()] });
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toBe(FREE_ONLY(sprite));
   expect(reads).toEqual({ free: 1, committed: 0 });
 });
 

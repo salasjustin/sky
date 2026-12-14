@@ -1,4 +1,5 @@
 import type { RunId } from "@sky/shared";
+import { workingSetMb } from "./cgroup.js";
 import { redact } from "./redact.js";
 import {
   execInSprite,
@@ -55,38 +56,43 @@ export async function readMemory(
 }
 
 /**
- * What a sprite's processes have committed, in MB, from `/proc/meminfo` and its root cgroup: on a v2
- * sprite the platform manages the memory, and `free -m`'s used and available columns can say it is
- * nearly full while its processes have committed a few hundred MB. `limitMb` is the cgroup's
- * `memory.max`, or `MemTotal` when that is `max` (no limit); `usedMb` is the larger of `Committed_AS`
- * and the cgroup's `memory.current`; `leftMb` is the one less the other.
+ * What a sprite's processes hold, in MB, from `/proc/meminfo` and its root cgroup: on a v2 sprite the
+ * platform manages the memory, and `free -m`'s used and available columns can say it is nearly full
+ * while its processes have committed a few hundred MB. `limitMb` is the cgroup's `memory.max`, or
+ * `MemTotal` when that is `max` (no limit), as `limitBy` says; `usedMb` is the larger of `Committed_AS`
+ * and the cgroup's working set (`memory.current` less the clean file cache the kernel drops rather
+ * than kills for), as `usedBy` says; `leftMb` is the one less the other, never below 0.
  */
 export type Committed = {
   totalMb: number;
   availableMb: number;
   committedMb: number;
-  cgroupCurrentMb: number;
+  cgroupWorkingSetMb: number;
   /** Undefined when `memory.max` is `max`. */
   cgroupMaxMb?: number;
   limitMb: number;
+  limitBy: "MemTotal" | "memory.max";
   usedMb: number;
+  usedBy: "Committed_AS" | "memory.current";
   leftMb: number;
 };
 
 const KB_PER_MB = 1024;
 const BYTES_PER_MB = 1024 * 1024;
 const MEMINFO_MARK = "== meminfo";
-const CGROUP_CURRENT_MARK = "== memory.current";
+const CGROUP_MARK = "== memory.current and memory.stat";
 const CGROUP_MAX_MARK = "== memory.max";
-// each file under its own heading, so one that can't be read leaves its section empty rather than shifting the rest
+// each file under its own heading, so one that can't be read leaves its section empty rather than
+// shifting the rest; from memory.stat, the counters `workingSetMb` works the reclaimable file cache out from
 const COMMITTED_SCRIPT = `echo "${MEMINFO_MARK}"; cat /proc/meminfo
-echo "${CGROUP_CURRENT_MARK}"; cat /sys/fs/cgroup/memory.current
+echo "${CGROUP_MARK}"; cat /sys/fs/cgroup/memory.current; grep -E '^(file|shmem|file_dirty|file_writeback) ' /sys/fs/cgroup/memory.stat
 echo "${CGROUP_MAX_MARK}"; cat /sys/fs/cgroup/memory.max
 exit 0`;
 
 /**
  * `COMMITTED_SCRIPT`'s output as a `Committed`; undefined when any of `MemTotal`, `MemAvailable`,
- * `Committed_AS`, `memory.current` or `memory.max` is missing, which says nothing of the memory.
+ * `Committed_AS`, `memory.current`, the `memory.stat` counters or `memory.max` is missing, which
+ * says nothing of the memory.
  */
 export function parseCommitted(stdout: string): Committed | undefined {
   const section = (mark: string) => {
@@ -104,51 +110,70 @@ export function parseCommitted(stdout: string): Committed | undefined {
   const total = kb("MemTotal");
   const available = kb("MemAvailable");
   const committed = kb("Committed_AS");
-  const current = /^(\d+)$/m.exec(section(CGROUP_CURRENT_MARK));
+  const workingSet = workingSetMb(section(CGROUP_MARK));
   const max = /^(\d+|max)$/m.exec(section(CGROUP_MAX_MARK));
   if (
     total === undefined ||
     available === undefined ||
     committed === undefined ||
-    !current ||
+    workingSet === undefined ||
     !max
   ) {
     return undefined;
   }
   const totalMb = Math.floor(total / KB_PER_MB);
   const committedMb = Math.ceil(committed / KB_PER_MB);
-  const cgroupCurrentMb = Math.ceil(Number(current[1]) / BYTES_PER_MB);
+  const cgroupWorkingSetMb = Math.ceil(workingSet);
   const cgroupMaxMb =
     max[1] === "max" ? undefined : Math.floor(Number(max[1]) / BYTES_PER_MB);
   const limitMb = cgroupMaxMb ?? totalMb;
-  const usedMb = Math.max(committedMb, cgroupCurrentMb);
+  const usedMb = Math.max(committedMb, cgroupWorkingSetMb);
   return {
     totalMb,
     availableMb: Math.floor(available / KB_PER_MB),
     committedMb,
-    cgroupCurrentMb,
+    cgroupWorkingSetMb,
     ...(cgroupMaxMb === undefined ? {} : { cgroupMaxMb }),
     limitMb,
+    limitBy: cgroupMaxMb === undefined ? "MemTotal" : "memory.max",
     usedMb,
-    leftMb: limitMb - usedMb,
+    usedBy:
+      committedMb >= cgroupWorkingSetMb ? "Committed_AS" : "memory.current",
+    // overcommit can put Committed_AS past the limit; the headroom then is none, not a negative
+    leftMb: Math.max(0, limitMb - usedMb),
   };
 }
 
+// how much of an unusable reading a log line quotes
+const UNUSABLE_MAX = 300;
+
 /**
- * The sprite's committed memory (see `Committed`); undefined when the exec fails or a figure can't be
- * read. Throws when the sprite can't answer.
+ * The sprite's committed memory (see `Committed`), or, when the exec exits nonzero or prints
+ * something `parseCommitted` can't read, `unusable` saying what came back, cut to `UNUSABLE_MAX`.
+ * Throws when the sprite can't answer.
  */
 export async function readCommitted(
   ops: SpriteOps,
   spriteName: string,
-): Promise<Committed | undefined> {
+): Promise<{ committed: Committed } | { unusable: string }> {
   const out = await execInSprite(
     ops,
     spriteName,
     ["bash", "-c", COMMITTED_SCRIPT],
-    { op: "meminfo" },
+    { op: "committed-memory" },
   );
-  return out.exitCode === 0 ? parseCommitted(out.stdout) : undefined;
+  // redacted before it is cut, so a cut can't split a secret
+  const quote = (text: string) =>
+    JSON.stringify(
+      redact(text.trim(), [...ops.secrets.values()]).slice(0, UNUSABLE_MAX),
+    );
+  if (out.exitCode !== 0) {
+    return { unusable: `exit ${out.exitCode}: ${quote(out.stderr)}` };
+  }
+  const committed = parseCommitted(out.stdout);
+  return committed
+    ? { committed }
+    : { unusable: `unrecognised output: ${quote(out.stdout)}` };
 }
 
 // the lines the kernel logs when it kills a process for memory

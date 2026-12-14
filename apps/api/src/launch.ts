@@ -928,7 +928,7 @@ export function createLauncher({
     }
     // the platform manages a v2 sprite's memory, and `free -m` can read it nearly full while its
     // processes have committed a few hundred MB: refuse only when what they committed agrees
-    const committed = await readCommitted(sprites, launch.spriteName).catch(
+    const read = await readCommitted(sprites, launch.spriteName).catch(
       (err: unknown) => {
         log(
           `launching ${launch.runId}: reading the committed memory of ${launch.spriteName} failed: ${err}`,
@@ -936,12 +936,22 @@ export function createLauncher({
         return undefined;
       },
     );
-    if (!committed) {
+    if (read && "unusable" in read) {
+      log(
+        `launching ${launch.runId}: the committed memory of ${launch.spriteName} could not be used, ${read.unusable}; free -m alone decides`,
+      );
+    }
+    if (!read || "unusable" in read) {
       return new LowMemoryError(
         `sprite_low_memory: sprite ${launch.spriteName} has ${freeLow}, below the ${floorMb} MB floor; ${retry}`,
       );
     }
-    const committedLeft = `${committed.leftMb} MB left by what it has committed (${committed.usedMb} MB of ${committed.limitMb} MB)`;
+    const { committed } = read;
+    const held =
+      committed.usedBy === "Committed_AS"
+        ? `${committed.usedMb} MB committed (Committed_AS)`
+        : `${committed.usedMb} MB held by its cgroup (memory.current less file cache)`;
+    const committedLeft = `${committed.leftMb} MB left after ${held} of its ${committed.limitMb} MB ${committed.limitBy}`;
     if (committed.leftMb >= floorMb) {
       log(
         `launching ${launch.runId}: ${launch.spriteName} has ${freeLow} by free -m, below the ${floorMb} MB floor, but ${committedLeft}; launching`,

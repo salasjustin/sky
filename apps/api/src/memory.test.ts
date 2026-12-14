@@ -85,18 +85,26 @@ test("parseFree takes a v2 sprite's misleading row as a reading: its buff/cache 
   });
 });
 
-/** `COMMITTED_SCRIPT`'s output, as the same sprite printed it, with any part overridden or left out. */
+const MiB = 1024 * 1024;
+
+/**
+ * `COMMITTED_SCRIPT`'s output, with any part overridden or left out: meminfo, `memory.current` and
+ * `memory.max` as the same sprite printed them; the `memory.stat` counters weren't measured, and
+ * default to no file cache.
+ */
 const committedOutput = ({
   memTotal = "16400128",
   memAvailable = "5239856",
   committedAs = "427328",
   current = "41029632",
+  stat = "file 0\nshmem 0\nfile_dirty 0\nfile_writeback 0",
   max = "max",
 }: {
   memTotal?: string;
   memAvailable?: string;
   committedAs?: string;
   current?: string;
+  stat?: string;
   max?: string;
 } = {}) =>
   [
@@ -105,8 +113,9 @@ const committedOutput = ({
     "MemFree:         4952100 kB",
     `MemAvailable:    ${memAvailable} kB`,
     `Committed_AS:     ${committedAs} kB`,
-    "== memory.current",
+    "== memory.current and memory.stat",
     current,
+    stat,
     "== memory.max",
     max,
     "",
@@ -117,9 +126,11 @@ test("parseCommitted reads the sprite's committed memory and the headroom agains
     totalMb: 16_015,
     availableMb: 5117,
     committedMb: 418,
-    cgroupCurrentMb: 40,
+    cgroupWorkingSetMb: 40,
     limitMb: 16_015,
+    limitBy: "MemTotal",
     usedMb: 418,
+    usedBy: "Committed_AS",
     leftMb: 15_597,
   });
 });
@@ -128,16 +139,41 @@ test("parseCommitted measures against a numeric memory.max, and counts memory.cu
   expect(
     parseCommitted(
       committedOutput({
-        max: String(8192 * 1024 * 1024),
-        current: String(7500 * 1024 * 1024),
+        max: String(8192 * MiB),
+        current: String(7500 * MiB),
       }),
     ),
   ).toMatchObject({
     cgroupMaxMb: 8192,
     limitMb: 8192,
+    limitBy: "memory.max",
     usedMb: 7500,
+    usedBy: "memory.current",
     leftMb: 692,
   });
+});
+
+test("parseCommitted doesn't count the clean file cache in memory.current, which the kernel drops rather than kills for", () => {
+  // after a clone and a build: 15,000 MB charged, 14,000 MB of it file cache, 100 MB of that shmem and 50 dirty
+  expect(
+    parseCommitted(
+      committedOutput({
+        current: String(15_000 * MiB),
+        stat: `file ${14_000 * MiB}\nshmem ${100 * MiB}\nfile_dirty ${50 * MiB}\nfile_writeback 0`,
+      }),
+    ),
+  ).toMatchObject({
+    cgroupWorkingSetMb: 1150,
+    usedMb: 1150,
+    usedBy: "memory.current",
+    leftMb: 14_865,
+  });
+});
+
+test("parseCommitted leaves no negative headroom when Committed_AS is overcommitted past the limit", () => {
+  expect(
+    parseCommitted(committedOutput({ committedAs: String(18_000 * 1024) })),
+  ).toMatchObject({ usedMb: 18_000, leftMb: 0 });
 });
 
 test("parseCommitted reads nothing when a figure is missing", () => {
@@ -145,10 +181,12 @@ test("parseCommitted reads nothing when a figure is missing", () => {
     "",
     committedOutput({ committedAs: "" }),
     committedOutput({ memTotal: "" }),
+    committedOutput({ memAvailable: "" }),
     // `cat` failed: the heading with nothing under it
     committedOutput({ current: "" }),
+    committedOutput({ stat: "" }),
     committedOutput({ max: "" }),
-    "== meminfo\ncat: /proc/meminfo: Permission denied\n== memory.current\n1\n== memory.max\nmax\n",
+    "== meminfo\ncat: /proc/meminfo: Permission denied\n== memory.current and memory.stat\n1\n== memory.max\nmax\n",
   ]) {
     expect(parseCommitted(out)).toBeUndefined();
   }
