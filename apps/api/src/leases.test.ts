@@ -466,7 +466,7 @@ const failed = (runId: RunId) =>
 const FREE_ONLY = (sprite: string) =>
   `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB), below the 1024 MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`;
 
-test("a v2 sprite whose free -m is under the floor but whose processes committed 427 MB with no cgroup limit launches, logging both figures", async () => {
+test("a v2 sprite whose free -m is under the floor but whose processes committed 417 MB with no cgroup limit launches, logging both figures", async () => {
   const { envId, sprite } = readyEnv("v2");
   const reads = measuredSprite({ committed: [committedOutput()] });
   const { run } = await launch(envId);
