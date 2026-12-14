@@ -5,6 +5,7 @@ import {
   KnownSecrets,
   REDACTION_MARGIN,
   redact,
+  redactAt,
   redactDeep,
 } from "./redact.js";
 
@@ -214,4 +215,31 @@ test("a removed value is no longer scrubbed", () => {
 
 test("a runner's tool input post cap is the stored cap plus the redaction margin", () => {
   expect(REDACTION_MARGIN).toBe(TOOL_INPUT_POST_MAX - TOOL_INPUT_MAX);
+});
+
+describe("redactAt", () => {
+  const long = "a-long-secret-value-0123456789";
+  const short = "abc12";
+
+  test("gives the same text as redact, a token pattern and an escaped form included", () => {
+    const text = `x ${long} y "${JSON.stringify(`${long}"`).slice(1, -1)}" ${short} sk-${"q".repeat(20)} z`;
+    expect(redactAt(text, [long, short], 0).text).toBe(
+      redact(text, [long, short]),
+    );
+  });
+
+  test("shifts an offset past every replacement before it, whether it shrank or grew", () => {
+    const text = `${long}-${short}-tail`;
+    const at = text.indexOf("tail");
+    const out = redactAt(text, [long, short], at);
+    expect(out.text).toBe("[redacted]-[redacted]-tail");
+    expect(out.text.slice(out.at)).toBe("tail");
+  });
+
+  test("puts an offset a match covers at the start of its [redacted], and leaves one before every match alone", () => {
+    const text = `head ${long} rest`;
+    const inside = redactAt(text, [long], text.indexOf(long) + 7);
+    expect(inside.text.slice(inside.at)).toBe("[redacted] rest");
+    expect(redactAt(text, [long], 3).at).toBe(3);
+  });
 });

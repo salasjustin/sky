@@ -337,9 +337,9 @@ export function endKeepAwake(
 
 /**
  * A service as Sprites 2 takes it, at `PUT /v1/sprites/{name}/services/{service}` (`ServiceDefinition`
- * in the beta-2026-12-01 spec): the fields Sky uses; no service Sky creates has an `endpoint`. The SDK's
- * `createService` sends Sprites 1's body (`cmd`, `args`, `dir`, `http_port`), which Sprites 2 doesn't
- * take, so a v2 service goes out through `v2Request` instead.
+ * in the beta-2026-12-01 spec): the fields Sky sends, and `endpoint`, which no service Sky creates sets.
+ * The SDK's `createService` sends Sprites 1's body (`cmd`, `args`, `dir`, `http_port`), which Sprites 2
+ * doesn't take, so a v2 service goes out through `v2Request` instead.
  */
 export type V2ServiceDefinition = {
   process?: { argv?: string[]; cwd?: string; env?: Record<string, string> };
@@ -348,17 +348,18 @@ export type V2ServiceDefinition = {
 };
 
 /**
- * How much of a v2 service log's NDJSON is read, from its end. A log read sends no line limit (the spec
- * gives the route only `follow` and `timeout_ms`, so Sky's v2 path sends neither the SDK's `lines` nor
- * anything else), and an app's retained log can be any size, so the reader keeps the last 1 MiB itself
- * rather than relying on the server. A `log` line's JSON around its data is about 95 characters, so even a
- * log of one-character lines leaves more than the 9,692 characters a preview's `redactedTail` windows:
- * a secret printed across lines that this cut splits then lies in that window's margin, which drops it.
+ * How much of a v2 service log's NDJSON is read, from its end, in characters (1,048,576, which is 1 MiB
+ * only for ASCII). The spec gives the logs route only `follow` and `timeout_ms`. Sky's v2 path therefore
+ * sends no line limit, neither the SDK's `lines` nor anything else, and an app's retained log can be any
+ * size, so the reader keeps its last 1,048,576 characters itself rather than relying on the server. A
+ * `log` line's JSON around its data is about 95 characters, so even a log of one-character lines leaves
+ * more than the `OUTPUT_TAIL + REDACTION_MARGIN` characters a preview's `redactedTail` windows: the
+ * read's cut falls before that window, and a secret it splits never reaches the tail.
  */
 export const V2_LOG_READ_MAX = 1_048_576;
 
 // the last `max` characters of a body, read as a stream so no more than twice that is ever held; the first
-// line is dropped when anything was cut, since the cut goes through it
+// line is dropped when anything was cut, since the cut may go through it
 async function lastLines(res: Response, max: number): Promise<string> {
   if (!res.body) return "";
   const decoder = new TextDecoder();
@@ -639,8 +640,9 @@ export const LOGGED_EXEC = [
  * Runs `argv` like `execInSprite`, but with its stdout and stderr together in `log` in the sprite,
  * so nothing of the command's own output crosses the HTTP exec, only the wrapper's keep-alive dots
  * and the exit frame: its frames carry no length, and output an intermediary re-chunks is misread
- * or rejected. On a nonzero exit, `tail` is the log's last `tailBytes` bytes, read back over the
- * filesystem API; empty when that read fails.
+ * or rejected. On a nonzero exit, `tail` is the log's last `tailBytes` bytes, and one more when the log
+ * is longer, read back over the filesystem API; empty when that read fails. `cut` says the log was
+ * longer than `tailBytes`, so `tail` starts partway through it.
  */
 export async function execLogged(
   ops: SpriteOps,
@@ -656,21 +658,24 @@ export async function execLogged(
     log: string;
     tailBytes: number;
   },
-): Promise<{ exitCode: number; tail: string }> {
+): Promise<{ exitCode: number; tail: string; cut: boolean }> {
+  // one byte past `tailBytes`: a tail that holds it came from a log longer than `tailBytes`
   const { exitCode } = await execInSprite(
     ops,
     name,
-    ["sh", "-c", LOGGED_EXEC, "sh", log, `${tailBytes}`, ...argv],
+    ["sh", "-c", LOGGED_EXEC, "sh", log, `${tailBytes + 1}`, ...argv],
     options,
   );
-  if (exitCode === 0) return { exitCode, tail: "" };
+  if (exitCode === 0) return { exitCode, tail: "", cut: false };
   const tail = await spriteCall(
     ops,
     name,
     { op: "read-tail", known: options.known },
     () => readSpriteText(ops, name, `${log}.tail`),
   ).catch(() => "");
-  return { exitCode, tail };
+  // counted in UTF-8 bytes, as `tail -c` counts; a log whose own bytes aren't valid UTF-8 decodes to
+  // more, and so may read as cut when it wasn't
+  return { exitCode, tail, cut: Buffer.byteLength(tail, "utf8") > tailBytes };
 }
 
 /** `CAPPED_EXEC`'s own exit when it could not make its directory or stage the files in it. */

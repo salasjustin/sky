@@ -182,18 +182,73 @@ export function escapedForms(secret: string): string[] {
   return [...forms];
 }
 
+// what `redact` replaces, in order: each known value and its escaped forms, then the token patterns
+function* redactionSteps(known: readonly string[]): Generator<string | RegExp> {
+  for (const secret of known) {
+    if (!secret) continue;
+    yield secret;
+    yield* escapedForms(secret);
+  }
+  yield* tokenPatterns;
+}
+
 /** Scrubs credential-shaped strings and every `known` value from text bound for storage, an API response or a log. */
 export function redact(text: string, known: readonly string[]): string {
   let out = text;
-  for (const secret of known) {
-    if (!secret) continue;
-    out = out.split(secret).join(REDACTED);
-    for (const form of escapedForms(secret)) {
-      out = out.split(form).join(REDACTED);
-    }
+  for (const step of redactionSteps(known)) {
+    out =
+      typeof step === "string"
+        ? out.split(step).join(REDACTED)
+        : out.replace(step, REDACTED);
   }
-  for (const pattern of tokenPatterns) out = out.replace(pattern, REDACTED);
   return out;
+}
+
+/**
+ * `redact`, also reporting where offset `at` of `text` lands in the result: shifted by every replacement
+ * that ends at or before it, and at the start of the `[redacted]` that replaced a match covering it.
+ */
+export function redactAt(
+  text: string,
+  known: readonly string[],
+  at: number,
+): { text: string; at: number } {
+  let out = text;
+  let pos = at;
+  for (const step of redactionSteps(known)) {
+    // the matches the replacement below makes, left to right and without overlap, as `split` and a global
+    // `replace` find them
+    const spans: [number, number][] = [];
+    if (typeof step === "string") {
+      for (
+        let i = out.indexOf(step);
+        i >= 0;
+        i = out.indexOf(step, i + step.length)
+      ) {
+        spans.push([i, i + step.length]);
+      }
+    } else {
+      for (const m of out.matchAll(step))
+        spans.push([m.index, m.index + m[0].length]);
+    }
+    if (spans.length === 0) continue;
+    let shift = 0;
+    let covered: number | undefined;
+    for (const [start, end] of spans) {
+      if (start >= pos) break;
+      if (end > pos) {
+        covered = start + shift;
+        break;
+      }
+      shift += REDACTED.length - (end - start);
+    }
+    pos = covered ?? pos + shift;
+    out =
+      typeof step === "string"
+        ? out.split(step).join(REDACTED)
+        : out.replace(step, REDACTED);
+  }
+  return { text: out, at: pos };
 }
 
 /**

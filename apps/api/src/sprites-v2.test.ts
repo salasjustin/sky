@@ -700,6 +700,7 @@ test("a v2 log of one-character lines cut at 1 MiB still holds more than a previ
   wire.serviceLogs = () => Array.from({ length: 30_000 }, () => "x");
   const log = await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never);
   expect(log.split("\n").length).toBeLessThan(30_000);
-  // a preview's tail redacts a window of 1,500 + 8,192 characters; past it, the margin covers the read's cut
+  // a preview's tail redacts a window of the log's last 1,500 + 8,192 characters; with more than that kept, the
+  // read's cut falls before the window, so a secret the cut splits never reaches the tail
   expect(log.length).toBeGreaterThan(1_500 + 8_192);
 });

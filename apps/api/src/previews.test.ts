@@ -2465,6 +2465,69 @@ test.each([
 );
 
 test.each([
+  ["v1", "ASCII", "f"],
+  ["v2", "ASCII", "f"],
+  // 2 bytes a character: the bytes the sprite keeps are fewer characters than the window, so only the cut
+  // flag execLogged reports says the log was cut
+  ["v1", "two-byte", "é"],
+] as const)(
+  "a %s build log of %s output longer than its tail arrives cut on the sprite, and a key that cut splits stays out of the detail",
+  async (version, _, fill) => {
+    const { envId } = version === "v2" ? readyV2Env() : { envId: readyEnv() };
+    const agentId = seedAgent(envId);
+    // a PEM-sized key, its body a run no other text here contains
+    const key = `-----BEGIN PRIVATE KEY-----${"MIIJQgIBADANBgkqhkiG9w0BAQEFAASC".repeat(101)}-----END PRIVATE KEY-----`;
+    seedSecret(envId, "DEPLOY_KEY", key);
+    const last = "\nnpm ERR! build failed";
+    // the bytes the sprite keeps (1,500 + 8,192, and one more that says the log was cut) start a quarter of
+    // the way into one copy of the key; two whole copies follow it, the second crossing the margin's end,
+    // then a last line
+    const kept = 1_500 + 8_192 + 1;
+    const split = Math.floor(key.length / 4);
+    const copies = `\n${key}\n${key}`;
+    const rest = kept - (key.length - split) - copies.length - last.length;
+    const width = Buffer.byteLength(fill);
+    const filler = `${fill.repeat(Math.floor(rest / width))}${"f".repeat(rest % width)}`;
+    const output = `${"p".repeat(100)}${key}${filler}${copies}${last}`;
+    const tail = Buffer.from(output).subarray(-kept).toString();
+    expect(tail.startsWith(key.slice(split))).toBe(true);
+    // the margin's end, in the window the tail is redacted in, falls inside the second whole copy
+    const window = tail.slice(-(1_500 + 8_192));
+    const second = window.lastIndexOf(key);
+    expect(second).toBeLessThan(8_192);
+    expect(second + key.length).toBeGreaterThan(8_192);
+    wire.exec = (argv, s) =>
+      argv.at(-1) === "pnpm build"
+        ? { exitCode: 1, stderr: output }
+        : modelSprite(argv, s);
+    await startedBuilding(agentId);
+    await reaches(agentId, "failed");
+    expect(rowOf(agentId)).toMatchObject({
+      failure: "command",
+      detail: `the build exited 1: [redacted]${last}`,
+    });
+    expect(logs.join("\n")).not.toContain("MIIJQgIBADAN");
+  },
+  V2_TEST_MS,
+);
+
+test("a build log shorter than its tail keeps all of its output, redacted", async () => {
+  const envId = readyEnv();
+  const agentId = seedAgent(envId);
+  const secret = "q7Zr2mK9vX-preview-secret-value";
+  seedSecret(envId, "API_SECRET", secret);
+  wire.exec = (argv, s) =>
+    argv.at(-1) === "pnpm build"
+      ? { exitCode: 1, stderr: `compiling\n${secret} rejected\n` }
+      : modelSprite(argv, s);
+  await startedBuilding(agentId);
+  await reaches(agentId, "failed");
+  expect(rowOf(agentId)?.detail).toBe(
+    "the build exited 1: compiling\n[redacted] rejected",
+  );
+});
+
+test.each([
   [{ status: "starting" }, null],
   // a runtime Sky can't read is not failed at the watch; the wait for the port still catches an app that never listens
   [{}, null],
@@ -2582,7 +2645,8 @@ test("on Sprites 1 a preview sends no v2 body and reads no service after creatin
 test(
   "on Sprites 2 the create's bound is the call bound plus the watch, so the watch's own wait is not charged to it",
   async () => {
-    // a call bound shorter than the 2 s watch: the create's call still has the bound, past the watch
+    // a call bound shorter than the 2 s watch: the start still succeeds, because the create's call gets the
+    // bound on top of the watch
     const { envId } = readyV2Env({ spritesTimeoutMs: 1_000 });
     const agentId = seedAgent(envId);
     await started(agentId, { build: "none", start: "pnpm start", port: 5173 });

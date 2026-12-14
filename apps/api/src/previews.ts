@@ -26,7 +26,13 @@ import {
   WITH_PACKAGE_MANAGERS,
   WORKTREES_DIR,
 } from "./provision.js";
-import { cut, type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
+import {
+  cut,
+  type KnownSecrets,
+  REDACTION_MARGIN,
+  redact,
+  redactAt,
+} from "./redact.js";
 import type { BundleInstaller } from "./runner-bundle.js";
 import {
   CONNECTOR_NAMES,
@@ -315,20 +321,28 @@ function failureOf(
 /**
  * The last `OUTPUT_TAIL` characters of `output`, taken after it is redacted: a raw cut can split a secret,
  * and the fragment it leaves no longer matches `known`. Only a window of the last `OUTPUT_TAIL +
- * REDACTION_MARGIN` characters is redacted, so a whole service log never holds the event loop. When that
- * window cut the output, a secret the cut split leaves its fragment in the window's first `REDACTION_MARGIN`
- * characters, and redaction can move where those end: each whole secret after them shrinks to `[redacted]`,
- * and a value shorter than that grows. So the margin is redacted on its own to measure its redacted length,
- * and the tail never starts before it.
+ * REDACTION_MARGIN` characters is redacted, so a whole service log never holds the event loop.
+ *
+ * When the output was cut, by that window or already on the sprite (`alreadyCut`, as a build log's tail is), a
+ * secret the cut split leaves its fragment in the window's first `REDACTION_MARGIN` characters, and the tail
+ * must not start before the margin's end. Two effects move that end in the redacted text: secrets inside the
+ * margin shrink or grow it (a value shorter than `[redacted]` grows), and secrets after it shrink the window,
+ * which can pull a tail taken from the end back into the margin. So the window is redacted once, the
+ * margin's end is mapped through that same redaction, and the tail starts at the later of the two. A secret
+ * that crosses the margin's end becomes one `[redacted]`, which the tail keeps.
  */
-export const redactedTail = (output: string, known: readonly string[]) => {
+export const redactedTail = (
+  output: string,
+  known: readonly string[],
+  alreadyCut = false,
+) => {
   const text = output.trim();
   const window = text.slice(-(OUTPUT_TAIL + REDACTION_MARGIN));
-  const redacted = redact(window, known);
-  const marginEnd =
-    window.length < text.length
-      ? redact(window.slice(0, REDACTION_MARGIN), known).length
+  const margin =
+    alreadyCut || window.length < text.length
+      ? Math.min(REDACTION_MARGIN, window.length)
       : 0;
+  const { text: redacted, at: marginEnd } = redactAt(window, known, margin);
   return redacted.slice(Math.max(redacted.length - OUTPUT_TAIL, marginEnd));
 };
 
@@ -634,7 +648,7 @@ export function createPreviews({
       { op: "write-preview-env", mode: 0o600, known: s.known },
     );
     if (s.signal.aborted) return;
-    let out: { exitCode: number; tail: string } | undefined;
+    let out: { exitCode: number; tail: string; cut: boolean } | undefined;
     try {
       out = await unlessAborted(
         execLogged(
@@ -663,7 +677,7 @@ export function createPreviews({
     }
     if (out === undefined) return;
     if (out.exitCode !== 0) {
-      const tail = redactedTail(out.tail, s.known);
+      const tail = redactedTail(out.tail, s.known, out.cut);
       throw new CommandFailed(
         `the build exited ${out.exitCode}${tail ? `: ${tail}` : ""}`,
       );
