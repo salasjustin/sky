@@ -1,7 +1,9 @@
 import { SpritesClient } from "@fly/sprites";
 import { agents, type Db, migrate, openDb, runs } from "@sky/db";
 import type { AgentId, EnvironmentId, RunId } from "@sky/shared";
+import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { wakeDecidedRun } from "./launch.js";
@@ -14,6 +16,7 @@ import {
   execCapped,
   keepSpriteAwake,
   NO_BETA_TOKEN,
+  putV2Service,
   readSpriteText,
   removeSpritePath,
   type SpriteOps,
@@ -22,6 +25,9 @@ import {
   spriteVersionOf,
   V2_MAKE_PARENTS,
   V2_TAKE_FILE,
+  v2ServiceLogs,
+  v2ServiceRuntime,
+  v2ServiceStatus,
   writeSpriteFile,
 } from "./sprites.js";
 import {
@@ -543,5 +549,97 @@ test("a v2 create is bounded by the long timeout, which a v1 create's short one 
   wire.gate = (call) => (call.startsWith("create ") ? held1 : undefined);
   await expect(ensureSprite(ops, v1, ["sky"])).rejects.toThrow(
     /create timed out after 40 ms/,
+  );
+});
+
+// the v2 service helpers. What the stub answers follows the beta-2026-12-01 spec, not a recorded live answer
+const SERVICES = `https://api.sprites.dev/v1/sprites/${v2}/services`;
+const never = new AbortController().signal;
+
+test("a v2 service PUT that the stream fails under a 200 throws its code and message", async () => {
+  wire.sprites.add(v2);
+  wire.serviceEvents = () => [
+    { type: "error", error: { code: "spawn_failed", message: "no bash" } },
+  ];
+  await expect(
+    putV2Service(opsFor(), v2, "web", { process: { argv: ["x"] } }, never),
+  ).rejects.toThrow("creating service web failed: spawn_failed: no bash");
+});
+
+test("a refused v2 PUT keeps no fragment of a secret its 300-character cut would split", async () => {
+  wire.sprites.add(v2);
+  const secret = "s3cr3t-value-0123456789abcdefghijklmnop";
+  // the body echoes the definition, with the secret across character 300
+  server.use(
+    http.put(
+      `${SERVICES}/web`,
+      () =>
+        new HttpResponse(`${"x".repeat(290)}${secret} refused`, {
+          status: 400,
+        }),
+    ),
+  );
+  const err = await putV2Service(
+    opsFor(),
+    v2,
+    "web",
+    { process: { argv: ["x"], env: { KEY: secret } } },
+    never,
+    [secret],
+  ).then(
+    () => undefined,
+    (e: unknown) => e as Error,
+  );
+  expect(err?.message).toContain("failed with status 400");
+  expect(err?.message).not.toContain(secret.slice(0, 10));
+});
+
+test("a v2 service's runtime: the object, {} for one not an object, undefined for no such service", async () => {
+  wire.sprites.add(v2);
+  wire.services.set(v2, new Map([["web", { process: { argv: ["x"] } }]]));
+  wire.serviceRuntime = () => ({ running: false, error: "exited 1" });
+  expect(await v2ServiceRuntime(opsFor(), v2, "web", never)).toEqual({
+    running: false,
+    error: "exited 1",
+  });
+  expect(await v2ServiceRuntime(opsFor(), v2, "gone", never)).toBeUndefined();
+  server.use(
+    http.get(`${SERVICES}/web`, () =>
+      HttpResponse.json({ data: { runtime: null } }),
+    ),
+  );
+  expect(await v2ServiceRuntime(opsFor(), v2, "web", never)).toEqual({});
+});
+
+test.each([
+  [undefined, "missing"],
+  [{ running: true }, "running"],
+  [{ running: false }, "stopped"],
+  [{ running: false, status: "running" }, "stopped"],
+  [{ status: "starting" }, "starting"],
+  [{ state: "failed" }, "failed"],
+  [{ status: 3 }, "unknown"],
+  [{}, "unknown"],
+])("a v2 runtime of %j reads as %s", (runtime, status) => {
+  expect(v2ServiceStatus(runtime)).toBe(status);
+});
+
+test("a v2 service's log is its log lines joined, one per line; an error event under a 200 throws", async () => {
+  wire.sprites.add(v2);
+  wire.serviceLogs = () => ["first\n", "second", "third\n"];
+  expect(await v2ServiceLogs(opsFor(), v2, "web", never)).toBe(
+    "first\nsecond\nthird",
+  );
+  server.use(
+    http.get(
+      `${SERVICES}/web/logs`,
+      () =>
+        new HttpResponse(
+          `${JSON.stringify({ type: "log", data: "one" })}\n${JSON.stringify({ type: "error", error: { code: "vm_not_running", message: "stopped" } })}\n`,
+        ),
+    ),
+  );
+  await expect(v2ServiceLogs(opsFor(), v2, "web", never)).rejects.toThrow(
+    "reading the log of web failed: vm_not_running: stopped",
   );
 });

@@ -2316,15 +2316,30 @@ test(
   async () => {
     const { envId, name } = readyV2Env();
     const agentId = seedAgent(envId);
+    seedSecret(envId, "STRIPE_KEY", "stripe-value-9f8e7d");
     wire.serviceRuntime = (_, service) =>
       service === PREVIEW_PROXY_SERVICE
-        ? { running: false }
+        ? { running: false, error: "exited with status 1" }
         : { running: true };
+    wire.serviceLogs = (_, service) =>
+      service === PREVIEW_PROXY_SERVICE
+        ? ["proxy start\n", "proxy refused key stripe-value-9f8e7d\n"]
+        : [];
     const res = await start(agentId);
     expect(res.status).toBe(502);
     expect(await res.json()).toMatchObject({
-      error: { code: "preview_failed" },
+      error: {
+        code: "preview_failed",
+        message: `${PREVIEW_PROXY_SERVICE} was stopped within 2s of starting (exited with status 1): proxy start\nproxy refused key [redacted]`,
+      },
     });
+    // the proxy's own log is read, never the app's, which was never created
+    expect(wire.calls).toContain(
+      `service-logs ${name} ${PREVIEW_PROXY_SERVICE}`,
+    );
+    expect(wire.calls).not.toContain(
+      `service-create ${name} ${PREVIEW_APP_SERVICE}`,
+    );
     expect(v2ServicesOf(name).size).toBe(0);
     expect(wire.updates.get(name)).toEqual({
       url_settings: { auth: "sprite" },
@@ -2364,6 +2379,181 @@ test(
   },
   V2_TEST_MS,
 );
+
+/** Answers `GET` on the app service's own path, or its log, with `status`, ahead of the stub. */
+const appServiceAnswers = (status: number, logs = false) =>
+  server.use(
+    http.get(
+      `https://api.sprites.dev/v1/sprites/:name/services/${PREVIEW_APP_SERVICE}${logs ? "/logs" : ""}`,
+      () => HttpResponse.json({ error: { code: "x" } }, { status }),
+    ),
+  );
+
+test.each([
+  ["a v1 app that exits in the watch", "v1", "watch"],
+  ["a v1 app that never listens", "v1", "port"],
+  ["a v2 app that stops in the watch", "v2", "watch"],
+  ["a v2 app that never listens", "v2", "port"],
+] as const)(
+  "%s: a secret the output's 1500-character tail would split is redacted whole",
+  async (_, version, path) => {
+    const { envId } = version === "v2" ? readyV2Env() : { envId: readyEnv() };
+    const agentId = seedAgent(envId);
+    const secret = "stripe-value-9f8e7d6c5b4a39281706f5e4d3c2b1a0";
+    seedSecret(envId, "STRIPE_KEY", secret);
+    // the raw cut lands 20 characters into the secret
+    const output = `${"a".repeat(100)}${secret}${"b".repeat(1480)}`;
+    if (path === "port") {
+      appUp = false;
+      wire.serviceLogs = () => [output];
+    } else if (version === "v1") {
+      wire.serviceEvents = (_, service) =>
+        service === PREVIEW_APP_SERVICE
+          ? [
+              { type: "stderr", data: output, timestamp: 1 },
+              { type: "exit", exit_code: 1, timestamp: 2 },
+            ]
+          : [{ type: "complete", timestamp: 1 }];
+    } else {
+      wire.serviceRuntime = (_, service) =>
+        service === PREVIEW_APP_SERVICE
+          ? { running: false }
+          : { running: true };
+      wire.serviceLogs = () => [output];
+    }
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    const detail = rowOf(agentId)?.detail ?? "";
+    expect(rowOf(agentId)?.failure).toBe("command");
+    expect(detail).toContain(
+      path === "port"
+        ? "the app didn't listen on port 5173"
+        : PREVIEW_APP_SERVICE,
+    );
+    expect(detail).not.toContain(secret.slice(20));
+    expect(detail).toContain(`${"a".repeat(10)}[redacted]${"b".repeat(1480)}`);
+  },
+  V2_TEST_MS,
+);
+
+test.each([
+  [{ status: "starting" }, null],
+  // a runtime Sky can't read is not failed at the watch; the wait for the port still catches an app that never listens
+  [{}, null],
+  [
+    { state: "failed" },
+    `${PREVIEW_APP_SERVICE} was failed within 2s of starting: app log`,
+  ],
+  [
+    { running: false },
+    `${PREVIEW_APP_SERVICE} was stopped within 2s of starting: app log`,
+  ],
+])(
+  "on Sprites 2 an app whose runtime reads %j after the watch: %s",
+  async (runtime, detail) => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE ? runtime : { running: true };
+    wire.serviceLogs = () => ["app log\n"];
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    if (detail === null) {
+      await reaches(agentId, "ready");
+      return;
+    }
+    await reaches(agentId, "failed");
+    expect(rowOf(agentId)).toMatchObject({ failure: "command", detail });
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 an app service the sprite no longer has after the watch is the sprite's failure, not the user's",
+  async () => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    appServiceAnswers(404);
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    expect(rowOf(agentId)).toMatchObject({
+      failure: "sprite",
+      detail: `${PREVIEW_APP_SERVICE} was gone within 2s of starting`,
+    });
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 an app that stops in the watch still fails the start when its log can't be read",
+  async () => {
+    const { envId, name } = readyV2Env();
+    const agentId = seedAgent(envId);
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE
+        ? { running: false, error: "exited with status 1" }
+        : { running: true };
+    appServiceAnswers(500, true);
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    expect(rowOf(agentId)).toMatchObject({
+      failure: "command",
+      detail: `${PREVIEW_APP_SERVICE} was stopped within 2s of starting (exited with status 1)`,
+    });
+    expect(v2ServicesOf(name).size).toBe(0);
+    expect(wire.stored.get(name)?.url_settings).toEqual({ auth: "sprite" });
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 state reports each service's own runtime",
+  async () => {
+    const { envId, name } = readyV2Env();
+    const agentId = seedAgent(envId);
+    await started(agentId, { build: "none", start: "pnpm start", port: 5173 });
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE
+        ? { running: false }
+        : { status: "starting" };
+    expect(await (await state(agentId)).json()).toMatchObject({
+      preview: { services: { app: "stopped", proxy: "starting" } },
+    });
+    v2ServicesOf(name).delete(PREVIEW_APP_SERVICE);
+    expect(await (await state(agentId)).json()).toMatchObject({
+      preview: { services: { app: "missing", proxy: "starting" } },
+    });
+  },
+  V2_TEST_MS,
+);
+
+test("on Sprites 1 a preview sends no v2 body and reads no service after creating it", async () => {
+  const envId = readyEnv();
+  const agentId = seedAgent(envId);
+  await started(agentId, { build: "none", start: "pnpm start", port: 5173 });
+  expect(wire.calls.filter((c) => c.startsWith("service-get "))).toEqual([]);
+  for (const record of servicesOf(envId).values()) {
+    expect(record).not.toHaveProperty("process");
+    expect(record).not.toHaveProperty("endpoint");
+    expect(record.cmd).toBe("bash");
+  }
+  expect(servicesOf(envId).size).toBe(2);
+});
 
 test("the preview endpoints need a valid key", async () => {
   const envId = readyEnv();

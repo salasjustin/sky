@@ -235,11 +235,14 @@ async function v2Request(
     method = "POST",
     body,
     signal,
+    known = [],
   }: {
     path: string;
     method?: string;
     body?: unknown;
     signal?: AbortSignal;
+    /** Values the error's copy of the answer must not carry, as a body can echo what was sent. */
+    known?: readonly string[];
   },
 ): Promise<Response> {
   const res = await fetch(
@@ -255,9 +258,13 @@ async function v2Request(
     },
   );
   if (!res.ok) {
-    const detail = await res.text().catch(() => "");
+    // redacted before it is cut: a cut through a secret leaves a fragment redaction no longer matches
+    const detail = redact(await res.text().catch(() => ""), known).slice(
+      0,
+      300,
+    );
     throw new APIError(
-      `sprites ${method} ${path || "/"} failed with status ${res.status}${detail ? `: ${detail.slice(0, 300)}` : ""}`,
+      `sprites ${method} ${path || "/"} failed with status ${res.status}${detail ? `: ${detail}` : ""}`,
       { statusCode: res.status },
     );
   }
@@ -330,9 +337,9 @@ export function endKeepAwake(
 
 /**
  * A service as Sprites 2 takes it, at `PUT /v1/sprites/{name}/services/{service}` (`ServiceDefinition`
- * in the beta-2026-12-01 spec): the fields Sky sends. The SDK's `createService` sends Sprites 1's body
- * (`cmd`, `args`, `dir`, `http_port`), which Sprites 2 doesn't take, so a v2 service goes out through
- * `v2Request` instead.
+ * in the beta-2026-12-01 spec): the fields Sky uses; no service Sky creates has an `endpoint`. The SDK's
+ * `createService` sends Sprites 1's body (`cmd`, `args`, `dir`, `http_port`), which Sprites 2 doesn't
+ * take, so a v2 service goes out through `v2Request` instead.
  */
 export type V2ServiceDefinition = {
   process?: { argv?: string[]; cwd?: string; env?: Record<string, string> };
@@ -362,27 +369,32 @@ async function v2Events(
 const v2ServicePath = (service: string) =>
   `/services/${encodeURIComponent(service)}`;
 
-/** Creates or replaces a service on a v2 sprite, reading the stream the PUT answers with to its end. */
+/**
+ * Creates or replaces a service on a v2 sprite, reading the stream the PUT answers with to its end.
+ * `known` are values the definition carries (its env's secrets), kept out of a refusal's error.
+ */
 export async function putV2Service(
   ops: SpriteOps,
   name: string,
   service: string,
   definition: V2ServiceDefinition,
   signal: AbortSignal,
+  known: readonly string[] = [],
 ): Promise<void> {
   const res = await v2Request(clientFor(ops, name), name, {
     path: v2ServicePath(service),
     method: "PUT",
     body: definition,
     signal,
+    known: [...ops.secrets.values(), ...known],
   });
   await v2Events(res, `creating service ${service}`);
 }
 
 /**
  * A v2 service's `runtime` as `GET …/services/{service}` reports it; `undefined` when the sprite has no
- * such service. The spec names what it carries (whether it is running, its process, its last `error`)
- * but not its fields, so `v2ServiceStatus` reads it.
+ * such service. The spec says what it carries (whether it is running, its process, its last `error`)
+ * but leaves its fields unnamed, so the runtime stays untyped and `v2ServiceStatus` reads what it can.
  */
 export async function v2ServiceRuntime(
   ops: SpriteOps,

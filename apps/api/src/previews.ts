@@ -308,9 +308,16 @@ function failureOf(
     ended.type === "exit"
       ? `exited ${ended.exitCode ?? "?"} within ${WATCH} of starting`
       : `failed to start: ${ended.data ?? "no reason given"}`;
-  const tail = output ? `: ${output.slice(-OUTPUT_TAIL)}` : "";
+  const tail = output ? `: ${redactedTail(output, known)}` : "";
   return redact(`${service} ${how}${tail}`, known);
 }
+
+/**
+ * The last `OUTPUT_TAIL` characters of `output`, taken after it is redacted: a raw cut can split a secret,
+ * and the fragment it leaves no longer matches `known`.
+ */
+const redactedTail = (output: string, known: readonly string[]) =>
+  redact(output.trim(), known).slice(-OUTPUT_TAIL);
 
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
@@ -369,7 +376,7 @@ export function createPreviews({
 
   /**
    * Creates a service and watches it for `WATCH`; throws with the service's own output when it dies in that time.
-   * `request` holds the body for each Sprites generation, and the sprite's picks which one goes out.
+   * `request` holds the body for each Sprites generation, and the sprite's generation picks which one is sent.
    */
   async function createService(
     spriteName: string,
@@ -419,7 +426,14 @@ export function createPreviews({
       spriteName,
       { op: "service-create", known, timeoutMs: sprites.timeoutMs + WATCH_MS },
       async (signal) => {
-        await putV2Service(sprites, spriteName, service, definition, signal);
+        await putV2Service(
+          sprites,
+          spriteName,
+          service,
+          definition,
+          signal,
+          known,
+        );
         await sleep(WATCH_MS, signal);
         return v2ServiceRuntime(sprites, spriteName, service, signal);
       },
@@ -437,7 +451,7 @@ export function createPreviews({
       typeof runtime?.error === "string" && runtime.error
         ? ` (${runtime.error})`
         : "";
-    const tail = output.trim() ? `: ${output.trim().slice(-OUTPUT_TAIL)}` : "";
+    const tail = output.trim() ? `: ${redactedTail(output, known)}` : "";
     const failure = redact(
       `${service} ${status === "missing" ? "was gone" : `was ${status}`} within ${WATCH} of starting${reason}${tail}`,
       known,
@@ -672,7 +686,7 @@ export function createPreviews({
         return out;
       },
     ).catch(() => "");
-    return redact(text.trim().slice(-OUTPUT_TAIL), s.known);
+    return redactedTail(text, s.known);
   }
 
   /** Polls until the app listens on its port; throws `CommandFailed` with its output when it doesn't in time. */
@@ -1018,7 +1032,7 @@ export function createPreviews({
         )
         .get();
       if (!row) return null;
-      // Sprites 2's list carries no runtime, so each service is asked for there
+      // Sprites 2's list carries no runtime, so there each service is read on its own
       const services = await spriteCall(
         sprites,
         found.spriteName,
