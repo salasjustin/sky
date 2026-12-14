@@ -3733,11 +3733,13 @@ test("two webhooks giving up the same type in the same hour each warn", async ()
   advance(HOUR);
   backdate(id, new Date(clock.getTime() - AGE_CAP - 1));
   await dispatcher.drain();
-  expect(warnings(runIdOf("both")).sort()).toEqual(
-    [
+  const posted = warnings(runIdOf("both"));
+  expect(posted).toHaveLength(2);
+  expect(posted).toEqual(
+    expect.arrayContaining([
       expect.stringContaining(`webhook ${first} gave up delivering evt_${id}`),
       expect.stringContaining(`webhook ${second} gave up delivering evt_${id}`),
-    ].sort(),
+    ]),
   );
 });
 
