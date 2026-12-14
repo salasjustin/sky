@@ -4,6 +4,7 @@ import {
   apiKeys,
   type Db,
   events,
+  runRequests,
   runs,
   webhookDeliveries,
   webhooks,
@@ -14,6 +15,7 @@ import type {
   EnvironmentId,
   Event,
   EventType,
+  RequestId,
   WebhookFormat,
 } from "@sky/shared";
 import { and, asc, eq, isNull, lt, lte, ne } from "drizzle-orm";
@@ -37,6 +39,12 @@ const TIMEOUT_MS = 30_000;
 const MAX_ATTEMPTS = 30;
 const FIRST_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 3_600_000;
+// A delivery whose event is older than this is dropped unattempted, whatever its attempts left. The
+// backoff reaches it on about the 13th attempt, five of them an hour apart, so a receiver back from
+// an outage of a few hours still gets every event, within an hour of recovering; one down longer
+// catches up from `GET /v1/events` instead of being woken for each of up to a day of stale events.
+// Under a day, so it ends a delivery before the 30th attempt would.
+const MAX_AGE_MS = 6 * 3_600_000;
 // the CHECK on webhook_deliveries.last_error
 const MAX_ERROR_LENGTH = 1000;
 
@@ -222,7 +230,9 @@ export type Dispatcher = ReturnType<typeof createDispatcher>;
  * URL or address (`blocked_address`, `url_not_allowed`) fails on the attempt it is refused instead,
  * with no retry. A 429 retries after its `Retry-After` when it parses (capped at 1 h), and holds
  * every other pending delivery of that webhook until then without spending their attempts. Each
- * failed attempt logs one line; the one that gives up is prefixed `warn:`.
+ * failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery past the age
+ * cap, or a `run.waiting` whose request has closed, is failed unsent with a `stale:` error and a
+ * `dropped` line of its own.
  */
 export function createDispatcher({
   db,
@@ -231,6 +241,7 @@ export function createDispatcher({
   log,
   now = () => new Date(),
   random = Math.random,
+  maxAgeMs = MAX_AGE_MS,
   lookup,
 }: {
   db: Db;
@@ -240,6 +251,8 @@ export function createDispatcher({
   log: (line: string) => void;
   now?: () => Date;
   random?: () => number;
+  /** how old an event may be and still be sent; 6 h unless a test drives the 30-attempt give-up */
+  maxAgeMs?: number;
   /** resolves a webhook's host at connect time; the system resolver unless a test stubs it */
   lookup?: LookupFn;
 }) {
@@ -256,6 +269,8 @@ export function createDispatcher({
     url: string;
     format: WebhookFormat;
     secret: Sealed | null;
+    lastStatus: number | null;
+    lastError: string | null;
     agentId: AgentId;
     environmentId: EnvironmentId;
     event: typeof events.$inferSelect;
@@ -366,8 +381,74 @@ export function createDispatcher({
     });
   }
 
+  /**
+   * Why `row` is no longer worth sending, or null when it is: its event is past the age cap, or it is
+   * a `run.waiting` whose request is no longer the open one of a waiting run (answered, withdrawn, or
+   * the run moved on). A `run.withdrawn` is never stale this way: a receiver that heard the request
+   * still needs to hear it closed.
+   */
+  function staleness(row: Due): { aged: boolean; reason: string } | null {
+    const { event } = row;
+    if (now().getTime() - Date.parse(event.ts) > maxAgeMs) {
+      return {
+        aged: true,
+        reason: `stale: event older than ${maxAgeMs / 3_600_000}h, not sent`,
+      };
+    }
+    if (event.type !== "run.waiting") return null;
+    const { requestId } = (event.payload as { request: { requestId: string } })
+      .request;
+    const open = db
+      .select({ id: runRequests.id })
+      .from(runRequests)
+      .innerJoin(runs, eq(runs.id, runRequests.runId))
+      .where(
+        and(
+          eq(runRequests.id, requestId as RequestId),
+          isNull(runRequests.decidedAt),
+          eq(runs.status, "waiting"),
+        ),
+      )
+      .get();
+    return open
+      ? null
+      : {
+          aged: false,
+          reason: `stale: request ${requestId} is closed, not sent`,
+        };
+  }
+
+  /**
+   * Fails a stale row without sending it, keeping its attempts. One aged out after a failed attempt
+   * is a give-up on a receiver that wasn't answering, flagged as the 30th failed attempt would be;
+   * a closed request says nothing about the receiver.
+   */
+  function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
+    const givingUp = aged && row.attempts > 0;
+    db.transaction((tx) => {
+      tx.update(webhookDeliveries)
+        .set({ status: "failed", lastError: reason.slice(0, MAX_ERROR_LENGTH) })
+        .where(eq(webhookDeliveries.id, row.id))
+        .run();
+      if (givingUp) {
+        markFailing(
+          tx,
+          row,
+          row.lastStatus,
+          row.lastError,
+          now().toISOString(),
+          row.attempts,
+        );
+      }
+    });
+    const line = `webhook ${row.webhookId} evt_${row.event.id}: dropped after ${row.attempts}/${MAX_ATTEMPTS} attempts: ${reason}`;
+    log(givingUp ? `warn: ${line}` : line);
+  }
+
   async function attempt(row: Due): Promise<void> {
     const { event } = row;
+    const stale = staleness(row);
+    if (stale) return drop(row, stale);
     const id = `evt_${event.id}` as const;
     const presented = presentEvent(event, row);
     const t = Math.floor(now().getTime() / 1000);
@@ -459,6 +540,8 @@ export function createDispatcher({
         id: webhookDeliveries.id,
         webhookId: webhookDeliveries.webhookId,
         attempts: webhookDeliveries.attempts,
+        lastStatus: webhookDeliveries.lastStatus,
+        lastError: webhookDeliveries.lastError,
         url: webhooks.url,
         format: webhooks.format,
         ciphertext: webhooks.secretCiphertext,

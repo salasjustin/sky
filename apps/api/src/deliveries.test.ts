@@ -123,6 +123,23 @@ const advance = (ms: number) => {
   clock = new Date(clock.getTime() + ms);
 };
 
+/**
+ * Swaps in a dispatcher with no age cap: 30 attempts span about a day, so the 6 h cap drops a
+ * delivery long before the 30th, and only an uncapped one reaches it.
+ */
+async function uncapAge() {
+  await dispatcher.stop();
+  dispatcher = createDispatcher({
+    db,
+    signingKey: config.webhookSigningKey,
+    secretEncryptionKey: config.secretEncryptionKey,
+    log: (line) => logs.push(line),
+    now: () => clock,
+    random: () => 0.5,
+    maxAgeMs: Number.POSITIVE_INFINITY,
+  });
+}
+
 const auth = { Authorization: `Bearer ${config.apiKey}` };
 
 async function subscribe(
@@ -657,6 +674,7 @@ test("each failed attempt logs one line naming the webhook, event, attempt and s
 });
 
 test("after 30 failed attempts the delivery is failed and never tried again", async () => {
+  await uncapAge();
   await subscribe(["run.finished"]);
   const received = subscriber(Array(31).fill(503));
   const { runId, token } = runningRun();
@@ -1748,6 +1766,7 @@ test("a refused delivery warns once per failing stretch, and again after a deliv
 
 /** Fails one event's delivery through all 30 attempts. */
 async function giveUp() {
+  await uncapAge();
   for (let i = 0; i < 30; i++) {
     await dispatcher.drain();
     advance(3_600_000);
@@ -1763,6 +1782,7 @@ const warnings = (runId: RunId) =>
     .map((r) => JSON.parse((r as { payload: string }).payload).message);
 
 test("the 30th failed attempt flags the webhook and warns the run; a delivered one clears the flag", async () => {
+  await uncapAge();
   const id = await subscribe(["run.finished"]);
   subscriber(Array(30).fill(401));
   const { runId, token } = runningRun();
@@ -2173,4 +2193,261 @@ test("a runs key reads the deliveries of its own webhooks only, not another key'
       deliveryIdsOf(webhookId),
     );
   }
+});
+
+const HOUR = 3_600_000;
+const AGE_CAP = 6 * HOUR;
+
+/** A run waiting on a question, with its run.waiting delivery pending and not yet tried. */
+async function waitingRun(name = "test") {
+  const run = runningRun(name);
+  const requestId = `req_${name}waiting`;
+  const posted = await postEvent(run.token, {
+    runId: run.runId,
+    type: "run.waiting",
+    payload: { request: { kind: "question", requestId, prompt: "which?" } },
+  });
+  expect(posted.status).toBe(201);
+  const { id: eventId } = (await posted.json()) as { id: number };
+  return { ...run, requestId, eventId };
+}
+
+const tsOf = (eventId: number) =>
+  Date.parse(
+    (
+      db.$client.prepare("select ts from events where id = ?").get(eventId) as {
+        ts: string;
+      }
+    ).ts,
+  );
+
+/** Puts the clock behind ingestion, so the nudge each posted event sends finds nothing due yet. */
+const holdQueue = () => {
+  clock = new Date(Date.now() - 60_000);
+};
+const releaseQueue = () => {
+  clock = new Date(Date.now() + 60_000);
+};
+
+const deliveryOf = (eventId: number) =>
+  deliveries().find((d) => d.eventId === eventId);
+
+test("a pending run.waiting whose request is still open is delivered", async () => {
+  await subscribe(["run.waiting"]);
+  const received = subscriber([200]);
+  const { eventId } = await waitingRun();
+  await dispatcher.drain();
+  expect(received).toHaveLength(1);
+  expect(deliveryOf(eventId)).toMatchObject({
+    status: "delivered",
+    lastError: null,
+  });
+});
+
+test.each([
+  [
+    "the run finished",
+    (w: Awaited<ReturnType<typeof waitingRun>>) =>
+      postEvent(w.token, {
+        runId: w.runId,
+        type: "run.finished",
+        payload: { summary: "ok", usage },
+      }),
+  ],
+  [
+    "the run failed",
+    (w: Awaited<ReturnType<typeof waitingRun>>) =>
+      postEvent(w.token, {
+        runId: w.runId,
+        type: "run.failed",
+        payload: { error: "boom" },
+      }),
+  ],
+  [
+    "the request was answered",
+    (w: Awaited<ReturnType<typeof waitingRun>>) =>
+      app.request(`/v1/agents/${w.agentId}/answers`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ requestId: w.requestId, answer: "a" }),
+      }),
+  ],
+  [
+    "the request was withdrawn",
+    (w: Awaited<ReturnType<typeof waitingRun>>) =>
+      postEvent(w.token, {
+        runId: w.runId,
+        type: "run.withdrawn",
+        payload: { requestId: w.requestId, reason: "hook_cancelled" },
+      }),
+  ],
+])(
+  "a pending run.waiting is failed without an attempt once %s",
+  async (_, close) => {
+    const webhookId = await subscribe(["run.waiting"]);
+    const received = subscriber([200]);
+    holdQueue();
+    const waiting = await waitingRun();
+    expect((await close(waiting)).status).toBeLessThan(300);
+
+    releaseQueue();
+    await dispatcher.drain();
+    expect(received).toEqual([]);
+    expect(deliveryOf(waiting.eventId)).toMatchObject({
+      status: "failed",
+      attempts: 0,
+      lastStatus: null,
+      lastAttemptAt: null,
+      lastError: `stale: request ${waiting.requestId} is closed, not sent`,
+    });
+    expect(logs).toEqual([
+      `webhook ${webhookId} evt_${waiting.eventId}: dropped after 0/30 attempts: stale: request ${waiting.requestId} is closed, not sent`,
+    ]);
+    // a closed request says nothing about the receiver
+    expect((await summaryOf(webhookId)).failing).toBeUndefined();
+    advance(HOUR);
+    await dispatcher.drain();
+    expect(received).toEqual([]);
+  },
+);
+
+test("the withdrawal of a request is still delivered after its run.waiting is dropped", async () => {
+  await subscribe(["run.waiting", "run.withdrawn"]);
+  const received = subscriber([200]);
+  holdQueue();
+  const waiting = await waitingRun();
+  await postEvent(waiting.token, {
+    runId: waiting.runId,
+    type: "run.withdrawn",
+    payload: { requestId: waiting.requestId, reason: "hook_cancelled" },
+  });
+  releaseQueue();
+  await dispatcher.drain();
+  expect(received.map((r) => JSON.parse(r.body).type)).toEqual([
+    "run.withdrawn",
+  ]);
+  expect(
+    deliveries()
+      .sort((a, b) => a.eventId - b.eventId)
+      .map((d) => d.status),
+  ).toEqual(["failed", "delivered"]);
+});
+
+test.each([
+  ["run.finished", false],
+  // an open request ages out too: the age cap is checked before the request
+  ["run.waiting", true],
+] as const)(
+  "a pending %s past the age cap is failed without an attempt, and one just inside it is delivered",
+  async (type, waits) => {
+    await subscribe([type]);
+    const received = subscriber([200]);
+    const post = async (name: string) => {
+      if (waits) return (await waitingRun(name)).eventId;
+      const run = runningRun(name);
+      const res = await finished(run.runId, run.token);
+      return ((await res.json()) as { id: number }).id;
+    };
+    holdQueue();
+    const old = await post("old");
+    const fresh = await post("fresh");
+    // fresh is posted after old, so at old's cap + 1 ms fresh is at most at its own cap
+    clock = new Date(tsOf(old) + AGE_CAP + 1);
+    expect(clock.getTime() - tsOf(fresh)).toBeLessThanOrEqual(AGE_CAP);
+
+    await dispatcher.drain();
+    expect(received).toHaveLength(1);
+    expect(JSON.parse(received[0]?.body ?? "").id).toBe(`evt_${fresh}`);
+    expect(deliveryOf(fresh)?.status).toBe("delivered");
+    expect(deliveryOf(old)).toMatchObject({
+      status: "failed",
+      attempts: 0,
+      lastError: "stale: event older than 6h, not sent",
+    });
+  },
+);
+
+test("a delivery exactly at the age cap is still delivered", async () => {
+  await subscribe(["run.finished"]);
+  const received = subscriber([200]);
+  holdQueue();
+  const { runId, token } = runningRun();
+  const { id } = (await (await finished(runId, token)).json()) as {
+    id: number;
+  };
+  expect(received).toEqual([]);
+  clock = new Date(tsOf(id) + AGE_CAP);
+  await dispatcher.drain();
+  expect(received).toHaveLength(1);
+  expect(deliveryOf(id)?.status).toBe("delivered");
+});
+
+test("a delivery that ages out after failed attempts flags the webhook and warns, on its own log line", async () => {
+  const webhookId = await subscribe(["run.finished"]);
+  const received = subscriber(Array(30).fill(503));
+  const { runId, token } = runningRun();
+  const { id } = (await (await finished(runId, token)).json()) as {
+    id: number;
+  };
+  while (clock.getTime() - tsOf(id) <= AGE_CAP) {
+    await dispatcher.drain();
+    advance(HOUR);
+  }
+  const tried = received.length;
+  expect(tried).toBeGreaterThan(0);
+  expect(tried).toBeLessThan(30);
+  await dispatcher.drain();
+  expect(received).toHaveLength(tried);
+  expect(deliveryOf(id)).toMatchObject({
+    status: "failed",
+    attempts: tried,
+    lastStatus: 503,
+    lastError: "stale: event older than 6h, not sent",
+  });
+  expect(logs.at(-1)).toBe(
+    `warn: webhook ${webhookId} evt_${id}: dropped after ${tried}/30 attempts: stale: event older than 6h, not sent`,
+  );
+  expect(logs.filter((l) => l.includes("giving up"))).toEqual([]);
+  expect((await summaryOf(webhookId)).failing).toBe(true);
+  const [message, ...more] = warnings(runId);
+  expect(more).toEqual([]);
+  expect(message).toContain(`after ${tried} attempts; last result: status 503`);
+});
+
+test("a stale drop's last_error and log line differ from an attempts-exhausted failure's", async () => {
+  await subscribe(["run.finished"]);
+  server.use(http.post(subscriberUrl, () => HttpResponse.error()));
+  const exhausted = runningRun("exhausted");
+  const { id: exhaustedId } = (await (
+    await finished(exhausted.runId, exhausted.token)
+  ).json()) as { id: number };
+  await giveUp();
+  const giveUpLine = logs.at(-1);
+
+  await dispatcher.stop();
+  dispatcher = createDispatcher({
+    db,
+    signingKey: config.webhookSigningKey,
+    secretEncryptionKey: config.secretEncryptionKey,
+    log: (line) => logs.push(line),
+    now: () => clock,
+    random: () => 0.5,
+  });
+  const aged = runningRun("aged");
+  const { id: agedId } = (await (
+    await finished(aged.runId, aged.token)
+  ).json()) as { id: number };
+  clock = new Date(tsOf(agedId) + AGE_CAP + 1);
+  await dispatcher.drain();
+
+  const exhaustedError = deliveryOf(exhaustedId)?.lastError;
+  const staleError = deliveryOf(agedId)?.lastError;
+  expect(deliveryOf(exhaustedId)?.status).toBe("failed");
+  expect(deliveryOf(agedId)?.status).toBe("failed");
+  expect(exhaustedError).toBeTruthy();
+  expect(exhaustedError).not.toMatch(/^stale:/);
+  expect(staleError).toMatch(/^stale:/);
+  expect(giveUpLine).toMatch(/attempt 30\/30 failed: .*; giving up$/);
+  expect(logs.at(-1)).toMatch(/: dropped after 0\/30 attempts: stale: /);
+  expect(logs.at(-1)).not.toMatch(/giving up|gave up/);
 });
