@@ -327,8 +327,8 @@ type Holders = {
   gitCwds: { cwd: string; holder: Holder }[];
   /**
    * Each live git on the sprite whose `/proc` links can't be read, in `readdirSync`'s string order of
-   * their pids, with when it
-   * started (epoch ms; undefined when that can't be read): it may hold any lock made after it started.
+   * their pids, with when it started (epoch ms; undefined when that can't be read): it may hold any
+   * lock made after it started.
    */
   hidden: { startedAt: number | undefined; holder: Holder }[];
 };
@@ -508,9 +508,9 @@ function liveHolders(procRoot: string): Holders | undefined {
 /**
  * The live process holding `lock`, made at `madeAt` (epoch ms): one with it open; else a git Sky
  * can't inspect that started before the lock was made, or whose start can't be read, since git opens
- * its locks close-on-exec, so a git it exec'd later can't have inherited one (a child it forks
- * without exec, as `git maintenance run --detach` does, keeps its descriptor, but that lock is the
- * shared `objects/maintenance.lock`, which no sweep touches); else a locking git
+ * its locks close-on-exec, so a git exec'd after the lock was made can't have inherited one (a child
+ * that git forks without exec, as `git maintenance run --detach` does, keeps the descriptor, but
+ * that lock is the shared `objects/maintenance.lock`, which no sweep touches); else a locking git
  * working in one of `dirs`. A git Sky can't inspect outranks one it read: the ceiling removes a lock
  * the second holds, and the first may have it open.
  */

@@ -935,7 +935,8 @@ describe("runFxSession", () => {
   });
 
   test("the start's refresh notes reach the prompt", async () => {
-    // an agent's existing worktree continuing a GitHub branch: the start notes that, with no connector
+    // an agent's existing worktree continuing a GitHub branch, which the start notes even on a run
+    // with no connector
     await ensureWorktree({
       repoDir: config.repoDir,
       worktreesDir: config.worktreesDir,

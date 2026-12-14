@@ -86,7 +86,8 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-14T12:00:00Z") });
 });
 afterEach(() => {
-  // back to the real `rm` and `existsSync`, so a failure one test queued never reaches the next
+  // back to the real `rm`, `existsSync` and `setTimeout`, so a failure or a skipped wait one test
+  // queued never reaches the next
   vi.mocked(rm).mockReset();
   vi.mocked(existsSync).mockReset();
   vi.mocked(sleep).mockReset();
