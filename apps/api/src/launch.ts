@@ -14,6 +14,7 @@ import {
   GEMINI_API_SECRET,
   GEMINI_KEY_CREDENTIAL,
   GOOGLE_CREDENTIAL,
+  type Isolation,
   isApiKeyCredential,
   type MemoryCap,
   POOL_CREDENTIAL,
@@ -1160,6 +1161,21 @@ export function createLauncher({
   }
 
   /**
+   * The sandbox layout the launch's environment asks for: the one place a launch reads `isolation`, and
+   * the seam the per-agent layout replaces. Until a later step of SKY-325 forks a sprite per agent, a
+   * `per-agent` environment launches on its shared sprite like a `shared` one.
+   */
+  function isolationOf(envId: EnvironmentId): Isolation {
+    const row = db
+      .select({ isolation: environments.isolation })
+      .from(environments)
+      .where(eq(environments.id, envId))
+      .get();
+    if (!row) throw new Error(`environment ${envId} is gone`);
+    return row.isolation;
+  }
+
+  /**
    * The session the launch resumes and the prompt it gets: as the launch says, unless the agent's
    * session ran on the other runtime, which can't resume it. Then a fresh session on the agent's
    * branch, told so at the top of its prompt with the last run's summary.
@@ -1231,6 +1247,11 @@ export function createLauncher({
     );
     const envVars = unreserved(openRunEnvVars(db, key, launch.runId), "envVar");
     const env = envOf(launch.envId);
+    if (isolationOf(launch.envId) === "per-agent") {
+      log(
+        `launching ${launch.runId}: ${env.name} asks for isolation per-agent, which is not in effect yet; the run gets a worktree on the environment's shared sprite`,
+      );
+    }
     // the environment's stored runtime wins; without one, a run's envVars override the env's secrets
     const runtimeVariable =
       envVars.get(RUNTIME_VARIABLE) ?? envSecrets.get(RUNTIME_VARIABLE);

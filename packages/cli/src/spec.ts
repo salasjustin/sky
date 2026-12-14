@@ -21,6 +21,7 @@ const {
   cpus,
   concurrency,
   memoryMb,
+  isolation,
   approvalPolicy,
   autoApprove,
   claudeCredential,
@@ -55,6 +56,8 @@ export const EnvSpec = z.strictObject({
   base,
   concurrency,
   memoryMb,
+  // not kept when omitted, like memoryMb: a file without it sends shared
+  isolation,
   approvalPolicy,
   autoApprove,
   ...keptWhenOmitted,

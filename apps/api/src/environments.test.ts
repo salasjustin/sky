@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
-import { type Db, migrate, openDb } from "@sky/db";
+import { type Db, environments, migrate, openDb } from "@sky/db";
 import { BaseProfile } from "@sky/shared";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -226,6 +226,7 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     cpus: null,
     concurrency: 3,
     memoryMb: null,
+    isolation: "shared",
     memory: { limitMb: 0, source: "server" },
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
@@ -1873,6 +1874,49 @@ test("memoryMb is null and reported as the server's limit until set; PATCH sets 
   expect(cleared.status).toBe(200);
   expect(await cleared.json()).toMatchObject({ memoryMb: null });
   expect(wire.calls).toEqual([]);
+});
+
+test("a v1 create with isolation per-agent is a 400 invalid_isolation and creates nothing", async () => {
+  const refused = await post({ ...kru, isolation: "per-agent" });
+  expect(refused.status).toBe(400);
+  expect(await refused.json()).toMatchObject({
+    error: {
+      code: "invalid_isolation",
+      message: expect.stringMatching(/needs Sprites 2/),
+    },
+  });
+  expect(db.select().from(environments).all()).toEqual([]);
+  expect(wire.calls).toEqual([]);
+});
+
+test("a PATCH to isolation per-agent on a v1 environment is a 400 invalid_isolation and leaves it shared", async () => {
+  const id = await ready();
+  const patched = await patch(id, { isolation: "per-agent" });
+  expect(patched.status).toBe(400);
+  expect(await patched.json()).toMatchObject({
+    error: {
+      code: "invalid_isolation",
+      message: expect.stringMatching(/needs Sprites 2/),
+    },
+  });
+  expect((await get(id)).body).toMatchObject({ isolation: "shared" });
+  expect(wire.calls).toEqual([]);
+});
+
+test("a PATCH to isolation shared on a v1 environment is no change", async () => {
+  const id = await ready();
+  const res = await patch(id, { isolation: "shared" });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ isolation: "shared" });
+  expect(wire.calls).toEqual([]);
+});
+
+test("an isolation that is neither shared nor per-agent is a 400", async () => {
+  const id = await ready();
+  expect((await patch(id, { isolation: "fork" })).status).toBe(400);
+  expect((await post({ ...kru, name: "x", isolation: "fork" })).status).toBe(
+    400,
+  );
 });
 
 test.each([

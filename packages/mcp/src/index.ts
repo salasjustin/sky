@@ -331,7 +331,7 @@ function buildServer(call: Call) {
     "create_env",
     {
       description:
-        "Create an environment: a sprite with repo cloned and setup run once; refresh, when given, is a script every run runs first (for what setup installed); memoryMb, when given, is the sprite's real host memory limit in MB (at least 1024), which Sky caps its work below instead of the server default: it must match the real limit, since a higher value lets the host kill the sprite, and Sky never sets it on Sprites. The environment carries memoryMb (null when unset) and memory ({ limitMb, source }), the limit in use. Provisioning is asynchronous; poll status with envId until its status is ready, then launch. Needs the admin key.",
+        "Create an environment: a sprite with repo cloned and setup run once; refresh, when given, is a script every run runs first (for what setup installed); memoryMb, when given, is the sprite's real host memory limit in MB (at least 1024), which Sky caps its work below instead of the server default: it must match the real limit, since a higher value lets the host kill the sprite, and Sky never sets it on Sprites. The environment carries memoryMb (null when unset), memory ({ limitMb, source }), the limit in use, and isolation, always shared here since per-agent needs Sprites 2. Provisioning is asynchronous; poll status with envId until its status is ready, then launch. Needs the admin key.",
       inputSchema: {
         name,
         repo,
@@ -436,7 +436,7 @@ function buildServer(call: Call) {
     "status",
     {
       description:
-        "With agentId: a run (runId, or the newest) with its rollup, compareUrl and any pending request; its diff only with includeDiff, possibly cut, with a note giving the full size and where to read it. With envId: the environment, e.g. to poll provisioning; health is set (unreachable, with the last error and when) while its sprite isn't answering, and rebuild_env is the way out.",
+        "With agentId: a run (runId, or the newest) with its rollup, compareUrl and any pending request; its diff only with includeDiff, possibly cut, with a note giving the full size and where to read it. With envId: the environment, e.g. to poll provisioning; health is set (unreachable, with the last error and when) while its sprite isn't answering, and rebuild_env is the way out; isolation is shared or per-agent, and per-agent is not in effect yet, so every agent still runs on the environment's one sprite.",
       inputSchema: StatusInput,
       annotations: { readOnlyHint: true },
     },

@@ -134,6 +134,10 @@ const claudeLine = (env: ApiEnvironment) =>
 const spritesLine = (env: ApiEnvironment) =>
   `sprites: v2 (Fly's beta), ${env.memoryGb} GB memory, ${env.cpus} CPUs`;
 
+/** `env show` names a per-agent layout, and that it is not in effect until the forking lands; shared prints nothing. */
+const isolationLine =
+  "isolation: per-agent (not in effect yet: agents still share the environment's sprite)";
+
 /** The runtime `env show` and `env set-runtime` print; null follows the env's `SKY_RUNTIME` secret. */
 const runtimeLine = (env: ApiEnvironment) =>
   `runtime: ${env.runtime ?? "default (the SKY_RUNTIME secret, else claude-code)"}`;
@@ -225,6 +229,7 @@ export const env: AgentCommand = {
         }
         const lines = [envLine(env), runtimeLine(env)];
         if (env.sprites === "v2") lines.push(spritesLine(env));
+        if (env.isolation === "per-agent") lines.push(isolationLine);
         const memory = memoryLine(env);
         if (memory !== undefined) lines.push(memory);
         if (env.owner !== null) lines.push(`owner: ${env.owner}`);

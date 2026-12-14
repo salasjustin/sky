@@ -15,6 +15,7 @@ test("parses a spec and fills the schema defaults", () => {
       base: null,
       concurrency: 3,
       memoryMb: null,
+      isolation: "shared",
       approvalPolicy: [],
       autoApprove: { defaults: true, commands: [] },
     },
@@ -123,6 +124,7 @@ test("a spec's hash changes with its base", () => {
     refresh: "",
     concurrency: 3,
     memoryMb: null,
+    isolation: "shared" as const,
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
   };
@@ -202,6 +204,20 @@ test("an owner is trimmed, a blank one reads as null, and one past 60 characters
   );
   const long = parseSpec(`${head}owner: ${"a".repeat(61)}\n`, "env.yaml");
   expect(long.ok ? [] : long.errors[0]).toMatch(/^env\.yaml:4: owner: /);
+});
+
+test("isolation is shared when absent, and a file may set per-agent", () => {
+  const head = "name: web\nrepo: acme/web\nsetup: x\n";
+  expect(parseSpec(head, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { isolation: "shared" },
+  });
+  expect(parseSpec(`${head}isolation: per-agent\n`, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { isolation: "per-agent" },
+  });
+  const bad = parseSpec(`${head}isolation: fork\n`, "env.yaml");
+  expect(bad.ok ? [] : bad.errors[0]).toContain("env.yaml:4: isolation:");
 });
 
 test("memoryMb is none when absent, and a file may set one of at least 1024", () => {

@@ -46,6 +46,9 @@ export const environmentFailureSteps = [
 // what an environment does while its subscription is at its limit; no CHECK on the column, which would make drizzle-kit rebuild the table, so the API validates it
 export const claudeFallbacks = ["api-key", "none"] as const;
 
+// an environment's sandbox layout; no CHECK, for the same reason, and the API refuses "per-agent" on a v1 environment
+export const isolations = ["shared", "per-agent"] as const;
+
 // what an API key may do; the CHECK on `role` spells the same list
 export const apiKeyRoles = ["admin", "runs"] as const;
 
@@ -97,6 +100,8 @@ export const environments = sqliteTable(
     cpus: integer(),
     // the sprite's real host memory limit in MB as the operator knows it; null uses the server's SPRITE_MEMORY_LIMIT_MB. No CHECK, for the same reason as claude_fallback
     memoryMb: integer("memory_mb"),
+    // how the environment's agents are laid out: "shared" runs every one in a worktree on sprite_name, "per-agent" is to give each its own sprite and launches as "shared" until the forking lands; a change reaches agents created after it
+    isolation: text({ enum: isolations }).notNull().default("shared"),
     approvalPolicy: text("approval_policy", { mode: "json" })
       .$type<string[]>()
       .notNull()

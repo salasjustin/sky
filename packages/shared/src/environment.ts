@@ -101,6 +101,24 @@ export const V2_DEFAULT_CPUS = 8;
 /** The most a v2 sprite takes: `max_ram_gb` up to 32, `max_cpus` 1 to 16. */
 export const V2_MAX_MEMORY_GB = 32;
 export const V2_MAX_CPUS = 16;
+/**
+ * How an environment lays out its agents: `shared` runs every one in a git worktree on the environment's
+ * one sprite; `per-agent` is to give each agent its own sprite, forked from the environment's checkpoint,
+ * which needs Sprites 2, and launches as `shared` until the forking lands. A change reaches agents created
+ * after it; an agent keeps the sprite it is on.
+ */
+export const Isolation = z.enum(["shared", "per-agent"]);
+export type Isolation = z.infer<typeof Isolation>;
+
+/** Why an environment on `sprites` can't take `isolation`, or null when it can: forking needs Sprites 2. */
+export const isolationProblem = (
+  sprites: SpritesVersion,
+  isolation: Isolation,
+): string | null =>
+  isolation === "per-agent" && sprites !== "v2"
+    ? "isolation: per-agent needs Sprites 2; create a new environment with sprites: v2 to use it"
+    : null;
+
 /** The least `memoryMb` an environment may name. */
 export const MEMORY_MB_MIN = 1024;
 
@@ -151,6 +169,8 @@ export const Environment = z.object({
    * above the sprite's real limit lets the host kill the sprite.
    */
   memoryMb: z.int().min(MEMORY_MB_MIN).nullable().default(null),
+  /** How the environment's agents are laid out; `per-agent` only on `sprites: v2`. Changes without a reprovision. */
+  isolation: Isolation.default("shared"),
   /** Tool-name patterns whose calls wait for an approval decision. */
   approvalPolicy: z.array(z.string().min(1)).default(() => []),
   /** Read-only Bash commands that skip `approvalPolicy`; anything unlisted keeps asking. */
