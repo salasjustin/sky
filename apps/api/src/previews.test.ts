@@ -42,10 +42,11 @@ import { envSecretAad, seal } from "./crypto.js";
 import { failInterruptedPreviews, sweepExpiredPreviews } from "./previews.js";
 import { RUNNER } from "./provision.js";
 import { KnownSecrets } from "./redact.js";
-import { LOGGED_EXEC, spriteNameFor } from "./sprites.js";
+import { LOGGED_EXEC, spriteNameFor, spriteNameIn } from "./sprites.js";
 import {
   type ServiceRecord,
   type SpritesWire,
+  spritesBetaToken,
   spritesToken,
   spriteUrlOf,
   stubSprites,
@@ -78,7 +79,8 @@ function modelSprite(argv: string[], sprite = "") {
       const ports = new Set(busy);
       const services = wire.services.get(sprite);
       if (services?.has(PREVIEW_PROXY_SERVICE)) ports.add(8080);
-      const port = services?.get(PREVIEW_APP_SERVICE)?.env?.PORT;
+      const app = services?.get(PREVIEW_APP_SERVICE);
+      const port = app?.env?.PORT ?? app?.process?.env?.PORT;
       if (port && appUp) ports.add(Number(port));
       return { exitCode: ports.has(Number(argv.at(-1))) ? 10 : 0 };
     }
@@ -2180,6 +2182,188 @@ test("a follow-up run on the agent leaves its preview running", async () => {
     sha256(tokenOf(one.preview.link)),
   );
 });
+
+// Sprites 2. The service bodies are what Sky sends, checked whole; what the stub answers (the PUT's `sprite`
+// event, a service's `runtime`, `log` lines) follows the beta-2026-12-01 spec, not a recorded live answer.
+// Each start waits out the 2 s watch on both services, so these tests run longer than the rest.
+const V2_TEST_MS = 20_000;
+
+/** A ready Sprites 2 environment, served by an app that holds the beta key; its sprite takes no other key. */
+function readyV2Env() {
+  app = makeApp({
+    config: { ...config, spritesTokenBeta: spritesBetaToken },
+    spritesBeta: new SpritesClient(spritesBetaToken),
+  });
+  const envId = `env_${Math.random().toString(36).slice(2)}` as EnvironmentId;
+  const name = spriteNameIn("v2", envId);
+  db.insert(environments)
+    .values({
+      id: envId,
+      name: envId,
+      repo: "acme/web",
+      setup: "",
+      status: "ready",
+      spriteName: name,
+      checkpointId: "v1",
+      sprites: "v2",
+      memoryGb: 16,
+      cpus: 8,
+    })
+    .run();
+  wire.sprites.add(name);
+  return { envId, name };
+}
+const v2ServicesOf = (name: string) =>
+  wire.services.get(name) ?? new Map<string, ServiceRecord>();
+
+test(
+  "on Sprites 2 the proxy and the app go out as v2 definitions, and the sprite's URL is made public",
+  async () => {
+    const { envId, name: sprite2 } = readyV2Env();
+    const agentId = seedAgent(envId);
+    const { preview } = await started(agentId, {
+      build: "none",
+      start: "pnpm dev --host",
+      port: 5173,
+    });
+
+    const services = v2ServicesOf(sprite2);
+    expect(services.get(PREVIEW_PROXY_SERVICE)).toEqual({
+      process: {
+        argv: [
+          "bash",
+          "-c",
+          expect.stringMatching(
+            new RegExp(`&& exec node ${RUNNER} preview-proxy$`),
+          ),
+        ],
+        env: {
+          PREVIEW_TOKEN_HASH: sha256(tokenOf(preview.link)),
+          PREVIEW_UPSTREAM_PORT: "5173",
+          PREVIEW_EXPIRES_AT: preview.expiresAt,
+          PREVIEW_LISTEN_PORT: "8080",
+        },
+      },
+    });
+    expect(services.get(PREVIEW_APP_SERVICE)).toEqual({
+      process: {
+        argv: [
+          "bash",
+          "-c",
+          expect.stringMatching(/&& exec bash -c "\$1"$/),
+          "bash",
+          "pnpm dev --host",
+        ],
+        cwd: `/workspace/worktrees/${agentId}`,
+        env: expect.objectContaining({ PORT: "5173", NODE_ENV: "production" }),
+      },
+      needs: [PREVIEW_PROXY_SERVICE],
+    });
+
+    // each create is followed by a read of the service once the watch is over; the proxy goes first
+    expect(wire.calls.filter((c) => /^service-(create|get) /.test(c))).toEqual([
+      `service-create ${sprite2} ${PREVIEW_PROXY_SERVICE}`,
+      `service-get ${sprite2} ${PREVIEW_PROXY_SERVICE}`,
+      `service-create ${sprite2} ${PREVIEW_APP_SERVICE}`,
+      `service-get ${sprite2} ${PREVIEW_APP_SERVICE}`,
+    ]);
+    expect(wire.updates.get(sprite2)).toEqual({
+      url_settings: { auth: "public" },
+    });
+    expect(preview.link).toMatch(
+      new RegExp(
+        `^${spriteUrlOf(sprite2)}/__sky/preview\\?t=[A-Za-z0-9_-]{43}$`,
+      ),
+    );
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 an app that stops within the watch fails the preview with its own redacted output",
+  async () => {
+    const { envId, name } = readyV2Env();
+    const agentId = seedAgent(envId);
+    seedSecret(envId, "STRIPE_KEY", "stripe-value-9f8e7d");
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE
+        ? { running: false, error: "exited with status 1" }
+        : { running: true };
+    wire.serviceLogs = (_, service) =>
+      service === PREVIEW_APP_SERVICE
+        ? ["listen EADDRINUSE :::5173 (key stripe-value-9f8e7d)\n"]
+        : [];
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    const { body } = await stateBody(agentId);
+    expect(body.preview).toMatchObject({ state: "failed", failure: "command" });
+    expect(body.preview?.detail).toBe(
+      `${PREVIEW_APP_SERVICE} was stopped within 2s of starting (exited with status 1): listen EADDRINUSE :::5173 (key [redacted])`,
+    );
+    expect(wire.calls).toContain(`service-logs ${name} ${PREVIEW_APP_SERVICE}`);
+    expect(v2ServicesOf(name).size).toBe(0);
+    expect(wire.stored.get(name)?.url_settings).toEqual({ auth: "sprite" });
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 a proxy that stops within the watch fails the start, 502, and the URL never goes public",
+  async () => {
+    const { envId, name } = readyV2Env();
+    const agentId = seedAgent(envId);
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_PROXY_SERVICE
+        ? { running: false }
+        : { running: true };
+    const res = await start(agentId);
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({
+      error: { code: "preview_failed" },
+    });
+    expect(v2ServicesOf(name).size).toBe(0);
+    expect(wire.updates.get(name)).toEqual({
+      url_settings: { auth: "sprite" },
+    });
+    expect(db.select().from(previews).all()).toEqual([]);
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 stopping sets the URL private before it deletes the app, then the proxy",
+  async () => {
+    const { envId, name } = readyV2Env();
+    const agentId = seedAgent(envId);
+    await started(agentId, { build: "none", start: "pnpm start", port: 5173 });
+    expect(wire.stored.get(name)?.url_settings).toEqual({ auth: "public" });
+    expect(await (await state(agentId)).json()).toMatchObject({
+      preview: { services: { app: "running", proxy: "running" } },
+    });
+    wire.calls.length = 0;
+    expect((await stop(agentId)).status).toBe(200);
+    expect(
+      wire.calls.filter(
+        (c) => c === `label ${name}` || c.startsWith("service-delete "),
+      ),
+    ).toEqual([
+      `label ${name}`,
+      `service-delete ${name} ${PREVIEW_APP_SERVICE}`,
+      `service-delete ${name} ${PREVIEW_PROXY_SERVICE}`,
+    ]);
+    expect(wire.updates.get(name)).toEqual({
+      url_settings: { auth: "sprite" },
+    });
+    expect(wire.stored.get(name)?.url_settings).toEqual({ auth: "sprite" });
+    expect(v2ServicesOf(name).size).toBe(0);
+    expect(db.select().from(previews).all()).toEqual([]);
+  },
+  V2_TEST_MS,
+);
 
 test("the preview endpoints need a valid key", async () => {
   const envId = readyEnv();

@@ -39,17 +39,23 @@ import {
   clientFor,
   execInSprite,
   execLogged,
+  putV2Service,
   removeSpritePath,
   type SpriteOps,
   SpriteTimeoutError,
   spriteCall,
   spriteVersionOf,
+  type V2ServiceDefinition,
+  v2ServiceLogs,
+  v2ServiceRuntime,
+  v2ServiceStatus,
   writeSpriteFile,
 } from "./sprites.js";
 
 // how long a created service is watched for an immediate exit; one that dies in this window fails the start,
-// with its last output
-const WATCH = "2s";
+// with its last output. Sprites 1 watches for it, in the create's own stream; on Sprites 2 the API waits it out
+const WATCH_MS = 2_000;
+const WATCH = `${WATCH_MS / 1000}s`;
 const OUTPUT_TAIL = 1500;
 
 /** How long the one-off production build may run before it is stopped. */
@@ -175,7 +181,8 @@ async function takeDown(
   ).catch((err: unknown) => {
     if (!isGone(err)) throw err;
   });
-  // the app first: it was created needing the proxy, which then outlives it
+  // the app first: it was created needing the proxy, which then outlives it. The SDK's delete is the same
+  // `DELETE …/services/{name}` on both generations, a 204, with a missing service a 404
   for (const service of [PREVIEW_APP_SERVICE, PREVIEW_PROXY_SERVICE]) {
     await spriteCall(sprites, name, { op: "service-delete" }, () =>
       clientFor(sprites, name).sprite(name).deleteService(service),
@@ -222,8 +229,6 @@ export type StartResult =
   | { kind: "archived" }
   | { kind: "not_ready" }
   | { kind: "no_worktree" }
-  /** The environment's sandbox is on Sprites 2, whose service API a preview isn't ported to. */
-  | { kind: "v2_unsupported" }
   /** The worktree holds no lockfile to choose commands from, and a command wasn't given. */
   | { kind: "commands_needed"; missing: ("build" | "start")[] }
   | { kind: "port_busy"; port: number }
@@ -362,13 +367,19 @@ export function createPreviews({
     return found && canUseEnv(principal, found.agent.envId) ? found : undefined;
   };
 
-  /** Creates a service and watches it for `WATCH`; throws with the service's own output when it dies in that time. */
+  /**
+   * Creates a service and watches it for `WATCH`; throws with the service's own output when it dies in that time.
+   * `request` holds the body for each Sprites generation, and the sprite's picks which one goes out.
+   */
   async function createService(
     spriteName: string,
     service: string,
-    request: ServiceRequest,
+    request: { v1: ServiceRequest; v2: V2ServiceDefinition },
     known: readonly string[],
   ): Promise<void> {
+    if (spriteVersionOf(spriteName) === "v2") {
+      return createV2Service(spriteName, service, request.v2, known);
+    }
     const events = await spriteCall(
       sprites,
       spriteName,
@@ -376,7 +387,7 @@ export function createPreviews({
       async () => {
         const stream = await clientFor(sprites, spriteName)
           .sprite(spriteName)
-          .createService(service, request, WATCH);
+          .createService(service, request.v1, WATCH);
         const seen: ServiceLogEvent[] = [];
         for await (const event of stream) seen.push(event);
         return seen;
@@ -388,6 +399,52 @@ export function createPreviews({
     // is the sprite's
     const exited = events.some((e) => e.type === "exit");
     throw service === PREVIEW_APP_SERVICE && exited
+      ? new CommandFailed(failure)
+      : new Error(failure);
+  }
+
+  /**
+   * `createService` on Sprites 2, whose create streams back the sprite and none of the service's output or
+   * exit: the service is asked for after `WATCH`, and one no longer running then fails the start with its
+   * `runtime.error` and the tail of its log.
+   */
+  async function createV2Service(
+    spriteName: string,
+    service: string,
+    definition: V2ServiceDefinition,
+    known: readonly string[],
+  ): Promise<void> {
+    const runtime = await spriteCall(
+      sprites,
+      spriteName,
+      { op: "service-create", known, timeoutMs: sprites.timeoutMs + WATCH_MS },
+      async (signal) => {
+        await putV2Service(sprites, spriteName, service, definition, signal);
+        await sleep(WATCH_MS, signal);
+        return v2ServiceRuntime(sprites, spriteName, service, signal);
+      },
+    );
+    const status = v2ServiceStatus(runtime);
+    // `unknown` is a runtime this can't read; the wait for the app's port still fails an app that never listens
+    if (["running", "starting", "unknown"].includes(status)) return;
+    const output = await spriteCall(
+      sprites,
+      spriteName,
+      { op: "service-logs", known },
+      (signal) => v2ServiceLogs(sprites, spriteName, service, signal),
+    ).catch(() => "");
+    const reason =
+      typeof runtime?.error === "string" && runtime.error
+        ? ` (${runtime.error})`
+        : "";
+    const tail = output.trim() ? `: ${output.trim().slice(-OUTPUT_TAIL)}` : "";
+    const failure = redact(
+      `${service} ${status === "missing" ? "was gone" : `was ${status}`} within ${WATCH} of starting${reason}${tail}`,
+      known,
+    );
+    // as on v1, only the app's own end is the user's command; a proxy that ends, or a service the sprite
+    // dropped, is the sprite's
+    throw service === PREVIEW_APP_SERVICE && status !== "missing"
       ? new CommandFailed(failure)
       : new Error(failure);
   }
@@ -593,7 +650,16 @@ export function createPreviews({
       sprites,
       s.spriteName,
       { op: "service-logs", known: s.known },
-      async () => {
+      async (signal) => {
+        // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` lines
+        if (spriteVersionOf(s.spriteName) === "v2") {
+          return v2ServiceLogs(
+            sprites,
+            s.spriteName,
+            PREVIEW_APP_SERVICE,
+            signal,
+          );
+        }
         const stream = await clientFor(sprites, s.spriteName)
           .sprite(s.spriteName)
           .getServiceLogs(PREVIEW_APP_SERVICE, { lines: 40 });
@@ -650,11 +716,22 @@ export function createPreviews({
         s.spriteName,
         PREVIEW_APP_SERVICE,
         {
-          cmd: "bash",
-          args: ["-c", RUN_APP_SERVER, "bash", s.start],
-          dir: s.worktree,
-          env: s.env,
-          needs: [PREVIEW_PROXY_SERVICE],
+          v1: {
+            cmd: "bash",
+            args: ["-c", RUN_APP_SERVER, "bash", s.start],
+            dir: s.worktree,
+            env: s.env,
+            needs: [PREVIEW_PROXY_SERVICE],
+          },
+          // a process and no endpoint, as on v1: the app is reached only through the proxy
+          v2: {
+            process: {
+              argv: ["bash", "-c", RUN_APP_SERVER, "bash", s.start],
+              cwd: s.worktree,
+              env: s.env,
+            },
+            needs: [PREVIEW_PROXY_SERVICE],
+          },
         },
         s.known,
       );
@@ -705,10 +782,6 @@ export function createPreviews({
       if (found.agent.archivedAt) return { kind: "archived" };
       if (found.envStatus !== "ready") return { kind: "not_ready" };
       const { agent, spriteName } = found;
-      // before any Sprites call: a v2 service takes `process` and `endpoint`, not the body a preview sends
-      if (spriteVersionOf(spriteName) === "v2") {
-        return { kind: "v2_unsupported" };
-      }
       return serialized(agent.envId, async (): Promise<StartResult> => {
         const current = runningOf(db)
           .where(eq(previews.envId, agent.envId))
@@ -811,25 +884,34 @@ export function createPreviews({
           // the proxy and the public URL first: the link works from now on, showing a page that says the
           // preview is building, and the proxy holds 8080 before the app opens a port of its own (a
           // sprite's URL goes to 8080, or else to the first HTTP port opened)
+          const proxyScript = `${WITH_PACKAGE_MANAGERS} && exec node ${RUNNER} preview-proxy`;
+          const proxyEnv = {
+            PREVIEW_TOKEN_HASH: tokenHash,
+            PREVIEW_UPSTREAM_PORT: String(input.port),
+            PREVIEW_EXPIRES_AT: expiresAt,
+            PREVIEW_LISTEN_PORT: String(PREVIEW_PROXY_PORT),
+          };
           await createService(
             spriteName,
             PREVIEW_PROXY_SERVICE,
             {
-              cmd: "bash",
-              args: [
-                "-c",
-                `${WITH_PACKAGE_MANAGERS} && exec node ${RUNNER} preview-proxy`,
-              ],
-              env: {
-                PREVIEW_TOKEN_HASH: tokenHash,
-                PREVIEW_UPSTREAM_PORT: String(input.port),
-                PREVIEW_EXPIRES_AT: expiresAt,
-                PREVIEW_LISTEN_PORT: String(PREVIEW_PROXY_PORT),
+              v1: {
+                cmd: "bash",
+                args: ["-c", proxyScript],
+                env: proxyEnv,
+                httpPort: PREVIEW_PROXY_PORT,
               },
-              httpPort: PREVIEW_PROXY_PORT,
+              // a process and no endpoint: every Sprites 2 sprite has a built-in `http` service on 8080 that
+              // serves its URL, which can't be deleted, so the proxy listens on 8080 behind it rather than
+              // claiming the port as a second endpoint
+              v2: {
+                process: { argv: ["bash", "-c", proxyScript], env: proxyEnv },
+              },
             },
             known,
           );
+          // `url_settings.auth` is the built-in `http` service's auth on Sprites 2, the URL's on Sprites 1: the
+          // same call on both
           await spriteCall(sprites, spriteName, { op: "url-public" }, () =>
             clientFor(sprites, spriteName).updateSprite(spriteName, {
               urlSettings: { auth: "public" },
@@ -936,27 +1018,43 @@ export function createPreviews({
         )
         .get();
       if (!row) return null;
+      // Sprites 2's list carries no runtime, so each service is asked for there
       const services = await spriteCall(
         sprites,
         found.spriteName,
         { op: "services-list" },
-        () =>
-          clientFor(sprites, found.spriteName)
+        async (signal) => {
+          if (spriteVersionOf(found.spriteName) === "v2") {
+            const [app, proxy] = await Promise.all(
+              [PREVIEW_APP_SERVICE, PREVIEW_PROXY_SERVICE].map(
+                async (service) =>
+                  v2ServiceStatus(
+                    await v2ServiceRuntime(
+                      sprites,
+                      found.spriteName,
+                      service,
+                      signal,
+                    ),
+                  ),
+              ),
+            );
+            return { app: app as string, proxy: proxy as string };
+          }
+          const listed = await clientFor(sprites, found.spriteName)
             .sprite(found.spriteName)
-            .listServices(),
+            .listServices();
+          const status = (name: string) =>
+            listed.find((s) => s.name === name)?.state?.status ?? "missing";
+          return {
+            app: status(PREVIEW_APP_SERVICE),
+            proxy: status(PREVIEW_PROXY_SERVICE),
+          };
+        },
       ).catch((err: unknown) => {
         log(`listing the services of ${found.spriteName} failed: ${err}`);
         return undefined;
       });
-      const status = (name: string) =>
-        services?.find((s) => s.name === name)?.state?.status ?? "missing";
-      return {
-        ...present(row),
-        services: services && {
-          app: status(PREVIEW_APP_SERVICE),
-          proxy: status(PREVIEW_PROXY_SERVICE),
-        },
-      };
+      return { ...present(row), services };
     },
 
     /** Ends the preview of an agent (archive), or the environment's, whichever agent's (delete). Throws when it can't. */

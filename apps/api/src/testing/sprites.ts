@@ -98,14 +98,19 @@ const invalidName = () =>
     { status: 400 },
   );
 
-/** A service as the Sprites API holds it: the request body of the PUT that made it. */
+/**
+ * A service as the Sprites API holds it: the request body of the PUT that made it. Sprites 1's carries
+ * `cmd`, `args`, `dir`, `env` and `http_port`; Sprites 2's `process` and `endpoint`. Both carry `needs`.
+ */
 export type ServiceRecord = {
-  cmd: string;
+  cmd?: string;
   args?: string[];
   env?: Record<string, string>;
   dir?: string;
   needs?: string[];
   http_port?: number;
+  process?: { argv?: string[]; cwd?: string; env?: Record<string, string> };
+  endpoint?: { port: number; protocol: string };
 };
 
 /** The sprite's URL as the API reports it: `<sprite>-<org>.sprites.app`. */
@@ -249,6 +254,13 @@ export function stubSprites() {
     /** The lines a service's log holds, for `GET …/services/:name/logs`; none unless set. */
     serviceLogs: undefined as
       | ((sprite: string, service: string) => string[])
+      | undefined,
+    /**
+     * A v2 service's `runtime`, as `GET …/services/:name` answers it; `{ running: true }` unless set. The
+     * spec (beta-2026-12-01) leaves its fields unnamed, so this shape is Sky's reading of it, not a live answer.
+     */
+    serviceRuntime: undefined as
+      | ((sprite: string, service: string) => Record<string, unknown>)
       | undefined,
     serviceStatus: 200,
     serviceDeleteStatus: 204,
@@ -766,10 +778,23 @@ export function stubSprites() {
         const services = wire.services.get(name) ?? new Map();
         services.set(service, record);
         wire.services.set(name, services);
-        const events = wire.serviceEvents?.(name, service) ?? [
-          { type: "started", timestamp: 1 },
-          { type: "complete", timestamp: 2 },
-        ];
+        // Sprites 2 streams back the sprite as stored (`SpriteEvent`), not the service's output
+        const events =
+          wire.serviceEvents?.(name, service) ??
+          (spriteVersionOf(name) === "v2"
+            ? [
+                {
+                  type: "sprite",
+                  name,
+                  ref: `test/${name}`,
+                  url: spriteUrlOf(name),
+                  services: Object.fromEntries(services),
+                },
+              ]
+            : [
+                { type: "started", timestamp: 1 },
+                { type: "complete", timestamp: 2 },
+              ]);
         return new HttpResponse(
           `${events.map((e) => JSON.stringify(e)).join("\n")}\n`,
           { headers: { "content-type": "application/x-ndjson" } },
@@ -785,16 +810,46 @@ export function stubSprites() {
         const service = String(params.service);
         wire.calls.push(`service-logs ${name} ${service}`);
         const lines = wire.serviceLogs?.(name, service) ?? [];
+        // Sprites 2 sends each line as a `log` event, then a `logs_status`
+        const events =
+          spriteVersionOf(name) === "v2"
+            ? [
+                ...lines.map((data, i) => ({
+                  type: "log",
+                  service,
+                  stream: "stdout",
+                  data,
+                  at_ms: i + 1,
+                })),
+                { type: "logs_status", service, status: "complete" },
+              ]
+            : lines.map((data) => ({ type: "stdout", data, timestamp: 1 }));
         return new HttpResponse(
-          lines
-            .map((data) =>
-              JSON.stringify({ type: "stdout", data, timestamp: 1 }),
-            )
-            .join("\n"),
+          events.map((e) => JSON.stringify(e)).join("\n"),
           { headers: { "content-type": "application/x-ndjson" } },
         );
       },
     ),
+    http.get(`${SPRITES}/:name/services/:service`, ({ request, params }) => {
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
+      const name = String(params.name);
+      const service = String(params.service);
+      wire.calls.push(`service-get ${name} ${service}`);
+      const record = wire.services.get(name)?.get(service);
+      if (!record) {
+        return HttpResponse.json(
+          { error: { code: "service_not_found", message: "not found" } },
+          { status: 404 },
+        );
+      }
+      return HttpResponse.json({
+        data: {
+          ...record,
+          runtime: wire.serviceRuntime?.(name, service) ?? { running: true },
+        },
+      });
+    }),
     http.delete(`${SPRITES}/:name/services/:service`, ({ request, params }) => {
       if (!authorized(request, params.name))
         return new HttpResponse(null, { status: 401 });

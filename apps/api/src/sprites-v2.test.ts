@@ -1,5 +1,5 @@
 import { SpritesClient } from "@fly/sprites";
-import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
+import { agents, type Db, migrate, openDb, runs } from "@sky/db";
 import type { AgentId, EnvironmentId, RunId } from "@sky/shared";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
@@ -544,41 +544,4 @@ test("a v2 create is bounded by the long timeout, which a v1 create's short one 
   await expect(ensureSprite(ops, v1, ["sky"])).rejects.toThrow(
     /create timed out after 40 ms/,
   );
-});
-
-test("a preview on a v2 environment is a 400 before any Sprites call", async () => {
-  const app = appWith(true);
-  const envId = "env_v2preview" as EnvironmentId;
-  db.insert(environments)
-    .values({
-      id: envId,
-      name: "v2",
-      repo: "acme/web",
-      setup: "",
-      status: "ready",
-      spriteName: spriteNameIn("v2", envId),
-      checkpointId: "v1",
-      sprites: "v2",
-      memoryGb: 16,
-      cpus: 8,
-    })
-    .run();
-  db.insert(agents)
-    .values({
-      id: "agt_v2" as AgentId,
-      envId,
-      branch: "claude/agt_v2",
-      status: "idle",
-    })
-    .run();
-  const res = await app.request("/v1/agents/agt_v2/preview", {
-    method: "POST",
-    headers: json,
-    body: JSON.stringify({ build: "none", start: "pnpm start", port: 5173 }),
-  });
-  expect(res.status).toBe(400);
-  expect(await res.json()).toMatchObject({
-    error: { code: "preview_unsupported_on_sprites_v2" },
-  });
-  expect(wire.calls).toEqual([]);
 });

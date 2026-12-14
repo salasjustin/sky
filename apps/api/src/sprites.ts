@@ -328,6 +328,119 @@ export function endKeepAwake(
   );
 }
 
+/**
+ * A service as Sprites 2 takes it, at `PUT /v1/sprites/{name}/services/{service}` (`ServiceDefinition`
+ * in the beta-2026-12-01 spec): the fields Sky sends. The SDK's `createService` sends Sprites 1's body
+ * (`cmd`, `args`, `dir`, `http_port`), which Sprites 2 doesn't take, so a v2 service goes out through
+ * `v2Request` instead.
+ */
+export type V2ServiceDefinition = {
+  process?: { argv?: string[]; cwd?: string; env?: Record<string, string> };
+  endpoint?: { port: number; protocol: "http" | "tcp" };
+  needs?: string[];
+};
+
+// an NDJSON body's lines, parsed. Sprites 2 reports an operation that failed after its stream started as
+// an `error` line under a 200, which throws here
+async function v2Events(
+  res: Response,
+  what: string,
+): Promise<Record<string, unknown>[]> {
+  const events = (await res.text())
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const failed = events.find((e) => e.type === "error");
+  if (failed) {
+    const error = failed.error as { code?: string; message?: string } | null;
+    const reason = [error?.code, error?.message].filter(Boolean).join(": ");
+    throw new Error(`${what} failed: ${reason || "no reason given"}`);
+  }
+  return events;
+}
+
+const v2ServicePath = (service: string) =>
+  `/services/${encodeURIComponent(service)}`;
+
+/** Creates or replaces a service on a v2 sprite, reading the stream the PUT answers with to its end. */
+export async function putV2Service(
+  ops: SpriteOps,
+  name: string,
+  service: string,
+  definition: V2ServiceDefinition,
+  signal: AbortSignal,
+): Promise<void> {
+  const res = await v2Request(clientFor(ops, name), name, {
+    path: v2ServicePath(service),
+    method: "PUT",
+    body: definition,
+    signal,
+  });
+  await v2Events(res, `creating service ${service}`);
+}
+
+/**
+ * A v2 service's `runtime` as `GET …/services/{service}` reports it; `undefined` when the sprite has no
+ * such service. The spec names what it carries (whether it is running, its process, its last `error`)
+ * but not its fields, so `v2ServiceStatus` reads it.
+ */
+export async function v2ServiceRuntime(
+  ops: SpriteOps,
+  name: string,
+  service: string,
+  signal: AbortSignal,
+): Promise<Record<string, unknown> | undefined> {
+  let res: Response;
+  try {
+    res = await v2Request(clientFor(ops, name), name, {
+      path: v2ServicePath(service),
+      method: "GET",
+      signal,
+    });
+  } catch (err) {
+    if (isNotFound(err)) return undefined;
+    throw err;
+  }
+  const runtime = ((await res.json()) as { data?: { runtime?: unknown } }).data
+    ?.runtime;
+  return runtime && typeof runtime === "object"
+    ? (runtime as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * How a v2 service is doing, from its `runtime`: `missing` when there is no such service, `running` or
+ * `stopped` from a boolean `running`, else a `status` or `state` string as given, else `unknown`.
+ */
+export function v2ServiceStatus(
+  runtime: Record<string, unknown> | undefined,
+): string {
+  if (!runtime) return "missing";
+  if (typeof runtime.running === "boolean") {
+    return runtime.running ? "running" : "stopped";
+  }
+  const status = runtime.status ?? runtime.state;
+  return typeof status === "string" ? status : "unknown";
+}
+
+/** The output a v2 service's log holds, line by line: no follow, so the answer is what is buffered. */
+export async function v2ServiceLogs(
+  ops: SpriteOps,
+  name: string,
+  service: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const res = await v2Request(clientFor(ops, name), name, {
+    path: `${v2ServicePath(service)}/logs`,
+    method: "GET",
+    signal,
+  });
+  return (await v2Events(res, `reading the log of ${service}`))
+    .filter((e) => e.type === "log" && typeof e.data === "string")
+    .map((e) => String(e.data).replace(/\n$/, ""))
+    .join("\n");
+}
+
 export type ExecOutcome = { exitCode: number; stdout: string; stderr: string };
 
 /**
