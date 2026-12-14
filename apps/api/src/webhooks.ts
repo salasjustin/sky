@@ -81,7 +81,8 @@ export function secretProblem(
 
 /**
  * What a webhook's stored deliveries say about it; nothing before its first attempt. `lastAttempt`
- * passes over a delivery dropped as stale, and is absent when no other has an attempt.
+ * passes over a delivery dropped as stale whose attempt got no status, and is absent when no other
+ * has an attempt.
  */
 function health(
   db: Db,
@@ -100,11 +101,12 @@ function health(
       and(
         eq(webhookDeliveries.webhookId, row.id),
         isNotNull(webhookDeliveries.lastAttemptAt),
-        // a dropped row keeps its last attempt's time but not that attempt's error, so the receiver's
-        // last answer is read from the rows that still hold theirs
+        // a dropped row is the receiver's last answer when its attempt got a status; one that got
+        // none is passed over, as its `stale:` error describes the drop, not the attempt
         or(
           isNull(webhookDeliveries.lastError),
           notLike(webhookDeliveries.lastError, "stale:%"),
+          isNotNull(webhookDeliveries.lastStatus),
         ),
       ),
     )
@@ -147,7 +149,7 @@ function health(
     )
     .get();
   return {
-    // absent when every attempted delivery was since dropped; the streak still counts them
+    // absent when every attempted delivery was since dropped with no status; the streak still counts them
     ...(last?.at
       ? {
           lastAttempt: {

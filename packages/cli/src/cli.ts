@@ -201,18 +201,22 @@ const help = (io: Io) => `Usage:
       Print "<id> <format> <url> <types> [<env ids>]" per webhook; secrets
       are never printed. Once the webhook has had a delivery attempt, the
       line goes on with " | " and how its deliveries are going: FAILING
-      from a give-up (after the 30th attempt, or at once when the server
-      refuses the URL or its address) until a delivery succeeds, the last
-      attempt's status or error, its attempt number, and how many
-      deliveries failed in a row, such as
-      "| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 14), 13
+      from a give-up (after the 30th attempt, at once when the server
+      refuses the URL or its address, or when a delivery that had failed
+      is dropped more than 6 hours after its event) until a delivery
+      succeeds; the last attempt's status or error and its attempt number,
+      passing over a delivery dropped after an attempt that got no status;
+      and how many deliveries failed in a row, such as
+      "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
       failed in a row". That part is for reading; a script reads
       lastAttempt, failedStreak and failing from --json.
   sky webhook deliveries <id> [--limit=<1-100>] [--cursor=<cursor>]
       [options]
       Print "<created> <status> <event type> <run> attempts <n> [last
       <status|error>]" per delivery, newest first: status is pending,
-      delivered or failed. --limit is at most 100 (20 without it); when
+      delivered or failed. A delivery dropped unsent ends "[last <status>,]
+      stale: <why>" instead, with "; last: <error>" when its last attempt
+      got no status. --limit is at most 100 (20 without it); when
       older deliveries remain, a note on stderr gives the --cursor for the
       next page, which --json output also carries as nextCursor. Request
       bodies, headers and secrets are never printed. A runs key sees only

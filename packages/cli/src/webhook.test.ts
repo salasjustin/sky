@@ -380,7 +380,7 @@ test("webhook deliveries prints one line per delivery and points at the next pag
               "TypeError: fetch failed: connect ECONNREFUSED 10.0.0.1:443",
             lastErrorKind: "connection_refused",
           },
-          // dropped unsent after one failed attempt: no status, and no attempt outcome to name
+          // dropped unsent after one attempt that got no status; the API gives a drop no kind
           {
             ...delivery,
             id: 5,
@@ -388,8 +388,9 @@ test("webhook deliveries prints one line per delivery and points at the next pag
             status: "failed",
             attempts: 1,
             lastStatus: null,
-            lastError: "stale: request req_1 is closed, not sent",
-            lastErrorKind: "other",
+            lastError:
+              "stale: request req_1 is closed, not sent; last: timed out after 30s",
+            lastErrorKind: null,
           },
         ],
         nextCursor: "5",
@@ -403,7 +404,7 @@ test("webhook deliveries prints one line per delivery and points at the next pag
     [
       "2026-11-20T09:00:00.000Z failed run.finished run_1 attempts 30 last 401",
       "2026-11-20T09:00:00.000Z pending run.finished run_1 attempts 2 last connection_refused (TypeError: fetch failed: connect ECONNREFUSED 10.0.0.1:443)",
-      "2026-11-20T09:00:00.000Z failed run.waiting run_1 attempts 1 stale: request req_1 is closed, not sent",
+      "2026-11-20T09:00:00.000Z failed run.waiting run_1 attempts 1 stale: request req_1 is closed, not sent; last: timed out after 30s",
       "",
     ].join("\n"),
   );
@@ -451,10 +452,16 @@ test("--help documents webhook deliveries and the list summary", async () => {
     'webhook deliveries: the page {"data": [deliveries], "nextCursor"?: …}',
   );
   expect(text).toContain(
-    '"| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 14), 13 failed in a row"',
+    '"| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13 failed in a row"',
   );
   expect(text).toContain(
     "a script reads lastAttempt, failedStreak and failing from --json",
+  );
+  expect(text).toContain(
+    'A delivery dropped unsent ends "[last <status>,] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
+  );
+  expect(text).toContain(
+    "or when a delivery that had failed is dropped more than 6 hours after its event",
   );
 });
 
