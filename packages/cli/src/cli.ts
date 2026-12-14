@@ -209,12 +209,12 @@ const help = (io: Io) => `Usage:
       its type delivered since its last attempt; run.resumed,
       run.withdrawn, run.finished, run.stopped and run.failed are never
       dropped for age. A drop's give-up sets FAILING only when nothing of
-      any type was delivered since that attempt. Each give-up warns its
-      run with a runner.warning naming the type, at most once an hour per
-      webhook and type; the next warning counts the ones held back. Then
-      the newest attempt's status or error kind and its attempt number,
-      whether or not its delivery was since dropped, and how many
-      deliveries failed in a row when there are any, such as
+      any type was delivered since that attempt. A give-up warns its run
+      with a runner.warning naming the type, at most once an hour per
+      webhook and type; one held back warns no run, and the next warning
+      counts it. Then the newest attempt's status or error kind and its
+      attempt number, whether or not its delivery was since dropped, and
+      how many deliveries failed in a row when there are any, such as
       "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
       failed in a row". FAILING can sit beside a last 2xx with no count
       when a delivery goes through in the same batch as a give-up. That

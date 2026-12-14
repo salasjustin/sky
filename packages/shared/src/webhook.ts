@@ -111,8 +111,8 @@ export const WebhookDelivery = z.object({
   /**
    * the failure text, redacted: why the last attempt got no response, or, for a dropped delivery, why
    * it was dropped, starting with `STALE_ERROR_PREFIX`, beside whatever status its last attempt got
-   * (a delivery dropped before any attempt has it with `attempts: 0`). Null otherwise: before any
-   * attempt, and when the last attempt got a response
+   * (a delivery dropped before any attempt has it with `attempts: 0`). Null on a delivery not dropped,
+   * before its first attempt or when its last attempt got a response
    */
   lastError: z.string().nullable(),
   /**

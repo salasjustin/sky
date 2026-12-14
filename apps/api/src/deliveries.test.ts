@@ -3660,7 +3660,7 @@ test("a give-up whose warning can't be stored leaves the warning window as it wa
   ]);
 });
 
-/** Posts `names.length` messages that each fail one attempt, for give-ups timed one by one. */
+/** Posts a claude.Message per name and drains once, so each has one attempt behind it. */
 async function failedMessages(names: string[]) {
   const ids: number[] = [];
   for (const name of names) ids.push(await postCapped("claude.Message", name));

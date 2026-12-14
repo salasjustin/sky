@@ -65,8 +65,8 @@ const NEVER_STALE: ReadonlySet<EventType> = new Set([
 // the CHECK on webhook_deliveries.last_error
 const MAX_ERROR_LENGTH = 1000;
 // A give-up's `runner.warning` goes out at most once per webhook and event type in this long; the
-// ones held back are counted into the next. A receiver rejecting one type gives up each time a
-// request closes, every few minutes, and a delivery of another type clears `failing` between them.
+// ones held back are counted into the next. A receiver rejecting one type and taking the rest gives
+// up each time a request closes, every few minutes, unflagged: the warning is all that reports it.
 const WARN_WINDOW_MS = 3_600_000;
 
 /**

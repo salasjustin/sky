@@ -393,8 +393,9 @@ export const webhooks = sqliteTable(
     ownerKeyId: text("owner_key_id")
       .$type<ApiKeyId>()
       .references(() => apiKeys.id),
-    // when the current failing stretch began: the first give-up since the last delivered attempt (a refused
-    // delivery gives up on its first attempt), kept by later give-ups and cleared by the next delivered one.
+    // when the current failing stretch began: the first give-up to flag the webhook since the last delivered
+    // attempt (a refused delivery gives up on its first attempt; a dropped one flags only with nothing
+    // delivered since its last attempt), kept by later give-ups and cleared by the next delivered one.
     // Stored, not derived, so pruning old deliveries never hides a dead webhook
     // no CHECK: adding one makes drizzle-kit rebuild the table; the API writes it from its clock
     failingSince: text("failing_since"),
@@ -439,13 +440,13 @@ export const webhookDeliveries = sqliteTable(
       t.webhookId,
       t.lastAttemptAt,
     ),
-    // a webhook's deliveries by outcome and time: the dispatcher's recovery check
-    // (`webhook_id = ? and status = 'delivered' and last_attempt_at >= ?`, then each match's event
-    // type from `events`), and the summary's `max(last_attempt_at)` of its delivered ones, read from
-    // the index alone, as is the summary's failed-streak count (`status in ('failed', 'pending') and
-    // last_attempt_at > ?`), which reads the other statuses, so the index can't be partial on
-    // 'delivered'; nor would that help the recovery check, as Drizzle binds the literal as a parameter
-    // and the planner would never pick it
+    // a webhook's deliveries by outcome and time: the dispatcher's delivered-since check
+    // (`webhook_id = ? and status = 'delivered' and last_attempt_at >= ?`, then, when it asks after one
+    // type, each match's event type from `events`), and the summary's `max(last_attempt_at)` of its
+    // delivered ones, read from the index alone, as is the summary's failed-streak count
+    // (`status in ('failed', 'pending') and last_attempt_at > ?`), which reads the other statuses, so
+    // the index can't be partial on 'delivered'; nor would that help the delivered-since check, as
+    // Drizzle binds the literal as a parameter and the planner would never pick it
     index("webhook_deliveries_webhook_id_status_last_attempt_at").on(
       t.webhookId,
       t.status,
