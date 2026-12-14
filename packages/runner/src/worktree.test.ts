@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -13,11 +15,14 @@ import { RunRollup } from "@sky/shared";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { recordPublished } from "./published.js";
 import {
+  agentGitDir,
+  clearStaleLocks,
   commitAll,
   diffRollup,
   ensureWorktree,
   GitLockError,
   headSha,
+  lockInside,
   retryOnLock,
 } from "./worktree.js";
 
@@ -158,8 +163,11 @@ const plantLock = (path: string, ageS: number) => {
   return path;
 };
 const gitDirOf = (cwd: string) => git(cwd, "rev-parse", "--absolute-git-dir");
+// the commit's waits between tries, cut to nothing
+const NO_WAIT = [0, 0, 0, 0];
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-test("an index.lock left minutes ago in the agent's worktree gitdir is removed and the commit goes through", async () => {
+test("a run's start removes an index.lock a dead run left minutes ago and logs it, and the commit then goes through", async () => {
   const path = await ensureWorktree({
     repoDir,
     worktreesDir,
@@ -168,14 +176,111 @@ test("an index.lock left minutes ago in the agent's worktree gitdir is removed a
   writeFileSync(join(path, "work.txt"), "16 minutes of it\n");
   const lock = plantLock(join(gitDirOf(path), "index.lock"), 37 * 60);
   expect(lock).toBe(join(repoDir, ".git", "worktrees", "agt_1", "index.lock"));
+  const warned: string[] = [];
+  await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+    warn: (line) => warned.push(line),
+  });
+  expect(existsSync(lock)).toBe(false);
+  expect(warned).toEqual([
+    expect.stringMatching(
+      new RegExp(
+        `removed the stale git lock ${literal(lock)} \\(222\\ds old\\)`,
+      ),
+    ),
+  ]);
   expect(await commitAll({ cwd: path, agentId: "agt_1", runId: "run_2" })).toBe(
     true,
   );
-  expect(existsSync(lock)).toBe(false);
   expect(git(path, "status", "--porcelain")).toBe("");
 });
 
-test("a fresh index.lock may be a live git's: it stays, and the failure names it, its age and that Sky left it", async () => {
+test("a run's start removes a lock 31 seconds old and leaves one 29 seconds old", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
+  const older = plantLock(join(gitDirOf(path), "index.lock"), 31);
+  const younger = plantLock(join(gitDirOf(path), "HEAD.lock"), 29);
+  await ensureWorktree({ repoDir, worktreesDir, agentId: "agt_1" });
+  expect(existsSync(older)).toBe(false);
+  expect(existsSync(younger)).toBe(true);
+});
+
+test("a run's start leaves another agent's old lock alone", async () => {
+  await ensureWorktree({ repoDir, worktreesDir, agentId: "agt_1" });
+  const other = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_2",
+  });
+  const others = plantLock(join(gitDirOf(other), "index.lock"), 37 * 60);
+  await ensureWorktree({ repoDir, worktreesDir, agentId: "agt_1" });
+  expect(existsSync(others)).toBe(true);
+});
+
+test("a lock the start couldn't remove is logged and the start goes on", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
+  const logs = join(gitDirOf(path), "logs");
+  mkdirSync(logs, { recursive: true });
+  const lock = plantLock(join(logs, "HEAD.lock"), 37 * 60);
+  // a directory its files can't be unlinked from
+  chmodSync(logs, 0o555);
+  const warned: string[] = [];
+  try {
+    await expect(
+      ensureWorktree({
+        repoDir,
+        worktreesDir,
+        agentId: "agt_1",
+        warn: (line) => warned.push(line),
+      }),
+    ).resolves.toBe(path);
+  } finally {
+    chmodSync(logs, 0o755);
+  }
+  expect(existsSync(lock)).toBe(true);
+  expect(warned).toEqual([
+    expect.stringMatching(
+      new RegExp(
+        `couldn't remove the stale git lock ${literal(lock)} \\(222\\ds old\\): .*EACCES`,
+      ),
+    ),
+  ]);
+});
+
+test("the commit never removes a lock, however old: it fails naming the lock, its age, and that a follow-up's start removes it", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
+  writeFileSync(join(path, "work.txt"), "w\n");
+  const lock = plantLock(join(gitDirOf(path), "index.lock"), 37 * 60);
+  const failure = commitAll({
+    cwd: path,
+    agentId: "agt_1",
+    runId: "run_2",
+    lockRetryDelaysMs: NO_WAIT,
+  });
+  await expect(failure).rejects.toBeInstanceOf(GitLockError);
+  await expect(failure).rejects.toThrow(
+    new RegExp(
+      `^git refused 5 times over 0s for ${literal(lock)}, 222\\ds old, in this agent's worktree gitdir; Sky removes no lock at the commit, as a process the agent started may still hold it, and a follow-up's start removes it, once this run's processes have been ended\\. git said: .*File exists`,
+      "s",
+    ),
+  );
+  expect(existsSync(lock)).toBe(true);
+});
+
+test("a fresh lock at the commit stays, and the failure says a follow-up's start removes it once it is 30s old", async () => {
   const path = await ensureWorktree({
     repoDir,
     worktreesDir,
@@ -183,16 +288,20 @@ test("a fresh index.lock may be a live git's: it stays, and the failure names it
   });
   writeFileSync(join(path, "work.txt"), "w\n");
   const lock = plantLock(join(gitDirOf(path), "index.lock"), 2);
-  const failure = commitAll({ cwd: path, agentId: "agt_1", runId: "run_2" });
-  await expect(failure).rejects.toBeInstanceOf(GitLockError);
-  await expect(failure).rejects.toThrow(
+  await expect(
+    commitAll({
+      cwd: path,
+      agentId: "agt_1",
+      runId: "run_2",
+      lockRetryDelaysMs: NO_WAIT,
+    }),
+  ).rejects.toThrow(
     new RegExp(
-      `refused 5 times over 4s for ${lock.replaceAll(".", "\\.")}, \\d+s old; Sky left it, as a lock younger than 30s may be a live git's`,
+      `for ${literal(lock)}, [23]s old, in this agent's worktree gitdir; .* removes it once it is 30s old`,
     ),
   );
   expect(existsSync(lock)).toBe(true);
-  // every try refused: 3.75 s of waits per call
-}, 15_000);
+});
 
 test("an old lock in the shared clone is never removed, config.lock and sky-repo.lock included", async () => {
   const path = await ensureWorktree({
@@ -204,16 +313,23 @@ test("an old lock in the shared clone is never removed, config.lock and sky-repo
   const shared = join(repoDir, ".git");
   const configLock = plantLock(join(shared, "config.lock"), 3600);
   const repoLock = plantLock(join(shared, "sky-repo.lock"), 3600);
-  const branchLock = join(shared, "refs", "heads", "claude", "agt_1.lock");
   mkdirSync(join(shared, "refs", "heads", "claude"), { recursive: true });
-  plantLock(branchLock, 3600);
-
-  const failure = commitAll({ cwd: path, agentId: "agt_1", runId: "run_2" });
-  // the commit takes the branch's ref lock in the shared clone, which Sky may not touch
-  await expect(failure).rejects.toThrow(
-    /agt_1\.lock, \d+s old; Sky left it, as it is outside this agent's own worktree gitdir/,
+  const branchLock = plantLock(
+    join(shared, "refs", "heads", "claude", "agt_1.lock"),
+    3600,
   );
-  // nor when git names the clone's config.lock itself
+
+  // the commit takes the branch's ref lock in the shared clone
+  await expect(
+    commitAll({
+      cwd: path,
+      agentId: "agt_1",
+      runId: "run_2",
+      lockRetryDelaysMs: NO_WAIT,
+    }),
+  ).rejects.toThrow(
+    /agt_1\.lock, \d+s old; it is outside this agent's own worktree gitdir and may be another run's, so Sky left it/,
+  );
   await expect(
     retryOnLock(
       async () => {
@@ -221,16 +337,15 @@ test("an old lock in the shared clone is never removed, config.lock and sky-repo
           `fatal: Unable to create '${configLock}': File exists.`,
         );
       },
-      { gitDir: gitDirOf(path) },
+      { gitDir: gitDirOf(path), delaysMs: NO_WAIT },
     ),
-  ).rejects.toThrow(/config\.lock, \d+s old; Sky left it, as it is outside/);
-  // nor does a run's start
-  await ensureWorktree({ repoDir, worktreesDir, agentId: "agt_1" });
+  ).rejects.toThrow(/config\.lock, \d+s old; it is outside/);
+  // the sweep handed the clone's own gitdir sweeps nothing
+  expect(await clearStaleLocks(shared)).toEqual([]);
   for (const lock of [configLock, repoLock, branchLock]) {
     expect(existsSync(lock)).toBe(true);
   }
-  // every try refused: 3.75 s of waits per call
-}, 15_000);
+});
 
 test("a sky-repo.lock in the agent's worktree gitdir is not git's and is never removed", async () => {
   const path = await ensureWorktree({
@@ -244,24 +359,91 @@ test("a sky-repo.lock in the agent's worktree gitdir is not git's and is never r
   expect(existsSync(lock)).toBe(true);
 });
 
-test("a run's start clears an old lock from the agent's worktree gitdir, leaves a fresh one, and leaves another agent's", async () => {
+test("a link in the agent's gitdir to the shared clone leads nowhere the sweep deletes", async () => {
   const path = await ensureWorktree({
     repoDir,
     worktreesDir,
     agentId: "agt_1",
   });
-  const other = await ensureWorktree({
+  const gitDir = gitDirOf(path);
+  const configLock = plantLock(join(repoDir, ".git", "config.lock"), 3600);
+  symlinkSync(join(repoDir, ".git"), join(gitDir, "clone"));
+  expect(await lockInside(gitDir, join(gitDir, "clone", "config.lock"))).toBe(
+    false,
+  );
+  expect(await clearStaleLocks(gitDir)).toEqual([]);
+  expect(existsSync(configLock)).toBe(true);
+});
+
+test("a path that climbs out with `..`, or a relative one, is never the agent's; a directory named `..foo` is", async () => {
+  const path = await ensureWorktree({
     repoDir,
     worktreesDir,
-    agentId: "agt_2",
+    agentId: "agt_1",
   });
-  const old = plantLock(join(gitDirOf(path), "index.lock"), 37 * 60);
-  const fresh = plantLock(join(gitDirOf(path), "HEAD.lock"), 2);
-  const others = plantLock(join(gitDirOf(other), "index.lock"), 37 * 60);
+  const gitDir = gitDirOf(path);
+  expect(
+    await lockInside(gitDir, join(gitDir, "..", "..", "config.lock")),
+  ).toBe(false);
+  expect(await lockInside(gitDir, `${gitDir}/../agt_2/index.lock`)).toBe(false);
+  expect(await lockInside(gitDir, "index.lock")).toBe(false);
+  await expect(
+    retryOnLock(
+      async () => {
+        throw new Error("fatal: Unable to create 'index.lock': File exists.");
+      },
+      { gitDir, delaysMs: NO_WAIT },
+    ),
+  ).rejects.toThrow(
+    /for index\.lock, a relative path Sky can't place; Sky left it/,
+  );
+  // inside the gitdir, though its name starts with two dots
+  mkdirSync(join(gitDir, "..foo"));
+  const dotted = plantLock(join(gitDir, "..foo", "x.lock"), 3600);
+  expect(await lockInside(gitDir, dotted)).toBe(true);
   await ensureWorktree({ repoDir, worktreesDir, agentId: "agt_1" });
-  expect(existsSync(old)).toBe(false);
-  expect(existsSync(fresh)).toBe(true);
-  expect(existsSync(others)).toBe(true);
+  expect(existsSync(dotted)).toBe(false);
+});
+
+test("with no agent worktree gitdir to be found, nothing is swept and the failure says Sky couldn't identify it", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
+  expect(await agentGitDir(repoDir, "agt_1")).toBeUndefined();
+  expect(await agentGitDir(path, "agt_2")).toBeUndefined();
+  expect(await agentGitDir(path, "agt_1")).toBe(gitDirOf(path));
+  writeFileSync(join(path, "work.txt"), "w\n");
+  const lock = plantLock(join(gitDirOf(path), "index.lock"), 3600);
+  // the agent id doesn't name this worktree's gitdir
+  await expect(
+    commitAll({
+      cwd: path,
+      agentId: "agt_2",
+      runId: "run_2",
+      lockRetryDelaysMs: NO_WAIT,
+    }),
+  ).rejects.toThrow(
+    new RegExp(
+      `for ${literal(lock)}, \\d+s old; Sky could not identify this agent's worktree gitdir`,
+    ),
+  );
+  expect(existsSync(lock)).toBe(true);
+});
+
+test("a lock gone by the last try is said to have disappeared between tries", async () => {
+  const gone = join(root, "index.lock");
+  await expect(
+    retryOnLock(
+      async () => {
+        throw new Error(`fatal: Unable to create '${gone}': File exists.`);
+      },
+      { delaysMs: NO_WAIT },
+    ),
+  ).rejects.toThrow(
+    /which was gone by the last try: it disappeared between tries/,
+  );
 });
 
 const commit = (cwd: string, subject: string) => {

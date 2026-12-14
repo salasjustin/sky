@@ -2116,7 +2116,7 @@ async function prepareLocked(
         `this agent was started on branch ${startBranch}, but ${CONNECTOR_ENV} is not set, so there is no way to fetch it from GitHub`,
       );
     }
-    const cwd = await ensureWorktree(config);
+    const cwd = await ensureWorktree({ ...config, warn: deps.warn });
     await adopt(cwd);
     return continueStartBranch(cwd);
   }
@@ -2205,6 +2205,7 @@ async function prepareLocked(
   }
   const cwd = await ensureWorktree({
     ...config,
+    warn: deps.warn,
     ...(isNew && startBranch && { from: `refs/remotes/origin/${startBranch}` }),
   });
   await adopt(cwd, call && { call, defaultName });
