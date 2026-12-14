@@ -439,6 +439,15 @@ export const webhookDeliveries = sqliteTable(
       t.webhookId,
       t.lastAttemptAt,
     ),
+    // a webhook's deliveries by outcome and time, read from the index alone: the dispatcher's
+    // `webhook_id = ? and status = 'delivered' and last_attempt_at >= ?` recovery check, and the
+    // summary's `max(last_attempt_at)` of its delivered ones. Not partial on 'delivered': Drizzle binds
+    // the literal as a parameter, so the planner would never pick it
+    index("webhook_deliveries_webhook_id_status_last_attempt_at").on(
+      t.webhookId,
+      t.status,
+      t.lastAttemptAt,
+    ),
     // one delivery per (subscriber, event); also serves the webhook_id foreign key
     uniqueIndex("webhook_deliveries_webhook_id_event_id").on(
       t.webhookId,

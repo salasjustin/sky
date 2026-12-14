@@ -3069,32 +3069,251 @@ test("a row that ages out after its webhook recovered is dropped quietly, not as
   );
 });
 
-test("of two attempts at the same moment, the newer delivery is the last attempt", async () => {
-  const webhookId = await subscribe(["claude.Message"]);
-  subscriber([503, 500]);
-  holdQueue();
-  const first = await postCapped("claude.Message", "first");
-  const second = await postCapped("claude.Message", "second");
-  releaseQueue();
-  await dispatcher.drain();
-  expect(first).toBeLessThan(second);
-  // the (webhook_id, last_attempt_at) index already yields ties newest id first when scanned
-  // backward; without it the ties come in table order, so only the query's own tiebreak orders them
-  db.$client.exec("drop index webhook_deliveries_webhook_id_last_attempt_at");
-  const at = new Date(clock.getTime()).toISOString();
-  for (const [id, status] of [
-    [first, 503],
-    [second, 500],
-  ] as const) {
+test.each([
+  ["agree with", false],
+  ["run against", true],
+] as const)(
+  "of two attempts at the same moment, the newer delivery is the last attempt, when delivery ids %s event ids",
+  async (_, reversed) => {
+    const webhookId = await subscribe(["claude.Message"]);
+    holdQueue();
+    const events = [
+      await postCapped("claude.Message", "first"),
+      await postCapped("claude.Message", "second"),
+    ];
+    // the deliveries made again in the order asked for, so their ids and event ids agree or not
+    db.delete(webhookDeliveries).run();
+    const at = new Date(clock.getTime()).toISOString();
+    const inserted = (reversed ? [...events].reverse() : events).map(
+      (eventId) =>
+        db
+          .insert(webhookDeliveries)
+          .values({
+            webhookId: webhookId as WebhookId,
+            eventId,
+            status: "pending",
+            attempts: 1,
+            lastStatus: 503,
+            lastAttemptAt: at,
+            nextAttemptAt: new Date(clock.getTime() + HOUR).toISOString(),
+          })
+          .returning({ id: webhookDeliveries.id })
+          .get().id,
+    );
+    const newer = Math.max(...inserted);
     db.update(webhookDeliveries)
-      .set({ lastStatus: status, lastError: null, lastAttemptAt: at })
-      .where(eq(webhookDeliveries.eventId, id))
+      .set({ lastStatus: 500 })
+      .where(eq(webhookDeliveries.id, newer))
       .run();
+    // with the (webhook_id, last_attempt_at) index gone, SQLite reads the webhook's rows through
+    // (webhook_id, event_id) and sorts, so ties arrive in event id order. One of these two cases
+    // puts the newer delivery last in that order, so dropping the query's id tiebreak fails it
+    db.$client.exec("drop index webhook_deliveries_webhook_id_last_attempt_at");
+    expect((await summaryOf(webhookId)).lastAttempt).toEqual({
+      at,
+      status: 500,
+      error: null,
+      attempt: 1,
+    });
+  },
+);
+
+/** A receiver at `url` answering each POST by its event's type, 599 for a type not in `statuses`. */
+function answeringByType(
+  statuses: Record<string, number>,
+  url = subscriberUrl,
+) {
+  const received: string[] = [];
+  server.use(
+    http.post(url, async ({ request }) => {
+      const { type } = JSON.parse(await request.text()) as { type: string };
+      received.push(type);
+      return new HttpResponse(null, { status: statuses[type] ?? 599 });
+    }),
+  );
+  return received;
+}
+
+/** Sets a delivery's last attempt time, so two attempts can land in the same millisecond. */
+const attemptedAt = (eventId: number, webhookId: string, at: string) =>
+  db.$client
+    .prepare(
+      "update webhook_deliveries set last_attempt_at = ? where event_id = ? and webhook_id = ?",
+    )
+    .run(at, eventId, webhookId);
+
+test("another webhook's later delivery does not quiet a broken webhook's give-up", async () => {
+  const brokenUrl = "https://broken.example.com/h";
+  const workingUrl = "https://working.example.com/h";
+  const broken = await subscribe(["claude.Message"], brokenUrl);
+  const working = await subscribe(["claude.Message"], workingUrl);
+  answeringByType({ "claude.Message": 503 }, brokenUrl);
+  answeringByType({ "claude.Message": 200 }, workingUrl);
+  const failed = await postCapped("claude.Message", "failed");
+  await dispatcher.drain();
+  advance(1_000);
+  // the working webhook delivers after the broken one's attempt
+  await postCapped("claude.Message", "later");
+  await dispatcher.drain();
+
+  advance(HOUR);
+  backdate(failed, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect((await summaryOf(broken)).failing).toBe(true);
+  expect((await summaryOf(working)).failing).toBeUndefined();
+  expect(warnings(runIdOf("failed"))).toEqual([
+    expect.stringContaining(
+      `webhook ${broken} gave up delivering evt_${failed} (claude.Message)`,
+    ),
+  ]);
+});
+
+test("of two failing rows, the first to age out gives up with a warn: line and a runner.warning", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber(Array(10).fill(503));
+  const first = await postCapped("claude.Message", "first");
+  await dispatcher.drain();
+  advance(1_000);
+  // a later attempt, but a failed one: no recovery
+  const second = await postCapped("claude.Message", "second");
+  await dispatcher.drain();
+  expect(deliveryOf(second)).toMatchObject({
+    status: "pending",
+    lastStatus: 503,
+  });
+
+  advance(HOUR);
+  backdate(first, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect(logs).toContain(
+    `warn: webhook ${webhookId} evt_${first}: dropped after 1/30 attempts: stale: event older than 6h, not sent`,
+  );
+  expect(warnings(runIdOf("first"))).toEqual([
+    `webhook ${webhookId} gave up delivering evt_${first} (claude.Message) after 1 attempt; last result: status 503`,
+  ]);
+  expect((await summaryOf(webhookId)).failing).toBe(true);
+});
+
+test("recover, then break again: the row before the recovery ages out quietly, the one after gives up", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber([503, 200, 503]);
+  const before = await postCapped("claude.Message", "before");
+  await dispatcher.drain();
+  advance(1_000);
+  const recovered = await postCapped("claude.Message", "recovered");
+  await dispatcher.drain();
+  expect(deliveryOf(recovered)?.status).toBe("delivered");
+  advance(1_000);
+  const after = await postCapped("claude.Message", "after");
+  await dispatcher.drain();
+  expect(deliveryOf(after)).toMatchObject({ lastStatus: 503 });
+
+  advance(HOUR);
+  for (const id of [before, after]) {
+    backdate(id, new Date(clock.getTime() - AGE_CAP - 1));
   }
-  expect((await summaryOf(webhookId)).lastAttempt).toEqual({
+  await dispatcher.drain();
+  const reason =
+    "dropped after 1/30 attempts: stale: event older than 6h, not sent";
+  expect(logs).toContain(`webhook ${webhookId} evt_${before}: ${reason}`);
+  expect(logs).toContain(`warn: webhook ${webhookId} evt_${after}: ${reason}`);
+  expect(warnings(runIdOf("before"))).toEqual([]);
+  expect(warnings(runIdOf("after"))).toHaveLength(1);
+  expect((await summaryOf(webhookId)).failing).toBe(true);
+});
+
+test("a delivery of the same type in the same millisecond as the dropping row's attempt is a recovery, and the summary agrees", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber([503, 200]);
+  const failed = await postCapped("claude.Message", "failed");
+  await dispatcher.drain();
+  advance(1_000);
+  const delivered = await postCapped("claude.Message", "delivered");
+  await dispatcher.drain();
+  const at = deliveryOf(failed)?.lastAttemptAt ?? "";
+  attemptedAt(delivered, webhookId, at);
+
+  advance(HOUR);
+  backdate(failed, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect(warnings(runIdOf("failed"))).toEqual([]);
+  const summary = await summaryOf(webhookId);
+  expect(summary.failing).toBeUndefined();
+  expect(summary.failedStreak).toBe(0);
+  expect(summary.lastAttempt).toEqual({
     at,
-    status: 500,
+    status: 200,
     error: null,
     attempt: 1,
   });
+});
+
+test("a receiver that takes one event type and rejects another gives up on the rejected type, and the warning names it", async () => {
+  const webhookId = await subscribe(["claude.Message", "run.waiting"]);
+  answeringByType({ "claude.Message": 200, "run.waiting": 500 });
+  const rejected = await postCapped("run.waiting", "rejected");
+  await dispatcher.drain();
+  advance(1_000);
+  // a later delivery, but of another type
+  await postCapped("claude.Message", "taken");
+  await dispatcher.drain();
+
+  advance(HOUR);
+  backdate(rejected, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect(logs.at(-1)).toBe(
+    `warn: webhook ${webhookId} evt_${rejected}: dropped after 1/30 attempts: stale: event older than 6h, not sent`,
+  );
+  expect(warnings(runIdOf("rejected"))).toEqual([
+    `webhook ${webhookId} gave up delivering evt_${rejected} (run.waiting) after 1 attempt; last result: status 500`,
+  ]);
+  // failing for one type, delivering another: the summary says both
+  const summary = await summaryOf(webhookId);
+  expect(summary.failing).toBe(true);
+  expect(summary.lastAttempt).toMatchObject({ status: 200 });
+  expect(summary.failedStreak).toBe(0);
+});
+
+test("a delivery of another type in the same millisecond does not quiet a give-up", async () => {
+  const webhookId = await subscribe(["claude.Message", "run.waiting"]);
+  answeringByType({ "claude.Message": 200, "run.waiting": 500 });
+  const rejected = await postCapped("run.waiting", "rejected");
+  await dispatcher.drain();
+  advance(1_000);
+  const taken = await postCapped("claude.Message", "taken");
+  await dispatcher.drain();
+  attemptedAt(taken, webhookId, deliveryOf(rejected)?.lastAttemptAt ?? "");
+
+  advance(HOUR);
+  backdate(rejected, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect(warnings(runIdOf("rejected"))).toHaveLength(1);
+  expect((await summaryOf(webhookId)).failing).toBe(true);
+});
+
+test("a stale row batched with the first delivery after a recovery drops after it, quietly", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber([503]);
+  const failed = await postCapped("claude.Message", "failed");
+  await dispatcher.drain();
+  expect(deliveryOf(failed)).toMatchObject({ attempts: 1, lastStatus: 503 });
+
+  // the first delivery after the receiver is back waits in the same batch as the stale row
+  advance(1_000);
+  holdQueue();
+  const recovered = await postCapped("claude.Message", "recovered");
+  releaseQueue();
+  advance(HOUR);
+  backdate(failed, new Date(clock.getTime() - AGE_CAP - 1));
+  const received = subscriber([200]);
+  await dispatcher.drain();
+  expect(received.map((r) => JSON.parse(r.body).id)).toEqual([
+    `evt_${recovered}`,
+  ]);
+  expect(deliveryOf(failed)?.status).toBe("failed");
+  expect(warnings(runIdOf("failed"))).toEqual([]);
+  expect(logs.at(-1)).toBe(
+    `webhook ${webhookId} evt_${failed}: dropped after 1/30 attempts: stale: event older than 6h, not sent`,
+  );
+  expect((await summaryOf(webhookId)).failing).toBeUndefined();
 });

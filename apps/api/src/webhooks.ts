@@ -114,8 +114,8 @@ function health(
       ),
     )
     .get();
-  // a delivery counts once it has a failed attempt behind it, ended failed or still retrying; one
-  // dropped before any attempt has none
+  // a delivery counts once it has a failed attempt behind it, whether it ended failed or is still
+  // retrying; one dropped before any attempt has none
   const streak = db
     .select({ n: count() })
     .from(webhookDeliveries)

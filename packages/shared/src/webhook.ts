@@ -88,6 +88,13 @@ export type Webhook = z.infer<typeof Webhook>;
 export const DELIVERY_LIST_DEFAULT_LIMIT = 20;
 export const DELIVERY_LIST_MAX_LIMIT = 100;
 
+/**
+ * How a delivery's `lastError` starts once it was dropped before its next attempt: `stale: <why>`,
+ * then `; last: <error>` when its last attempt kept an error of its own. The API writes it and the CLI
+ * reads it, so both take it from here.
+ */
+export const STALE_ERROR_PREFIX = "stale:";
+
 /** One delivery of an event to a webhook. Never carries the request body, headers or signature. */
 export const WebhookDelivery = z.object({
   id: z.int(),
@@ -96,7 +103,10 @@ export const WebhookDelivery = z.object({
   status: z.enum(["pending", "delivered", "failed"]),
   attempts: z.int().min(0),
   lastStatus: z.int().nullable(),
-  /** the failure text, redacted; null when the last attempt got a response */
+  /**
+   * the failure text, redacted; null when the last attempt got a response, unless the delivery was
+   * dropped, when it starts with `STALE_ERROR_PREFIX` beside whatever status that attempt kept
+   */
   lastError: z.string().nullable(),
   lastErrorKind: DeliveryErrorKind.nullable(),
   createdAt: z.iso.datetime(),

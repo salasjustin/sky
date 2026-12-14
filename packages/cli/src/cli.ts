@@ -203,12 +203,12 @@ const help = (io: Io) => `Usage:
       line goes on with " | " and how its deliveries are going: FAILING
       from a give-up (after the 30th attempt, at once when the server
       refuses the URL or its address, or when a delivery that had failed
-      is dropped more than 6 hours after its event, nothing delivered
-      since; run.resumed, run.withdrawn, run.finished, run.stopped and
-      run.failed are never dropped for age) until a delivery succeeds;
-      the newest attempt's status or error kind and its attempt number,
-      whether or not its delivery was since dropped; and how many
-      deliveries failed in a row, such as
+      is dropped more than 6 hours after its event with nothing of its
+      type delivered since; run.resumed, run.withdrawn, run.finished,
+      run.stopped and run.failed are never dropped for age) until a
+      delivery succeeds; the newest attempt's status or error kind and
+      its attempt number, whether or not its delivery was since dropped;
+      and how many deliveries failed in a row, such as
       "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
       failed in a row". That part is for reading; a script reads
       lastAttempt, failedStreak and failing from --json.
@@ -217,7 +217,7 @@ const help = (io: Io) => `Usage:
       Print "<created> <status> <event type> <run> attempts <n> [last
       <status>]" per delivery, newest first, or "... [last <error kind>
       (<error>)]" when its last attempt got no response: status is
-      pending, delivered or failed. A delivery dropped without its next
+      pending, delivered or failed. A delivery dropped before its next
       attempt ends "[last <status>,] stale: <why>" instead, with "; last:
       <error>" when its last attempt got no status. --limit is at most
       100 (20 without it); when older deliveries remain, a note on stderr

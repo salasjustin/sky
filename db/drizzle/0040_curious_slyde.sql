@@ -1,0 +1,1 @@
+CREATE INDEX `webhook_deliveries_webhook_id_status_last_attempt_at` ON `webhook_deliveries` (`webhook_id`,`status`,`last_attempt_at`);

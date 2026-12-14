@@ -18,7 +18,8 @@ import type {
   RequestId,
   WebhookFormat,
 } from "@sky/shared";
-import { and, asc, eq, gt, isNull, lt, lte, ne } from "drizzle-orm";
+import { STALE_ERROR_PREFIX } from "@sky/shared";
+import { and, asc, eq, gte, isNull, lt, lte, ne } from "drizzle-orm";
 import { open, type Sealed, webhookSecretAad } from "./crypto.js";
 import { presentEvent } from "./run-events.js";
 import { recordEvent, type Tx } from "./runs.js";
@@ -43,7 +44,7 @@ const MAX_RETRY_MS = 3_600_000;
 // attempts left; one of `NEVER_STALE` is exempt. A delivery first tried as its event happens gets 13
 // to 16 attempts inside it (14 without jitter, the last ones an hour apart); one a backlog holds up
 // gets fewer, as few as none. The next attempt comes due past the cap and drops, about an hour past it
-// at most, since hourly retries are jittered 0.8 to 1.2. The last attempt inside the cap so comes at
+// at most, since hourly retries are jittered 0.8 to 1.2. So the last attempt inside the cap comes at
 // least 4.8 h (6 h less a 72-minute hourly delay) after the event: a receiver back within 4.8 h of an
 // event still gets it, within about an hour of recovering. One down longer can lose the outage's
 // earliest events, and catches up from `GET /v1/events` instead of being woken for each of up to a
@@ -234,7 +235,7 @@ const errorKinds: [RegExp, DeliveryErrorKind][] = [
 
 /** Whether `error` is the `last_error` of a delivery dropped unsent; see `staleness`. */
 export const isStale = (error: string | null) =>
-  error?.startsWith("stale:") ?? false;
+  error?.startsWith(STALE_ERROR_PREFIX) ?? false;
 
 /** What joins a drop's `stale: <why>` to the error its last attempt kept, if it kept one. */
 const KEPT_ERROR = "; last: ";
@@ -414,7 +415,7 @@ export function createDispatcher({
     const last =
       status === null ? (errorKind(error) ?? "error") : `status ${status}`;
     recordEvent(tx, row.event.runId, "runner.warning", {
-      message: `webhook ${row.webhookId} gave up delivering evt_${row.event.id} after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}; last result: ${last}`,
+      message: `webhook ${row.webhookId} gave up delivering evt_${row.event.id} (${row.event.type}) after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}; last result: ${last}`,
     });
   }
 
@@ -429,7 +430,7 @@ export function createDispatcher({
     if (now().getTime() - Date.parse(event.ts) > maxAgeMs) {
       return {
         aged: true,
-        reason: `stale: event older than ${maxAgeMs / 3_600_000}h, not sent`,
+        reason: `${STALE_ERROR_PREFIX} event older than ${maxAgeMs / 3_600_000}h, not sent`,
       };
     }
     if (event.type !== "run.waiting") return null;
@@ -451,8 +452,30 @@ export function createDispatcher({
       ? null
       : {
           aged: false,
-          reason: `stale: request ${requestId} is closed, not sent`,
+          reason: `${STALE_ERROR_PREFIX} request ${requestId} is closed, not sent`,
         };
+  }
+
+  /**
+   * Whether the webhook delivered an event of `row`'s type at or after `since`. A tie counts, as it
+   * does for the webhook's failed streak, which a delivery at that moment also ends.
+   */
+  function recoveredSince(tx: Tx, row: Due, since: string): boolean {
+    return (
+      tx
+        .select({ id: webhookDeliveries.id })
+        .from(webhookDeliveries)
+        .innerJoin(events, eq(events.id, webhookDeliveries.eventId))
+        .where(
+          and(
+            eq(webhookDeliveries.webhookId, row.webhookId),
+            eq(webhookDeliveries.status, "delivered"),
+            gte(webhookDeliveries.lastAttemptAt, since),
+            eq(events.type, row.event.type),
+          ),
+        )
+        .get() !== undefined
+    );
   }
 
   /**
@@ -460,26 +483,21 @@ export function createDispatcher({
    * attempt got; its error says why it went unsent, followed by `; last: ` and the attempt's own
    * error when it had one. One aged out after a failed attempt is a give-up on a receiver that
    * wasn't answering, flagged as the 30th failed attempt would be, unless the webhook has delivered
-   * since that attempt: the receiver is back, and the outage's last rows age out quietly. A closed
-   * request says nothing about the receiver.
+   * an event of the same type at or after that attempt: the receiver is back for that type, and the
+   * rows the outage left pending age out quietly. Recovery is judged per type, so a receiver that
+   * takes one type and rejects another still gives up on the rejected one; the `failing` that sets is
+   * cleared by the next delivery of any type, and the run's warning, naming the event and its type,
+   * is what stays. A closed request says nothing about the receiver.
    */
   function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
     let givingUp = false;
     db.transaction((tx) => {
-      const recovered =
+      // only an age-out after a failed attempt can give up, so only then is recovery worth reading
+      givingUp =
+        aged &&
+        row.attempts > 0 &&
         row.lastAttemptAt !== null &&
-        tx
-          .select({ id: webhookDeliveries.id })
-          .from(webhookDeliveries)
-          .where(
-            and(
-              eq(webhookDeliveries.webhookId, row.webhookId),
-              eq(webhookDeliveries.status, "delivered"),
-              gt(webhookDeliveries.lastAttemptAt, row.lastAttemptAt),
-            ),
-          )
-          .get() !== undefined;
-      givingUp = aged && row.attempts > 0 && !recovered;
+        !recoveredSince(tx, row, row.lastAttemptAt);
       tx.update(webhookDeliveries)
         .set({
           status: "failed",
@@ -508,8 +526,6 @@ export function createDispatcher({
 
   async function attempt(row: Due): Promise<void> {
     const { event } = row;
-    const stale = staleness(row);
-    if (stale) return drop(row, stale);
     const id = `evt_${event.id}` as const;
     const presented = presentEvent(event, row);
     const t = Math.floor(now().getTime() / 1000);
@@ -627,17 +643,22 @@ export function createDispatcher({
       .orderBy(asc(webhookDeliveries.nextAttemptAt), asc(webhookDeliveries.id))
       .limit(BATCH)
       .all();
-    await Promise.all(
-      due.map(({ ciphertext, nonce, keyVersion, ...row }) =>
-        attempt({
-          ...row,
-          secret:
-            ciphertext && nonce && keyVersion !== null
-              ? { ciphertext, nonce, keyVersion }
-              : null,
-        }),
-      ),
+    const rows: Due[] = due.map(
+      ({ ciphertext, nonce, keyVersion, ...row }) => ({
+        ...row,
+        secret:
+          ciphertext && nonce && keyVersion !== null
+            ? { ciphertext, nonce, keyVersion }
+            : null,
+      }),
     );
+    // judged before any send, as the batch was selected; dropped after the sends, so a delivery in
+    // this batch counts as the recovery an aged-out row of its type checks for
+    const stale = rows.map((row) => ({ row, stale: staleness(row) }));
+    await Promise.all(
+      stale.filter((s) => s.stale === null).map((s) => attempt(s.row)),
+    );
+    for (const { row, stale: why } of stale) if (why) drop(row, why);
     return due.length === BATCH;
   }
 

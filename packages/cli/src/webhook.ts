@@ -3,6 +3,7 @@ import {
   DELIVERY_LIST_MAX_LIMIT,
   EventType,
   OpenBotWebhookSecret,
+  STALE_ERROR_PREFIX,
   StandardWebhookSecret,
 } from "@sky/shared";
 import type { AgentCommand } from "./agent.js";
@@ -35,7 +36,7 @@ const webhookLine = (w: ApiWebhook) => {
 const deliveryLine = (d: ApiDelivery) => {
   const head = `${d.createdAt} ${d.status} ${d.eventType} ${d.runId} attempts ${d.attempts}`;
   // a delivery dropped unsent says why in its own words, after the status its last attempt got
-  if (d.lastError?.startsWith("stale:")) {
+  if (d.lastError?.startsWith(STALE_ERROR_PREFIX)) {
     const last = d.lastStatus === null ? "" : ` last ${d.lastStatus},`;
     return `${head}${last} ${d.lastError}`;
   }
