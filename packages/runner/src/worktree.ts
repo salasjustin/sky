@@ -44,17 +44,21 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
  * agent without waiting for it to exit, and a runner killed outright never ends its processes. And
  * the agent's background processes are still alive while the runner commits. So a lock this old is
  * removed, at a run's start and once more before the commit's last try, only when no live process
- * holds it (`liveHolders`), or once it is `LOCK_HELD_MAX_MS` old and no process has it open.
+ * holds it (`liveHolders`), or once it is `LOCK_HELD_MAX_MS` old and the only holder is a git Sky
+ * read and saw working in the worktree without it open.
  */
 export const STALE_LOCK_MS = 30_000;
 /**
- * How long a holder Sky only infers keeps a stale lock: past this age Sky removes the lock though a
- * git working in the worktree, or one it can't inspect, was found. A stuck git (a `git commit` whose
- * hook never returns, one left by a runner killed outright, which the next run's cleanup never ends)
- * would otherwise fail every follow-up at its commit. 10 minutes is far past any hook that is still
- * making progress. A process with the lock open is never subject to it: deleting a lock a git holds
+ * How long a git found working in the worktree keeps a stale lock: past this age Sky removes the
+ * lock though that git, which Sky read and saw had no descriptor on it, was found. A stuck git (a
+ * `git commit` whose hook never returns, one left by a runner killed outright, which the next run's
+ * cleanup never ends) would otherwise fail every follow-up at its commit. 10 minutes is far past any
+ * hook that is still making progress. A process with the lock open is never subject to it, and nor
+ * is a git Sky can't inspect (a `sudo git add`), which may have it open: deleting a lock a git holds
  * open makes that git's rename of the lock fail, or, once another git has made a new lock, has it
- * rename that one over the index, leaving the index corrupt for every later run.
+ * rename that one over the index, leaving the index corrupt for every later run. So an
+ * uninspectable git that never exits keeps its lock, and fails every follow-up's commit, until a
+ * person ends it; the warning names its pid.
  */
 export const LOCK_HELD_MAX_MS = 600_000;
 
@@ -118,75 +122,176 @@ function within(dir: string, path: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-/** The git subcommands that hold a worktree's lock while they run, a hook of theirs included. */
+/**
+ * The git subcommands that only read: none writes a `*.lock` under the gitdir, so a git running one
+ * in the worktree holds nothing. Each was judged from git's documentation and, where that was
+ * unclear, by running it against a stale index on git 2.53.0 and watching whether the index was
+ * rewritten (`describe --dirty` was, so `describe` is not here; nor are `status` and `diff`, which
+ * refresh the index).
+ */
+const READ_ONLY_COMMANDS = new Set([
+  "annotate",
+  "archive",
+  "blame",
+  "cat-file",
+  "check-attr",
+  "check-ignore",
+  "check-mailmap",
+  "check-ref-format",
+  "cherry",
+  "column",
+  "count-objects",
+  "diff-pairs",
+  "diff-tree",
+  "fmt-merge-msg",
+  "for-each-ref",
+  "format-patch",
+  "get-tar-commit-id",
+  "grep",
+  "help",
+  "interpret-trailers",
+  "last-modified",
+  "log",
+  "ls-files",
+  "ls-remote",
+  "ls-tree",
+  "mailinfo",
+  "mailsplit",
+  "merge-base",
+  "name-rev",
+  "patch-id",
+  "pickaxe",
+  "range-diff",
+  "rev-list",
+  "rev-parse",
+  "shortlog",
+  "show",
+  "show-branch",
+  "show-index",
+  "show-ref",
+  "stripspace",
+  "var",
+  "verify-commit",
+  "verify-pack",
+  "verify-tag",
+  "version",
+  "whatchanged",
+]);
+/**
+ * The git subcommands that may write a lock under the gitdir while they run, a hook of theirs
+ * included: the rest of git 2.53.0's builtins (`git --list-cmds=builtins`), and `mergetool`. One
+ * whose writes Sky couldn't rule out is here: counting it costs a run that a follow-up recovers,
+ * missing it can corrupt an index.
+ */
 const LOCKING_COMMANDS = new Set([
-  "commit",
-  "merge",
-  "rebase",
+  "add",
   "am",
+  "apply",
+  "backfill",
+  "bisect",
+  "branch",
+  "bugreport",
+  "bundle",
+  "checkout",
+  "checkout--worker",
+  "checkout-index",
   "cherry-pick",
+  "clean",
+  "clone",
+  "commit",
+  "commit-graph",
+  "commit-tree",
+  "config",
+  "credential",
+  "credential-cache",
+  "credential-cache--daemon",
+  "credential-store",
+  "describe",
+  "diagnose",
+  "diff",
+  "diff-files",
+  "diff-index",
+  "difftool",
+  "fast-export",
+  "fast-import",
+  "fetch",
+  "fetch-pack",
+  "for-each-repo",
+  "fsck",
+  "fsck-objects",
+  "fsmonitor--daemon",
+  "gc",
+  "hash-object",
+  "hook",
+  "index-pack",
+  "init",
+  "init-db",
+  "maintenance",
+  "merge",
+  "merge-file",
+  "merge-index",
+  "merge-ours",
+  "merge-recursive",
+  "merge-recursive-ours",
+  "merge-recursive-theirs",
+  "merge-subtree",
+  "merge-tree",
+  "mergetool",
+  "mktag",
+  "mktree",
+  "multi-pack-index",
+  "mv",
+  "notes",
+  "pack-objects",
+  "pack-redundant",
+  "pack-refs",
+  "prune",
+  "prune-packed",
+  "pull",
+  "push",
+  "read-tree",
+  "rebase",
+  "receive-pack",
+  "reflog",
+  "refs",
+  "remote",
+  "remote-ext",
+  "remote-fd",
+  "repack",
+  "replace",
+  "replay",
+  "repo",
+  "rerere",
+  "reset",
+  "restore",
   "revert",
+  "rm",
+  "send-pack",
+  "sparse-checkout",
+  "stage",
+  "stash",
+  "status",
+  "submodule--helper",
+  "switch",
+  "symbolic-ref",
+  "tag",
+  "unpack-file",
+  "unpack-objects",
+  "update-index",
+  "update-ref",
+  "update-server-info",
+  "upload-archive",
+  "upload-archive--writer",
+  "upload-pack",
+  "worktree",
+  "write-tree",
 ]);
 /**
  * The git subcommands Sky recognizes, and so names in a message. One outside this set, an alias say
  * or a real git command missing here, is never put in a message, and a git running it counts as
  * taking a lock.
  */
-const GIT_COMMANDS = new Set([
-  ...LOCKING_COMMANDS,
-  "add",
-  "apply",
-  "blame",
-  "branch",
-  "cat-file",
-  "check-ignore",
-  "checkout",
-  "clean",
-  "clone",
-  "config",
-  "diff",
-  "diff-files",
-  "diff-index",
-  "diff-tree",
-  "fetch",
-  "for-each-ref",
-  "fsck",
-  "gc",
-  "grep",
-  "hash-object",
-  "init",
-  "log",
-  "ls-files",
-  "ls-remote",
-  "ls-tree",
-  "maintenance",
-  "merge-base",
-  "mv",
-  "pull",
-  "push",
-  "read-tree",
-  "reflog",
-  "remote",
-  "reset",
-  "restore",
-  "rev-list",
-  "rev-parse",
-  "rm",
-  "shortlog",
-  "show",
-  "show-ref",
-  "sparse-checkout",
-  "stash",
-  "status",
-  "submodule",
-  "switch",
-  "symbolic-ref",
-  "tag",
-  "update-index",
-  "update-ref",
-  "worktree",
-  "write-tree",
-]);
+const GIT_COMMANDS = new Set([...READ_ONLY_COMMANDS, ...LOCKING_COMMANDS]);
 // git's own options that take their value as the next argument, before the subcommand
 const GIT_OPTIONS_WITH_VALUE = new Set([
   "-C",
@@ -202,8 +307,9 @@ const GIT_OPTIONS_WITH_VALUE = new Set([
 type Holder = {
   pid: number;
   /**
-   * What the process is, safe to post: its executable's name, and for a git the subcommand when it
-   * is one of git's own (`git commit`). Never its arguments, which can carry a credential (a
+   * What the process is, safe to post: its executable's name when that is a plain word (`node`),
+   * else `a process`, and for a git the subcommand when Sky recognizes it (`git commit`). Never its
+   * arguments, which can carry a credential (a
    * `-c http.extraHeader=…`, a URL with a password), a private path or a commit message, and which
    * `/proc` shows for every user's processes.
    */
@@ -252,6 +358,10 @@ function gitSubcommand(args: string[]): string | undefined {
   return undefined;
 }
 
+// a process's own name as a message may show it: whoever built the binary chose it, and a `)` or a
+// newline in it could forge a line of the runner's log
+const SAFE_NAME = /^[\w.+-]{1,32}$/;
+
 /** A git's subcommand as a message may show it: one in `GIT_COMMANDS`, else a mark that Sky doesn't know it. */
 const shownCommand = (sub: string | undefined) =>
   sub === undefined
@@ -296,7 +406,12 @@ function liveHolders(procRoot: string): Holders | undefined {
     // the arguments are read for git's subcommand alone, and never leave this function
     const args = name === "git" ? argsOf(procRoot, pid) : undefined;
     const sub = args && gitSubcommand(args);
-    const label = name === "git" ? `git${shownCommand(sub)}` : name;
+    const label =
+      name === "git"
+        ? `git${shownCommand(sub)}`
+        : SAFE_NAME.test(name)
+          ? name
+          : "a process";
     let fds: string[] | undefined;
     try {
       fds = readdirSync(`${procRoot}/${pid}/fd`);
@@ -342,15 +457,16 @@ function holding(holder: Holder): string {
     ? `${who} has it open`
     : holder.how === "cwd"
       ? `${who} is a git working in this agent's worktree`
-      : `${who} is a git Sky can't inspect`;
+      : `${who} is a git Sky can't inspect, which may have it open`;
 }
 
 /**
  * Deletes the git lock files under the agent's worktree gitdir older than `STALE_LOCK_MS`, left by a
  * git that died holding them, at a run's start and before the commit's last try. A younger one may
  * be a live git's and stays, and so does an older one a live process holds (`liveHolders`), named
- * in a warning with its pid and what to do. One a process has open stays however old; one held only
- * by inference stays until it is `LOCK_HELD_MAX_MS` old, and past that is removed anyway, saying so.
+ * in a warning with its pid and what to do. One a process has open, or a git Sky can't inspect may
+ * have open, stays however old; one a git working in the worktree holds without it open stays until
+ * it is `LOCK_HELD_MAX_MS` old, and past that is removed anyway, saying so.
  * A `procRoot` that can't be read leaves age to decide, with one warning saying so. Each removal is
  * told to `warn`, and so is one that failed, which leaves the lock for the
  * commit's error to name. A directory that isn't a linked worktree's gitdir (`…/worktrees/<name>`
@@ -365,9 +481,11 @@ export async function clearStaleLocks(
     worktree?: string;
     /** `/proc` unless a test points elsewhere. */
     procRoot?: string;
+    /** Told of each stale lock left to a live holder. */
+    onKept?: (lock: string) => void;
   } = {},
 ): Promise<{ path: string; ageMs: number }[]> {
-  const { warn = () => {}, procRoot = "/proc" } = options;
+  const { warn = () => {}, procRoot = "/proc", onKept = () => {} } = options;
   if (
     basename(dirname(gitDir)) !== "worktrees" ||
     !existsSync(join(gitDir, "commondir"))
@@ -397,17 +515,20 @@ export async function clearStaleLocks(
       }
     }
     const holder = holders && holderOf(holders, path, dirs);
-    if (holder?.how === "open") {
-      // removing a lock its git has open breaks that git's rename of it, and can leave a corrupt index
+    if (holder?.how === "open" || holder?.how === "hidden") {
+      // removing a lock its git has open breaks that git's rename of it, and can leave a corrupt
+      // index; a git Sky can't inspect (a `sudo git add`) may have it open with no way to tell
       warn(
-        `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. Sky never removes a lock a process has open, however old: end it (kill ${holder.pid}) and launch a follow-up`,
+        `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. Sky never removes a lock a process ${holder.how === "open" ? "has" : "may have"} open, however old: end it (kill ${holder.pid}) and launch a follow-up`,
       );
+      onKept(path);
       continue;
     }
     if (holder && ageMs < LOCK_HELD_MAX_MS) {
       warn(
         `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. End it (kill ${holder.pid}) and launch a follow-up, or Sky removes the lock anyway once it is ${seconds(LOCK_HELD_MAX_MS)} old`,
       );
+      onKept(path);
       continue;
     }
     try {
@@ -523,7 +644,7 @@ async function lockFailure(
     holders &&
     holderOf(holders, named, await agentDirs(at.gitDir, at.worktree));
   const next = holder
-    ? `${holding(holder)}${holder.how === "open" ? ", and Sky never removes a lock a process has open, however old" : ""}: end it (kill ${holder.pid}), then launch a follow-up, whose start removes the lock`
+    ? `${holding(holder)}${holder.how === "open" ? ", and Sky never removes a lock a process has open, however old" : holder.how === "hidden" ? ", and Sky never removes a lock a process may have open, however old" : ""}: end it (kill ${holder.pid}), then launch a follow-up, whose start removes the lock`
     : ageMs >= STALE_LOCK_MS
       ? "no live process was found holding it; a follow-up's start removes it"
       : `a follow-up's start removes it once it is ${seconds(STALE_LOCK_MS)} old, if no live process holds it then`;
@@ -540,6 +661,8 @@ export async function ensureWorktree(options: {
   warn?: (line: string) => void;
   /** `/proc` unless a test points elsewhere. */
   procRoot?: string;
+  /** Told of each stale lock the start leaves to a live holder. */
+  onLockKept?: (lock: string) => void;
 }): Promise<string> {
   const branch = agentBranch(options.agentId);
   const path = join(options.worktreesDir, options.agentId);
@@ -551,6 +674,7 @@ export async function ensureWorktree(options: {
         worktree: path,
         ...(options.warn && { warn: options.warn }),
         ...(options.procRoot && { procRoot: options.procRoot }),
+        ...(options.onLockKept && { onKept: options.onLockKept }),
       });
     } else {
       options.warn?.(

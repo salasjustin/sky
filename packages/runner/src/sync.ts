@@ -2038,6 +2038,15 @@ async function prepareLocked(
   // the start's lock lines go to the run's log and, as `runner.warning`s, to the API
   const lockWarn = warnAndReport(deps.warn, deps.report);
   const notes: string[] = [];
+  // the agent would otherwise meet `index.lock exists` and remove the lock a live git still holds
+  let lockKept = false;
+  const onLockKept = () => {
+    if (lockKept) return;
+    lockKept = true;
+    notes.push(
+      "A git lock file in this worktree's gitdir is held by a live process, so the runner left it in place; its runner.warning names the process. Don't remove a `.lock` file yourself, even when git says it exists: the git holding it would lose its index. Wait for that process to finish, or say which pid holds it.",
+    );
+  };
   let refreshed: Refreshed | undefined;
   const { startBranch } = config;
   const branch = agentBranch(config.agentId);
@@ -2125,7 +2134,7 @@ async function prepareLocked(
         `this agent was started on branch ${startBranch}, but ${CONNECTOR_ENV} is not set, so there is no way to fetch it from GitHub`,
       );
     }
-    const cwd = await ensureWorktree({ ...config, warn: lockWarn });
+    const cwd = await ensureWorktree({ ...config, warn: lockWarn, onLockKept });
     await adopt(cwd);
     return continueStartBranch(cwd);
   }
@@ -2215,6 +2224,7 @@ async function prepareLocked(
   const cwd = await ensureWorktree({
     ...config,
     warn: lockWarn,
+    onLockKept,
     ...(isNew && startBranch && { from: `refs/remotes/origin/${startBranch}` }),
   });
   await adopt(cwd, call && { call, defaultName });

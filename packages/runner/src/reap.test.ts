@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { endSessionProcesses } from "./reap.js";
+import { endSessionProcesses, processes } from "./reap.js";
 
 // real processes, found through the real /proc
 const linux = existsSync("/proc/self/stat");
@@ -244,6 +244,18 @@ function fakeRoot(): string {
   fakeProc(root, 9000200, 9000100);
   return root;
 }
+
+test("a process name holding `)` and spaces is read whole, and its state and parent after it", () => {
+  const root = mkdtempSync(join(tmpdir(), "sky-proc-"));
+  roots.push(root);
+  mkdirSync(join(root, "42"));
+  writeFileSync(join(root, "42", "stat"), "42 (a) b) Z 7 0 0");
+  expect(processes(root).get(42)).toEqual({
+    comm: "a) b",
+    zombie: true,
+    ppid: 7,
+  });
+});
 
 /** Records every signal sent; a pid in `exits` leaves the fake `/proc` on its first signal, the rest never do. */
 function recorder(root: string, exits: number[] = []) {
