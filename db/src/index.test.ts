@@ -1102,6 +1102,15 @@ test("migrating a populated 0010 file keeps every event id, payload and delivery
     "webhook_deliveries_webhook_id_last_attempt_at",
     "webhook_deliveries_webhook_id_status_last_attempt_at",
   ]);
+  // 0040's index, in the column order its seek on (webhook_id, status, last_attempt_at) needs
+  expect(
+    db.$client
+      .prepare(
+        "select name from pragma_index_info('webhook_deliveries_webhook_id_status_last_attempt_at') order by seqno",
+      )
+      .pluck()
+      .all(),
+  ).toEqual(["webhook_id", "status", "last_attempt_at"]);
 });
 
 test("an agent round-trips with and without a remoteBranch", () => {

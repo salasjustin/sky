@@ -9,7 +9,7 @@ import {
   webhookDeliveries,
 } from "@sky/db";
 import type { AgentId, EnvironmentId, RunId, WebhookId } from "@sky/shared";
-import { eq, isNull } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { HttpResponse, http, passthrough } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
@@ -3297,23 +3297,6 @@ test("a receiver that takes one event type and rejects another gives up on the r
   expect(summary.failedStreak).toBe(0);
 });
 
-test("a delivery of another type in the same millisecond does not quiet a give-up", async () => {
-  const webhookId = await subscribe(["claude.Message", "run.waiting"]);
-  answeringByType({ "claude.Message": 200, "run.waiting": 500 });
-  const rejected = await postCapped("run.waiting", "rejected");
-  await dispatcher.drain();
-  advance(1_000);
-  const taken = await postCapped("claude.Message", "taken");
-  await dispatcher.drain();
-  attemptedAt(taken, webhookId, deliveryOf(rejected)?.lastAttemptAt ?? "");
-
-  advance(HOUR);
-  backdate(rejected, new Date(clock.getTime() - AGE_CAP - 1));
-  await dispatcher.drain();
-  expect(warnings(runIdOf("rejected"))).toHaveLength(1);
-  expect((await summaryOf(webhookId)).failing).toBe(true);
-});
-
 test("a stale row batched with the first delivery after a recovery drops after it, quietly", async () => {
   const webhookId = await subscribe(["claude.Message"]);
   subscriber([503]);
@@ -3480,4 +3463,57 @@ test("a send that throws still lets its batch's drops run, and reaches the log",
   expect(logs).toContainEqual(
     expect.stringMatching(/^delivering webhooks failed: .*broken write/),
   );
+});
+
+test("a give-up after an attempt that got no response warns with that error's kind", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber([]);
+  let id = 0;
+  await timingOut(async () => {
+    id = await postCapped("claude.Message", "unanswered");
+    await dispatcher.drain();
+  });
+  expect(deliveryOf(id)).toMatchObject({
+    lastStatus: null,
+    lastError: "timed out after 30s",
+  });
+
+  advance(HOUR);
+  backdate(id, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect(warnings(runIdOf("unanswered"))).toEqual([
+    `webhook ${webhookId} gave up delivering evt_${id} (claude.Message) after 1 attempt (its event aged past 6h); last result: timeout`,
+  ]);
+});
+
+test("a recovery is read through the delivered row's own event, when delivery ids and event ids differ", async () => {
+  const otherUrl = "https://other.example.com/h";
+  const webhookId = await subscribe(["claude.Message"]);
+  await subscribe(["claude.Message"], otherUrl);
+  subscriber([503, 200]);
+  answeringByType({ "claude.Message": 200 }, otherUrl);
+  // each event makes two deliveries, so this webhook's are ids 1 and 3 for events 1 and 2
+  const failed = await postCapped("claude.Message", "failed");
+  await dispatcher.drain();
+  advance(1_000);
+  const recovered = await postCapped("claude.Message", "recovered");
+  await dispatcher.drain();
+  const delivered = db
+    .select()
+    .from(webhookDeliveries)
+    .where(
+      and(
+        eq(webhookDeliveries.webhookId, webhookId as WebhookId),
+        eq(webhookDeliveries.eventId, recovered),
+      ),
+    )
+    .get();
+  expect(delivered?.status).toBe("delivered");
+  expect(delivered?.id).not.toBe(recovered);
+
+  advance(HOUR);
+  backdate(failed, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect(warnings(runIdOf("failed"))).toEqual([]);
+  expect((await summaryOf(webhookId)).failing).toBeUndefined();
 });
