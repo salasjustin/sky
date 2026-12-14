@@ -15,6 +15,7 @@ const spec = {
   base: null,
   concurrency: 3,
   memoryMb: null,
+  isolation: "shared" as const,
   approvalPolicy: [],
   autoApprove: { defaults: true, commands: [] },
 };
@@ -135,6 +136,39 @@ test("a memoryMb in the file patches the env alone, and dropping it from the fil
   const dropped = await runCli(["apply", file]);
   expect(dropped.code).toBe(0);
   expect(writes).toEqual([{ method: "PATCH", body: { memoryMb: null } }]);
+});
+
+test("an isolation in the file patches the env alone, with no reprovision wait, and dropping it sends shared", async () => {
+  writeFileSync(lockFile, JSON.stringify({ envId: "env_1" }));
+  writeFileSync(file, `${yaml}isolation: per-agent\n`);
+  const v2 = { sprites: "v2", memoryGb: 16, cpus: 8 };
+  server.use(
+    http.get(`${apiUrl}/v1/environments/env_1`, () =>
+      HttpResponse.json(env(v2)),
+    ),
+    http.patch(
+      `${apiUrl}/v1/environments/:id`,
+      recordWrite(200, env({ ...v2, isolation: "per-agent" })),
+    ),
+  );
+  const raised = await runCli(["apply", file]);
+  expect(raised.code).toBe(0);
+  expect(writes).toEqual([
+    { method: "PATCH", body: { isolation: "per-agent" } },
+  ]);
+  expect(raised.sleeps).toEqual([]);
+
+  writes.length = 0;
+  writeFileSync(file, yaml);
+  server.use(
+    http.get(`${apiUrl}/v1/environments/env_1`, () =>
+      HttpResponse.json(env({ ...v2, isolation: "per-agent" })),
+    ),
+    http.patch(`${apiUrl}/v1/environments/:id`, recordWrite(200, env(v2))),
+  );
+  const dropped = await runCli(["apply", file]);
+  expect(dropped.code).toBe(0);
+  expect(writes).toEqual([{ method: "PATCH", body: { isolation: "shared" } }]);
 });
 
 test("a new env created from a spec with a padded owner posts it trimmed", async () => {

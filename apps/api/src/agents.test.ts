@@ -5328,6 +5328,27 @@ test("a server limit of 0 still turns the cap off for an environment that names 
   expect(wire.sessions[0]?.env).not.toHaveProperty("SKY_MEMORY_CAP_MB");
 });
 
+test("a per-agent environment still launches its run on the environment's own sprite, with one log line and no warning", async () => {
+  // the row is written as is: the launch reads isolation alone, whatever the generation
+  const envId = readyEnv({ isolation: "per-agent" });
+  const { run } = await launched(envId);
+  await sessionOpened();
+  expect(wire.sessions[0]?.sprite).toBe(spriteNameFor(envId));
+  expect(logs.filter((line) => line.includes("isolation per-agent"))).toEqual([
+    `launching ${run.id}: ${envId} asks for isolation per-agent, which is not in effect yet; the run gets a worktree on the environment's shared sprite`,
+  ]);
+  expect(eventsOf(run.id).filter((e) => e.type === "runner.warning")).toEqual(
+    [],
+  );
+});
+
+test("a shared environment's launch logs nothing about isolation", async () => {
+  const envId = readyEnv();
+  await launched(envId);
+  await sessionOpened();
+  expect(logs.some((line) => line.includes("isolation"))).toBe(false);
+});
+
 test("the floor on a 16384 environment counts what is left under the 16384-based cap", async () => {
   const envId = readyEnv({ memoryMb: 16384 });
   freeAnswers(20_000);

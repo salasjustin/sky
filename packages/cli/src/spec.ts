@@ -21,6 +21,7 @@ const {
   cpus,
   concurrency,
   memoryMb,
+  isolation,
   approvalPolicy,
   autoApprove,
   claudeCredential,
@@ -55,6 +56,8 @@ export const EnvSpec = z.strictObject({
   base,
   concurrency,
   memoryMb,
+  // absent is shared, like an omitted memoryMb; a change reaches agents created after it
+  isolation,
   approvalPolicy,
   autoApprove,
   ...keptWhenOmitted,

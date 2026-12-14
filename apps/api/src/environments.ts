@@ -28,6 +28,7 @@ import {
   FX_GOOGLE_AUTH_SECRET,
   GEMINI_API_SECRET,
   isGeminiCredential,
+  isolationProblem,
   POOL_CREDENTIAL,
   RebuildInput,
   Runtime,
@@ -84,6 +85,7 @@ const {
   cpus,
   concurrency,
   memoryMb,
+  isolation,
   approvalPolicy,
   autoApprove,
   claudeCredential,
@@ -104,6 +106,7 @@ const EnvironmentInput = z.strictObject({
   cpus,
   concurrency,
   memoryMb,
+  isolation,
   approvalPolicy,
   autoApprove,
   claudeCredential,
@@ -128,6 +131,8 @@ const EnvironmentPatch = z.strictObject({
   concurrency: concurrency.unwrap().optional(),
   // null returns the environment to the server's limit
   memoryMb: memoryMb.unwrap().optional(),
+  // reaches agents created after it; one that exists keeps its sprite, so no reprovision and no agents_exist
+  isolation: isolation.unwrap().optional(),
   approvalPolicy: approvalPolicy.unwrap().optional(),
   autoApprove: z
     .strictObject({
@@ -223,6 +228,7 @@ export const presentEnvironment = (
     cpus: row.cpus,
     concurrency: row.concurrency,
     memoryMb: row.memoryMb ?? null,
+    isolation: row.isolation,
     approvalPolicy: row.approvalPolicy,
     autoApprove: row.autoApprove,
     claudeCredential: row.claudeCredential,
@@ -519,6 +525,10 @@ export function environmentRoutes(
             "memoryGb and cpus size a Sprites 2 sandbox; set sprites: v2 to use them",
           );
         }
+        const isolationIssue = isolationProblem(input.sprites, input.isolation);
+        if (isolationIssue) {
+          return apiError(c, 400, "invalid_isolation", isolationIssue);
+        }
         const id = mintId("env");
         const row = nameTakenOnConflict(() =>
           c.var.db.transaction(
@@ -633,6 +643,12 @@ export function environmentRoutes(
               if (!env) return { kind: "not_found" } as const;
               const fixed = fixedFieldChange(patch, env);
               if (fixed) return { kind: "fixed", field: fixed } as const;
+              const isolationIssue =
+                patch.isolation === undefined
+                  ? null
+                  : isolationProblem(env.sprites, patch.isolation);
+              if (isolationIssue)
+                return { kind: "invalid_isolation", isolationIssue } as const;
               // a run takes `refresh` into its env file at launch, so one already going keeps the script it
               // started with: a body carrying only `refresh` may land mid-run, and later launches take the new one.
               // The webhook is read as each event is delivered, and no run reads `owner`, so both are as safe to change.
@@ -752,6 +768,13 @@ export function environmentRoutes(
             return apiError(c, 409, "provisioning", stillProvisioning);
           case "name_taken":
             return apiError(c, 409, "name_taken", nameTakenMessage);
+          case "invalid_isolation":
+            return apiError(
+              c,
+              400,
+              "invalid_isolation",
+              outcome.isolationIssue,
+            );
           case "invalid_pool":
             return apiError(c, 400, "invalid_pool", outcome.poolIssue);
           case "unknown_credential":

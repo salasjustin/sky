@@ -247,6 +247,44 @@ test("the generation and size are fixed once the environment exists", async () =
   expect(same.status).toBe(200);
 });
 
+test("a v2 environment takes either isolation, at create and on PATCH, and a change after agents exist reprovisions nothing", async () => {
+  const app = appWith(true);
+  const res = await post(app, { ...base, sprites: "v2" });
+  const created = (await res.json()) as { id: EnvironmentId };
+  expect(created).toMatchObject({ isolation: "shared" });
+  await settled(app, created.id);
+  db.insert(agents)
+    .values({
+      id: "agt_a" as AgentId,
+      envId: created.id,
+      branch: "claude/agt_a",
+      status: "idle",
+    })
+    .run();
+  const callsBefore = wire.calls.length;
+  for (const isolation of ["per-agent", "shared", "per-agent"]) {
+    const patched = await app.request(`/v1/environments/${created.id}`, {
+      method: "PATCH",
+      headers: json,
+      body: JSON.stringify({ isolation }),
+    });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({ isolation, status: "ready" });
+  }
+  expect(wire.calls.slice(callsBefore)).toEqual([]);
+
+  const perAgent = await post(app, {
+    ...base,
+    name: "kru-forked",
+    sprites: "v2",
+    isolation: "per-agent",
+  });
+  expect(perAgent.status).toBe(202);
+  const forked = (await perAgent.json()) as { id: string };
+  expect(forked).toMatchObject({ isolation: "per-agent" });
+  await settled(app, forked.id);
+});
+
 const opsFor = (): SpriteOps => ({
   client: new SpritesClient(spritesToken),
   betaClient: new SpritesClient(spritesBetaToken),

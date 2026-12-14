@@ -1,0 +1,1 @@
+ALTER TABLE `environments` ADD `isolation` text DEFAULT 'shared' NOT NULL;

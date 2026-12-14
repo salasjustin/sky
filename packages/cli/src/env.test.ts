@@ -145,6 +145,36 @@ test("env show --yaml exports memoryMb only when set, and the export parses back
   });
 });
 
+test("env show prints a per-agent isolation and that it is not in effect yet, and nothing for shared", async () => {
+  showing({});
+  const shared = await runCli(["env", "show", "env_1"]);
+  expect(shared.stdout).not.toContain("isolation");
+
+  showing({ sprites: "v2", memoryGb: 16, cpus: 8, isolation: "per-agent" });
+  const perAgent = await runCli(["env", "show", "env_1"]);
+  expect(perAgent.stdout).toContain(
+    "\nisolation: per-agent (not in effect yet: agents still share the environment's sprite)\n",
+  );
+});
+
+test("env show --yaml exports isolation only when it is not shared, and the export parses back to it", async () => {
+  showing({ sprites: "v2", memoryGb: 16, cpus: 8, isolation: "per-agent" });
+  const perAgent = await runCli(["env", "show", "env_1", "--yaml"]);
+  expect(perAgent.stdout).toMatch(/^isolation: per-agent$/m);
+  expect(parseSpec(perAgent.stdout, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { isolation: "per-agent" },
+  });
+
+  showing({});
+  const shared = await runCli(["env", "show", "env_1", "--yaml"]);
+  expect(shared.stdout).not.toContain("isolation");
+  expect(parseSpec(shared.stdout, "env.yaml")).toMatchObject({
+    ok: true,
+    spec: { isolation: "shared" },
+  });
+});
+
 test("env show says a refresh script is set, without printing it", async () => {
   const script = "git -C ~/k pull --ff-only\nmake build";
   server.use(

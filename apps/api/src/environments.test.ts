@@ -226,6 +226,7 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     cpus: null,
     concurrency: 3,
     memoryMb: null,
+    isolation: "shared",
     memory: { limitMb: 0, source: "server" },
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
@@ -1872,6 +1873,27 @@ test("memoryMb is null and reported as the server's limit until set; PATCH sets 
   const cleared = await patch(id, { memoryMb: null });
   expect(cleared.status).toBe(200);
   expect(await cleared.json()).toMatchObject({ memoryMb: null });
+  expect(wire.calls).toEqual([]);
+});
+
+test("isolation per-agent is refused on a v1 environment, at create and on PATCH, and shared is no change", async () => {
+  const refused = await post({ ...kru, isolation: "per-agent" });
+  expect(refused.status).toBe(400);
+  expect(await refused.json()).toMatchObject({
+    error: {
+      code: "invalid_isolation",
+      message: expect.stringMatching(/needs Sprites 2/),
+    },
+  });
+  const id = await ready();
+  const patched = await patch(id, { isolation: "per-agent" });
+  expect(patched.status).toBe(400);
+  expect(await patched.json()).toMatchObject({
+    error: { code: "invalid_isolation" },
+  });
+  expect((await get(id)).body).toMatchObject({ isolation: "shared" });
+  expect((await patch(id, { isolation: "shared" })).status).toBe(200);
+  expect((await patch(id, { isolation: "fork" })).status).toBe(400);
   expect(wire.calls).toEqual([]);
 });
 

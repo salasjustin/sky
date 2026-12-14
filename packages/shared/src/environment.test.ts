@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { Environment, Runtime } from "./environment.js";
+import { Environment, isolationProblem, Runtime } from "./environment.js";
 
 const env = {
   id: "env_1",
@@ -22,6 +22,7 @@ test("accepts an environment and defaults its cap and approval policy", () => {
     cpus: null,
     concurrency: 3,
     memoryMb: null,
+    isolation: "shared",
     approvalPolicy: [],
     autoApprove: { defaults: true, commands: [] },
     claudeCredential: null,
@@ -192,4 +193,21 @@ test("memoryMb is absent as null, a positive integer of at least 1024 when set",
   for (const memoryMb of [1023, 0, -8192, 8192.5, "8192"]) {
     expect(Environment.safeParse({ ...env, memoryMb }).success).toBe(false);
   }
+});
+
+test("isolation defaults to shared and takes shared or per-agent", () => {
+  expect(Environment.parse(env).isolation).toBe("shared");
+  expect(Environment.parse({ ...env, isolation: "per-agent" }).isolation).toBe(
+    "per-agent",
+  );
+  expect(Environment.safeParse({ ...env, isolation: "fork" }).success).toBe(
+    false,
+  );
+});
+
+test("per-agent isolation is refused on Sprites 1, and either value is fine on Sprites 2", () => {
+  expect(isolationProblem("v1", "per-agent")).toMatch(/needs Sprites 2/);
+  expect(isolationProblem("v1", "shared")).toBeNull();
+  expect(isolationProblem("v2", "per-agent")).toBeNull();
+  expect(isolationProblem("v2", "shared")).toBeNull();
 });
