@@ -51,7 +51,7 @@ import type { AwaitDecision } from "./requests.js";
 import { fakeProc } from "./testing/fake-proc.js";
 import { ensureWorktree } from "./worktree.js";
 
-// a run's start reads an empty `/proc`: no process on the machine running the suite holds a test's lock
+// a run's start and commit read `fakeProc`'s `/proc`: no process on the suite's machine holds a test's lock
 vi.mock("./worktree.js", async (original) =>
   (await import("./testing/fake-proc.js")).withFakeProc(original),
 );

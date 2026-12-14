@@ -2044,7 +2044,7 @@ async function prepareLocked(
     if (lockKept) return;
     lockKept = true;
     notes.push(
-      "A git lock file in this worktree's gitdir is held by a live process, so the runner left it in place; its runner.warning names the process. Don't remove a `.lock` file yourself, even when git says it exists: the git holding it would lose its index. Wait for that process to finish, or say which pid holds it.",
+      "A git lock file in this worktree's gitdir is held by a live process, so the runner left it in place; its runner.warning names the process. Don't remove a `.lock` file yourself, even when git says it exists: removing one under a running git can corrupt this worktree's index. Wait for that process to finish, or say which pid holds it.",
     );
   };
   let refreshed: Refreshed | undefined;

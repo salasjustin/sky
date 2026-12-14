@@ -593,7 +593,7 @@ test.each([
     const { lock, warned, start } = await withLock("index.lock", 40);
     await start(fakeProcs({ exe: `/opt/${name}`, open: [lock] }));
     expect(warned).toHaveLength(1);
-    expect(warned[0]).toContain("process 4242 (a process) has it open");
+    expect(warned[0]).toContain("process 4242 (name withheld) has it open");
     expect(warned[0]).not.toContain(name);
   },
 );

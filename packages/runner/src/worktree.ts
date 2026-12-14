@@ -50,8 +50,8 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
 export const STALE_LOCK_MS = 30_000;
 /**
  * How long a git found working in the worktree keeps a stale lock: past this age Sky removes the
- * lock though that git, which Sky read and saw had no descriptor on it, was found. A stuck git (a
- * `git commit` whose hook never returns, one left by a runner killed outright, which the next run's
+ * lock though that git is still running, having read its descriptors and found none on it. A stuck
+ * git (a `git commit` whose hook never returns, one left by a runner killed outright, which the next run's
  * cleanup never ends) would otherwise fail every follow-up at its commit. 10 minutes is far past any
  * hook that is still making progress. A process with the lock open is never subject to it, and nor
  * is a git Sky can't inspect (a `sudo git add`), which may have it open: deleting a lock a git holds
@@ -308,7 +308,7 @@ type Holder = {
   pid: number;
   /**
    * What the process is, safe to post: its executable's name when that is a plain word (`node`),
-   * else `a process`, and for a git the subcommand when Sky recognizes it (`git commit`). Never its
+   * else `name withheld`, and for a git the subcommand when Sky recognizes it (`git commit`). Never its
    * arguments, which can carry a credential (a
    * `-c http.extraHeader=…`, a URL with a password), a private path or a commit message, and which
    * `/proc` shows for every user's processes.
@@ -411,7 +411,7 @@ function liveHolders(procRoot: string): Holders | undefined {
         ? `git${shownCommand(sub)}`
         : SAFE_NAME.test(name)
           ? name
-          : "a process";
+          : "name withheld";
     let fds: string[] | undefined;
     try {
       fds = readdirSync(`${procRoot}/${pid}/fd`);
@@ -644,7 +644,7 @@ async function lockFailure(
     holders &&
     holderOf(holders, named, await agentDirs(at.gitDir, at.worktree));
   const next = holder
-    ? `${holding(holder)}${holder.how === "open" ? ", and Sky never removes a lock a process has open, however old" : holder.how === "hidden" ? ", and Sky never removes a lock a process may have open, however old" : ""}: end it (kill ${holder.pid}), then launch a follow-up, whose start removes the lock`
+    ? `${holding(holder)}${holder.how === "open" ? ", and Sky never removes a lock a process has open, however old" : holder.how === "hidden" ? ", so Sky never removes it, however old" : ""}: end it (kill ${holder.pid}), then launch a follow-up, whose start removes the lock`
     : ageMs >= STALE_LOCK_MS
       ? "no live process was found holding it; a follow-up's start removes it"
       : `a follow-up's start removes it once it is ${seconds(STALE_LOCK_MS)} old, if no live process holds it then`;

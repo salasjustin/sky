@@ -18,7 +18,7 @@ mkdirSync(empty);
 /**
  * The `/proc` a run's git-lock checks read in a test that mocks `./worktree.js` with `withFakeProc`:
  * empty, so no process on the machine running the suite holds a test's lock, until a test fills it
- * with `holdOpen`. `reset` empties it again; call it in `afterEach`.
+ * with `holdOpen`. `reset` empties it again; call it between tests.
  */
 export const fakeProc = {
   root: empty,
