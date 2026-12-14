@@ -365,22 +365,34 @@ test("webhook deliveries prints one line per delivery and points at the next pag
               "TypeError: fetch failed: connect ECONNREFUSED 10.0.0.1:443",
             lastErrorKind: "connection_refused",
           },
+          // dropped unsent after one failed attempt: no status, and no attempt outcome to name
+          {
+            ...delivery,
+            id: 5,
+            eventType: "run.waiting",
+            status: "failed",
+            attempts: 1,
+            lastStatus: null,
+            lastError: "stale: request req_1 is closed, not sent",
+            lastErrorKind: "other",
+          },
         ],
-        nextCursor: "6",
+        nextCursor: "5",
       });
     }),
   );
-  const r = await runCli(["webhook", "deliveries", "whk_1", "--limit=2"]);
+  const r = await runCli(["webhook", "deliveries", "whk_1", "--limit=3"]);
   expect(r.code).toBe(0);
-  expect(queries).toEqual(["?limit=2"]);
+  expect(queries).toEqual(["?limit=3"]);
   expect(r.stdout).toBe(
     [
       "2026-11-20T09:00:00.000Z failed run.finished run_1 attempts 30 last 401",
       "2026-11-20T09:00:00.000Z pending run.finished run_1 attempts 2 last connection_refused (TypeError: fetch failed: connect ECONNREFUSED 10.0.0.1:443)",
+      "2026-11-20T09:00:00.000Z failed run.waiting run_1 attempts 1 stale: request req_1 is closed, not sent",
       "",
     ].join("\n"),
   );
-  expect(r.stderr).toContain("--cursor=6");
+  expect(r.stderr).toContain("--cursor=5");
 });
 
 test("webhook deliveries refuses a bad id, limit or cursor with exit 2 and a stray flag elsewhere", async () => {

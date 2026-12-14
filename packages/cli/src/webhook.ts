@@ -33,13 +33,18 @@ const webhookLine = (w: ApiWebhook) => {
 };
 
 const deliveryLine = (d: ApiDelivery) => {
+  const head = `${d.createdAt} ${d.status} ${d.eventType} ${d.runId} attempts ${d.attempts}`;
+  // a delivery dropped unsent says why in its own words; no attempt outcome goes with it
+  if (d.lastStatus === null && d.lastError?.startsWith("stale:")) {
+    return `${head} ${d.lastError}`;
+  }
   const last =
     d.lastStatus === null && d.lastError === null
       ? ""
       : ` last ${outcome(d.lastStatus, d.lastErrorKind)}`;
   const error =
     d.lastError !== null && d.lastStatus === null ? ` (${d.lastError})` : "";
-  return `${d.createdAt} ${d.status} ${d.eventType} ${d.runId} attempts ${d.attempts}${last}${error}`;
+  return `${head}${last}${error}`;
 };
 
 const split = (list: string) =>
