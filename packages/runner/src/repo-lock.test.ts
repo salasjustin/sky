@@ -176,7 +176,7 @@ describe("retryOnLock", () => {
       .fn<() => Promise<string>>()
       .mockRejectedValue(new Error("could not lock config file"));
     await expect(
-      retryOnLock(locked, { delaysMs: [0, 0, 0, 0] }),
+      retryOnLock(locked, { delaysMs: [0, 0, 0, 0], atCommit: true }),
     ).rejects.toThrow(/refused 5 times over 0s.*could not lock config file/);
     expect(locked).toHaveBeenCalledTimes(5);
   });

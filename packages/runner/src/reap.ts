@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 
-type Proc = { ppid: number; zombie: boolean; comm: string };
+export type Proc = { ppid: number; zombie: boolean; comm: string };
 
 /** One process from its `stat`; undefined once it has exited. */
 function readProc(procRoot: string, pid: number | string): Proc | undefined {
@@ -19,8 +19,8 @@ function readProc(procRoot: string, pid: number | string): Proc | undefined {
   }
 }
 
-/** Every process in `procRoot` by pid; one that exits mid-scan is skipped. */
-function processes(procRoot: string): Map<number, Proc> {
+/** Every process in `procRoot` by pid; one that exits mid-scan is skipped. Throws when `procRoot` can't be read. */
+export function processes(procRoot: string): Map<number, Proc> {
   const all = new Map<number, Proc>();
   for (const name of readdirSync(procRoot)) {
     if (!/^\d+$/.test(name)) continue;

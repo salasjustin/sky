@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readlinkSync } from "node:fs";
 import { lstat, readdir, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -13,6 +13,7 @@ import {
 } from "@sky/shared";
 import { REMOTE_BRANCH_KEY } from "./publish.js";
 import { readPublished, STARTS } from "./published.js";
+import { type Proc, processes } from "./reap.js";
 
 const run = promisify(execFile);
 
@@ -35,11 +36,13 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
  * How old a git lock file in the agent's own worktree gitdir must be for a run's start to take it
  * for one whose git died (a run cut by `runner_timeout`, a killed sprite) and delete it. A live git
  * holds `index.lock` for as long as it runs, a `git add` hashing a large tree included: seconds on a
- * sprite. 30 s is well past that and nothing against the lock this answers, left by a run that ended
- * tens of minutes before. Only the start deletes: by then the previous run's runner is gone and its
- * processes were killed with it, whereas the agent's background processes are still alive while the
- * runner commits, so a lock there may be a live git's however old it is (a hook can run for minutes
- * under a `git commit`, its lock's mtime set when it was made).
+ * sprite. 30 s is well past that, and still short beside the locks this is for, left by a run that
+ * ended tens of minutes before. Age alone can't tell a dead git from a slow one: a lock's mtime is
+ * set when it is made, and a `git commit` under a long hook holds it for minutes. Nor is the
+ * previous run's runner sure to be gone at the next start: on `runner_timeout` the API frees the
+ * agent without waiting for it to exit, and a runner killed outright never ends its processes. So
+ * the start also skips a lock a live process holds (`liveHolders`), and the commit deletes none,
+ * since the agent's background processes are still alive while the runner commits.
  */
 export const STALE_LOCK_MS = 30_000;
 
@@ -60,7 +63,8 @@ async function lockAge(path: string): Promise<number | undefined> {
 /**
  * The gitdir of the agent's linked worktree at `cwd`, `<clone>/.git/worktrees/<agentId>`, the only
  * place Sky deletes a git lock; undefined when the worktree's gitdir isn't exactly that, so a lock
- * in the shared clone (its `config.lock`, `sky-repo.lock`, a ref) or another agent's is never one.
+ * in the shared clone (its `config.lock`, `sky-repo.lock`, a ref) or in another agent's gitdir is
+ * never taken for this agent's.
  */
 export async function agentGitDir(
   cwd: string,
@@ -93,23 +97,108 @@ export async function lockInside(
   // the directory resolved, so a `..` or a link on the way can't lead out of the gitdir
   const parent = await realpath(dirname(lock)).catch(() => undefined);
   if (!parent) return false;
-  const rel = relative(gitDir, parent);
-  // `..foo` is a directory inside; only `..` itself or `../…` leads out
+  return within(gitDir, parent);
+}
+
+/** Whether `path` is `dir` or under it; `..foo` is a directory inside, only `..` itself or `../…` leads out. */
+function within(dir: string, path: string): boolean {
+  const rel = relative(dir, path);
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+type Holder = { pid: number; name: string; how: "open" | "cwd" };
+type Holders = {
+  /** What each process has open, by the file's path. */
+  open: Map<string, Holder>;
+  /** The working directory of each live git. */
+  gitCwds: { cwd: string; holder: Holder }[];
+};
+
+/** The file a `/proc` link points to; undefined for another user's process or one gone mid-scan. */
+const link = (path: string) => {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * What the live processes in `procRoot` hold: the files each has open, and the working directory
+ * of each whose executable is git (its `exe`, else its `comm` when `exe` can't be read), as a git
+ * stays alive in its worktree while a hook it runs works and holds its lock with no file open. The
+ * runner and its ancestors are left out. Undefined when `procRoot` can't be read (no `/proc`, as on
+ * macOS). A process this user can't read, or one that exits mid-scan, holds nothing.
+ */
+function liveHolders(procRoot: string): Holders | undefined {
+  let all: Map<number, Proc>;
+  try {
+    all = processes(procRoot);
+  } catch {
+    return undefined;
+  }
+  const spared = new Set<number>([process.pid]);
+  for (
+    let up = all.get(process.pid)?.ppid;
+    up !== undefined && up > 0 && !spared.has(up);
+    up = all.get(up)?.ppid
+  ) {
+    spared.add(up);
+  }
+  const holders: Holders = { open: new Map(), gitCwds: [] };
+  for (const [pid, proc] of all) {
+    if (proc.zombie || spared.has(pid)) continue;
+    const exe = link(`${procRoot}/${pid}/exe`);
+    const name = exe === undefined ? proc.comm : basename(exe);
+    let fds: string[] = [];
+    try {
+      fds = readdirSync(`${procRoot}/${pid}/fd`);
+    } catch {}
+    for (const fd of fds) {
+      const file = link(`${procRoot}/${pid}/fd/${fd}`);
+      if (file) holders.open.set(file, { pid, name, how: "open" });
+    }
+    if (name !== "git") continue;
+    const cwd = link(`${procRoot}/${pid}/cwd`);
+    if (cwd) holders.gitCwds.push({ cwd, holder: { pid, name, how: "cwd" } });
+  }
+  return holders;
+}
+
+/** The live process holding `lock`: one with it open, else a git working in `worktree` or `gitDir`. */
+function holderOf(
+  holders: Holders,
+  lock: string,
+  dirs: string[],
+): Holder | undefined {
+  return (
+    holders.open.get(lock) ??
+    holders.gitCwds.find(({ cwd }) => dirs.some((dir) => within(dir, cwd)))
+      ?.holder
+  );
 }
 
 /**
  * At a run's start, deletes the git lock files under the agent's worktree gitdir older than
  * `STALE_LOCK_MS`, left by a git that died holding them; a younger one may be a live git's and
- * stays. Each removal is told to `warn`, and so is one that failed, which leaves the lock for the
- * commit's error to name. A directory that isn't a linked worktree's gitdir (`…/worktrees/<name>`
- * with its `commondir` file), the shared clone's `.git` above all, is left untouched. Never throws.
- * Returns what it removed.
+ * stays, and so does an older one a live process holds (`liveHolders`), named in a warning with the
+ * pid. A `procRoot` that can't be read leaves age to decide, with one warning saying so. Each
+ * removal is told to `warn`, and so is one that failed, which leaves the lock for the commit's error
+ * to name. A directory that isn't a linked worktree's gitdir (`…/worktrees/<name>` with its
+ * `commondir` file), the shared clone's `.git` above all, is left untouched. Never throws, and never
+ * signals a process. Returns what it removed.
  */
 export async function clearStaleLocks(
   gitDir: string,
-  warn: (line: string) => void = () => {},
+  options: {
+    warn?: (line: string) => void;
+    /** The agent's worktree, where a live git working holds the gitdir's locks. */
+    worktree?: string;
+    /** `/proc` unless a test points elsewhere. */
+    procRoot?: string;
+  } = {},
 ): Promise<{ path: string; ageMs: number }[]> {
+  const { warn = () => {}, procRoot = "/proc" } = options;
   if (
     basename(dirname(gitDir)) !== "worktrees" ||
     !existsSync(join(gitDir, "commondir"))
@@ -120,6 +209,12 @@ export async function clearStaleLocks(
     recursive: true,
     withFileTypes: true,
   }).catch(() => []);
+  const worktree =
+    options.worktree &&
+    (await realpath(options.worktree).catch(() => undefined));
+  const dirs = worktree ? [worktree, gitDir] : [gitDir];
+  // read once, at the first stale lock: most starts find none
+  let holders: Holders | undefined | null = null;
   const removed: { path: string; ageMs: number }[] = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".lock")) continue;
@@ -127,6 +222,21 @@ export async function clearStaleLocks(
     const ageMs = await lockAge(path);
     if (ageMs === undefined || ageMs < STALE_LOCK_MS) continue;
     if (!(await lockInside(gitDir, path))) continue;
+    if (holders === null) {
+      holders = liveHolders(procRoot);
+      if (!holders) {
+        warn(
+          `runner: couldn't read ${procRoot} to check whether a live process holds a git lock, so stale locks are judged by age alone`,
+        );
+      }
+    }
+    const holder = holders && holderOf(holders, path, dirs);
+    if (holder) {
+      warn(
+        `runner: left the git lock ${path} (${seconds(ageMs)} old): process ${holder.pid} (${holder.name}) ${holder.how === "open" ? "has it open" : "is a git working in this agent's worktree"}`,
+      );
+      continue;
+    }
     try {
       await rm(path);
     } catch (error) {
@@ -146,12 +256,18 @@ export async function clearStaleLocks(
 /**
  * Runs `step`, again after each of `delaysMs` while git refuses it for a lock another process
  * holds: 5 tries by default. It never deletes a lock, as one may be a live git's. The last refusal
- * throws a `GitLockError` naming the lock, its age and why it was left; `gitDir`, the agent's
- * worktree gitdir, tells it whether the lock is the agent's own.
+ * is thrown as git's own error, or, with `atCommit`, as a `GitLockError` naming the lock, its age
+ * and why it was left; `gitDir`, the agent's worktree gitdir, tells it whether the lock is the
+ * agent's own.
  */
 export async function retryOnLock<T>(
   step: () => Promise<T>,
-  options: { gitDir?: string; delaysMs?: readonly number[] } = {},
+  options: {
+    gitDir?: string;
+    delaysMs?: readonly number[];
+    /** The step is the run's commit, whose failure explains the lock. */
+    atCommit?: boolean;
+  } = {},
 ): Promise<T> {
   const delays = options.delaysMs ?? LOCK_RETRY_DELAYS_MS;
   for (let attempt = 0; ; attempt++) {
@@ -162,6 +278,7 @@ export async function retryOnLock<T>(
       if (!LOCK_ERROR.test(said)) throw error;
       const delay = delays[attempt];
       if (delay === undefined) {
+        if (!options.atCommit) throw error;
         throw new GitLockError(
           await lockFailure(said, attempt + 1, delays, options.gitDir),
           { cause: error },
@@ -189,7 +306,7 @@ async function lockFailure(
   }
   const ageMs = await lockAge(named);
   if (ageMs === undefined) {
-    return `${refused} for ${named}, which was gone by the last try: it disappeared between tries, and Sky removed nothing${end}`;
+    return `${refused} for ${named}, which was gone by the last try; Sky removed nothing${end}`;
   }
   const which = `${refused} for ${named}, ${seconds(ageMs)} old`;
   if (gitDir === undefined) {
@@ -205,21 +322,33 @@ async function lockFailure(
   return `${which}, in this agent's worktree gitdir; Sky removes no lock at the commit, as a process the agent started may still hold it, and ${next}${end}`;
 }
 
-/** The agent's worktree on `claude/<agentId>`, created from `from` (the clone's `origin/HEAD` by default) on first use; an existing one is returned as it stands, `adoptAgentBranch` dealing with one on another branch. */
+/** The agent's worktree on `claude/<agentId>`, created from `from` (the clone's `origin/HEAD` by default) on first use; an existing one has its stale git locks cleared and is otherwise returned as it stands, `adoptAgentBranch` dealing with one on another branch. */
 export async function ensureWorktree(options: {
   repoDir: string;
   worktreesDir: string;
   agentId: AgentId;
   from?: string;
-  /** Told of each stale lock the start removes, or failed to. */
+  /** Told of each stale lock the start removes, leaves to a live holder, or failed to remove. */
   warn?: (line: string) => void;
+  /** `/proc` unless a test points elsewhere. */
+  procRoot?: string;
 }): Promise<string> {
   const branch = agentBranch(options.agentId);
   const path = join(options.worktreesDir, options.agentId);
   if (existsSync(path)) {
     // a run cut mid-git (a `runner_timeout`) leaves its lock behind: clear it before the run works, not at its commit
     const gitDir = await agentGitDir(path, options.agentId);
-    if (gitDir) await clearStaleLocks(gitDir, options.warn);
+    if (gitDir) {
+      await clearStaleLocks(gitDir, {
+        worktree: path,
+        ...(options.warn && { warn: options.warn }),
+        ...(options.procRoot && { procRoot: options.procRoot }),
+      });
+    } else {
+      options.warn?.(
+        `runner: couldn't identify the worktree gitdir of ${path} as this agent's, so no stale git lock was cleared`,
+      );
+    }
     return path;
   }
   await retryOnLock(async () => {
@@ -348,7 +477,7 @@ export async function commitAll(options: {
   cwd: string;
   agentId: string;
   runId: string;
-  /** The waits between tries when git refuses for a lock; the default's for tests to shorten. */
+  /** The waits between tries when git refuses for a lock; set only by tests, to shorten the default. */
   lockRetryDelaysMs?: readonly number[];
 }): Promise<boolean> {
   const gitDir = await agentGitDir(options.cwd, options.agentId);
@@ -374,6 +503,7 @@ export async function commitAll(options: {
       return true;
     },
     {
+      atCommit: true,
       ...(gitDir && { gitDir }),
       ...(options.lockRetryDelaysMs && { delaysMs: options.lockRetryDelaysMs }),
     },

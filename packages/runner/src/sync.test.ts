@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -362,6 +363,31 @@ test("no connector: nothing is fetched and behaviour is unchanged", async () => 
   expect(notes).toEqual([]);
   expect(requests).toEqual([]);
 });
+
+test.each([
+  ["through the connector", ENV],
+  ["with no connector", {}],
+])(
+  "a follow-up's start %s removes a dead run's git lock and tells the run",
+  async (_, env) => {
+    const { cwd } = await prepare({}, env);
+    const lock = join(
+      git(cwd, "rev-parse", "--absolute-git-dir"),
+      "index.lock",
+    );
+    writeFileSync(lock, "");
+    const left = new Date(Date.now() - 37 * 60 * 1000);
+    utimesSync(lock, left, left);
+    warnings = [];
+
+    await prepare({}, env);
+
+    expect(existsSync(lock)).toBe(false);
+    expect(warnings).toContainEqual(
+      expect.stringContaining(`removed the stale git lock ${lock}`),
+    );
+  },
+);
 
 /** A worktree from an earlier run, holding one commit of the agent's that was never published. */
 const earlierRun = async (file = "agent.txt", content = "agent work\n") => {
