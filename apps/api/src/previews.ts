@@ -323,8 +323,8 @@ const V1_LOG_READ_LINES = 200;
 /**
  * The margin of a Sprites 1 log read, in lines: a multi-line secret the read's cut splits (a PEM key is a
  * line per 64 characters) leaves its remaining lines at the read's start, and the tail never starts before
- * the end of this many. 160 covers a key past `REDACTION_MARGIN` characters, and leaves the last 40 lines,
- * what the read used to be, to show.
+ * the end of this many. 160 covers a key past `REDACTION_MARGIN` characters, and leaves the last 40 lines
+ * to show.
  */
 const V1_LOG_MARGIN_LINES = 160;
 
@@ -771,11 +771,13 @@ export function createPreviews({
             out += event.data ?? "";
           }
         }
-        // a read that came back with every line it asked for may have been cut by the sprite, at a line
+        // the sprite counts the read's lines, and may count what Sky doesn't (a `started` or `exit` entry,
+        // output with no newline), so a read is taken as cut once it holds more lines than the margin: a
+        // short log of 161 to 199 lines then loses lines it didn't need to, and a cut one never keeps any
         const lines = out ? out.replace(/\n$/, "").split("\n").length : 0;
         return {
           text: out,
-          priorCut: lines >= V1_LOG_READ_LINES ? "lines" : undefined,
+          priorCut: lines > V1_LOG_MARGIN_LINES ? "lines" : undefined,
         };
       },
     ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
@@ -1165,7 +1167,14 @@ export function createPreviews({
           };
         },
       ).catch((err: unknown) => {
-        log(`listing the services of ${found.spriteName} failed: ${err}`);
+        // the SDK's v1 list error quotes the whole reply, which `spriteCall`'s own line redacted but this
+        // one would not
+        log(
+          redact(
+            `listing the services of ${found.spriteName} failed: ${err}`,
+            known,
+          ),
+        );
         return undefined;
       });
       return { ...present(row), services };

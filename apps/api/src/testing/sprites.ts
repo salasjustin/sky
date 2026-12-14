@@ -98,6 +98,9 @@ const invalidName = () =>
     { status: 400 },
   );
 
+/** A Sprites 1 service log entry that is not output, such as `{ type: "started" }`; a log read counts it as a line. */
+export type ServiceLogEntry = { type: string; [key: string]: unknown };
+
 /**
  * A service as the Sprites API holds it: the request body of the PUT that made it. Sprites 1's carries
  * `cmd`, `args`, `dir`, `env` and `http_port`; Sprites 2's `process` and `endpoint`. Both carry `needs`.
@@ -251,9 +254,12 @@ export function stubSprites() {
     serviceEvents: undefined as
       | ((sprite: string, service: string) => object[])
       | undefined,
-    /** The lines a service's log holds, for `GET …/services/:name/logs`; none unless set. */
+    /**
+     * What a service's log holds, for `GET …/services/:name/logs`; none unless set. A string is output, one or
+     * more lines; an object is a Sprites 1 entry that is not output, such as `{ type: "started" }`.
+     */
     serviceLogs: undefined as
-      | ((sprite: string, service: string) => string[])
+      | ((sprite: string, service: string) => (string | ServiceLogEntry)[])
       | undefined,
     /**
      * A v2 service's `runtime`, as `GET …/services/:name` answers it; `{ running: true }` unless set. The
@@ -816,26 +822,37 @@ export function stubSprites() {
         const service = String(params.service);
         wire.calls.push(`service-logs ${name} ${service}`);
         const held = wire.serviceLogs?.(name, service) ?? [];
-        // Sprites 1 answers `?lines=N` with the log's last N lines, each entry here being one
-        const asked = new URL(request.url).searchParams.get("lines");
-        const lines =
-          spriteVersionOf(name) === "v1" && asked !== null
-            ? held.slice(-Number(asked))
-            : held;
-        // Sprites 2 sends each line as a `log` event, then a `logs_status`
-        const events =
-          spriteVersionOf(name) === "v2"
-            ? [
-                ...lines.map((data, i) => ({
-                  type: "log",
-                  service,
-                  stream: "stdout",
-                  data,
-                  at_ms: i + 1,
-                })),
-                { type: "logs_status", service, status: "complete" },
-              ]
-            : lines.map((data) => ({ type: "stdout", data, timestamp: 1 }));
+        let events: object[];
+        if (spriteVersionOf(name) === "v2") {
+          // Sprites 2 sends each output entry as a `log` event, then a `logs_status`
+          events = [
+            ...held
+              .filter((entry) => typeof entry === "string")
+              .map((data, i) => ({
+                type: "log",
+                service,
+                stream: "stdout",
+                data,
+                at_ms: i + 1,
+              })),
+            { type: "logs_status", service, status: "complete" },
+          ];
+        } else {
+          // Sprites 1 answers `?lines=N` with the log's last N lines: each newline-ended piece of output is
+          // one, and so is an entry that is not output
+          const lines = held.flatMap<string | ServiceLogEntry>((entry) =>
+            typeof entry === "string"
+              ? [...(entry.match(/[^\n]*\n|[^\n]+$/g) ?? [])]
+              : [entry],
+          );
+          const asked = new URL(request.url).searchParams.get("lines");
+          events = (asked === null ? lines : lines.slice(-Number(asked))).map(
+            (line) =>
+              typeof line === "string"
+                ? { type: "stdout", data: line, timestamp: 1 }
+                : line,
+          );
+        }
         return new HttpResponse(
           events.map((e) => JSON.stringify(e)).join("\n"),
           { headers: { "content-type": "application/x-ndjson" } },

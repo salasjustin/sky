@@ -768,3 +768,49 @@ test("a short log whose bytes aren't valid UTF-8 is not read as cut", async () =
   expect(out.cut).toBe(false);
   expect(out.tail).toBe(bytes.toString("utf8"));
 });
+
+test("a v2 service PUT whose reply isn't valid JSON fails with a fixed message, quoting none of the reply", async () => {
+  wire.sprites.add(v2);
+  const secret = "MYSECRETVALUE-0123456789";
+  server.use(
+    http.put(
+      `${SERVICES}/web`,
+      () =>
+        new HttpResponse(`{"type":"sprite","data":${secret}"}\n`, {
+          status: 200,
+        }),
+    ),
+  );
+  const err = await putV2Service(
+    opsFor(),
+    v2,
+    "web",
+    { process: { argv: ["x"], env: { KEY: secret } } },
+    never,
+    [secret],
+  ).then(
+    () => undefined,
+    (e: unknown) => e as Error,
+  );
+  expect(err?.message).toBe(
+    "creating service web failed: the sprite replied with invalid JSON",
+  );
+});
+
+test("a v2 runtime read whose reply isn't valid JSON fails with a fixed message, quoting none of the reply", async () => {
+  wire.sprites.add(v2);
+  const secret = "MYSECRETVALUE-0123456789";
+  server.use(
+    http.get(
+      `${SERVICES}/web`,
+      () => new HttpResponse(`{"data":{"runtime":${secret}}}`, { status: 200 }),
+    ),
+  );
+  const err = await v2ServiceRuntime(opsFor(), v2, "web", never, [secret]).then(
+    () => undefined,
+    (e: unknown) => e as Error,
+  );
+  expect(err?.message).toBe(
+    "reading service web failed: the sprite replied with invalid JSON",
+  );
+});

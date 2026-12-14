@@ -2524,6 +2524,36 @@ test.each([
     "é".repeat(6_000),
     "é".repeat(750),
   ],
+  // the 9,693 bytes kept start on the second byte of a 日, whose two continuation bytes are dropped; then
+  // `ab`, 3,229 日 and `!!`. The margin's 8,192 bytes end after `ab` and 2,730 日, leaving 499 日 and `!!`.
+  // `ab` puts the margin's end where a miscount of the dropped bytes would move it by a character
+  [
+    "v1",
+    "a three-byte character cut through",
+    `${"x".repeat(100)}日ab${"日".repeat(3_229)}!!`,
+    `${"日".repeat(499)}!!`,
+  ],
+  [
+    "v2",
+    "a three-byte character cut through",
+    `${"x".repeat(100)}日ab${"日".repeat(3_229)}!!`,
+    `${"日".repeat(499)}!!`,
+  ],
+  // the kept bytes start on the second byte of a 😀 (U+1F600, two UTF-16 units), whose three continuation
+  // bytes are dropped; then `ab`, 2,421 😀 and `!!!!`. The margin's 8,192 bytes end after `ab` and 2,048 😀,
+  // leaving 373 😀 and `!!!!`
+  [
+    "v1",
+    "a four-byte character cut through",
+    `${"x".repeat(100)}😀ab${"😀".repeat(2_421)}!!!!`,
+    `${"😀".repeat(373)}!!!!`,
+  ],
+  [
+    "v2",
+    "a four-byte character cut through",
+    `${"x".repeat(100)}😀ab${"😀".repeat(2_421)}!!!!`,
+    `${"😀".repeat(373)}!!!!`,
+  ],
 ] as const)(
   "a %s build log of %s, cut on the sprite, shows what follows its margin in bytes",
   async (version, _, output, shown) => {
@@ -2535,9 +2565,7 @@ test.each([
         : modelSprite(argv, s);
     await startedBuilding(agentId);
     await reaches(agentId, "failed");
-    const detail = rowOf(agentId)?.detail ?? "";
-    expect(detail).toBe(`the build exited 1: ${shown}`);
-    expect(detail.length - "the build exited 1: ".length).toBe(shown.length);
+    expect(rowOf(agentId)?.detail).toBe(`the build exited 1: ${shown}`);
   },
   V2_TEST_MS,
 );
@@ -2571,32 +2599,51 @@ function pemLines() {
 }
 
 test.each([
-  // 150 lines, the key's 52, then 18: the 200 lines read hold the whole key, where the old 40-line read
-  // started 22 lines into it and showed those 22 raw
+  // 150 lines, the key's 52, then 18: the 200 lines read hold the whole key, which a 40-line read would
+  // split, showing the key's last 22 lines raw
   [
     "whole in the read",
     150,
+    false,
     18,
     (ok: string[]) => `[redacted]\n${ok.join("\n")}`,
   ],
-  // the key's 52 lines, then 155: the read's 200 lines start 45 lines into the key, and the line margin
-  // (160 lines) keeps all 45 out; one of 40 lines would show 5
-  ["split by the read", 0, 155, (ok: string[]) => ok.slice(-40).join("\n")],
+  // the key's 52 lines, then 155: the read's 200 lines start 7 lines into the key, and the line margin
+  // (160 lines) keeps the key's 45 lines left in the read out; one of 40 lines would show 5
+  [
+    "split by the read",
+    0,
+    false,
+    155,
+    (ok: string[]) => ok.slice(-40).join("\n"),
+  ],
+  // the key's 52 lines, a `started` entry, then 157: the sprite counts the entry as one of the 200 lines,
+  // so the read holds the key's last 42 lines and 199 lines of output, one short of what Sky asked for.
+  // It is still taken as cut, and the margin's 160 lines leave the last 39 to show
+  [
+    "split by a read that counts a started entry",
+    0,
+    true,
+    157,
+    (ok: string[]) => ok.slice(-39).join("\n"),
+  ],
 ] as const)(
   "a Sprites 1 app that never listens, its log holding a multi-line key %s, shows none of the key",
-  async (_, before, after, shown) => {
+  async (_, before, started, after, shown) => {
     const envId = readyEnv();
     const agentId = seedAgent(envId);
     const { lines, key } = pemLines();
     seedSecret(envId, "DEPLOY_KEY", key);
     appUp = false;
     const ok = Array.from({ length: after }, (_, i) => `ok ${i}`);
-    wire.serviceLogs = () =>
-      [
+    wire.serviceLogs = () => [
+      ...[
         ...Array.from({ length: before }, (_, i) => `line ${i}`),
         ...lines,
-        ...ok,
-      ].map((line) => `${line}\n`);
+      ].map((line) => `${line}\n`),
+      ...(started ? [{ type: "started", timestamp: 1 }] : []),
+      ...ok.map((line) => `${line}\n`),
+    ];
     await startedBuilding(agentId, {
       build: "none",
       start: "pnpm start",
@@ -2893,6 +2940,30 @@ test(
   },
   V2_TEST_MS,
 );
+
+test("on Sprites 1 a failed service list in the status route keeps an env secret its reply echoes out of the log", async () => {
+  const envId = readyEnv();
+  const agentId = seedAgent(envId);
+  const secret = "q7Zr2mK9vX-preview-secret-value";
+  seedSecret(envId, "API_SECRET", secret);
+  await started(agentId, { build: "none", start: "pnpm start", port: 5173 });
+  // the SDK's list error quotes the whole reply
+  server.use(
+    http.get(
+      "https://api.sprites.dev/v1/sprites/:name/services",
+      () => new HttpResponse(`listing for ${secret} failed`, { status: 503 }),
+    ),
+  );
+  logs.length = 0;
+  const res = await state(agentId);
+  expect(res.status).toBe(200);
+  expect(
+    ((await res.json()) as { preview: Record<string, unknown> }).preview,
+  ).not.toHaveProperty("services");
+  const logged = logs.join("\n");
+  expect(logged).toContain("listing for [redacted] failed");
+  expect(logged).not.toContain(secret);
+});
 
 test(
   "on Sprites 2 a read of the app service that fails after the watch fails the start with that error, not as a service gone",

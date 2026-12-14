@@ -381,6 +381,16 @@ async function lastLines(res: Response, max: number): Promise<string> {
   return newline < 0 ? "" : text.slice(newline + 1);
 }
 
+// a reply's JSON, parsed. `JSON.parse`'s own error quotes the text around where it failed, which can be
+// part of a secret the reply echoes, so this throws a fixed message instead
+function parseReply(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${what} failed: the sprite replied with invalid JSON`);
+  }
+}
+
 // an NDJSON body's lines, parsed; with `max`, only those in its last `max` characters. Sprites 2 reports an
 // operation that failed after its stream started as an `error` line under a 200, which throws here
 async function v2Events(
@@ -393,7 +403,7 @@ async function v2Events(
   )
     .split("\n")
     .filter((line) => line.trim())
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
+    .map((line) => parseReply(line, what) as Record<string, unknown>);
   const failed = events.find((e) => e.type === "error");
   if (failed) {
     const error = failed.error as { code?: string; message?: string } | null;
@@ -453,8 +463,11 @@ export async function v2ServiceRuntime(
     if (isNotFound(err)) return undefined;
     throw err;
   }
-  const runtime = ((await res.json()) as { data?: { runtime?: unknown } }).data
-    ?.runtime;
+  const runtime = (
+    parseReply(await res.text(), `reading service ${service}`) as {
+      data?: { runtime?: unknown };
+    } | null
+  )?.data?.runtime;
   return runtime && typeof runtime === "object"
     ? (runtime as Record<string, unknown>)
     : {};

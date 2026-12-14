@@ -400,3 +400,41 @@ describe("redactAt against an independent mapping", () => {
     expect(redactAt(text, known, at)).toEqual({ text: out, at: mapped });
   });
 });
+
+describe("redactionSteps", () => {
+  test("yields each known value longest first, each followed by its escaped forms, then the token patterns in order", () => {
+    // `qu"o\te-val`, escaped once as JSON writes it and once more, as a tool's response is
+    const quoted = String.raw`qu"o\te-val`;
+    const tokenStart = String.raw`(?:(?<![0-9A-Za-z_])|(?<=\\[nrt]))`;
+    const token = (body: string) => new RegExp(tokenStart + body, "g");
+    expect([...redactionSteps(["ab3", quoted, "a-longer-value"])]).toEqual([
+      "a-longer-value",
+      quoted,
+      String.raw`qu\"o\\te-val`,
+      String.raw`qu\\\"o\\\\te-val`,
+      "ab3",
+      token("sk-ant-oat[0-9A-Za-z_-]+"),
+      token("sk-[0-9A-Za-z_-]{16,}"),
+      token("gh[pousr]_[0-9A-Za-z]{20,}"),
+      token("github_pat_[0-9A-Za-z_]{20,}"),
+      token("sky_[0-9A-Za-z_-]{20,}"),
+      token(String.raw`ya29\.[0-9A-Za-z_-]{20,}`),
+      token("1//[0-9A-Za-z_-]{20,}"),
+      token(String.raw`eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+`),
+    ]);
+  });
+
+  test("a password that is also a known value doesn't break up the DATABASE_URL that holds it", () => {
+    const password = "hunter2hunter2";
+    const url = `postgres://app:${password}@db.internal:5432/app`;
+    const text = `connecting to ${url} as app (password ${password})`;
+    // the shorter value first, as an environment may list them
+    const out = redact(text, [password, url]);
+    expect(out).toBe("connecting to [redacted] as app (password [redacted])");
+    expect(out).not.toContain(password);
+    expect(out).not.toContain("postgres://");
+    expect(redactAt(text, [password, url], text.indexOf(" as app")).text).toBe(
+      out,
+    );
+  });
+});

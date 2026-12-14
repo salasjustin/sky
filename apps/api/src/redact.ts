@@ -183,13 +183,15 @@ export function escapedForms(secret: string): string[] {
 }
 
 /**
- * What `redact` and `redactAt` replace, in order: each known value and its escaped forms, then the token
- * patterns. Exported for the test that checks `redactAt`'s offsets against an independent mapping.
+ * What `redact` and `redactAt` replace, in order: each known value and its escaped forms, longest value
+ * first, then the token patterns. Longest first so that a value inside another (a password inside a
+ * `DATABASE_URL`) can't break up the longer one before it is matched. Exported for the tests that pin
+ * these steps and check `redactAt`'s offsets against an independent mapping.
  */
 export function* redactionSteps(
   known: readonly string[],
 ): Generator<string | RegExp> {
-  for (const secret of known) {
+  for (const secret of [...known].sort((a, b) => b.length - a.length)) {
     if (!secret) continue;
     yield secret;
     yield* escapedForms(secret);

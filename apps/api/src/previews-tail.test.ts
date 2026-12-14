@@ -1,5 +1,9 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { redactedTail } from "./previews.js";
+import { redactAt } from "./redact.js";
+
+// the real `redactAt`, watched, so a test can see how much text it was given
+vi.mock(import("./redact.js"), { spy: true });
 
 // a preview keeps the last 1,500 characters of output
 const TAIL = 1_500;
@@ -33,8 +37,8 @@ function frontSplitWindow() {
 }
 
 test("a whole service log is redacted only in its window, its secret included", () => {
-  // a v2 log read has no line limit: a chatty app's whole log comes back, and a preview's secrets are many.
-  // Redacting all of it for each of 2,000 values would take seconds; the window takes milliseconds
+  // a v2 log read has no line limit: a chatty app's whole log comes back, about 2 MB here, and redaction
+  // runs once per known value over what it is given, so only the window may reach it
   const secret = "q7Zr2mK9vX-preview-secret-value";
   const known = [
     ...Array.from({ length: 2_000 }, (_, i) => `unused-value-${i}-zzzz`),
@@ -46,9 +50,10 @@ test("a whole service log is redacted only in its window, its secret included", 
   );
   lines.splice(-3, 0, `connecting with ${secret}`);
   const log = `${lines.join("\n")}\n`;
-  const started = performance.now();
+  vi.mocked(redactAt).mockClear();
   const tail = redactedTail(log, known);
-  expect(performance.now() - started).toBeLessThan(1_000);
+  const given = vi.mocked(redactAt).mock.calls.map(([text]) => text.length);
+  expect(given).toEqual([TAIL + MARGIN]);
   // the window was cut, so the tail never reaches back past the margin: it is the last 1,500 raw
   // characters, redacted, and 21 shorter for the secret in them
   expect(tail).toBe(log.trim().slice(-TAIL).replace(secret, "[redacted]"));
@@ -91,7 +96,7 @@ test("a value shorter than [redacted] grows the margin, and the tail starts past
 });
 
 test("a log read by its last lines, cut through a multi-line key, drops the key's lines in its line margin", () => {
-  // a 52-line PEM key, as a 4096-bit key prints; the read's 200 lines start 45 lines before its end
+  // a 52-line PEM key, as a 4096-bit key prints; the read's 200 lines start 45 lines before the key's end
   const pem = [
     "-----BEGIN PRIVATE KEY-----",
     ...Array.from({ length: 50 }, (_, i) =>
@@ -107,6 +112,41 @@ test("a log read by its last lines, cut through a multi-line key, drops the key'
   expect(redactedTail(text, [pem.join("\n")], "lines")).toBe(
     Array.from({ length: 40 }, () => "ok").join("\n"),
   );
+});
+
+test("an astral character across a byte margin's end is kept whole, and the tail starts after it", () => {
+  // 8,190 bytes, then a 4-byte 😀 (two UTF-16 units) holding the 8,191st to 8,194th: the margin ends after
+  // it, and the 1,000 characters past it show, not a lone half of it
+  const kept = `${"x".repeat(8_190)}😀${"y".repeat(1_000)}`;
+  expect(redactedTail(kept, [], "bytes")).toBe("y".repeat(1_000));
+});
+
+test("invalid UTF-8 past the margin still leaves the split key's fragment out, counted as it decodes", () => {
+  // as `execLogged` decodes a kept tail: the split key's last 100 bytes, then 8,300 bytes that aren't
+  // UTF-8, each now one 3-byte U+FFFD, then 1,293 `z`. The margin's 8,192 bytes hold the fragment and the
+  // first 2,698 replacement characters
+  const fragment = key.slice(-100);
+  const kept = Buffer.concat([
+    Buffer.from(fragment),
+    Buffer.alloc(8_300, 0xff),
+    Buffer.from("z".repeat(1_293)),
+  ]);
+  expect(kept).toHaveLength(TAIL + MARGIN + 1);
+  const tail = redactedTail(kept.toString("utf8"), [key], "bytes");
+  expect(tail).toBe(`${"�".repeat(207)}${"z".repeat(1_293)}`);
+});
+
+test("a line margin past the window's own margin starts the tail where the lines end, counted in the window", () => {
+  // 160 lines of 100 characters, then 40 short ones: the window (the last 9,692 characters) starts inside
+  // the long lines, and the line margin ends 9,462 characters into it, past the window's own 8,192
+  const long = Array.from(
+    { length: 160 },
+    (_, i) => `${"l".repeat(96)}${String(i).padStart(3, "0")}`,
+  );
+  const short = Array.from({ length: 40 }, (_, i) => `ok ${i}`);
+  const text = `${[...long, ...short].join("\n")}\n`;
+  expect(text.trim().length - (TAIL + MARGIN)).toBeGreaterThan(0);
+  expect(redactedTail(text, [], "lines")).toBe(short.join("\n"));
 });
 
 test("output shorter than the window, not cut, keeps its whole redacted tail", () => {
