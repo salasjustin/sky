@@ -241,34 +241,42 @@ export async function readCapUsage(
   return parseCapUsage(out.stdout);
 }
 
+/**
+ * A cgroup's working set in MB from its `memory.current` (a line of digits alone) and its `memory.stat`
+ * `file`, `shmem`, `file_dirty` and `file_writeback` lines: `memory.current` less the clean file cache.
+ * Undefined when any of them is missing.
+ */
+export function workingSetMb(section: string): number | undefined {
+  const stat = (key: string) => {
+    const line = new RegExp(`^${key}\\s+(\\d+)$`, "m").exec(section);
+    return line ? Number(line[1]) : undefined;
+  };
+  const current = /^(\d+)$/m.exec(section);
+  const file = stat("file");
+  const shmem = stat("shmem");
+  const dirty = stat("file_dirty");
+  const writeback = stat("file_writeback");
+  if (
+    !current ||
+    file === undefined ||
+    shmem === undefined ||
+    dirty === undefined ||
+    writeback === undefined
+  ) {
+    return undefined;
+  }
+  // type-based counters, not active_file + inactive_file: those are LRU lists, which hold dirty pages and leave shmem on the anon list
+  const reclaimable = Math.max(0, file - shmem - dirty - writeback);
+  return Math.max(0, Number(current[1]) - reclaimable) / MB;
+}
+
 /** Each cgroup's section of `CAP_USAGE`'s output (`== <path>`, `memory.current`, its `memory.stat` lines), as working sets. */
 export function parseCapUsage(stdout: string): CapUsage | undefined {
   const workingSet = (path: string) => {
     const section = stdout
       .split(/^== /m)
       .find((part) => part.startsWith(`${path}\n`));
-    if (!section) return undefined;
-    const stat = (key: string) => {
-      const line = new RegExp(`^${key}\\s+(\\d+)$`, "m").exec(section);
-      return line ? Number(line[1]) : undefined;
-    };
-    const current = /^(\d+)$/m.exec(section);
-    const file = stat("file");
-    const shmem = stat("shmem");
-    const dirty = stat("file_dirty");
-    const writeback = stat("file_writeback");
-    if (
-      !current ||
-      file === undefined ||
-      shmem === undefined ||
-      dirty === undefined ||
-      writeback === undefined
-    ) {
-      return undefined;
-    }
-    // type-based counters, not active_file + inactive_file: those are LRU lists, which hold dirty pages and leave shmem on the anon list
-    const reclaimable = Math.max(0, file - shmem - dirty - writeback);
-    return Math.max(0, Number(current[1]) - reclaimable) / MB;
+    return section ? workingSetMb(section) : undefined;
   };
   const cappedMb = workingSet(CAPPED_CGROUP);
   const skyMb = workingSet(SKY_CGROUP);
