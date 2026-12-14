@@ -16,6 +16,7 @@ import {
   collectDiagnostics,
   type Diagnostics,
   killLinesWithin,
+  parseCommitted,
   parseFree,
   restartSince,
 } from "./memory.js";
@@ -50,7 +51,7 @@ Mem:           16000        9019        1500         100        5000        6200
 });
 
 test("parseFree reads nothing from a Mem row whose buff/cache exceeds its total", () => {
-  // a nearly idle sprite that reports more page cache than memory, and available 0
+  // an impossible reading: more page cache than memory
   expect(
     parseFree(`${header}
 Mem:            8192        8192           0           0        8922           0
@@ -63,6 +64,94 @@ Swap:              0           0           0
 Mem:            8192         100           0           0        8192        8000
 `),
   ).toMatchObject({ totalMb: 8192, availableMb: 8000 });
+});
+
+// two readings of the idle 16 GB v2 sprite `sky-v2-test`, a few seconds apart with nothing started between
+const V2_FREE_BEFORE = `${header}
+Mem:           16015        9599        6051           3         715        6416
+Swap:              0           0           0
+`;
+const V2_FREE_AFTER = `${header}
+Mem:           16015       15000         643           3         723        1015
+Swap:              0           0           0
+`;
+
+test("parseFree takes a v2 sprite's misleading row as a reading: its buff/cache is under its total", () => {
+  expect(parseFree(V2_FREE_BEFORE)).toMatchObject({ availableMb: 6416 });
+  expect(parseFree(V2_FREE_AFTER)).toMatchObject({
+    totalMb: 16_015,
+    usedMb: 15_000,
+    availableMb: 1015,
+  });
+});
+
+/** `COMMITTED_SCRIPT`'s output, as the same sprite printed it, with any part overridden or left out. */
+const committedOutput = ({
+  memTotal = "16400128",
+  memAvailable = "5239856",
+  committedAs = "427328",
+  current = "41029632",
+  max = "max",
+}: {
+  memTotal?: string;
+  memAvailable?: string;
+  committedAs?: string;
+  current?: string;
+  max?: string;
+} = {}) =>
+  [
+    "== meminfo",
+    `MemTotal:       ${memTotal} kB`,
+    "MemFree:         4952100 kB",
+    `MemAvailable:    ${memAvailable} kB`,
+    `Committed_AS:     ${committedAs} kB`,
+    "== memory.current",
+    current,
+    "== memory.max",
+    max,
+    "",
+  ].join("\n");
+
+test("parseCommitted reads the sprite's committed memory and the headroom against MemTotal when memory.max is max", () => {
+  expect(parseCommitted(committedOutput())).toEqual({
+    totalMb: 16_015,
+    availableMb: 5117,
+    committedMb: 418,
+    cgroupCurrentMb: 40,
+    limitMb: 16_015,
+    usedMb: 418,
+    leftMb: 15_597,
+  });
+});
+
+test("parseCommitted measures against a numeric memory.max, and counts memory.current when it is the larger", () => {
+  expect(
+    parseCommitted(
+      committedOutput({
+        max: String(8192 * 1024 * 1024),
+        current: String(7500 * 1024 * 1024),
+      }),
+    ),
+  ).toMatchObject({
+    cgroupMaxMb: 8192,
+    limitMb: 8192,
+    usedMb: 7500,
+    leftMb: 692,
+  });
+});
+
+test("parseCommitted reads nothing when a figure is missing", () => {
+  for (const out of [
+    "",
+    committedOutput({ committedAs: "" }),
+    committedOutput({ memTotal: "" }),
+    // `cat` failed: the heading with nothing under it
+    committedOutput({ current: "" }),
+    committedOutput({ max: "" }),
+    "== meminfo\ncat: /proc/meminfo: Permission denied\n== memory.current\n1\n== memory.max\nmax\n",
+  ]) {
+    expect(parseCommitted(out)).toBeUndefined();
+  }
 });
 
 test("parseFree reads nothing from output it doesn't recognise", () => {

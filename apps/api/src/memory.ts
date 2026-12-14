@@ -20,8 +20,10 @@ export type Memory = {
  * The Mem row's total, used and available columns and the Swap row's total and used; undefined when
  * `free` printed no Mem row, or a header not ending in `available` (procps before 3.3.10 ends in `cached`).
  * Also undefined when buff/cache exceeds total, which no real page cache can do: a sprite's
- * platform-managed memory can report it, and the sprites that do also report available 0 and used =
- * total while nearly idle, so the row says nothing of what a new process can claim.
+ * platform-managed memory can report it, so the row says nothing of what a new process can claim.
+ * A v2 sprite's row can mislead without tripping that guard: an idle 16,015 MB one read used 9,599
+ * then 15,000 MB, available 6,416 then 1,015 MB, seconds apart, with buff/cache 723 MB, while it had
+ * committed 427 MB (see `readCommitted`).
  */
 export function parseFree(stdout: string): Memory | undefined {
   if (!/^\s+total\s.*\savailable$/m.test(stdout)) return undefined;
@@ -50,6 +52,103 @@ export async function readMemory(
     op: "free",
   });
   return out.exitCode === 0 ? parseFree(out.stdout) : undefined;
+}
+
+/**
+ * What a sprite's processes have committed, in MB, from `/proc/meminfo` and its root cgroup: on a v2
+ * sprite the platform manages the memory, and `free -m`'s used and available columns can say it is
+ * nearly full while its processes have committed a few hundred MB. `limitMb` is the cgroup's
+ * `memory.max`, or `MemTotal` when that is `max` (no limit); `usedMb` is the larger of `Committed_AS`
+ * and the cgroup's `memory.current`; `leftMb` is the one less the other.
+ */
+export type Committed = {
+  totalMb: number;
+  availableMb: number;
+  committedMb: number;
+  cgroupCurrentMb: number;
+  /** Undefined when `memory.max` is `max`. */
+  cgroupMaxMb?: number;
+  limitMb: number;
+  usedMb: number;
+  leftMb: number;
+};
+
+const KB_PER_MB = 1024;
+const BYTES_PER_MB = 1024 * 1024;
+const MEMINFO_MARK = "== meminfo";
+const CGROUP_CURRENT_MARK = "== memory.current";
+const CGROUP_MAX_MARK = "== memory.max";
+// each file under its own heading, so one that can't be read leaves its section empty rather than shifting the rest
+const COMMITTED_SCRIPT = `echo "${MEMINFO_MARK}"; cat /proc/meminfo
+echo "${CGROUP_CURRENT_MARK}"; cat /sys/fs/cgroup/memory.current
+echo "${CGROUP_MAX_MARK}"; cat /sys/fs/cgroup/memory.max
+exit 0`;
+
+/**
+ * `COMMITTED_SCRIPT`'s output as a `Committed`; undefined when any of `MemTotal`, `MemAvailable`,
+ * `Committed_AS`, `memory.current` or `memory.max` is missing, which says nothing of the memory.
+ */
+export function parseCommitted(stdout: string): Committed | undefined {
+  const section = (mark: string) => {
+    const start = stdout.indexOf(`${mark}\n`);
+    if (start < 0) return "";
+    const body = stdout.slice(start + mark.length + 1);
+    const end = body.search(/^== /m);
+    return end < 0 ? body : body.slice(0, end);
+  };
+  const meminfo = section(MEMINFO_MARK);
+  const kb = (key: string) => {
+    const line = new RegExp(`^${key}:\\s+(\\d+) kB$`, "m").exec(meminfo);
+    return line ? Number(line[1]) : undefined;
+  };
+  const total = kb("MemTotal");
+  const available = kb("MemAvailable");
+  const committed = kb("Committed_AS");
+  const current = /^(\d+)$/m.exec(section(CGROUP_CURRENT_MARK));
+  const max = /^(\d+|max)$/m.exec(section(CGROUP_MAX_MARK));
+  if (
+    total === undefined ||
+    available === undefined ||
+    committed === undefined ||
+    !current ||
+    !max
+  ) {
+    return undefined;
+  }
+  const totalMb = Math.floor(total / KB_PER_MB);
+  const committedMb = Math.ceil(committed / KB_PER_MB);
+  const cgroupCurrentMb = Math.ceil(Number(current[1]) / BYTES_PER_MB);
+  const cgroupMaxMb =
+    max[1] === "max" ? undefined : Math.floor(Number(max[1]) / BYTES_PER_MB);
+  const limitMb = cgroupMaxMb ?? totalMb;
+  const usedMb = Math.max(committedMb, cgroupCurrentMb);
+  return {
+    totalMb,
+    availableMb: Math.floor(available / KB_PER_MB),
+    committedMb,
+    cgroupCurrentMb,
+    ...(cgroupMaxMb === undefined ? {} : { cgroupMaxMb }),
+    limitMb,
+    usedMb,
+    leftMb: limitMb - usedMb,
+  };
+}
+
+/**
+ * The sprite's committed memory (see `Committed`); undefined when the exec fails or a figure can't be
+ * read. Throws when the sprite can't answer.
+ */
+export async function readCommitted(
+  ops: SpriteOps,
+  spriteName: string,
+): Promise<Committed | undefined> {
+  const out = await execInSprite(
+    ops,
+    spriteName,
+    ["bash", "-c", COMMITTED_SCRIPT],
+    { op: "meminfo" },
+  );
+  return out.exitCode === 0 ? parseCommitted(out.stdout) : undefined;
 }
 
 // the lines the kernel logs when it kills a process for memory

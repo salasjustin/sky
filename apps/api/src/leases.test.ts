@@ -382,6 +382,125 @@ test("a v1 sprite under the floor is refused on the first read, with no second o
   expect(wire.sessions).toHaveLength(0);
 });
 
+// what `sky-v2-test`, an idle 16 GB v2 sprite, printed: `free -m` all but full, its processes nearly idle
+const MEASURED_FREE = `               total        used        free      shared  buff/cache   available
+Mem:           16015       15000         643           3         723        1015
+Swap:              0           0           0
+`;
+const committedOutput = (committedKb: number) =>
+  `== meminfo
+MemTotal:       16400128 kB
+MemAvailable:    5239856 kB
+Committed_AS:     ${committedKb} kB
+== memory.current
+41029632
+== memory.max
+max
+`;
+
+/** `free -m` prints the measured reading, and the committed read `committed` (a nonzero exit when undefined). */
+const measuredSprite = (committed: string | undefined) => {
+  const exec = wire.exec;
+  const reads = { free: 0, committed: 0 };
+  wire.exec = (argv, sprite) => {
+    if (argv[0] === "free") {
+      reads.free++;
+      return { exitCode: 0, stdout: MEASURED_FREE };
+    }
+    if (argv[0] === "bash" && argv[2]?.includes("== meminfo")) {
+      reads.committed++;
+      return committed === undefined
+        ? { exitCode: 1, stderr: "cat: /proc/meminfo: Permission denied\n" }
+        : { exitCode: 0, stdout: committed };
+    }
+    return exec(argv, sprite);
+  };
+  return reads;
+};
+
+const failureOf = (runId: RunId) =>
+  (
+    db.$client
+      .prepare(
+        "select json_extract(payload, '$.error') as error from events where run_id = ? and type = 'run.failed'",
+      )
+      .get(runId) as { error: string } | undefined
+  )?.error;
+
+const failed = (runId: RunId) =>
+  vi.waitFor(() =>
+    expect(
+      db.$client.prepare("select status from runs where id = ?").get(runId),
+    ).toEqual({ status: "failed" }),
+  );
+
+test("a v2 sprite whose free -m is under the floor but whose processes committed 427 MB with no cgroup limit launches, logging both figures", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  const reads = measuredSprite(committedOutput(427_328));
+  const { run } = await launch(envId);
+  await sessionOpened();
+  expect(reads).toEqual({ free: 1, committed: 1 });
+  expect(logs).toContain(
+    `launching ${run.id}: ${sprite} has 1015 MB of memory available (of 16015 MB) by free -m, below the 1024 MB floor, but 15597 MB left by what it has committed (418 MB of 16015 MB); launching`,
+  );
+});
+
+test("a v2 sprite under the floor by free -m and by what it has committed is refused, the message naming both", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  // 16,015 MB less 15,137 MB committed leaves 878 MB
+  const reads = measuredSprite(committedOutput(15_500_000));
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toContain(
+    `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB) and 878 MB left by what it has committed (15137 MB of 16015 MB), both below the 1024 MB floor`,
+  );
+  expect(reads.committed).toBeGreaterThan(1);
+  expect(wire.sessions).toHaveLength(0);
+});
+
+test("a v2 sprite whose committed memory can't be read falls back to free -m and is refused as before", async () => {
+  const { envId, sprite } = readyEnv("v2");
+  const reads = measuredSprite(undefined);
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toContain(
+    `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB), below the 1024 MB floor;`,
+  );
+  expect(reads.committed).toBeGreaterThan(0);
+});
+
+test("a v2 sprite whose committed read is unrecognised also falls back to free -m", async () => {
+  const { envId } = readyEnv("v2");
+  measuredSprite("== meminfo\n== memory.current\n== memory.max\n");
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toMatch(
+    /sprite_low_memory: sprite \S+ has 1015 MB of memory available \(of 16015 MB\), below the 1024 MB floor;/,
+  );
+});
+
+test("a v2 sprite where neither free -m nor the committed figures can be read launches", async () => {
+  const { envId } = readyEnv("v2");
+  const exec = wire.exec;
+  wire.exec = (argv, sprite) =>
+    argv[0] === "free" || argv[2]?.includes("== meminfo")
+      ? { exitCode: 1 }
+      : exec(argv, sprite);
+  await launch(envId);
+  await sessionOpened();
+});
+
+test("a v1 sprite under the floor is refused by free -m alone, as before, with no committed read", async () => {
+  const { envId, sprite } = readyEnv("v1");
+  const reads = measuredSprite(committedOutput(427_328));
+  const { run } = await launch(envId);
+  await failed(run.id);
+  expect(failureOf(run.id)).toContain(
+    `sprite_low_memory: sprite ${sprite} has 1015 MB of memory available (of 16015 MB), below the 1024 MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
+  );
+  expect(reads).toEqual({ free: 1, committed: 0 });
+});
+
 test("a v2 runner is started under setsid nohup inside the session, a v1 runner as before", async () => {
   const v2 = readyEnv("v2");
   const v1 = readyEnv("v1");

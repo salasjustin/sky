@@ -79,7 +79,7 @@ import { open, runLaunchAad, seal } from "./crypto.js";
 import { mintId } from "./ids.js";
 import { LEASE_MS } from "./leases.js";
 import { liveEvents } from "./live-events.js";
-import { readMemory } from "./memory.js";
+import { readCommitted, readMemory } from "./memory.js";
 import {
   AgyInstallError,
   CodexInstallError,
@@ -847,9 +847,10 @@ export function createLauncher({
   /**
    * Refuses a launch on a sprite with less than the configured floor of memory available: a runner
    * started there is killed mid-build, and the work since its last commit with it. A sprite whose
-   * memory can't be read is launched on, as the floor is a guard, not a gate. A v2 sprite just woken
-   * reports little memory for a while with nothing holding it, so there a figure under the floor is
-   * read again every `memoryRereadMs` for up to `memoryRereadWindowMs`, and refuses only if it stays under.
+   * memory can't be read is launched on, as the floor is a guard, not a gate. On a v2 sprite `free -m`
+   * under the floor refuses only when what its processes have committed is under it too (see
+   * `lowMemory`), and a sprite still low then, as one in a cold wake can be, is read again every
+   * `memoryRereadMs` for up to `memoryRereadWindowMs`, and refuses only if it stays under.
    */
   async function checkMemory(
     launch: Launch,
@@ -916,12 +917,40 @@ export function createLauncher({
       );
       return undefined;
     }
-    if (memory.availableMb < floorMb) {
+    if (memory.availableMb >= floorMb) return undefined;
+    const freeLow = `${memory.availableMb} MB of memory available (of ${memory.totalMb} MB)`;
+    const retry =
+      "wait for a run on it to finish or lower the environment's concurrency, then retry";
+    if (spriteVersionOf(launch.spriteName) !== "v2") {
       return new LowMemoryError(
-        `sprite_low_memory: sprite ${launch.spriteName} has ${memory.availableMb} MB of memory available (of ${memory.totalMb} MB), below the ${floorMb} MB floor; wait for a run on it to finish or lower the environment's concurrency, then retry`,
+        `sprite_low_memory: sprite ${launch.spriteName} has ${freeLow}, below the ${floorMb} MB floor; ${retry}`,
       );
     }
-    return undefined;
+    // the platform manages a v2 sprite's memory, and `free -m` can read it nearly full while its
+    // processes have committed a few hundred MB: refuse only when what they committed agrees
+    const committed = await readCommitted(sprites, launch.spriteName).catch(
+      (err: unknown) => {
+        log(
+          `launching ${launch.runId}: reading the committed memory of ${launch.spriteName} failed: ${err}`,
+        );
+        return undefined;
+      },
+    );
+    if (!committed) {
+      return new LowMemoryError(
+        `sprite_low_memory: sprite ${launch.spriteName} has ${freeLow}, below the ${floorMb} MB floor; ${retry}`,
+      );
+    }
+    const committedLeft = `${committed.leftMb} MB left by what it has committed (${committed.usedMb} MB of ${committed.limitMb} MB)`;
+    if (committed.leftMb >= floorMb) {
+      log(
+        `launching ${launch.runId}: ${launch.spriteName} has ${freeLow} by free -m, below the ${floorMb} MB floor, but ${committedLeft}; launching`,
+      );
+      return undefined;
+    }
+    return new LowMemoryError(
+      `sprite_low_memory: sprite ${launch.spriteName} has ${freeLow} and ${committedLeft}, both below the ${floorMb} MB floor; ${retry}`,
+    );
   }
 
   /**
