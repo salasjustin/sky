@@ -439,6 +439,35 @@ test.each([
   },
 );
 
+test("the lock note tells the agent not to remove a `.lock` file itself", () => {
+  expect(LOCK_NOTE).toMatch(
+    /Don't remove a `\.lock` file yourself, even when git says it exists/,
+  );
+});
+
+test.each([
+  ["continues another GitHub branch", "feature/login", false],
+  ["was started on its own branch", "claude/agt_1", false],
+  ["was left on a branch it can't be moved off", "feature/login", true],
+])(
+  "a follow-up whose worktree %s still gets the lock note",
+  async (_, startBranch, strand) => {
+    const { cwd } = await prepare({}, {});
+    if (strand) {
+      // on another branch, with a change: the runner leaves it there
+      git(cwd, "switch", "-q", "-c", "elsewhere");
+      writeFileSync(join(cwd, "dirty.txt"), "uncommitted\n");
+    }
+    const lock = plantOldLock(cwd);
+    fakeProc.hidden(["git", "add"]);
+
+    const { lockNote } = await prepare({ startBranch }, {});
+
+    expect(existsSync(lock)).toBe(true);
+    expect(lockNote).toBe(LOCK_NOTE);
+  },
+);
+
 test("two locks left to live processes make one note", async () => {
   const { cwd } = await prepare();
   const lock = plantOldLock(cwd);
@@ -1116,9 +1145,16 @@ test("a run whose commit meets a lock a process holds open fails with `commit fa
     failed?.type === "run.failed" ? String(failed.payload.error) : "";
   expect(error).toMatch(
     new RegExp(
-      `^commit failed: git refused 5 times over 0s for ${literal(lock)}, \\d+s old, in this agent's worktree gitdir; process 4242 \\(git commit\\) has it open, and Sky never removes a lock a process has open, however old: end it \\(kill 4242\\)`,
+      `^commit failed: git refused 5 times over 0s for ${literal(lock)}, \\d+s old, in this agent's worktree gitdir; process 4242 \\(git commit\\) has it open, and Sky never removes a lock a process has open, however old: end it \\(kill 4242\\), then launch a follow-up, whose start removes the lock\\. git said: .*Unable to create '${literal(lock)}': File exists`,
+      "s",
     ),
   );
+  // the operator's log has the lines too, at the start and at the commit's sweep
+  expect(
+    warnings.filter((line) =>
+      line.startsWith(`runner: left the git lock ${lock} `),
+    ),
+  ).toHaveLength(2);
   // nothing the run posted or logged carries the holder's arguments
   const everything = `${JSON.stringify(posted)}\n${warnings.join("\n")}`;
   for (const part of [

@@ -676,6 +676,8 @@ describe("runCodexSession", () => {
   let bin: string;
   let logFile: string;
   let events: RunnerEventPost[];
+  /** What the run wrote to its log. */
+  let logged: string[];
   /** The tool each wait was for, and the time it was given to be answered in, from when it was asked. */
   let waitLeft: { tool: string; leftMs: number }[];
   // the seal a run gets: starts the process as it is asked to, and records what it was asked
@@ -717,6 +719,7 @@ describe("runCodexSession", () => {
     chmodSync(bin, 0o755);
     logFile = join(root, "codex.log");
     events = [];
+    logged = [];
     waitLeft = [];
     spawned = [];
     seal = {
@@ -808,7 +811,7 @@ describe("runCodexSession", () => {
       post,
       awaitDecision,
       signal,
-      warn: () => {},
+      warn: (line) => logged.push(line),
       codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
       seal,
       bin,
@@ -943,7 +946,13 @@ describe("runCodexSession", () => {
     expect(String(failed[0]?.payload.error)).toMatch(
       /^commit failed: git refused 5 times over 0s for \S+index\.lock, \d+s old, in this agent's worktree gitdir; process 4242 \(git commit\) has it open/,
     );
-    const everything = JSON.stringify(events);
+    // the operator's log has the lines too, at the start and at the commit's sweep
+    expect(
+      logged.filter((line) =>
+        line.startsWith(`runner: left the git lock ${lock} `),
+      ),
+    ).toHaveLength(2);
+    const everything = `${JSON.stringify(events)}\n${logged.join("\n")}`;
     for (const part of [
       "extraHeader",
       "c2VjcmV0",

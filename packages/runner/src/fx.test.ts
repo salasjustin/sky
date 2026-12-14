@@ -1023,6 +1023,12 @@ describe("runFxSession", () => {
     expect(String(failed[0]?.payload.error)).toMatch(
       /^commit failed: git refused 5 times over 0s for \S+index\.lock, \d+s old, in this agent's worktree gitdir; process 4242 \(git commit\) has it open/,
     );
+    // the operator's log has the lines too, at the start and at the commit's sweep
+    expect(
+      warnings.filter((line) =>
+        line.startsWith(`runner: left the git lock ${lock} `),
+      ),
+    ).toHaveLength(2);
     const everything = `${JSON.stringify(events)}\n${warnings.join("\n")}`;
     for (const part of [
       "extraHeader",
