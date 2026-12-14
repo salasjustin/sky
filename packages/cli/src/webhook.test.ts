@@ -458,10 +458,13 @@ test("--help documents webhook deliveries and the list summary", async () => {
     "a script reads lastAttempt, failedStreak and failing from --json",
   );
   expect(text).toContain(
-    'A delivery dropped unsent ends "[last <status>,] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
+    'A delivery dropped without its next attempt ends "[last <status>,] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
   );
   expect(text).toContain(
-    "or when a delivery that had failed is dropped more than 6 hours after its event",
+    "or when a delivery that had failed is dropped more than 6 hours after its event; run.resumed, run.withdrawn, run.finished, run.stopped and run.failed are never dropped for age",
+  );
+  expect(text).toContain(
+    'or "... [last <error kind> (<error>)]" when its last attempt got no response',
   );
 });
 

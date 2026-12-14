@@ -26,11 +26,8 @@ import {
   gt,
   inArray,
   isNotNull,
-  isNull,
   lt,
   max,
-  notLike,
-  or,
   sql,
 } from "drizzle-orm";
 import { z } from "zod";
@@ -80,9 +77,9 @@ export function secretProblem(
 }
 
 /**
- * What a webhook's stored deliveries say about it; nothing before its first attempt. `lastAttempt`
- * passes over a delivery dropped as stale whose attempt got no status, and is absent when no other
- * has an attempt.
+ * What a webhook's stored deliveries say about it; nothing before its first attempt. `lastAttempt` is
+ * the newest attempt, whether or not its delivery was since dropped: a drop keeps that attempt's
+ * status and error, and `errorKind` reads the error past the drop's `stale:` reason.
  */
 function health(
   db: Db,
@@ -101,31 +98,12 @@ function health(
       and(
         eq(webhookDeliveries.webhookId, row.id),
         isNotNull(webhookDeliveries.lastAttemptAt),
-        // a dropped row is the receiver's last answer when its attempt got a status; one that got
-        // none is passed over, as its `stale:` error describes the drop, not the attempt
-        or(
-          isNull(webhookDeliveries.lastError),
-          notLike(webhookDeliveries.lastError, "stale:%"),
-          isNotNull(webhookDeliveries.lastStatus),
-        ),
       ),
     )
     .orderBy(desc(webhookDeliveries.lastAttemptAt), desc(webhookDeliveries.id))
     .limit(1)
     .get();
-  const attempted =
-    last?.at ||
-    db
-      .select({ id: webhookDeliveries.id })
-      .from(webhookDeliveries)
-      .where(
-        and(
-          eq(webhookDeliveries.webhookId, row.id),
-          isNotNull(webhookDeliveries.lastAttemptAt),
-        ),
-      )
-      .get();
-  if (!attempted) return failing;
+  if (!last?.at) return failing;
   const delivered = db
     .select({ at: max(webhookDeliveries.lastAttemptAt) })
     .from(webhookDeliveries)
@@ -149,17 +127,12 @@ function health(
     )
     .get();
   return {
-    // absent when every attempted delivery was since dropped with no status; the streak still counts them
-    ...(last?.at
-      ? {
-          lastAttempt: {
-            at: last.at,
-            status: last.status,
-            error: last.status === null ? errorKind(last.error) : null,
-            attempt: last.attempt,
-          },
-        }
-      : {}),
+    lastAttempt: {
+      at: last.at,
+      status: last.status,
+      error: last.status === null ? errorKind(last.error) : null,
+      attempt: last.attempt,
+    },
     failedStreak: streak?.n ?? 0,
     ...failing,
   };

@@ -39,10 +39,12 @@ const TIMEOUT_MS = 30_000;
 const MAX_ATTEMPTS = 30;
 const FIRST_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 3_600_000;
-// A delivery whose event is older than this is dropped unsent, whatever its attempts left; one of
-// `NEVER_STALE` is exempt. The backoff makes 13 to 16 attempts inside it (14 without jitter, the last
-// five an hour apart), and the next comes due past it and drops. So a receiver back from an outage of a
-// few hours still gets every event, within an hour of recovering; one down longer catches up from
+// A delivery whose event is older than this is dropped without its next attempt, whatever its
+// attempts left; one of `NEVER_STALE` is exempt. A delivery first tried as its event happens gets 13
+// to 16 attempts inside it (14 without jitter, the last ones an hour apart); one a backlog holds up
+// gets fewer, as few as none. The next attempt comes due past the cap and drops, about an hour past it
+// at most, since hourly retries are jittered 0.8 to 1.2. So a receiver back from an outage of a few
+// hours still gets every event, within about an hour of recovering; one down longer catches up from
 // `GET /v1/events` instead of being woken for each of up to a day of stale events. Under a day, so it
 // ends a delivery before the 30th attempt would.
 const MAX_AGE_MS = 6 * 3_600_000;
@@ -233,13 +235,25 @@ const errorKinds: [RegExp, DeliveryErrorKind][] = [
 export const isStale = (error: string | null) =>
   error?.startsWith("stale:") ?? false;
 
+/** What joins a drop's `stale: <why>` to the error its last attempt kept, if it kept one. */
+const KEPT_ERROR = "; last: ";
+
 /**
- * The kind of a stored `last_error`, read from the text `describeError` wrote; null for no error, and
- * for a stale drop's: that is no failed attempt, and the `stale:` text says what it is instead.
+ * The kind of a stored `last_error`, read from the text `describeError` wrote; null for no error.
+ * A drop's `stale: <why>; last: <error>` is classified by the kept error after the first `; last: `
+ * alone, so the why (a closed request's id among it) never reaches the patterns; that is the kind a
+ * dropped delivery shows on its webhook's summary and deliveries page. A drop that kept no error,
+ * a bare `stale: <why>`, has no kind.
  */
 export function errorKind(error: string | null): DeliveryErrorKind | null {
-  if (error === null || isStale(error)) return null;
-  return errorKinds.find(([pattern]) => pattern.test(error))?.[1] ?? "other";
+  if (error === null) return null;
+  let text = error;
+  if (isStale(error)) {
+    const at = error.indexOf(KEPT_ERROR);
+    if (at === -1) return null;
+    text = error.slice(at + KEPT_ERROR.length);
+  }
+  return errorKinds.find(([pattern]) => pattern.test(text))?.[1] ?? "other";
 }
 
 export type Dispatcher = ReturnType<typeof createDispatcher>;
@@ -454,7 +468,7 @@ export function createDispatcher({
           // the reason first, so a cut to the CHECK's length falls on the kept error
           lastError: (row.lastError === null
             ? reason
-            : `${reason}; last: ${row.lastError}`
+            : `${reason}${KEPT_ERROR}${row.lastError}`
           ).slice(0, MAX_ERROR_LENGTH),
         })
         .where(eq(webhookDeliveries.id, row.id))
