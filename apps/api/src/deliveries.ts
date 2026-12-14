@@ -408,8 +408,10 @@ export function createDispatcher({
    */
   function remember(write: WarnedWrite) {
     if (!write) return;
+    // measured from now: a held give-up's write carries its key's old window start
+    const t = now().getTime();
     for (const [key, entry] of warned) {
-      if (write.at - entry.at >= WARN_WINDOW_MS && entry.held === 0)
+      if (t - entry.at >= WARN_WINDOW_MS && entry.held === 0)
         warned.delete(key);
     }
     warned.set(write.key, { at: write.at, held: write.held });
@@ -539,12 +541,16 @@ export function createDispatcher({
    * through; one of a type with no traffic since the receiver recovered still gives up, as that event
    * was lost. A closed `run.waiting` with a failed attempt behind it means the request's notification
    * never arrived, except when that attempt got a 429: the receiver answered and asked for time, and
-   * the request closed inside the hold, so that drop is no give-up. An aged-out drop gives up whatever
-   * its last status. A give-up warns the run, and sets `failing` only when the webhook has delivered
-   * nothing of any type since the attempt: `failing` means nothing has gone through since a give-up,
-   * as a delivery of any type clears it. So a receiver that takes one type and rejects another is
-   * warned about the rejected one but not flagged, and the warning, naming the event and its type, is
-   * the record. A drop with no attempt behind it says nothing about the receiver.
+   * the request closed inside the hold, so that drop is no give-up. The exemption reads the row's own
+   * last attempt, so a row whose last attempt got a 503 and then sat behind another row's
+   * webhook-wide 429 hold still gives up, and flags. An aged-out drop gives up whatever its last
+   * status. A give-up warns the run, and sets `failing` only when the webhook has delivered nothing of
+   * any type since the row's last attempt: `failing` means nothing has gone through since a give-up,
+   * as a delivery of any type clears it. A give-up whose rejected type had a delivery of another type
+   * land between its last attempt and its drop is therefore warned about but not flagged, and the
+   * warning, naming the event and its type, is the record. A give-up on a `runner.warning` delivery
+   * always flags, because no warning can be sent about it. A drop with no attempt behind it says
+   * nothing about the receiver.
    */
   function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
     let givingUp = false;
@@ -579,7 +585,10 @@ export function createDispatcher({
             cause: aged
               ? `its event aged past ${maxAgeMs / 3_600_000}h`
               : "its request closed",
-            flag: !deliveredSince(tx, row, row.lastAttemptAt),
+            // a runner.warning give-up gets no warning, so the flag is its only signal
+            flag:
+              row.event.type === "runner.warning" ||
+              !deliveredSince(tx, row, row.lastAttemptAt),
           },
         );
       }
@@ -742,12 +751,17 @@ export function createDispatcher({
         .map((s) => attempt(s.row).catch((err: unknown) => thrown.push(err))),
     );
     // each drop is tried, so one that throws leaves the others done; it stays pending, to be judged
-    // again next batch, and its error joins the sends' behind them
+    // again next batch, and its error is logged here, as the batch rethrows only the first error and
+    // a send's comes before it. A drop that threw every time would be selected first at every tick,
+    // so each drain would stop after its first batch; no input is known to make one throw like that
     for (const { row, stale: why } of stale) {
       if (!why) continue;
       try {
         drop(row, why);
       } catch (err) {
+        log(
+          `webhook ${row.webhookId} evt_${row.event.id}: dropping it failed: ${err}`,
+        );
         thrown.push(err);
       }
     }

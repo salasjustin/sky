@@ -76,14 +76,17 @@ export const Webhook = z.object({
   /** the newest attempt; absent until the webhook has had one */
   lastAttempt: WebhookLastAttempt.optional(),
   /**
-   * deliveries in a row, since the last delivered one, that ended failed or are retrying after a
-   * failed attempt; absent until the webhook has had an attempt
+   * deliveries in a row, since the last delivered one, with a failed attempt behind them, whether they
+   * ended failed or are still retrying; one dropped before any attempt is not counted. Absent until
+   * the webhook has had an attempt
    */
   failedStreak: z.int().min(0).optional(),
   /**
-   * true once a delivery gave up and set it, until the webhook's next delivered one; absent otherwise.
-   * A give-up after the 30th attempt or at once when refused always sets it; a dropped delivery's
-   * give-up sets it only when nothing of any type was delivered since its last attempt
+   * true from a give-up that flags until the webhook's next delivered one; absent otherwise. A give-up
+   * after the 30th attempt or at once when refused always flags. A dropped delivery's give-up flags
+   * when nothing of any type was delivered since its last attempt; a drop whose request closed after
+   * that attempt got a 429 is no give-up at all; and a `runner.warning` delivery's give-up always
+   * flags, because no warning can be sent about it
    */
   failing: z.literal(true).optional(),
 });
