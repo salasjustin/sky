@@ -324,27 +324,36 @@ function failureOf(
 /** How many entries of a Sprites 1 service log the port wait asks for, from its end (the SDK's `lines`). */
 const V1_LOG_READ_LINES = 200;
 /**
- * The margin of a service log read the sprite cut, in the read's own entries: a multi-line secret the cut
- * splits (a PEM key printed a line at a time is an entry a line) leaves its remaining entries at the read's
- * start, and the tail never starts before the end of this many. 160 covers a key past `REDACTION_MARGIN`
- * characters, and leaves the last 40 entries of a Sprites 1 read to show.
+ * The margin of a Sprites 1 service log read the sprite cut, in the read's own entries: its entries are
+ * lines, so a multi-line secret the cut splits (a PEM key printed a line at a time) leaves its remaining
+ * entries at the read's start, and the tail never starts before the end of this many. 160 covers a key
+ * past `REDACTION_MARGIN` characters, and leaves the last 40 entries to show. Sprites 2 entries are raw
+ * chunks of output, so a count of them sizes nothing; a v2 read's margin is in characters (`chars`).
  */
 const LOG_MARGIN_ENTRIES = 160;
 
 /**
  * How output was cut before Sky read it, which sets where its margin ends: `bytes` for a log's tail that
- * `tail -c` kept on the sprite, whose margin is its first `REDACTION_MARGIN` bytes; or, for a service log
- * the sprite cut to its last entries, the offset in the output where the read's first `LOG_MARGIN_ENTRIES`
- * entries end, measured as the read was put together.
+ * `tail -c` kept on the sprite, whose margin is its first `REDACTION_MARGIN` bytes; `chars` for a Sprites 2
+ * service log read whose head may be missing, whose margin is its first `REDACTION_MARGIN` characters; or,
+ * for a Sprites 1 service log the sprite cut to its last entries, the offset in the output where the
+ * read's first `LOG_MARGIN_ENTRIES` entries end, measured as the read was put together.
  */
-export type PriorCut = "bytes" | { marginEnd: number };
+export type PriorCut = "bytes" | "chars" | { marginEnd: number };
 
 /**
  * A service log read's text, from its entries in the order the sprite sent them (each one's output, or
- * `undefined` for an entry that isn't output, such as `started` or `exit`), joined with `separator`; and,
- * when the sprite cut the read, where its first `LOG_MARGIN_ENTRIES` entries end in that text. Every entry
- * counts toward the margin, as the sprite counts it toward the read, and the end is recorded as the text is
- * built rather than worked out from it afterwards.
+ * `undefined` for an entry that isn't output, such as `started` or `exit`); and, when the sprite cut the
+ * read, where its first `LOG_MARGIN_ENTRIES` entries end in that text. Every entry counts toward the margin,
+ * as the sprite counts it toward the read, and the end is recorded as the text is built rather than worked
+ * out from it afterwards.
+ *
+ * The entries are joined as they came when any of them holds a newline: the stream then carries its own,
+ * an entry can be a chunk that ends mid-line, and a newline Sky put after it would split the line and any
+ * secret across it. Only when none holds one are the entries lines with their newline taken off, and
+ * `separator` goes between them. A read is classed as a whole, not boundary by boundary: a chunk that ends
+ * mid-line and a line without its newline look the same. The one read this can't tell is a chunked one
+ * with no newline in it at all, a single long line, which gets `separator` between its chunks.
  */
 export function logRead(
   entries: readonly (string | undefined)[],
@@ -353,11 +362,15 @@ export function logRead(
 ): { text: string; priorCut?: PriorCut } {
   const parts: string[] = [];
   let length = 0;
-  // where the first output past the margin's entries starts, the separator before it included
+  // nothing goes between entries that carry their own newlines
+  const between = entries.some((entry) => entry?.includes("\n"))
+    ? ""
+    : separator;
+  // where the first output past the margin's entries starts, the separator actually put before it included
   let marginEnd: number | undefined;
   for (const [i, entry] of entries.entries()) {
     if (entry === undefined) continue;
-    const before = parts.length > 0 ? separator : "";
+    const before = parts.length > 0 ? between : "";
     if (i >= LOG_MARGIN_ENTRIES && marginEnd === undefined) {
       marginEnd = length + before.length;
     }
@@ -367,6 +380,21 @@ export function logRead(
   return {
     text: parts.join(""),
     priorCut: cut ? { marginEnd: marginEnd ?? length } : undefined,
+  };
+}
+
+/**
+ * A Sprites 2 service log read's text, its entries joined as `logRead` joins them, and, when its head may
+ * be missing (`v2ServiceLogs`' `cut`), a margin of its first `REDACTION_MARGIN` characters: the entries are
+ * raw chunks, so the margin is sized in what a split secret is made of, not in entries.
+ */
+export function v2LogRead(read: { entries: string[]; cut: boolean }): {
+  text: string;
+  priorCut?: PriorCut;
+} {
+  return {
+    text: logRead(read.entries, false, "\n").text,
+    priorCut: read.cut ? "chars" : undefined,
   };
 }
 
@@ -412,9 +440,11 @@ export const redactedTail = (
   const priorEnd =
     priorCut === "bytes"
       ? charsCoveringBytes(text, REDACTION_MARGIN)
-      : priorCut
-        ? Math.max(0, priorCut.marginEnd - leading)
-        : 0;
+      : priorCut === "chars"
+        ? REDACTION_MARGIN
+        : priorCut
+          ? Math.max(0, priorCut.marginEnd - leading)
+          : 0;
   const margin = Math.min(
     window.length,
     Math.max(dropped > 0 ? REDACTION_MARGIN : 0, priorEnd - dropped),
@@ -555,14 +585,9 @@ export function createPreviews({
       spriteName,
       { op: "service-logs", known },
       async (signal) => {
-        const { lines, cut } = await v2ServiceLogs(
-          sprites,
-          spriteName,
-          service,
-          signal,
-          known,
+        return v2LogRead(
+          await v2ServiceLogs(sprites, spriteName, service, signal, known),
         );
-        return logRead(lines, cut, "\n");
       },
     ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
     // redacted before it is cut, so a secret across the cut leaves no fragment
@@ -570,9 +595,9 @@ export function createPreviews({
       typeof runtime?.error === "string" && runtime.error
         ? ` (${cut(redact(runtime.error, known), V2_ERROR_MAX)})`
         : "";
-    const tail = output.text.trim()
-      ? `: ${redactedTail(output.text, known, output.priorCut)}`
-      : "";
+    // a cut read can be all margin, and then shows nothing, not an empty tail after a colon
+    const shown = redactedTail(output.text, known, output.priorCut);
+    const tail = shown ? `: ${shown}` : "";
     const failure = redact(
       `${service} ${status === "missing" ? "was gone" : `was ${status}`} within ${WATCH} of starting${reason}${tail}`,
       known,
@@ -791,16 +816,17 @@ export function createPreviews({
       s.spriteName,
       { op: "service-logs", known: s.known },
       async (signal): Promise<{ text: string; priorCut?: PriorCut }> => {
-        // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` lines
+        // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` entries
         if (spriteVersionOf(s.spriteName) === "v2") {
-          const { lines, cut } = await v2ServiceLogs(
-            sprites,
-            s.spriteName,
-            PREVIEW_APP_SERVICE,
-            signal,
-            s.known,
+          return v2LogRead(
+            await v2ServiceLogs(
+              sprites,
+              s.spriteName,
+              PREVIEW_APP_SERVICE,
+              signal,
+              s.known,
+            ),
           );
-          return logRead(lines, cut, "\n");
         }
         const stream = await clientFor(sprites, s.spriteName)
           .sprite(s.spriteName)

@@ -2760,57 +2760,148 @@ const interleaved = (count: number) =>
         },
   );
 
-test.each([
-  ["stops in the watch", "watch"],
-  ["never listens", "port"],
-] as const)(
-  "a Sprites 2 app that %s, its log read cut through a key, shows none of the key",
-  async (_, path) => {
-    const { envId } = readyV2Env();
-    const agentId = seedAgent(envId);
-    const { lines, key } = pemLines();
-    seedSecret(envId, "DEPLOY_KEY", key);
-    // each event carries 5,000 characters of JSON beside its line, so the read's last 1 MiB of NDJSON holds
-    // about 200 events: it starts inside the key, and their lines are far shorter than the window, so only
-    // the read's own cut can keep the key's lines left in it out
+// the secret item 1 and 2's v2 reads plant, and the two halves a read can hold of it
+const V2_SECRET = "q7Zr2mK9vX-preview-secret-value";
+const v2LogEvent = (data: string, pad = 0) =>
+  JSON.stringify({
+    type: "log",
+    data,
+    ...(pad ? { pad: "p".repeat(pad) } : {}),
+  });
+
+/**
+ * A Sprites 2 preview whose app stops in the watch or never listens, its log route answering `reply`, and the
+ * failed start's detail split into what it says happened and what it shows of the log (`null` for nothing).
+ */
+async function v2FailureShows(path: "watch" | "port", reply: string) {
+  const { envId } = readyV2Env();
+  const agentId = seedAgent(envId);
+  seedSecret(envId, "DEPLOY_KEY", pemLines().key);
+  seedSecret(envId, "API_SECRET", V2_SECRET);
+  server.use(
+    http.get(
+      `https://api.sprites.dev/v1/sprites/:name/services/${PREVIEW_APP_SERVICE}/logs`,
+      () => new HttpResponse(reply),
+    ),
+  );
+  if (path === "port") appUp = false;
+  else {
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE ? { running: false } : { running: true };
+  }
+  await startedBuilding(agentId, {
+    build: "none",
+    start: "pnpm start",
+    port: 5173,
+  });
+  await reaches(agentId, "failed");
+  const detail = rowOf(agentId)?.detail ?? "";
+  const how =
+    path === "port"
+      ? "the app didn't listen on port 5173 within 0.4s of starting"
+      : `${PREVIEW_APP_SERVICE} was stopped within 2s of starting`;
+  expect(detail.startsWith(how)).toBe(true);
+  const body = JSON.stringify(await (await state(agentId)).json());
+  return {
+    shown: detail === how ? null : detail.slice(`${how}: `.length),
+    everywhere: [detail, body, logs.join("\n")].join("\n"),
+  };
+}
+
+test.each(["watch", "port"] as const)(
+  "a Sprites 2 %s read capped through a multi-line key shows none of it: the read's character margin holds it",
+  async (path) => {
+    const { lines } = pemLines();
+    // each event carries 5,000 characters of JSON beside its line, so the read's last 1 MiB holds about 200
+    // events: it starts inside the key, and the lines it keeps sit inside its first 8,192 characters
     const ok = Array.from({ length: 200 }, (_, i) => `ok ${i}`);
-    const event = (data: string) =>
-      JSON.stringify({ type: "log", data, pad: "p".repeat(5_000) });
-    const reply = [...lines, ...ok].map(event).join("\n");
+    const reply = [...lines, ...ok]
+      .map((line) => v2LogEvent(line, 5_000))
+      .join("\n");
     // the cut lands inside the key's events: past the first, before the last
     const cutAt = reply.length - 1_048_576;
-    expect(cutAt).toBeGreaterThan(reply.indexOf(event(lines[1] ?? "")));
-    expect(cutAt).toBeLessThan(reply.indexOf(event(lines.at(-1) ?? "")));
-    server.use(
-      http.get(
-        `https://api.sprites.dev/v1/sprites/:name/services/${PREVIEW_APP_SERVICE}/logs`,
-        () => new HttpResponse(reply),
-      ),
+    expect(cutAt).toBeGreaterThan(
+      reply.indexOf(v2LogEvent(lines[1] ?? "", 5_000)),
     );
-    if (path === "port") appUp = false;
-    else {
-      wire.serviceRuntime = (_, service) =>
-        service === PREVIEW_APP_SERVICE
-          ? { running: false }
-          : { running: true };
-    }
-    await startedBuilding(agentId, {
-      build: "none",
-      start: "pnpm start",
-      port: 5173,
-    });
-    await reaches(agentId, "failed");
-    const detail = rowOf(agentId)?.detail ?? "";
-    // the read's margin of 160 entries holds the key's lines it kept, and some of the output after them
-    const shown = detail.slice(detail.indexOf(": ") + 2).split("\n");
-    expect(shown.length).toBeGreaterThan(0);
-    expect(shown.length).toBeLessThan(ok.length);
-    expect(shown).toEqual(ok.slice(-shown.length));
-    const body = JSON.stringify(await (await state(agentId)).json());
-    for (const seen of [detail, body, logs.join("\n")]) {
-      expect(seen).not.toContain("Qx7Kp");
-      expect(seen).not.toContain("PRIVATE KEY");
-    }
+    expect(cutAt).toBeLessThan(
+      reply.indexOf(v2LogEvent(lines.at(-1) ?? "", 5_000)),
+    );
+    const { shown, everywhere } = await v2FailureShows(path, reply);
+    expect(shown).toBeNull();
+    expect(everywhere).not.toContain("Qx7Kp");
+    expect(everywhere).not.toContain("PRIVATE KEY");
+  },
+  V2_TEST_MS,
+);
+
+test.each(["watch", "port"] as const)(
+  "a Sprites 2 %s read under the floor is whole: a crash at boot shows its one line",
+  async (path) => {
+    const { shown } = await v2FailureShows(
+      path,
+      v2LogEvent("Error: listen EADDRINUSE: address already in use :::5173\n"),
+    );
+    expect(shown).toBe(
+      "Error: listen EADDRINUSE: address already in use :::5173",
+    );
+  },
+  V2_TEST_MS,
+);
+
+test.each(["watch", "port"] as const)(
+  "a Sprites 2 %s read at the floor is cut: the back half of a secret at its head never shows",
+  async (path) => {
+    // a short log in a reply past 16,384 characters: the sprite's window may have dropped what came before,
+    // so the head, here a secret's back half that no redaction can match, sits in the read's margin
+    const head = `${V2_SECRET.slice(10)} as the token\n`;
+    const reply = [head, "starting\n", "crashed\n"]
+      .map((line) => v2LogEvent(line, 6_000))
+      .join("\n");
+    expect(reply.length).toBeGreaterThanOrEqual(16_384);
+    const { shown, everywhere } = await v2FailureShows(path, reply);
+    expect(shown).toBeNull();
+    expect(everywhere).not.toContain(V2_SECRET.slice(10));
+  },
+  V2_TEST_MS,
+);
+
+test.each(["watch", "port"] as const)(
+  "a Sprites 2 %s read of a chunk flood shows its last 1,500 characters, not nothing",
+  async (path) => {
+    // 140 chunks of 8 lines of about 1,000 characters each, near the 8,192 ceiling: Sky's cap keeps the last
+    // 1 MiB, about 128 chunks, fewer than an entry margin's 160 would need
+    const chunks = Array.from({ length: 140 }, (_, c) =>
+      Array.from(
+        { length: 8 },
+        (_, l) =>
+          `${String(c * 8 + l).padStart(5, "0")} ${"f".repeat(1_000)}\n`,
+      ).join(""),
+    );
+    const { shown } = await v2FailureShows(
+      path,
+      chunks.map((c) => v2LogEvent(c)).join("\n"),
+    );
+    expect(shown).toBe(chunks.join("").trim().slice(-1_500));
+  },
+  V2_TEST_MS,
+);
+
+test.each(["watch", "port"] as const)(
+  "a Sprites 2 %s read with a secret split across two entries shows it redacted, the line read whole",
+  async (path) => {
+    // the prefix ends one entry and the rest starts the next, as a paused write arrives
+    const { shown, everywhere } = await v2FailureShows(
+      path,
+      [
+        "booting\n",
+        `connecting with ${V2_SECRET.slice(0, 6)}`,
+        `${V2_SECRET.slice(6)} as the token\n`,
+      ]
+        .map((data) => v2LogEvent(data))
+        .join("\n"),
+    );
+    expect(shown).toBe("booting\nconnecting with [redacted] as the token");
+    expect(everywhere).not.toContain(V2_SECRET.slice(6));
   },
   V2_TEST_MS,
 );

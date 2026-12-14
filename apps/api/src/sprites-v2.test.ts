@@ -641,11 +641,11 @@ test("a v2 runtime's own status string is redacted, then cut to 64 characters wi
   expect(v2ServiceStatus({ state: "x".repeat(64) })).toBe("x".repeat(64));
 });
 
-test("a v2 service's log is its log lines joined, one per line; an error event under a 200 throws", async () => {
+test("a v2 service's log is its entries as the sprite sent them, newlines kept; an error event under a 200 throws", async () => {
   wire.sprites.add(v2);
   wire.serviceLogs = () => ["first\n", "second", "third\n"];
   expect(await v2ServiceLogs(opsFor(), v2, "web", never)).toEqual({
-    lines: ["first", "second", "third"],
+    entries: ["first\n", "second", "third\n"],
     cut: false,
   });
   server.use(
@@ -706,7 +706,12 @@ test("a v2 log read parses only the lines in its last 1 MiB of NDJSON, dropping 
     ...Array.from({ length: 12_000 }, (_, i) => `line ${i} ${"z".repeat(90)}`),
   ];
   wire.serviceLogs = () => lines;
-  const { lines: read, cut } = await v2ServiceLogs(opsFor(), v2, "web", never);
+  const { entries: read, cut } = await v2ServiceLogs(
+    opsFor(),
+    v2,
+    "web",
+    never,
+  );
   expect(cut).toBe(true);
   expect(read).not.toContain("FIRST-LINE");
   expect(read.at(-1)).toBe(`line 11999 ${"z".repeat(90)}`);
@@ -715,18 +720,32 @@ test("a v2 log read parses only the lines in its last 1 MiB of NDJSON, dropping 
   expect(read.length).toBeLessThan(lines.length);
 });
 
-test("a v2 log read says when it cut, whatever the lines hold, and not when it didn't", async () => {
+test("a v2 log read is cut when Sky's cap cut it, or when its reply reaches the floor, and whole under the floor", async () => {
   wire.sprites.add(v2);
-  // one-character lines: the most JSON around the least output
+  // one-character lines: the most JSON around the least output, past Sky's 1 MiB cap
   wire.serviceLogs = () => Array.from({ length: 30_000 }, () => "x");
-  const cut = await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never);
-  expect(cut.cut).toBe(true);
-  expect(cut.lines.length).toBeLessThan(30_000);
-  wire.serviceLogs = () => Array.from({ length: 100 }, () => "x");
-  expect(await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never)).toEqual({
-    lines: Array.from({ length: 100 }, () => "x"),
-    cut: false,
-  });
+  const capped = await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never);
+  expect(capped.cut).toBe(true);
+  expect(capped.entries.length).toBeLessThan(30_000);
+  // a reply of exactly `size` characters, counted over every event in it: a `started` event and one log line
+  const reply = (size: number) => {
+    const started = JSON.stringify({ type: "started" });
+    const empty = JSON.stringify({ type: "log", data: "" });
+    const data = "d".repeat(size - started.length - 1 - empty.length);
+    return `${started}\n${JSON.stringify({ type: "log", data })}`;
+  };
+  for (const [size, cut] of [
+    [16_383, false],
+    [16_384, true],
+  ] as const) {
+    const body = reply(size);
+    expect(body).toHaveLength(size);
+    server.use(http.get(`${SERVICES}/web/logs`, () => new HttpResponse(body)));
+    const read = await v2ServiceLogs(opsFor(), v2, "web", never);
+    expect(read.cut).toBe(cut);
+    // under Sky's own cap, nothing of the reply is dropped either way
+    expect(read.entries).toHaveLength(1);
+  }
 });
 
 test("a v2 log line that isn't valid JSON is skipped and counted, by its position, and the rest still reads", async () => {
@@ -751,7 +770,7 @@ test("a v2 log line that isn't valid JSON is skipped and counted, by its positio
     ),
   );
   expect(await v2ServiceLogs(ops, v2, "web", never)).toEqual({
-    lines: ["one", "two", "three"],
+    entries: ["one", "two", "three"],
     cut: false,
   });
   // the first bad line is the read's second, after the first line's bytes and its newline
@@ -898,7 +917,7 @@ test("a malformed v2 log line's position is counted in bytes, past a line that i
     ),
   );
   expect(await v2ServiceLogs(ops, v2, "web", never)).toEqual({
-    lines: ["日本語のログ"],
+    entries: ["日本語のログ"],
     cut: false,
   });
   expect(logged).toContain(
@@ -906,7 +925,7 @@ test("a malformed v2 log line's position is counted in bytes, past a line that i
   );
 });
 
-test("a v2 log read of exactly 1 MiB is whole, and one a character longer is cut", async () => {
+test("a v2 log read of exactly 1 MiB keeps all of it, and one a character longer drops its first line", async () => {
   wire.sprites.add(v2);
   const rest = Array.from({ length: 100 }, (_, i) =>
     JSON.stringify({ type: "log", data: `l${i}` }),
@@ -916,7 +935,7 @@ test("a v2 log read of exactly 1 MiB is whole, and one a character longer is cut
     "h".repeat(
       size - rest.length - 1 - JSON.stringify({ type: "log", data: "" }).length,
     );
-  for (const [size, cut] of [
+  for (const [size, capped] of [
     [1_048_576, false],
     [1_048_577, true],
   ] as const) {
@@ -924,9 +943,10 @@ test("a v2 log read of exactly 1 MiB is whole, and one a character longer is cut
     expect(body).toHaveLength(size);
     server.use(http.get(`${SERVICES}/web/logs`, () => new HttpResponse(body)));
     const read = await v2ServiceLogs(opsFor(), v2, "web", never);
-    expect(read.cut).toBe(cut);
-    // a cut read drops its first line, which the cut went through
-    expect(read.lines[0]).toBe(cut ? "l0" : padFor(size));
-    expect(read.lines.at(-1)).toBe("l99");
+    // both are past the floor, so both read as cut; Sky's own cap shows in the line it dropped, which the
+    // cut went through
+    expect(read.cut).toBe(true);
+    expect(read.entries[0]).toBe(capped ? "l0" : padFor(size));
+    expect(read.entries.at(-1)).toBe("l99");
   }
 });

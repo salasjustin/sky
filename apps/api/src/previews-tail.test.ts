@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { logRead, redactedTail } from "./previews.js";
+import { logRead, redactedTail, v2LogRead } from "./previews.js";
 import { redact, redactAt } from "./redact.js";
 
 // the real `redact` and `redactAt`, watched, so a test can see what each was given
@@ -211,4 +211,60 @@ test("a cut read with fewer entries than its margin is all margin, and shows not
   const read = logRead(["first", "second"], true, "\n");
   expect(read.priorCut).toEqual({ marginEnd: "first\nsecond".length });
   expect(redactedTail(read.text, [], read.priorCut)).toBe("");
+});
+
+// item 1: how a read's entries are joined
+test("a secret split across two entries, its prefix ending one and its rest starting the next, is redacted", () => {
+  const secret = "q7Zr2mK9vX-preview-secret-value";
+  const read = logRead(
+    [
+      "booting\n",
+      `connecting with ${secret.slice(0, 6)}`,
+      `${secret.slice(6)} ok\n`,
+    ],
+    false,
+    "\n",
+  );
+  expect(read.text).toBe(`booting\nconnecting with ${secret} ok\n`);
+  expect(redactedTail(read.text, [secret])).toBe(
+    "booting\nconnecting with [redacted] ok",
+  );
+});
+
+test("an entry holding several lines keeps them, with no blank line after an entry that ended with one", () => {
+  expect(logRead(["a\nb\n", "c\n", "d\ne\n"], false, "\n").text).toBe(
+    "a\nb\nc\nd\ne\n",
+  );
+});
+
+test("an entry that ends mid-line is followed by nothing, so the line reads whole", () => {
+  // a paused write, as it arrives: three entries for one line
+  expect(logRead(["B-part1-", "part2-", "part3-END\n"], false, "\n").text).toBe(
+    "B-part1-part2-part3-END\n",
+  );
+});
+
+test("entries that are whole lines with no newline still get one between them", () => {
+  expect(logRead(["first", "second", "third"], false, "\n").text).toBe(
+    "first\nsecond\nthird",
+  );
+});
+
+test("a cut read's margin ends at the 161st entry's output when its entries carry their own newlines", () => {
+  // nothing is put between these entries, so the margin's end adds no separator
+  const entries = Array.from({ length: 170 }, (_, i) => `e${i}\n`);
+  const read = logRead(entries, true, "\n");
+  expect(read.text).toBe(entries.join(""));
+  expect(read.priorCut).toEqual({ marginEnd: read.text.indexOf("e160") });
+});
+
+test("a Sprites 2 read whose head may be missing drops its first 8,192 characters", () => {
+  // 9,000 characters: the margin holds the first 8,192, which leaves 808 to show
+  const text = `${"h".repeat(8_192)}${"t".repeat(808)}`;
+  const read = v2LogRead({ entries: [text], cut: true });
+  expect(read.priorCut).toBe("chars");
+  expect(redactedTail(read.text, [], read.priorCut)).toBe("t".repeat(808));
+  expect(
+    redactedTail(text, [], v2LogRead({ entries: [text], cut: false }).priorCut),
+  ).toBe(text.slice(-1_500));
 });
