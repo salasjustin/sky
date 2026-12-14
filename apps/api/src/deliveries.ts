@@ -18,7 +18,7 @@ import type {
   RequestId,
   WebhookFormat,
 } from "@sky/shared";
-import { and, asc, eq, isNull, lt, lte, ne } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, lt, lte, ne } from "drizzle-orm";
 import { open, type Sealed, webhookSecretAad } from "./crypto.js";
 import { presentEvent } from "./run-events.js";
 import { recordEvent, type Tx } from "./runs.js";
@@ -43,10 +43,11 @@ const MAX_RETRY_MS = 3_600_000;
 // attempts left; one of `NEVER_STALE` is exempt. A delivery first tried as its event happens gets 13
 // to 16 attempts inside it (14 without jitter, the last ones an hour apart); one a backlog holds up
 // gets fewer, as few as none. The next attempt comes due past the cap and drops, about an hour past it
-// at most, since hourly retries are jittered 0.8 to 1.2. So a receiver back from an outage of a few
-// hours still gets every event, within about an hour of recovering; one down longer catches up from
-// `GET /v1/events` instead of being woken for each of up to a day of stale events. Under a day, so it
-// ends a delivery before the 30th attempt would.
+// at most, since hourly retries are jittered 0.8 to 1.2. The last attempt inside the cap so comes at
+// least 4.8 h (6 h less a 72-minute hourly delay) after the event: a receiver back within 4.8 h of an
+// event still gets it, within about an hour of recovering. One down longer can lose the outage's
+// earliest events, and catches up from `GET /v1/events` instead of being woken for each of up to a
+// day of stale events. Under a day, so it ends a delivery before the 30th attempt would.
 const MAX_AGE_MS = 6 * 3_600_000;
 // The events that end a run or close a request. Each tells a receiver the wait or the run is over:
 // late is harmless, and missing it leaves a receiver that heard `run.waiting` waiting on a request or
@@ -241,9 +242,9 @@ const KEPT_ERROR = "; last: ";
 /**
  * The kind of a stored `last_error`, read from the text `describeError` wrote; null for no error.
  * A drop's `stale: <why>; last: <error>` is classified by the kept error after the first `; last: `
- * alone, so the why (a closed request's id among it) never reaches the patterns; that is the kind a
- * dropped delivery shows on its webhook's summary and deliveries page. A drop that kept no error,
- * a bare `stale: <why>`, has no kind.
+ * alone, so the why, which can name a closed request's id, never reaches the patterns; that is the
+ * kind a dropped delivery shows on its webhook's summary and deliveries page. A drop that kept no
+ * error, a bare `stale: <why>`, has no kind.
  */
 export function errorKind(error: string | null): DeliveryErrorKind | null {
   if (error === null) return null;
@@ -266,7 +267,8 @@ export type Dispatcher = ReturnType<typeof createDispatcher>;
  * every other pending delivery of that webhook until then without spending their attempts. Each
  * failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery past the age
  * cap, unless its event ends a run or closes a request, or a `run.waiting` whose request has closed,
- * is failed unsent with a `stale:` error and a `dropped` line of its own.
+ * is failed without its next attempt, whatever attempts went unanswered before it, with a `stale:`
+ * error and a `dropped` line of its own.
  */
 export function createDispatcher({
   db,
@@ -304,6 +306,7 @@ export function createDispatcher({
     format: WebhookFormat;
     secret: Sealed | null;
     lastStatus: number | null;
+    lastAttemptAt: string | null;
     lastError: string | null;
     agentId: AgentId;
     environmentId: EnvironmentId;
@@ -456,12 +459,27 @@ export function createDispatcher({
    * Fails a stale row without sending it, keeping its attempts, last attempt time and the status that
    * attempt got; its error says why it went unsent, followed by `; last: ` and the attempt's own
    * error when it had one. One aged out after a failed attempt is a give-up on a receiver that
-   * wasn't answering, flagged as the 30th failed attempt would be; a closed request says nothing
-   * about the receiver.
+   * wasn't answering, flagged as the 30th failed attempt would be, unless the webhook has delivered
+   * since that attempt: the receiver is back, and the outage's last rows age out quietly. A closed
+   * request says nothing about the receiver.
    */
   function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
-    const givingUp = aged && row.attempts > 0;
+    let givingUp = false;
     db.transaction((tx) => {
+      const recovered =
+        row.lastAttemptAt !== null &&
+        tx
+          .select({ id: webhookDeliveries.id })
+          .from(webhookDeliveries)
+          .where(
+            and(
+              eq(webhookDeliveries.webhookId, row.webhookId),
+              eq(webhookDeliveries.status, "delivered"),
+              gt(webhookDeliveries.lastAttemptAt, row.lastAttemptAt),
+            ),
+          )
+          .get() !== undefined;
+      givingUp = aged && row.attempts > 0 && !recovered;
       tx.update(webhookDeliveries)
         .set({
           status: "failed",
@@ -584,6 +602,7 @@ export function createDispatcher({
         webhookId: webhookDeliveries.webhookId,
         attempts: webhookDeliveries.attempts,
         lastStatus: webhookDeliveries.lastStatus,
+        lastAttemptAt: webhookDeliveries.lastAttemptAt,
         lastError: webhookDeliveries.lastError,
         url: webhooks.url,
         format: webhooks.format,

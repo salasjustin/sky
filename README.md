@@ -891,8 +891,8 @@ Three ways to receive them:
 
   `GET /v1/webhooks` returns each webhook's `format` and `environmentIds` when set. A secret is never returned. Once a webhook has had a delivery attempt it also carries, so a receiver that answers 401 on every try shows up here and not only in the server logs:
   - `lastAttempt`: `at` (when it ran), `status` (the HTTP status, or `null` when the receiver never answered), `error` (why there was no response: `timeout`, `connection_refused`, `connection_reset`, `dns`, `tls`, `blocked_address` or `url_not_allowed` (a refused URL or private address, which fails at once without retries), or `other`; `null` when there was one) and `attempt` (the attempt number within its delivery, from 1).
-  - `failedStreak`: how many deliveries in a row, since the last delivered one, ended failed or are still retrying after a failed attempt.
-  - `failing`: `true` once a delivery gave up, after its 30th attempt, at once when refused, or when it aged out past 6 hours after a failed attempt, until the webhook's next delivered one clears it. Absent otherwise.
+  - `failedStreak`: how many deliveries in a row, since the last delivered one, have a failed attempt behind them, ended failed or still retrying.
+  - `failing`: `true` once a delivery gave up, after its 30th attempt, at once when refused, or when it aged out past 6 hours after a failed attempt with nothing delivered since, until the webhook's next delivered one clears it. Absent otherwise.
 
   `lastAttempt` and `failedStreak` are absent until the webhook has an attempt on record, and `failing` is absent unless set; all three are optional, so older clients ignore them. `lastAttempt` is the newest attempt, whether or not its delivery was since dropped: a dropped delivery keeps that attempt's `lastStatus`, and its error after `; last: `. `sky webhook list` prints them after the webhook, such as `| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13 failed in a row`.
 

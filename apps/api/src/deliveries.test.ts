@@ -1639,6 +1639,17 @@ test.each([
   ["blocked_address", "blocked_address"],
   ["url_not_allowed", "url_not_allowed"],
   ["TypeError: fetch failed", "other"],
+  // a drop that kept no error has no kind; one that kept one has that error's
+  ["stale: event older than 6h, not sent", null],
+  [
+    "stale: event older than 6h, not sent; last: timed out after 30s",
+    "timeout",
+  ],
+  // a kept error holding its own "; last: ": the first separator wins, so it reads as a timeout
+  [
+    "stale: request req_1 is closed, not sent; last: timed out after 30s; last: connect ECONNREFUSED",
+    "timeout",
+  ],
 ])("the error %j is kind %s", (text, kind) => {
   expect(errorKind(text)).toBe(kind);
   expect(errorKind(null)).toBeNull();
@@ -2750,8 +2761,7 @@ test("a webhook's last attempt is its newest, a dropped row that got no answer i
   await dispatcher.drain();
   expect(waiting.requestId).toMatch(/timeout/);
   const kind = errorKind(unanswered?.lastError ?? null);
-  expect(kind).not.toBeNull();
-  expect(kind).not.toBe("timeout");
+  expect(kind).toBe("other");
   expect(deliveryOf(waiting.eventId)).toMatchObject({
     status: "failed",
     lastStatus: null,
@@ -2769,7 +2779,7 @@ test("a webhook's last attempt is its newest, a dropped row that got no answer i
   expect(summary.failedStreak).toBe(2);
 });
 
-test("the deliveries page shows a dropped row with its kept status, its stale reason and no error kind", async () => {
+test("the deliveries page shows a dropped row with its kept status, its stale reason, and no error kind when it kept no error", async () => {
   const webhookId = await subscribe(["claude.Message", "run.waiting"]);
   subscriber([500]);
   const waiting = await waitingRun("closed");
@@ -2851,11 +2861,16 @@ async function timingOut(fn: () => Promise<unknown>) {
     .mockImplementation(() =>
       AbortSignal.abort(new DOMException("timed out", "TimeoutError")),
     );
+  let calls: unknown[][];
   try {
     await fn();
   } finally {
+    calls = [...timeout.mock.calls];
     timeout.mockRestore();
   }
+  // every attempt it cut short asked for the 30 s timeout
+  expect(calls.length).toBeGreaterThan(0);
+  expect(calls).toEqual(calls.map(() => [30_000]));
 }
 
 test("a drop keeps the last attempt's own error after its stale reason, and the page gives that error's kind", async () => {
@@ -2959,48 +2974,127 @@ test("the newest attempt is the latest attempted, not the latest created", async
   expect(summary.failedStreak).toBe(2);
 });
 
-test("an exempt event under the real age cap gives up at its 30th attempt, not by age", async () => {
-  const webhookId = await subscribe(["run.finished"]);
-  const received = subscriber(Array(31).fill(503));
-  const { runId, token } = runningRun();
-  const { id } = (await (await finished(runId, token)).json()) as {
-    id: number;
-  };
-  for (let i = 0; i < 31; i++) {
-    await dispatcher.drain();
-    advance(HOUR);
-  }
-  expect(clock.getTime() - tsOf(id)).toBeGreaterThan(AGE_CAP);
-  expect(received).toHaveLength(30);
-  expect(deliveryOf(id)).toMatchObject({
-    status: "failed",
-    attempts: 30,
-    lastStatus: 503,
-    lastError: null,
-  });
-  expect(logs.at(-1)).toBe(
-    `warn: webhook ${webhookId} evt_${id}: attempt 30/30 failed: status 503; giving up`,
-  );
-  expect(logs.filter((l) => l.includes("dropped"))).toEqual([]);
-});
+test.each(Object.keys(exemptEnders) as (keyof typeof exemptEnders)[])(
+  "a %s under the real age cap gives up at its 30th attempt, not by age",
+  async (type) => {
+    const webhookId = await subscribe([type]);
+    const received = subscriber(Array(31).fill(503));
+    const waiting = await waitingRun();
+    expect((await exemptEnders[type](waiting)).status).toBeLessThan(300);
+    const id = eventIdOf(waiting.runId, type);
+    // random is pinned at 0.5, so no backoff delay is over the 1 h cap: each hour's step makes
+    // exactly one attempt due. 30 steps make the 30 attempts, and the 31st shows none follows.
+    for (let i = 0; i < 31; i++) {
+      await dispatcher.drain();
+      advance(HOUR);
+    }
+    expect(clock.getTime() - tsOf(id)).toBeGreaterThan(AGE_CAP);
+    expect(received).toHaveLength(30);
+    expect(deliveryOf(id)).toMatchObject({
+      status: "failed",
+      attempts: 30,
+      lastStatus: 503,
+      lastError: null,
+    });
+    expect(logs.at(-1)).toBe(
+      `warn: webhook ${webhookId} evt_${id}: attempt 30/30 failed: status 503; giving up`,
+    );
+    expect(logs.filter((l) => l.includes("dropped"))).toEqual([]);
+  },
+);
 
-test("a drop joins its reason to a long kept error and cuts the whole to the column's 1000 characters", async () => {
-  await subscribe(["claude.Message"]);
-  subscriber([500]);
-  const id = await postCapped("claude.Message", "long");
+test.each([1000, 1001])(
+  "a drop joins its reason to a kept error, %i characters in all, and stores at most the column's 1000",
+  async (length) => {
+    await subscribe(["claude.Message"]);
+    subscriber([500]);
+    const id = await postCapped("claude.Message", "long");
+    await dispatcher.drain();
+    const prefix = "stale: event older than 6h, not sent; last: ";
+    const kept = `timed out ${"x".repeat(length - prefix.length - "timed out ".length)}`;
+    db.update(webhookDeliveries)
+      .set({ lastStatus: null, lastError: kept })
+      .where(eq(webhookDeliveries.eventId, id))
+      .run();
+
+    advance(HOUR);
+    backdate(id, new Date(clock.getTime() - AGE_CAP - 1));
+    await dispatcher.drain();
+    const stored = deliveryOf(id);
+    expect(stored?.status).toBe("failed");
+    const joined = `${prefix}${kept}`;
+    expect(joined).toHaveLength(length);
+    expect(stored?.lastError).toBe(joined.slice(0, 1000));
+    expect(stored?.lastError).toHaveLength(1000);
+    expect(errorKind(stored?.lastError ?? null)).toBe("timeout");
+  },
+);
+
+test("a row that ages out after its webhook recovered is dropped quietly, not as a give-up", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber([503, 200]);
+  const failed = await postCapped("claude.Message", "failed");
   await dispatcher.drain();
-  const kept = `timed out ${"x".repeat(990)}`;
-  db.update(webhookDeliveries)
-    .set({ lastStatus: null, lastError: kept })
-    .where(eq(webhookDeliveries.eventId, id))
-    .run();
+  expect(deliveryOf(failed)).toMatchObject({ attempts: 1, lastStatus: 503 });
+
+  // the receiver is back: a later delivery goes through before the outage's row ages out
+  advance(1_000);
+  const recovered = await postCapped("claude.Message", "recovered");
+  await dispatcher.drain();
+  const delivered = deliveryOf(recovered);
+  expect(delivered).toMatchObject({ status: "delivered", lastStatus: 200 });
 
   advance(HOUR);
-  backdate(id, new Date(clock.getTime() - AGE_CAP - 1));
+  backdate(failed, new Date(clock.getTime() - AGE_CAP - 1));
   await dispatcher.drain();
-  const stored = deliveryOf(id);
-  expect(stored?.status).toBe("failed");
-  const joined = `stale: event older than 6h, not sent; last: ${kept}`;
-  expect(stored?.lastError).toBe(joined.slice(0, 1000));
-  expect(errorKind(stored?.lastError ?? null)).toBe("timeout");
+  expect(deliveryOf(failed)).toMatchObject({
+    status: "failed",
+    attempts: 1,
+    lastStatus: 503,
+    lastError: "stale: event older than 6h, not sent",
+  });
+
+  const summary = await summaryOf(webhookId);
+  expect(summary.failing).toBeUndefined();
+  expect(summary.lastAttempt).toEqual({
+    at: delivered?.lastAttemptAt,
+    status: 200,
+    error: null,
+    attempt: 1,
+  });
+  expect(summary.failedStreak).toBe(0);
+  expect(warnings(runIdOf("failed"))).toEqual([]);
+  expect(logs.at(-1)).toBe(
+    `webhook ${webhookId} evt_${failed}: dropped after 1/30 attempts: stale: event older than 6h, not sent`,
+  );
+});
+
+test("of two attempts at the same moment, the newer delivery is the last attempt", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber([503, 500]);
+  holdQueue();
+  const first = await postCapped("claude.Message", "first");
+  const second = await postCapped("claude.Message", "second");
+  releaseQueue();
+  await dispatcher.drain();
+  expect(first).toBeLessThan(second);
+  // the (webhook_id, last_attempt_at) index already yields ties newest id first when scanned
+  // backward; without it the ties come in table order, so only the query's own tiebreak orders them
+  db.$client.exec("drop index webhook_deliveries_webhook_id_last_attempt_at");
+  const at = new Date(clock.getTime()).toISOString();
+  for (const [id, status] of [
+    [first, 503],
+    [second, 500],
+  ] as const) {
+    db.update(webhookDeliveries)
+      .set({ lastStatus: status, lastError: null, lastAttemptAt: at })
+      .where(eq(webhookDeliveries.eventId, id))
+      .run();
+  }
+  expect((await summaryOf(webhookId)).lastAttempt).toEqual({
+    at,
+    status: 500,
+    error: null,
+    attempt: 1,
+  });
 });

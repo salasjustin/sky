@@ -333,10 +333,10 @@ test("webhook list shows the last attempt, the failed streak and the failing fla
   );
 });
 
-test("webhook list shows a webhook whose attempted deliveries were all dropped by its streak and flag alone", async () => {
+test("webhook list prints a flag and streak alone when lastAttempt is absent, a shape the API never sends", async () => {
   server.use(
     http.get(`${apiUrl}/v1/webhooks`, () =>
-      // the API passes over dropped rows for lastAttempt, and still counts them in the streak
+      // no lastAttempt: the API sends one beside any streak; this pins the line's fallback alone
       HttpResponse.json({
         data: [{ ...created, failing: true, failedStreak: 2 }],
       }),
@@ -380,7 +380,7 @@ test("webhook deliveries prints one line per delivery and points at the next pag
               "TypeError: fetch failed: connect ECONNREFUSED 10.0.0.1:443",
             lastErrorKind: "connection_refused",
           },
-          // dropped unsent after one attempt that got no status; the API gives a drop no kind
+          // dropped after one attempt with no status; the line prints its error, not its kind
           {
             ...delivery,
             id: 5,
@@ -390,7 +390,7 @@ test("webhook deliveries prints one line per delivery and points at the next pag
             lastStatus: null,
             lastError:
               "stale: request req_1 is closed, not sent; last: timed out after 30s",
-            lastErrorKind: null,
+            lastErrorKind: "timeout",
           },
         ],
         nextCursor: "5",
@@ -409,6 +409,8 @@ test("webhook deliveries prints one line per delivery and points at the next pag
     ].join("\n"),
   );
   expect(r.stderr).toContain("--cursor=5");
+  // the stale row's kind is set but unprinted: its line carries the error text instead
+  expect(r.stdout).not.toContain("last timeout");
 });
 
 test("webhook deliveries refuses a bad id, limit or cursor with exit 2 and a stray flag elsewhere", async () => {
@@ -461,7 +463,7 @@ test("--help documents webhook deliveries and the list summary", async () => {
     'A delivery dropped without its next attempt ends "[last <status>,] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
   );
   expect(text).toContain(
-    "or when a delivery that had failed is dropped more than 6 hours after its event; run.resumed, run.withdrawn, run.finished, run.stopped and run.failed are never dropped for age",
+    "or when a delivery that had failed is dropped more than 6 hours after its event, nothing delivered since; run.resumed, run.withdrawn, run.finished, run.stopped and run.failed are never dropped for age",
   );
   expect(text).toContain(
     'or "... [last <error kind> (<error>)]" when its last attempt got no response',
