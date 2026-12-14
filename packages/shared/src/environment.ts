@@ -103,8 +103,9 @@ export const V2_MAX_MEMORY_GB = 32;
 export const V2_MAX_CPUS = 16;
 /**
  * How an environment lays out its agents: `shared` runs every one in a git worktree on the environment's
- * one sprite; `per-agent` gives each agent its own sprite, forked from the environment's checkpoint, which
- * needs Sprites 2. A change reaches agents created after it; an agent keeps the sprite it is on.
+ * one sprite; `per-agent` is to give each agent its own sprite, forked from the environment's checkpoint,
+ * which needs Sprites 2, and launches as `shared` until the forking lands. A change reaches agents created
+ * after it; an agent keeps the sprite it is on.
  */
 export const Isolation = z.enum(["shared", "per-agent"]);
 export type Isolation = z.infer<typeof Isolation>;
@@ -115,7 +116,7 @@ export const isolationProblem = (
   isolation: Isolation,
 ): string | null =>
   isolation === "per-agent" && sprites !== "v2"
-    ? "isolation: per-agent forks a sprite per agent, which needs Sprites 2; it is only for an environment created with sprites: v2"
+    ? "isolation: per-agent needs Sprites 2; create a new environment with sprites: v2 to use it"
     : null;
 
 /** The least `memoryMb` an environment may name. */

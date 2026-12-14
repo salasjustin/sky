@@ -100,7 +100,7 @@ export const environments = sqliteTable(
     cpus: integer(),
     // the sprite's real host memory limit in MB as the operator knows it; null uses the server's SPRITE_MEMORY_LIMIT_MB. No CHECK, for the same reason as claude_fallback
     memoryMb: integer("memory_mb"),
-    // how the environment's agents are laid out: "shared" runs every one in a worktree on sprite_name, "per-agent" gives each its own sprite; read by agents created after a change
+    // how the environment's agents are laid out: "shared" runs every one in a worktree on sprite_name, "per-agent" is to give each its own sprite and launches as "shared" until the forking lands; a change reaches agents created after it
     isolation: text({ enum: isolations }).notNull().default("shared"),
     approvalPolicy: text("approval_policy", { mode: "json" })
       .$type<string[]>()

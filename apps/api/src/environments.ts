@@ -153,7 +153,8 @@ const EnvironmentPatch = z.strictObject({
  * What a request changes by itself without reprovisioning, so one may land while a run is active: a run
  * reads `refresh` as it launches, and the webhook as each event is delivered; no run reads `owner`; and
  * a launch reads the Claude assignment (`claudeCredential`, `claudePool`, `claudeFallback`) fresh, so
- * one change reaches the next launch or retry and leaves a run already going on the account it has.
+ * one change reaches the next launch or retry and leaves a run already going on the account it has; a
+ * launch reads `isolation` as it starts too, so a run already going keeps the sprite it is on.
  */
 const liveFields = new Set([
   "refresh",
@@ -162,6 +163,7 @@ const liveFields = new Set([
   "claudeCredential",
   "claudePool",
   "claudeFallback",
+  "isolation",
 ]);
 
 const FIXED_AT_CREATE = ["sprites", "memoryGb", "cpus"] as const;

@@ -146,7 +146,7 @@ test("env show --yaml exports memoryMb only when set, and the export parses back
 });
 
 test("env show prints a per-agent isolation and that it is not in effect yet, and nothing for shared", async () => {
-  showing({});
+  showing({ isolation: "shared" });
   const shared = await runCli(["env", "show", "env_1"]);
   expect(shared.stdout).not.toContain("isolation");
 
@@ -166,7 +166,7 @@ test("env show --yaml exports isolation only when it is not shared, and the expo
     spec: { isolation: "per-agent" },
   });
 
-  showing({});
+  showing({ isolation: "shared" });
   const shared = await runCli(["env", "show", "env_1", "--yaml"]);
   expect(shared.stdout).not.toContain("isolation");
   expect(parseSpec(shared.stdout, "env.yaml")).toMatchObject({

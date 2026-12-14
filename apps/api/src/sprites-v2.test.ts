@@ -1,6 +1,6 @@
 import { SpritesClient } from "@fly/sprites";
-import { agents, type Db, environments, migrate, openDb } from "@sky/db";
-import type { AgentId, EnvironmentId } from "@sky/shared";
+import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
+import type { AgentId, EnvironmentId, RunId } from "@sky/shared";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
@@ -283,6 +283,51 @@ test("a v2 environment takes either isolation, at create and on PATCH, and a cha
   const forked = (await perAgent.json()) as { id: string };
   expect(forked).toMatchObject({ isolation: "per-agent" });
   await settled(app, forked.id);
+});
+
+test("a PATCH changing only isolation lands while a run is active", async () => {
+  const app = appWith(true);
+  const res = await post(app, { ...base, sprites: "v2" });
+  const created = (await res.json()) as { id: EnvironmentId };
+  await settled(app, created.id);
+  db.insert(agents)
+    .values({
+      id: "agt_a" as AgentId,
+      envId: created.id,
+      branch: "claude/agt_a",
+      status: "running",
+    })
+    .run();
+  db.insert(runs)
+    .values({
+      id: "run_a" as RunId,
+      agentId: "agt_a" as AgentId,
+      status: "running",
+    })
+    .run();
+  const patched = await app.request(`/v1/environments/${created.id}`, {
+    method: "PATCH",
+    headers: json,
+    body: JSON.stringify({ isolation: "per-agent" }),
+  });
+  expect(patched.status).toBe(200);
+  expect(await patched.json()).toMatchObject({ isolation: "per-agent" });
+});
+
+test("a PATCH naming another generation with isolation per-agent is field_fixed, not invalid_isolation", async () => {
+  const app = appWith(true);
+  const res = await post(app, { ...base, sprites: "v2" });
+  const created = (await res.json()) as { id: EnvironmentId };
+  await settled(app, created.id);
+  const patched = await app.request(`/v1/environments/${created.id}`, {
+    method: "PATCH",
+    headers: json,
+    body: JSON.stringify({ sprites: "v1", isolation: "per-agent" }),
+  });
+  expect(patched.status).toBe(400);
+  expect(await patched.json()).toMatchObject({
+    error: { code: "field_fixed" },
+  });
 });
 
 const opsFor = (): SpriteOps => ({

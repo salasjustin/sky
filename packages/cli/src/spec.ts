@@ -56,7 +56,7 @@ export const EnvSpec = z.strictObject({
   base,
   concurrency,
   memoryMb,
-  // absent is shared, like an omitted memoryMb; a change reaches agents created after it
+  // not kept when omitted, like memoryMb: a file without it sends shared
   isolation,
   approvalPolicy,
   autoApprove,

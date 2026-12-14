@@ -138,7 +138,80 @@ test("a memoryMb in the file patches the env alone, and dropping it from the fil
   expect(writes).toEqual([{ method: "PATCH", body: { memoryMb: null } }]);
 });
 
-test("an isolation in the file patches the env alone, with no reprovision wait, and dropping it sends shared", async () => {
+test("an isolation change on an env still provisioning is patched at once, with no wait for the provisioning", async () => {
+  writeFileSync(lockFile, JSON.stringify({ envId: "env_1" }));
+  writeFileSync(file, `${yaml}isolation: per-agent\n`);
+  const v2 = { sprites: "v2", memoryGb: 16, cpus: 8 };
+  server.use(
+    getSequence(env({ ...v2, status: "provisioning", checkpointId: null })),
+    // provisioning finished between the read and the PATCH, so a wait would show only as one before it
+    http.patch(
+      `${apiUrl}/v1/environments/:id`,
+      recordWrite(200, env({ ...v2, isolation: "per-agent" })),
+    ),
+  );
+  const r = await runCli(["apply", file]);
+  expect(r.code).toBe(0);
+  expect(writes).toEqual([
+    { method: "PATCH", body: { isolation: "per-agent" } },
+  ]);
+  expect(r.stderr).not.toContain("still provisioning");
+  expect(r.sleeps).toEqual([]);
+});
+
+test("a new env created from a file with isolation: per-agent posts it", async () => {
+  writeFileSync(file, `${yaml}sprites: v2\nisolation: per-agent\n`);
+  const created = env({
+    sprites: "v2",
+    memoryGb: 16,
+    cpus: 8,
+    isolation: "per-agent",
+  });
+  server.use(
+    list(),
+    http.post(`${apiUrl}/v1/environments`, recordWrite(202, created)),
+    getSequence(created),
+  );
+  const r = await runCli(["apply", file]);
+  expect(r.code).toBe(0);
+  expect(writes).toEqual([
+    {
+      method: "POST",
+      body: expect.objectContaining({ sprites: "v2", isolation: "per-agent" }),
+    },
+  ]);
+});
+
+test("isolation: per-agent on a v1 env exits 1 with the API's refusal, writes no lock, and leaves --json stdout empty", async () => {
+  writeFileSync(file, `${yaml}isolation: per-agent\n`);
+  const message =
+    "isolation: per-agent needs Sprites 2; create a new environment with sprites: v2 to use it";
+  server.use(
+    list(env()),
+    http.patch(`${apiUrl}/v1/environments/env_1`, () =>
+      HttpResponse.json(
+        { error: { code: "invalid_isolation", message } },
+        { status: 400 },
+      ),
+    ),
+  );
+  const r = await runCli(["apply", file]);
+  expect(r.code).toBe(1);
+  expect(r.stderr.trimEnd()).toMatch(
+    /needs Sprites 2.* \(invalid_isolation\)$/,
+  );
+  expect(existsSync(lockFile)).toBe(false);
+
+  const json = await runCli(["apply", "--json", file]);
+  expect(json.code).toBe(1);
+  expect(json.stdout).toBe("");
+  expect(JSON.parse(json.stderr)).toEqual({
+    error: { code: "invalid_isolation", message },
+  });
+  expect(existsSync(lockFile)).toBe(false);
+});
+
+test("an isolation in the file patches the env alone, and dropping it sends shared", async () => {
   writeFileSync(lockFile, JSON.stringify({ envId: "env_1" }));
   writeFileSync(file, `${yaml}isolation: per-agent\n`);
   const v2 = { sprites: "v2", memoryGb: 16, cpus: 8 };
@@ -156,7 +229,6 @@ test("an isolation in the file patches the env alone, with no reprovision wait, 
   expect(writes).toEqual([
     { method: "PATCH", body: { isolation: "per-agent" } },
   ]);
-  expect(raised.sleeps).toEqual([]);
 
   writes.length = 0;
   writeFileSync(file, yaml);

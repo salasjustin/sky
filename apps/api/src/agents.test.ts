@@ -5328,18 +5328,29 @@ test("a server limit of 0 still turns the cap off for an environment that names 
   expect(wire.sessions[0]?.env).not.toHaveProperty("SKY_MEMORY_CAP_MB");
 });
 
-test("a per-agent environment still launches its run on the environment's own sprite, with one log line and no warning", async () => {
-  // the row is written as is: the launch reads isolation alone, whatever the generation
+test("a per-agent environment still launches each run on the environment's own sprite, with one log line per launch and no warning", async () => {
+  // readyEnv writes the row past the API's v1 refusal: the launch reads isolation alone, whatever the generation
   const envId = readyEnv({ isolation: "per-agent" });
-  const { run } = await launched(envId);
+  const first = await launched(envId);
   await sessionOpened();
-  expect(wire.sessions[0]?.sprite).toBe(spriteNameFor(envId));
-  expect(logs.filter((line) => line.includes("isolation per-agent"))).toEqual([
-    `launching ${run.id}: ${envId} asks for isolation per-agent, which is not in effect yet; the run gets a worktree on the environment's shared sprite`,
+  const second = await launched(envId);
+  await sessionOpened(2);
+  expect(wire.sessions.map((s) => s.sprite)).toEqual([
+    spriteNameFor(envId),
+    spriteNameFor(envId),
   ]);
-  expect(eventsOf(run.id).filter((e) => e.type === "runner.warning")).toEqual(
-    [],
-  );
+  const line = (runId: string) =>
+    `launching ${runId}: ${envId} asks for isolation per-agent, which is not in effect yet; the run gets a worktree on the environment's shared sprite`;
+  expect(first.run.id).not.toBe(second.run.id);
+  expect(logs.filter((l) => l.includes("isolation per-agent"))).toEqual([
+    line(first.run.id),
+    line(second.run.id),
+  ]);
+  for (const { run } of [first, second]) {
+    expect(eventsOf(run.id).filter((e) => e.type === "runner.warning")).toEqual(
+      [],
+    );
+  }
 });
 
 test("a shared environment's launch logs nothing about isolation", async () => {

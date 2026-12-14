@@ -331,7 +331,7 @@ function buildServer(call: Call) {
     "create_env",
     {
       description:
-        "Create an environment: a sprite with repo cloned and setup run once; refresh, when given, is a script every run runs first (for what setup installed); memoryMb, when given, is the sprite's real host memory limit in MB (at least 1024), which Sky caps its work below instead of the server default: it must match the real limit, since a higher value lets the host kill the sprite, and Sky never sets it on Sprites. The environment carries memoryMb (null when unset), memory ({ limitMb, source }), the limit in use, and isolation (shared here: per-agent needs a Sprites 2 environment). Provisioning is asynchronous; poll status with envId until its status is ready, then launch. Needs the admin key.",
+        "Create an environment: a sprite with repo cloned and setup run once; refresh, when given, is a script every run runs first (for what setup installed); memoryMb, when given, is the sprite's real host memory limit in MB (at least 1024), which Sky caps its work below instead of the server default: it must match the real limit, since a higher value lets the host kill the sprite, and Sky never sets it on Sprites. The environment carries memoryMb (null when unset), memory ({ limitMb, source }), the limit in use, and isolation, always shared here since per-agent needs Sprites 2. Provisioning is asynchronous; poll status with envId until its status is ready, then launch. Needs the admin key.",
       inputSchema: {
         name,
         repo,
