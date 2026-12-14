@@ -29,9 +29,11 @@ import {
 import {
   cut,
   type KnownSecrets,
+  REDACTED,
   REDACTION_MARGIN,
   redact,
   redactAt,
+  redactSpans,
 } from "./redact.js";
 import type { BundleInstaller } from "./runner-bundle.js";
 import {
@@ -63,8 +65,10 @@ import {
 const WATCH_MS = 2_000;
 const WATCH = `${WATCH_MS / 1000}s`;
 const OUTPUT_TAIL = 1500;
-// the most of a v2 runtime's `error` a failed start's detail carries, in front of the log's tail: past it,
-// the detail's own cap would drop the newest output, the part an operator reads first
+// the most of a v2 runtime's `error` a failed start's detail carries, in front of the log's tail. With the
+// error at this cap and its truncation marker, the detail is at most about 1,860 of its 2,000 characters;
+// uncapped, an error past about 340 characters would push the newest output, the part an operator reads
+// first, off the end of the detail
 const V2_ERROR_MAX = 200;
 
 /** How long the one-off production build may run before it is stopped. */
@@ -328,55 +332,39 @@ const V1_LOG_READ_LINES = 200;
  * lines, so a multi-line secret the cut splits (a PEM key printed a line at a time) leaves its remaining
  * entries at the read's start, and the tail never starts before the end of this many. 160 covers a key
  * past `REDACTION_MARGIN` characters, and leaves the last 40 entries to show. Sprites 2 entries are raw
- * chunks of output, so a count of them sizes nothing; a v2 read's margin is in characters (`chars`).
+ * chunks of output, so a count of them sizes nothing; `redactedV2Tail` counts a v2 read's margin in
+ * characters.
  */
 const LOG_MARGIN_ENTRIES = 160;
 
 /**
  * How output was cut before Sky read it, which sets where its margin ends: `bytes` for a log's tail that
- * `tail -c` kept on the sprite, whose margin is its first `REDACTION_MARGIN` bytes; `chars` for a Sprites 2
- * service log read whose head may be missing, whose margin is its first `REDACTION_MARGIN` characters; or,
- * for a Sprites 1 service log the sprite cut to its last entries, the offset in the output where the
- * read's first `LOG_MARGIN_ENTRIES` entries end, measured as the read was put together.
+ * `tail -c` kept on the sprite, whose margin is its first `REDACTION_MARGIN` bytes; or, for a Sprites 1
+ * service log the sprite cut to its last entries, the offset in the output where the read's first
+ * `LOG_MARGIN_ENTRIES` entries end, measured as the read was put together.
  */
-export type PriorCut = "bytes" | "chars" | { marginEnd: number };
+export type PriorCut = "bytes" | { marginEnd: number };
 
 /**
- * A service log read's text, from its entries in the order the sprite sent them (each one's output, or
- * `undefined` for an entry that isn't output, such as `started` or `exit`); and, when the sprite cut the
- * read, where its first `LOG_MARGIN_ENTRIES` entries end in that text. Every entry counts toward the margin,
- * as the sprite counts it toward the read, and the end is recorded as the text is built rather than worked
- * out from it afterwards.
- *
- * The entries are joined as they came when any of them holds a newline: the stream then carries its own,
- * an entry can be a chunk that ends mid-line, and a newline Sky put after it would split the line and any
- * secret across it. Only when none holds one are the entries taken for lines sent without their newline,
- * as a stream of whole lines may send them (the org-level stream is unmeasured, SKY-348), and `separator`
- * goes between them. A read is classed as a whole, not boundary by boundary: a chunk that ends mid-line and
- * a line without its newline look the same. The one read this can't tell is a chunked one with no newline
- * in it at all, a single long line, which gets `separator` between its chunks.
+ * A Sprites 1 service log read's text, from its entries in the order the sprite sent them (each one's
+ * output, which carries its own newlines, or `undefined` for an entry that isn't output, such as `started`
+ * or `exit`), joined as they came; and, when the sprite cut the read, where its first `LOG_MARGIN_ENTRIES`
+ * entries end in that text. Every entry counts toward the margin, as the sprite counts it toward the read,
+ * and the end is recorded as the text is built rather than worked out from it afterwards.
  */
 export function logRead(
   entries: readonly (string | undefined)[],
   cut: boolean,
-  separator: string,
 ): { text: string; priorCut?: PriorCut } {
   const parts: string[] = [];
   let length = 0;
-  // when any entry holds a newline the read carries its own, and nothing goes between any of its entries
-  const between = entries.some((entry) => entry?.includes("\n"))
-    ? ""
-    : separator;
-  // where the first output past the margin's entries starts, the separator actually put before it included
+  // where the first output past the margin's entries starts
   let marginEnd: number | undefined;
   for (const [i, entry] of entries.entries()) {
     if (entry === undefined) continue;
-    const before = parts.length > 0 ? between : "";
-    if (i >= LOG_MARGIN_ENTRIES && marginEnd === undefined) {
-      marginEnd = length + before.length;
-    }
-    parts.push(`${before}${entry}`);
-    length += before.length + entry.length;
+    if (i >= LOG_MARGIN_ENTRIES && marginEnd === undefined) marginEnd = length;
+    parts.push(entry);
+    length += entry.length;
   }
   return {
     text: parts.join(""),
@@ -385,18 +373,121 @@ export function logRead(
 }
 
 /**
- * A Sprites 2 service log read's text, its entries joined as `logRead` joins them, and, when its head may
- * be missing (`v2ServiceLogs`' `cut`), a margin of its first `REDACTION_MARGIN` characters: the entries are
- * raw chunks, so the margin is sized in what a split secret is made of, not in entries.
+ * `pieces` as one text, redacted independently of how they are joined, and where offset `at` of their
+ * separator-free join lands in it (as `redactAt` reports an offset).
+ *
+ * A Sprites 2 log entry may be a raw chunk that ends mid-line, or a line sent without its newline; at any
+ * one boundary the two are the same characters. So the pieces are redacted twice: joined with nothing,
+ * which matches a value or token a chunk boundary split, and joined with a newline, which matches a
+ * multi-line value sent a line at a time and a token that starts an entry. Each redaction's spans are
+ * mapped to the separator-free join and the two are united, so whichever join a value matches in, it is
+ * replaced. The text is built from that union: `[redacted]` for each united span, and, when `newlines` is
+ * set, a newline at each boundary between pieces that no span covers.
  */
-export function v2LogRead(read: { entries: string[]; cut: boolean }): {
-  text: string;
-  priorCut?: PriorCut;
-} {
-  return {
-    text: logRead(read.entries, false, "\n").text,
-    priorCut: read.cut ? "chars" : undefined,
+function joinRedacted(
+  pieces: readonly string[],
+  known: readonly string[],
+  newlines: boolean,
+  at: number,
+): { text: string; at: number } {
+  const flat = pieces.join("");
+  // where each boundary between pieces sits in `flat`
+  const bounds: number[] = [];
+  let offset = 0;
+  for (const piece of pieces.slice(0, -1)) {
+    offset += piece.length;
+    bounds.push(offset);
+  }
+  // an offset of the newline join in `flat`: less the newlines before it, boundary k's at `bounds[k] + k`
+  const toFlat = (index: number) => {
+    let before = 0;
+    while (before < bounds.length && (bounds[before] ?? 0) + before < index) {
+      before += 1;
+    }
+    return index - before;
   };
+  const spans = [
+    ...redactSpans(flat, known),
+    ...redactSpans(pieces.join("\n"), known).map(
+      ([start, end]): [number, number] => [toFlat(start), toFlat(end)],
+    ),
+  ].sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const span of spans) {
+    const last = merged.at(-1);
+    if (last && span[0] <= last[1]) last[1] = Math.max(last[1], span[1]);
+    else merged.push([...span]);
+  }
+  const parts: string[] = [];
+  let length = 0;
+  let landed: number | undefined;
+  let pos = 0;
+  let next = 0;
+  let bound = 0;
+  for (;;) {
+    while (bound < bounds.length && (bounds[bound] ?? 0) < pos) bound += 1;
+    if (bound < bounds.length && bounds[bound] === pos) {
+      if (newlines) {
+        parts.push("\n");
+        length += 1;
+      }
+      bound += 1;
+      continue;
+    }
+    if (pos === at && landed === undefined) landed = length;
+    if (pos >= flat.length) break;
+    const span = merged[next];
+    if (span && span[0] === pos) {
+      if (at > span[0] && at < span[1]) landed = length;
+      parts.push(REDACTED);
+      length += REDACTED.length;
+      pos = span[1];
+      next += 1;
+      continue;
+    }
+    parts.push(flat[pos] ?? "");
+    length += 1;
+    pos += 1;
+  }
+  return { text: parts.join(""), at: landed ?? length };
+}
+
+/**
+ * The last `OUTPUT_TAIL` characters of a Sprites 2 service log read, redacted, from its entries as
+ * `v2ServiceLogs` returns them. As `redactedTail` does, it takes a window of the read's last `OUTPUT_TAIL +
+ * REDACTION_MARGIN` characters, after its leading and trailing whitespace, and keeps a margin at the
+ * window's front when its head may hold a fragment: the read's `cut`, or the window's own cut. The margin
+ * is the window's first `REDACTION_MARGIN` characters, the entries being chunks; its end is mapped through
+ * the redaction, and the tail starts there or `OUTPUT_TAIL` from the end, whichever is later.
+ *
+ * Redaction doesn't depend on how the entries are joined (see `joinRedacted`). Shown, the entries are
+ * joined as they came when any of them holds a newline, since the stream then carries its own and an entry
+ * may end mid-line; when none holds one they are taken for lines sent without their newline, and a newline
+ * goes between them, except across a redacted span.
+ */
+export function redactedV2Tail(
+  read: { entries: readonly string[]; cut: boolean },
+  known: readonly string[],
+): string {
+  const joined = read.entries.join("");
+  const start0 = joined.length - joined.trimStart().length;
+  const end = joined.trimEnd().length;
+  if (end <= start0) return "";
+  const start = Math.max(start0, end - (OUTPUT_TAIL + REDACTION_MARGIN));
+  const margin =
+    read.cut || start > start0 ? Math.min(REDACTION_MARGIN, end - start) : 0;
+  // each entry's part of the window, the empty ones left out
+  const pieces: string[] = [];
+  let offset = 0;
+  for (const entry of read.entries) {
+    const from = Math.max(start, offset);
+    const to = Math.min(end, offset + entry.length);
+    if (to > from) pieces.push(joined.slice(from, to));
+    offset += entry.length;
+  }
+  const newlines = !read.entries.some((entry) => entry.includes("\n"));
+  const { text, at } = joinRedacted(pieces, known, newlines, margin);
+  return text.slice(Math.max(text.length - OUTPUT_TAIL, at));
 }
 
 // the length of the shortest prefix of `text` holding at least `bytes` bytes of UTF-8, or all of it
@@ -420,9 +511,10 @@ function charsCoveringBytes(text: string, bytes: number): number {
  * When the output was cut, a secret the cut split leaves its fragment in a margin at the front, and the
  * tail must not start before the margin's end. When the window cut it, the margin is the window's first
  * `REDACTION_MARGIN` characters. When it was cut before Sky read it (`priorCut`), the margin is counted in
- * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, its first
- * `REDACTION_MARGIN` characters, or the read's first `LOG_MARGIN_ENTRIES` entries, where the read measured
- * them. Redaction moves that end: secrets inside the margin shrink it, or grow it when a value is shorter
+ * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, or the read's first
+ * `LOG_MARGIN_ENTRIES` entries, where the read measured them; either is counted after the output's leading
+ * whitespace. (A Sprites 2 log read, whose margin is in characters, goes through `redactedV2Tail`.)
+ * Redaction moves that end: secrets inside the margin shrink it, or grow it when a value is shorter
  * than `[redacted]`. Secrets after the margin shrink the window, which can pull a tail taken from the end
  * back into the margin. So the window is redacted once, the margin's end is mapped through that same
  * redaction, and the tail starts at that end or `OUTPUT_TAIL` from the end, whichever is later. A secret
@@ -441,11 +533,9 @@ export const redactedTail = (
   const priorEnd =
     priorCut === "bytes"
       ? charsCoveringBytes(text, REDACTION_MARGIN)
-      : priorCut === "chars"
-        ? REDACTION_MARGIN
-        : priorCut
-          ? Math.max(0, priorCut.marginEnd - leading)
-          : 0;
+      : priorCut
+        ? Math.max(0, priorCut.marginEnd - leading)
+        : 0;
   const margin = Math.min(
     window.length,
     Math.max(dropped > 0 ? REDACTION_MARGIN : 0, priorEnd - dropped),
@@ -581,23 +671,19 @@ export function createPreviews({
     // `unknown` is a runtime `v2ServiceStatus` can't read; the wait for the app's port still fails an app
     // that never listens
     if (["running", "starting", "unknown"].includes(status)) return;
-    const output = await spriteCall(
+    const read = await spriteCall(
       sprites,
       spriteName,
       { op: "service-logs", known },
-      async (signal) => {
-        return v2LogRead(
-          await v2ServiceLogs(sprites, spriteName, service, signal, known),
-        );
-      },
-    ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
+      (signal) => v2ServiceLogs(sprites, spriteName, service, signal, known),
+    ).catch(() => ({ entries: [], cut: false }));
     // redacted before it is cut, so a secret across the cut leaves no fragment
     const reason =
       typeof runtime?.error === "string" && runtime.error
         ? ` (${cut(redact(runtime.error, known), V2_ERROR_MAX)})`
         : "";
     // a cut read can be all margin, and then shows nothing, not an empty tail after a colon
-    const shown = redactedTail(output.text, known, output.priorCut);
+    const shown = redactedV2Tail(read, known);
     const tail = shown ? `: ${shown}` : "";
     const failure = redact(
       `${service} ${status === "missing" ? "was gone" : `was ${status}`} within ${WATCH} of starting${reason}${tail}`,
@@ -812,14 +898,14 @@ export function createPreviews({
 
   /** The tail of the app service's output, redacted; empty when it can't be read. */
   async function appOutput(s: Start): Promise<string> {
-    const { text, priorCut } = await spriteCall(
+    return spriteCall(
       sprites,
       s.spriteName,
       { op: "service-logs", known: s.known },
-      async (signal): Promise<{ text: string; priorCut?: PriorCut }> => {
+      async (signal) => {
         // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` entries
         if (spriteVersionOf(s.spriteName) === "v2") {
-          return v2LogRead(
+          return redactedV2Tail(
             await v2ServiceLogs(
               sprites,
               s.spriteName,
@@ -827,6 +913,7 @@ export function createPreviews({
               signal,
               s.known,
             ),
+            s.known,
           );
         }
         const stream = await clientFor(sprites, s.spriteName)
@@ -842,10 +929,13 @@ export function createPreviews({
               : undefined,
           );
         }
-        return logRead(entries, entries.length >= V1_LOG_READ_LINES, "");
+        const { text, priorCut } = logRead(
+          entries,
+          entries.length >= V1_LOG_READ_LINES,
+        );
+        return redactedTail(text, s.known, priorCut);
       },
-    ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
-    return redactedTail(text, s.known, priorCut);
+    ).catch(() => "");
   }
 
   /** Polls until the app listens on its port; throws `CommandFailed` with its output when it doesn't in time. */

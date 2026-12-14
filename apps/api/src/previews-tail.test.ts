@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { logRead, redactedTail, v2LogRead } from "./previews.js";
+import { logRead, redactedTail, redactedV2Tail } from "./previews.js";
 import { redact, redactAt } from "./redact.js";
 
 // the real `redact` and `redactAt`, watched, so a test can see what each was given
@@ -176,27 +176,19 @@ test("output shorter than the window, not cut, keeps its whole redacted tail", (
   );
 });
 
-test("a cut read's margin ends where its 161st entry starts, the separator before it included", () => {
-  // as Sprites 2 sends them: one entry per `log` event, joined with a newline
-  const entries = Array.from({ length: 170 }, (_, i) => `e${i}`);
-  const read = logRead(entries, true, "\n");
-  expect(read.text).toBe(entries.join("\n"));
-  expect(read.priorCut).toEqual({ marginEnd: read.text.indexOf("e160") });
-  expect(redactedTail(read.text, [], read.priorCut)).toBe(
-    entries.slice(160).join("\n"),
-  );
-});
-
-test("a cut read's margin counts the entries that aren't output, and a read that wasn't cut has none", () => {
+test("a cut Sprites 1 read's margin counts the entries that aren't output, and a read that wasn't cut has none", () => {
   // as Sprites 1 sends them: output carrying its own newlines, and entries such as `started` or `exit`
   const entries = [
     ...Array.from({ length: 150 }, (_, i) => `o${i}\n`),
     ...Array.from({ length: 10 }, () => undefined),
     ...Array.from({ length: 5 }, (_, i) => `p${i}\n`),
   ];
-  const read = logRead(entries, true, "");
+  const read = logRead(entries, true);
+  expect(read.text).toBe(
+    [...entries.slice(0, 150), ...entries.slice(160)].join(""),
+  );
   expect(read.priorCut).toEqual({ marginEnd: read.text.indexOf("p0") });
-  expect(logRead(entries, false, "").priorCut).toBeUndefined();
+  expect(logRead(entries, false).priorCut).toBeUndefined();
 });
 
 test("a byte margin that ends inside a three-byte character takes the character whole", () => {
@@ -206,65 +198,121 @@ test("a byte margin that ends inside a three-byte character takes the character 
   expect(redactedTail(kept, [], "bytes")).toBe("y".repeat(1_000));
 });
 
-test("a cut read with fewer entries than its margin is all margin, and shows nothing", () => {
+test("a cut Sprites 1 read with fewer entries than its margin is all margin, and shows nothing", () => {
   // the sprite cut it, so a split secret may sit in any of it
-  const read = logRead(["first", "second"], true, "\n");
-  expect(read.priorCut).toEqual({ marginEnd: "first\nsecond".length });
+  const read = logRead(["first\n", "second\n"], true);
+  expect(read.priorCut).toEqual({ marginEnd: "first\nsecond\n".length });
   expect(redactedTail(read.text, [], read.priorCut)).toBe("");
 });
 
-// how a read's entries are joined
-test("a secret split across two entries, its prefix ending one and its rest starting the next, is redacted", () => {
-  const secret = "q7Zr2mK9vX-preview-secret-value";
-  const read = logRead(
-    [
-      "booting\n",
-      `connecting with ${secret.slice(0, 6)}`,
-      `${secret.slice(6)} ok\n`,
-    ],
-    false,
-    "\n",
-  );
-  expect(read.text).toBe(`booting\nconnecting with ${secret} ok\n`);
-  expect(redactedTail(read.text, [secret])).toBe(
-    "booting\nconnecting with [redacted] ok",
+test("a byte margin is counted after the output's leading whitespace", () => {
+  // a blank line and 3 ideographic spaces (3 bytes each), then 8,192 bytes of `x` and 500 of `y`: the margin
+  // holds the `x`, counted from the first of them. Counted from the whitespace, its 10 bytes are 4
+  // characters, and the margin would end 6 `x` early
+  const kept = `\n　　　${"x".repeat(8_192)}${"y".repeat(500)}`;
+  expect(redactedTail(kept, [], "bytes")).toBe("y".repeat(500));
+});
+
+test("a byte margin counts a two-byte character as two", () => {
+  // 8,189 bytes of `x`, then two é: the first ends at 8,191 bytes, the second holds the 8,192nd, so the
+  // margin ends after both. A two-byte character counted as one, or as three, ends it a character away
+  const kept = `${"x".repeat(8_189)}éé${"y".repeat(1_000)}`;
+  expect(redactedTail(kept, [], "bytes")).toBe("y".repeat(1_000));
+});
+
+// Sprites 2: its entries joined for showing, and redacted whichever way they join
+const v2Tail = (entries: string[], known: string[] = [], cut = false) =>
+  redactedV2Tail({ entries, cut }, known);
+
+test("a secret a chunk boundary splits, in a read with no newline at all, is redacted whole", () => {
+  // as reproduced: a service that wrote no newline, its output arriving as two chunks
+  const secret = "s3cr3t-value-1234567890";
+  expect(
+    v2Tail(
+      ["boot failed: token=s3cr3t-val", "ue-1234567890 rejected"],
+      [secret],
+    ),
+  ).toBe("boot failed: token=[redacted] rejected");
+});
+
+test("a secret a chunk cut at 8,192 characters splits is redacted whole", () => {
+  // as reproduced: an 8,192-character chunk ending `DB_PASS=S3cr`, the rest of the value starting the next
+  const secret = "S3cr3tV@lue-0123456789";
+  const first = `${"x".repeat(8_192 - "DB_PASS=S3cr".length)}DB_PASS=S3cr`;
+  expect(first).toHaveLength(8_192);
+  expect(v2Tail([first, "3tV@lue-0123456789 connecting"], [secret])).toBe(
+    `${"x".repeat(8_180)}DB_PASS=[redacted] connecting`.slice(-1_500),
   );
 });
 
-test("an entry holding several lines keeps them, with no blank line after an entry that ended with one", () => {
-  expect(logRead(["a\nb\n", "c\n", "d\ne\n"], false, "\n").text).toBe(
-    "a\nb\nc\nd\ne\n",
+test("a secret split across two chunks of a read that carries newlines is redacted, the line read whole", () => {
+  const secret = "q7Zr2mK9vX-preview-secret-value";
+  expect(
+    v2Tail(
+      [
+        "booting\n",
+        `connecting with ${secret.slice(0, 6)}`,
+        `${secret.slice(6)} ok\n`,
+      ],
+      [secret],
+    ),
+  ).toBe("booting\nconnecting with [redacted] ok");
+});
+
+test("a multi-line value sent a line at a time, its newlines taken off, is redacted whole", () => {
+  // a PEM key in an env secret, its lines arriving as entries without their newline: only the newline join
+  // holds the value as it was set
+  const lines = [
+    "-----BEGIN KEY-----",
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+    "AgEAAoIBAQC7vbqajDw4o6gJy8UtmIbkcpnkO3Kw",
+    "-----END KEY-----",
+  ];
+  expect(v2Tail(["before", ...lines, "after"], [lines.join("\n")])).toBe(
+    "before\n[redacted]\nafter",
   );
+});
+
+test("a token that starts an entry is redacted, in a read with no newline and in one with them", () => {
+  const token = `ghp_${"A".repeat(36)}`;
+  // joined with nothing, `mintedghp_…` has no word boundary before the token; the newline join has
+  expect(v2Tail(["minted", token])).toBe("minted\n[redacted]");
+  expect(v2Tail(["start\n", "minted", token])).toBe("start\nminted[redacted]");
+});
+
+test("entries that are whole lines with no newline get one between them", () => {
+  expect(v2Tail(["first", "second", "third"])).toBe("first\nsecond\nthird");
+});
+
+test("an entry holding several lines keeps them, with no blank line after an entry that ended with one", () => {
+  expect(v2Tail(["a\nb\n", "c\n", "d\ne\n"])).toBe("a\nb\nc\nd\ne");
 });
 
 test("an entry that ends mid-line is followed by nothing, so the line reads whole", () => {
   // a paused write, as it arrives: three entries for one line
-  expect(logRead(["B-part1-", "part2-", "part3-END\n"], false, "\n").text).toBe(
-    "B-part1-part2-part3-END\n",
+  expect(v2Tail(["B-part1-", "part2-", "part3-END\n"])).toBe(
+    "B-part1-part2-part3-END",
   );
 });
 
-test("entries that are whole lines with no newline still get one between them", () => {
-  expect(logRead(["first", "second", "third"], false, "\n").text).toBe(
-    "first\nsecond\nthird",
-  );
+test("an entry with a newline only in its middle marks the read as carrying its own", () => {
+  // `a\nb` holds a newline but doesn't end with one: nothing goes after it
+  expect(v2Tail(["a\nb", "c"])).toBe("a\nbc");
 });
 
-test("a cut read's margin ends at the 161st entry's output when its entries carry their own newlines", () => {
-  // nothing is put between these entries, so the margin's end adds no separator
-  const entries = Array.from({ length: 170 }, (_, i) => `e${i}\n`);
-  const read = logRead(entries, true, "\n");
-  expect(read.text).toBe(entries.join(""));
-  expect(read.priorCut).toEqual({ marginEnd: read.text.indexOf("e160") });
+test("empty entries put no blank line between their neighbours, and a newline-only entry is its own blank line", () => {
+  expect(v2Tail(["a", "", "b"])).toBe("a\nb");
+  expect(v2Tail(["a\n", "\n", "b\n"])).toBe("a\n\nb");
 });
 
-test("a Sprites 2 read whose head may be missing drops its first 8,192 characters", () => {
-  // 9,000 characters: the margin holds the first 8,192, which leaves 808 to show
-  const text = `${"h".repeat(8_192)}${"t".repeat(808)}`;
-  const read = v2LogRead({ entries: [text], cut: true });
-  expect(read.priorCut).toBe("chars");
-  expect(redactedTail(read.text, [], read.priorCut)).toBe("t".repeat(808));
-  expect(
-    redactedTail(text, [], v2LogRead({ entries: [text], cut: false }).priorCut),
-  ).toBe(text.slice(-1_500));
+test("a Sprites 2 read whose head may be missing drops its first 8,192 characters, counted after leading whitespace", () => {
+  // 3 blank lines, then 9,000 characters: the margin holds the first 8,192 of them, which leaves 808
+  const text = `\n\n\n${"h".repeat(8_192)}${"t".repeat(808)}`;
+  expect(v2Tail([text], [], true)).toBe("t".repeat(808));
+  expect(v2Tail([text], [], false)).toBe(text.slice(-1_500));
+});
+
+test("a Sprites 2 margin is counted in characters, not bytes", () => {
+  // 9,000 three-byte characters, cut: the margin holds 8,192 of them, not the 2,731 that hold 8,192 bytes
+  expect(v2Tail(["日".repeat(9_000)], [], true)).toBe("日".repeat(808));
 });

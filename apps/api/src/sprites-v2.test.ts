@@ -720,31 +720,36 @@ test("a v2 log read parses only the lines in its last 1 MiB of NDJSON, dropping 
   expect(read.length).toBeLessThan(lines.length);
 });
 
-test("a v2 log read is cut when Sky's cap cut it, or when its reply reaches the floor, and whole under the floor", async () => {
+test("a v2 log read is cut when Sky's cap cut it, or when its output reaches the floor, counted in output characters", async () => {
   wire.sprites.add(v2);
   // one-character lines: the most JSON around the least output, past Sky's 1 MiB cap
   wire.serviceLogs = () => Array.from({ length: 30_000 }, () => "x");
   const capped = await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never);
   expect(capped.cut).toBe(true);
   expect(capped.entries.length).toBeLessThan(30_000);
-  // a reply of exactly `size` characters, counted over every event in it: a `started` event and one log line
-  const reply = (size: number) => {
-    const started = JSON.stringify({ type: "started" });
-    const empty = JSON.stringify({ type: "log", data: "" });
-    const data = "d".repeat(size - started.length - 1 - empty.length);
-    return `${started}\n${JSON.stringify({ type: "log", data })}`;
-  };
-  for (const [size, cut] of [
+  // `chars` characters of output over two log events, beside a `started` event and framing that make the
+  // reply itself far longer: only the output counts toward the floor
+  const reply = (chars: number) =>
+    [
+      JSON.stringify({ type: "started", pad: "p".repeat(20_000) }),
+      JSON.stringify({ type: "log", data: "d".repeat(chars - 100) }),
+      JSON.stringify({
+        type: "log",
+        data: "e".repeat(100),
+        pad: "p".repeat(20_000),
+      }),
+    ].join("\n");
+  for (const [chars, cut] of [
     [16_383, false],
     [16_384, true],
   ] as const) {
-    const body = reply(size);
-    expect(body).toHaveLength(size);
+    const body = reply(chars);
+    expect(body.length).toBeGreaterThan(16_384);
     server.use(http.get(`${SERVICES}/web/logs`, () => new HttpResponse(body)));
     const read = await v2ServiceLogs(opsFor(), v2, "web", never);
     expect(read.cut).toBe(cut);
     // under Sky's own cap, nothing of the reply is dropped either way
-    expect(read.entries).toHaveLength(1);
+    expect(read.entries.join("")).toHaveLength(chars);
   }
 });
 
@@ -949,4 +954,12 @@ test("a v2 log read of exactly 1 MiB keeps all of it, and one a character longer
     expect(read.entries[0]).toBe(capped ? "l0" : padFor(size));
     expect(read.entries.at(-1)).toBe("l99");
   }
+});
+
+test("the stub refuses a Sprites 2 log a stderr entry rather than dropping it", async () => {
+  wire.sprites.add(v2);
+  wire.serviceLogs = () => ["out\n", { type: "stderr", data: "err\n" }];
+  await expect(v2ServiceLogs(opsFor(), v2, "web", never)).rejects.toThrow(
+    "the stub's Sprites 2 log takes strings only",
+  );
 });

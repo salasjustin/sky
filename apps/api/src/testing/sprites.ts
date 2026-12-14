@@ -837,6 +837,17 @@ export function stubSprites() {
         const held = wire.serviceLogs?.(name, service) ?? [];
         let events: object[];
         if (spriteVersionOf(name) === "v2") {
+          // this stub's Sprites 2 log is strings only: an object entry, a `stderr` one included, has no v2 form
+          // here, and the read fails saying so rather than having it dropped
+          const object = held.find((entry) => typeof entry !== "string");
+          if (object) {
+            return HttpResponse.json(
+              {
+                error: `the stub's Sprites 2 log takes strings only; it was given ${JSON.stringify(object)}`,
+              },
+              { status: 500 },
+            );
+          }
           // Sprites 2 sends each output entry as a `log` event, then a `logs_status`
           events = [
             ...held

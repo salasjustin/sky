@@ -355,16 +355,19 @@ export type V2ServiceDefinition = {
 export const V2_LOG_READ_MAX = 1_048_576;
 
 /**
- * How long a v2 log read's reply must be, in characters of its NDJSON with every line counted (output or
- * not), for the read to be taken as cut even when Sky's own `V2_LOG_READ_MAX` didn't cut it. The sprite
+ * How much output a v2 log read must hold, in characters of its `log` entries joined, for the read to be
+ * taken as cut even when Sky's own `V2_LOG_READ_MAX` didn't cut it. That is the unit a preview's margin is
+ * counted in, so a read taken as cut always holds more than its margin and still shows output. The sprite
  * keeps a window of its newest events and drops the oldest with no signal at all: on the sprite-local
  * socket the window measured about 195-200 KB, with `truncated` false on every event and no header or body
- * key saying so. The window drops only what it couldn't hold, so a reply shorter than the window had
- * nothing before it: one under this floor is taken as whole, and at or past it Sky assumes the drop
- * happened and the read's head may be the back half of a secret. The floor is an assumption about the
- * org-level stream's window, which is unmeasured (SKY-348): 16,384 (twice `REDACTION_MARGIN`) sits about
- * 12 times under the sprite-local window, so a smaller org-level window still clears it. If SKY-348
- * measures a window at or under this floor, the floor moves down with it.
+ * key saying so. The window drops only what it couldn't hold, so a read that holds less output than the
+ * window had nothing before it: one under this floor is taken as whole, and at or past it Sky assumes the
+ * drop happened and the read's head may be the back half of a secret. The floor is an assumption about the
+ * org-level stream's window, which is unmeasured (SKY-348): 16,384 characters (twice `REDACTION_MARGIN`)
+ * sits about 12 times under the sprite-local window, so a smaller org-level window still clears it. If
+ * SKY-348 measures a window at or under this floor, the floor moves down with it. Counting output, not the
+ * reply, has one blind spot: a window filled by events far larger than the output they carry can hold
+ * under 16,384 characters of output and still have dropped its oldest events.
  */
 export const V2_LOG_CUT_FLOOR = 16_384;
 
@@ -407,11 +410,10 @@ function parseReply(text: string, what: string): unknown {
 
 /**
  * An NDJSON body's lines, parsed; with `max`, only those in its last `max` characters, and `cut` says
- * whether anything before them was. `size` is how many characters were read, every line counted. A line
- * that isn't valid JSON is skipped and counted, so the rest still reads, and `ops.log` says how many were
- * skipped and where the first was (its line in what was read and its byte offset), never what it held.
- * Sprites 2 reports an operation that failed after its stream started as an `error` line under a 200,
- * which throws here.
+ * whether anything before them was. A line that isn't valid JSON is skipped and counted, so the rest still
+ * reads, and `ops.log` says how many were skipped and where the first was (its line in what was read and
+ * its byte offset), never what it held. Sprites 2 reports an operation that failed after its stream
+ * started as an `error` line under a 200, which throws here.
  */
 async function v2Events(
   ops: SpriteOps,
@@ -419,7 +421,7 @@ async function v2Events(
   res: Response,
   what: string,
   max?: number,
-): Promise<{ events: Record<string, unknown>[]; cut: boolean; size: number }> {
+): Promise<{ events: Record<string, unknown>[]; cut: boolean }> {
   const { text, cut } =
     max === undefined
       ? { text: await res.text(), cut: false }
@@ -450,7 +452,7 @@ async function v2Events(
     const reason = [error?.code, error?.message].filter(Boolean).join(": ");
     throw new Error(`${what} failed: ${reason || "no reason given"}`);
   }
-  return { events, cut, size: text.length };
+  return { events, cut };
 }
 
 const v2ServicePath = (service: string) =>
@@ -543,9 +545,9 @@ export function v2ServiceStatus(
  * The output a v2 service's log holds, one entry per `log` event, each one's `data` as the sprite sent it:
  * an entry may be a raw chunk of output that ends mid-line, or hold several lines, so nothing is taken off
  * it. No follow, so the answer is what is buffered, and only the events in its last `V2_LOG_READ_MAX`
- * characters of NDJSON are parsed. `cut` says the read's head may be missing: Sky's own cap cut it, or the
- * reply was at least `V2_LOG_CUT_FLOOR` characters, past which the sprite's own unsignalled window drop is
- * assumed. `known`, with the server's secrets, is kept out of a failed read's error.
+ * characters of NDJSON are parsed. `cut` says the read's head may be missing: Sky's own cap cut it, or its
+ * entries hold at least `V2_LOG_CUT_FLOOR` characters of output, past which the sprite's own unsignalled
+ * window drop is assumed. `known`, with the server's secrets, is kept out of a failed read's error.
  */
 export async function v2ServiceLogs(
   ops: SpriteOps,
@@ -560,19 +562,19 @@ export async function v2ServiceLogs(
     signal,
     known: [...ops.secrets.values(), ...known],
   });
-  const { events, cut, size } = await v2Events(
+  const { events, cut } = await v2Events(
     ops,
     name,
     res,
     `reading the log of ${service}`,
     V2_LOG_READ_MAX,
   );
-  return {
-    entries: events
-      .filter((e) => e.type === "log" && typeof e.data === "string")
-      .map((e) => String(e.data)),
-    cut: cut || size >= V2_LOG_CUT_FLOOR,
-  };
+  const entries = events
+    .filter((e) => e.type === "log" && typeof e.data === "string")
+    .map((e) => String(e.data));
+  // the floor counts the output's characters, the unit a preview's margin is counted in
+  const output = entries.reduce((sum, entry) => sum + entry.length, 0);
+  return { entries, cut: cut || output >= V2_LOG_CUT_FLOOR };
 }
 
 export type ExecOutcome = { exitCode: number; stdout: string; stderr: string };

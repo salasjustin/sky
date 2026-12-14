@@ -2849,17 +2849,38 @@ test.each(["watch", "port"] as const)(
 );
 
 test.each(["watch", "port"] as const)(
-  "a Sprites 2 %s read at the floor is cut: the back half of a secret at its head never shows",
+  "a Sprites 2 %s read whose reply passes the floor but whose output doesn't shows its last 1,500 characters",
   async (path) => {
-    // a short log in a reply past 16,384 characters: the sprite's window may have dropped what came before,
-    // so the head, here a secret's back half that no redaction can match, sits in the read's margin
-    const head = `${V2_SECRET.slice(10)} as the token\n`;
-    const reply = [head, "starting\n", "crashed\n"]
-      .map((line) => v2LogEvent(line, 6_000))
-      .join("\n");
+    // as reproduced: 200 short lines, 2,090 characters of output, in a reply past 16,384 characters. The floor
+    // counts output, so the read is whole, and its tail shows rather than all of it being margin
+    const lines = Array.from({ length: 200 }, (_, i) => `req ${i} ok\n`);
+    const reply = lines.map((line) => v2LogEvent(line, 100)).join("\n");
     expect(reply.length).toBeGreaterThanOrEqual(16_384);
-    const { shown, everywhere } = await v2FailureShows(path, reply);
-    expect(shown).toBeNull();
+    expect(lines.join("")).toHaveLength(2_090);
+    const { shown } = await v2FailureShows(path, reply);
+    expect(shown).toBe(lines.join("").trim().slice(-1_500));
+    expect(shown).toHaveLength(1_500);
+  },
+  V2_TEST_MS,
+);
+
+test.each(["watch", "port"] as const)(
+  "a Sprites 2 %s read at the output floor is cut, shows its last 1,500 characters, and never the back half of a secret at its head",
+  async (path) => {
+    // the sprite's window may have dropped what came before, so the head, here a secret's back half that no
+    // redaction can match, sits in the read's margin; at the floor, the margin leaves output to show
+    const head = `${V2_SECRET.slice(10)} as the token\n`;
+    const filler = Array.from(
+      { length: 200 },
+      (_, i) => `${String(i).padStart(3, "0")} ${"f".repeat(80)}\n`,
+    );
+    const lines = [head, ...filler];
+    expect(lines.join("").length).toBeGreaterThanOrEqual(16_384);
+    const { shown, everywhere } = await v2FailureShows(
+      path,
+      lines.map((line) => v2LogEvent(line)).join("\n"),
+    );
+    expect(shown).toBe(lines.join("").trim().slice(-1_500));
     expect(everywhere).not.toContain(V2_SECRET.slice(10));
   },
   V2_TEST_MS,
@@ -2902,6 +2923,26 @@ test.each(["watch", "port"] as const)(
     );
     expect(shown).toBe("booting\nconnecting with [redacted] as the token");
     expect(everywhere).not.toContain(V2_SECRET.slice(6));
+  },
+  V2_TEST_MS,
+);
+
+test.each(["watch", "port"] as const)(
+  "a Sprites 2 %s read with no newline at all shows a secret its chunk boundary split as [redacted]",
+  async (path) => {
+    // a service that wrote no newline: its output arrives as two chunks, the boundary inside the secret
+    const { shown, everywhere } = await v2FailureShows(
+      path,
+      [
+        `boot failed: token=${V2_SECRET.slice(0, 8)}`,
+        `${V2_SECRET.slice(8)} rejected`,
+      ]
+        .map((data) => v2LogEvent(data))
+        .join("\n"),
+    );
+    expect(shown).toBe("boot failed: token=[redacted] rejected");
+    expect(everywhere).not.toContain(V2_SECRET.slice(0, 8));
+    expect(everywhere).not.toContain(V2_SECRET.slice(8));
   },
   V2_TEST_MS,
 );
@@ -3407,9 +3448,12 @@ test.each([
           ? [{ type: "exit", exit_code: 1, timestamp: 1 }]
           : [{ type: "complete", timestamp: 1 }];
       failingDeletes();
-      expect((await start(agentId, NO_BUILD)).status).toBe(502);
-      // the row stays for a retry to finish, as a failed end leaves it; this test clears it
-      db.delete(previews).run();
+      try {
+        expect((await start(agentId, NO_BUILD)).status).toBe(502);
+      } finally {
+        // the row stays for a retry to finish, as a failed end leaves it; this test clears it, failing or not
+        db.delete(previews).run();
+      }
     },
   ],
   [

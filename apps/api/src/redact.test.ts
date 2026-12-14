@@ -8,6 +8,7 @@ import {
   redactAt,
   redactDeep,
   redactionSteps,
+  redactSpans,
 } from "./redact.js";
 
 const secrets = {
@@ -439,6 +440,46 @@ describe("redactionSteps", () => {
       expect(out).not.toContain(password);
       expect(out).not.toContain("postgres://");
       expect(redactAt(text, known, text.indexOf(" as app")).text).toBe(out);
+    }
+  });
+});
+
+describe("redactSpans", () => {
+  test("gives each match's span of the text it was given, merged where they touch", () => {
+    expect(redactSpans("a SECRET b SECRET", ["SECRET"])).toEqual([
+      [2, 8],
+      [11, 17],
+    ]);
+    // two values side by side are one span
+    expect(redactSpans("xAAAABBBBy", ["AAAA", "BBBB"])).toEqual([[1, 9]]);
+    expect(redactSpans("nothing here", ["SECRET"])).toEqual([]);
+  });
+
+  test("maps a later step's match over an earlier [redacted] back to all that both replaced", () => {
+    // `AAAA-BBBB` goes first, the longer; then `ted]x` matches the end of its `[redacted]` and the `x` after
+    // it, and that match stands for the whole of `AAAA-BBBB` and the `x`
+    const text = "<AAAA-BBBBx>";
+    expect(redactSpans(text, ["AAAA-BBBB", "ted]x"])).toEqual([[1, 11]]);
+    expect(redact(text, ["AAAA-BBBB", "ted]x"])).toBe("<[redac[redacted]>");
+  });
+
+  test("covers every character redact replaces, over the generated mixes", () => {
+    // replacing each span with one marker leaves nothing for redact to find
+    const values = ["s3cr3t-value-ABCDEFGH", "ab3", "xy", 'qu"o\\te-val'];
+    const texts = [
+      "s3cr3t-value-ABCDEFGH ab3 xy",
+      "abab3xyxy",
+      `q ${JSON.stringify('qu"o\\te-val').slice(1, -1)} sk-${"Q".repeat(16)}`,
+    ];
+    for (const text of texts) {
+      let out = "";
+      let at = 0;
+      for (const [from, to] of redactSpans(text, values)) {
+        out += `${text.slice(at, from)}[redacted]`;
+        at = to;
+      }
+      out += text.slice(at);
+      expect(redact(out, values)).toBe(out);
     }
   });
 });
