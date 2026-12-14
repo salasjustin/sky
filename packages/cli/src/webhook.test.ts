@@ -475,10 +475,10 @@ test("--help documents webhook deliveries and the list summary", async () => {
     'A delivery dropped before its next attempt ends "[last <status>] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
   );
   expect(text).toContain(
-    "or when it is dropped (more than 6 hours after its event, or once its run.waiting request closed when its own last attempt didn't get a 429) with a failed attempt behind it and nothing of its type delivered since its last attempt; run.resumed, run.withdrawn, run.finished, run.stopped and run.failed are never dropped for age. A run.waiting receiver that answers 429 on every try never gets FAILING from its requests closing; only its failed-in-a-row count grows. A give-up on a runner.warning delivery always sets FAILING, as no warning can be sent about it; any other drop's give-up sets it only when nothing of any type was delivered since that attempt, so a delivery of another type between that attempt and the drop leaves FAILING off.",
+    "or when it is dropped (more than 6 hours after its event, or once its run.waiting request closed when its own last attempt didn't get a 429) with a failed attempt behind it and nothing of its type delivered since its last attempt; run.resumed, run.withdrawn, run.finished, run.stopped and run.failed are never dropped for age. A run.waiting delivery whose own last attempt got a 429 is not given up when its request closes before its 30th attempt. A short Retry-After can reach that 30th attempt first, and that give-up always sets FAILING; and once its event is more than 6 hours old it is dropped as aged, which gives up unless its type was delivered since its last attempt. A 429 that arrives after the 30-second timeout is recorded as a timeout, not a 429. A give-up on a runner.warning delivery always sets FAILING, as no warning can be sent about it; any other drop's give-up sets it only when nothing of any type was delivered since that attempt, so a delivery of another type between that attempt and the drop leaves FAILING off.",
   );
   expect(text).toContain(
-    "FAILING can sit beside a last 2xx with no count when a give-up that always sets it comes after a delivery went through.",
+    "FAILING can sit beside a last 2xx with no count after a runner.warning drop's give-up, which sets it even when another type went through since, as no warning can be sent about it.",
   );
   expect(text).toContain(
     'or "... [last <error kind> (<error>)]" when its last attempt got no response',

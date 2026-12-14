@@ -208,9 +208,14 @@ const help = (io: Io) => `Usage:
       own last attempt didn't get a 429) with a failed attempt behind it
       and nothing of its type delivered since its last attempt;
       run.resumed, run.withdrawn, run.finished, run.stopped and
-      run.failed are never dropped for age. A run.waiting receiver that
-      answers 429 on every try never gets FAILING from its requests
-      closing; only its failed-in-a-row count grows. A give-up on a
+      run.failed are never dropped for age. A run.waiting delivery whose
+      own last attempt got a 429 is not given up when its request closes
+      before its 30th attempt. A short Retry-After can reach that 30th
+      attempt first, and that give-up always sets FAILING; and once its
+      event is more than 6 hours old it is dropped as aged, which gives
+      up unless its type was delivered since its last attempt. A 429 that
+      arrives after the 30-second timeout is recorded as a timeout, not a
+      429. A give-up on a
       runner.warning delivery always sets FAILING, as no warning can be
       sent about it; any other drop's give-up sets it only when nothing
       of any type was delivered since that attempt, so a delivery of
@@ -223,8 +228,9 @@ const help = (io: Io) => `Usage:
       when there are any, such as
       "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
       failed in a row". FAILING can sit beside a last 2xx with no count
-      when a give-up that always sets it comes after a delivery went
-      through. That part is for reading; a script reads lastAttempt,
+      after a runner.warning drop's give-up, which sets it even when
+      another type went through since, as no warning can be sent about
+      it. That part is for reading; a script reads lastAttempt,
       failedStreak and failing from --json.
   sky webhook deliveries <id> [--limit=<1-100>] [--cursor=<cursor>]
       [options]

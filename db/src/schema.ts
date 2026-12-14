@@ -395,7 +395,8 @@ export const webhooks = sqliteTable(
       .references(() => apiKeys.id),
     // when the current failing stretch began: the first give-up to flag the webhook since the last delivered
     // attempt (a refused delivery gives up on its first attempt; a dropped one flags only with nothing
-    // delivered since its last attempt), kept by later give-ups and cleared by the next delivered one.
+    // delivered since its last attempt, except a `runner.warning` one, whose give-up always flags as no
+    // warning can be sent about it), kept by later give-ups and cleared by the next delivered one.
     // Stored, not derived, so pruning old deliveries never hides a dead webhook
     // no CHECK: adding one makes drizzle-kit rebuild the table; the API writes it from its clock
     failingSince: text("failing_since"),

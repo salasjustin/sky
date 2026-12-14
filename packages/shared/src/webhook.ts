@@ -87,9 +87,12 @@ export const Webhook = z.object({
    * when it has a failed attempt behind it and nothing of its event type was delivered since its
    * last attempt, so a drop with no attempt, and a drop whose type was delivered since, are neither a
    * give-up nor a flag. Nor is a `run.waiting` drop whose request closed after its last attempt got a
-   * 429, as the receiver asked for time; a drop whose event aged out gives up whatever its last
-   * status. A `runner.warning` delivery's give-up always flags, because no warning can be sent about
-   * it; any other drop's give-up flags when nothing of any type was delivered since its last attempt
+   * 429, as the receiver asked for time. A drop whose event aged out is judged like any other: it
+   * gives up unless its type was delivered since its last attempt, whatever that attempt's status.
+   * Age is checked before the request, so a request that closed during a 429 hold and is judged after
+   * 6 hours is an aged drop, not a closed one. A `runner.warning` delivery's give-up always flags,
+   * because no warning can be sent about it; any other drop's give-up flags when nothing of any type
+   * was delivered since its last attempt
    */
   failing: z.literal(true).optional(),
 });
