@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, readdir, realpath, rm } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   type AgentId,
   agentBranch,
+  REPO_LOCK_FILE,
   type Rollup,
   type RunRollup,
 } from "@sky/shared";
@@ -26,19 +27,160 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 // git's refusals when another process holds a lock it needs, which pass once that process is done
 const LOCK_ERROR =
   /could not lock config file|unable to write upstream branch configuration|Unable to create '[^']*\.lock'|index\.lock/i;
-const LOCK_RETRY_DELAY_MS = 250;
+// the lock file git names when it can't create it: `fatal: Unable to create '<path>.lock': File exists.`
+const LOCK_PATH = /Unable to create '([^']+\.lock)'/;
+// waits between tries: 5 tries, 3.75 s of waiting in all
+const LOCK_RETRY_DELAYS_MS = [250, 500, 1000, 2000];
+/**
+ * How old a git lock file in the agent's own worktree gitdir must be before Sky takes it for one
+ * whose git died (a run cut by `runner_timeout`, a killed sprite) and deletes it. Git holds
+ * `index.lock` only while it refreshes and writes the index: seconds even for a `git add` over a
+ * large monorepo on a sprite, and the agent's turn is over by the time the runner commits. 30 s is
+ * well past that and still nothing against a run of many minutes, where the lock it answers was
+ * left behind tens of minutes before. A live git holding a lock longer (a `git add` hashing
+ * gigabytes of new files) would have it deleted under it, and its rename of the lock could then fail
+ * or take the next git's lock in its place, which is why the threshold errs long.
+ */
+export const STALE_LOCK_MS = 30_000;
 
-/** Runs `step`, and once more after a short delay when git refused it for a lock another process held. */
-export async function retryOnLock<T>(step: () => Promise<T>): Promise<T> {
-  try {
-    return await step();
-  } catch (error) {
-    if (!LOCK_ERROR.test(error instanceof Error ? error.message : "")) {
-      throw error;
-    }
-    await sleep(LOCK_RETRY_DELAY_MS);
-    return step();
+/** Git refused for a lock through every try; the message says which lock, how old, and what Sky did about it. */
+export class GitLockError extends Error {}
+
+const errorText = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+
+const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
+
+/** How long ago `path` was last written, when it is a plain file; undefined when it is gone or isn't one. */
+async function lockAge(path: string): Promise<number | undefined> {
+  const stats = await lstat(path).catch(() => undefined);
+  return stats?.isFile() ? Math.max(0, Date.now() - stats.mtimeMs) : undefined;
+}
+
+/**
+ * The gitdir of the agent's linked worktree at `cwd`, `<clone>/.git/worktrees/<agentId>`, the only
+ * place Sky deletes a git lock; undefined when the worktree's gitdir isn't exactly that, so a lock
+ * in the shared clone (its `config.lock`, `sky-repo.lock`, a ref) or another agent's is never one.
+ */
+export async function agentGitDir(
+  cwd: string,
+  agentId: string,
+): Promise<string | undefined> {
+  const [gitDir, commonDir] = await Promise.all([
+    git(cwd, "rev-parse", "--absolute-git-dir"),
+    git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+  ]).catch(() => []);
+  if (!gitDir || !commonDir) return undefined;
+  const dir = await realpath(gitDir).catch(() => undefined);
+  const common = await realpath(commonDir).catch(() => undefined);
+  if (!dir || !common) return undefined;
+  return dir === join(common, "worktrees", agentId) ? dir : undefined;
+}
+
+/** Whether `lock` is a git lock file under `gitDir`, never `sky-repo.lock`, whose path leads nowhere else. */
+async function lockInside(gitDir: string, lock: string): Promise<boolean> {
+  // a relative path is relative to a cwd this can't see, so it is never taken for one
+  if (
+    !isAbsolute(lock) ||
+    !lock.endsWith(".lock") ||
+    basename(lock) === REPO_LOCK_FILE
+  ) {
+    return false;
   }
+  // the directory resolved, so a `..` or a link on the way can't lead out of the gitdir
+  const parent = await realpath(dirname(lock)).catch(() => undefined);
+  if (!parent) return false;
+  const rel = relative(gitDir, parent);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Deletes the git lock files under the agent's worktree gitdir older than `STALE_LOCK_MS`, left by
+ * a git that died holding them; a younger one may be a live git's and stays. Returns what it removed.
+ */
+export async function clearStaleLocks(
+  gitDir: string,
+): Promise<{ path: string; ageMs: number }[]> {
+  const entries = await readdir(gitDir, {
+    recursive: true,
+    withFileTypes: true,
+  }).catch(() => []);
+  const removed: { path: string; ageMs: number }[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".lock")) continue;
+    const path = join(entry.parentPath, entry.name);
+    const ageMs = await lockAge(path);
+    if (ageMs === undefined || ageMs < STALE_LOCK_MS) continue;
+    if (!(await lockInside(gitDir, path))) continue;
+    await rm(path, { force: true });
+    removed.push({ path, ageMs });
+  }
+  return removed;
+}
+
+/**
+ * Runs `step`, again with growing delays while git refuses it for a lock another process holds, up
+ * to 5 tries. With `gitDir`, the agent's worktree gitdir, a lock git names under it that is older
+ * than `STALE_LOCK_MS` is deleted before the next try, as its git is dead; any other lock is only
+ * waited on. The last refusal throws a `GitLockError` naming the lock, its age and what Sky did.
+ */
+export async function retryOnLock<T>(
+  step: () => Promise<T>,
+  options: { gitDir?: string } = {},
+): Promise<T> {
+  const removed: { path: string; ageMs: number }[] = [];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await step();
+    } catch (error) {
+      const said = errorText(error);
+      if (!LOCK_ERROR.test(said)) throw error;
+      const named = LOCK_PATH.exec(said)?.[1];
+      const lock = named && isAbsolute(named) ? named : undefined;
+      const ageMs = lock === undefined ? undefined : await lockAge(lock);
+      const ours =
+        lock !== undefined &&
+        options.gitDir !== undefined &&
+        (await lockInside(options.gitDir, lock));
+      if (ours && ageMs !== undefined && ageMs >= STALE_LOCK_MS) {
+        await rm(lock, { force: true });
+        removed.push({ path: lock, ageMs });
+      }
+      const delay = LOCK_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined) {
+        throw new GitLockError(
+          lockFailure({ lock, ageMs, ours, removed, tries: attempt + 1, said }),
+          { cause: error },
+        );
+      }
+      await sleep(delay);
+    }
+  }
+}
+
+function lockFailure(f: {
+  lock: string | undefined;
+  ageMs: number | undefined;
+  ours: boolean;
+  removed: { path: string; ageMs: number }[];
+  tries: number;
+  said: string;
+}): string {
+  const waited = seconds(LOCK_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0));
+  const which =
+    f.lock === undefined
+      ? "a lock git didn't name"
+      : f.ageMs === undefined
+        ? `${f.lock} (gone by the last try)`
+        : `${f.lock}, ${seconds(f.ageMs)} old`;
+  const did = f.removed.length
+    ? `Sky removed ${f.removed.map((r) => `${r.path} (${seconds(r.ageMs)} old)`).join(", ")} as stale and git still failed`
+    : f.lock === undefined
+      ? "Sky removed nothing, not knowing which file"
+      : f.ours
+        ? `Sky left it, as a lock younger than ${seconds(STALE_LOCK_MS)} may be a live git's`
+        : "Sky left it, as it is outside this agent's own worktree gitdir and may be another run's";
+  return `git refused ${f.tries} times over ${waited} for ${which}; ${did}. git said: ${f.said}`;
 }
 
 /** The agent's worktree on `claude/<agentId>`, created from `from` (the clone's `origin/HEAD` by default) on first use; an existing one is returned as it stands, `adoptAgentBranch` dealing with one on another branch. */
@@ -50,7 +192,12 @@ export async function ensureWorktree(options: {
 }): Promise<string> {
   const branch = agentBranch(options.agentId);
   const path = join(options.worktreesDir, options.agentId);
-  if (existsSync(path)) return path;
+  if (existsSync(path)) {
+    // a run cut mid-git (a `runner_timeout`) leaves its lock behind: clear it before the run works, not at its commit
+    const gitDir = await agentGitDir(path, options.agentId);
+    if (gitDir) await clearStaleLocks(gitDir);
+    return path;
+  }
   await retryOnLock(async () => {
     // a failed first try may have left the branch or half a directory; the directory did not exist before
     await rm(path, { recursive: true, force: true });
@@ -178,23 +325,30 @@ export async function commitAll(options: {
   agentId: string;
   runId: string;
 }): Promise<boolean> {
-  await git(options.cwd, "add", "--all");
-  if (!(await git(options.cwd, "status", "--porcelain"))) return false;
-  await git(
-    options.cwd,
-    "-c",
-    "user.name=sky-agent",
-    "-c",
-    "user.email=agent@sky.local",
-    "-c",
-    "commit.gpgsign=false",
-    "commit",
-    "--quiet",
-    "--no-verify",
-    "-m",
-    `agent ${options.agentId} run ${options.runId}`,
+  const gitDir = await agentGitDir(options.cwd, options.agentId);
+  // `add`, `status` and `commit` each take `index.lock`, and `commit` `HEAD.lock` too
+  return retryOnLock(
+    async () => {
+      await git(options.cwd, "add", "--all");
+      if (!(await git(options.cwd, "status", "--porcelain"))) return false;
+      await git(
+        options.cwd,
+        "-c",
+        "user.name=sky-agent",
+        "-c",
+        "user.email=agent@sky.local",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "-m",
+        `agent ${options.agentId} run ${options.runId}`,
+      );
+      return true;
+    },
+    gitDir ? { gitDir } : {},
   );
-  return true;
 }
 
 export async function headSha(cwd: string): Promise<string> {

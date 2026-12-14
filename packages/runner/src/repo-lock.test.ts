@@ -171,13 +171,16 @@ describe("retryOnLock", () => {
     expect(step).toHaveBeenCalledTimes(2);
   });
 
-  test("a second lock refusal is not retried further", async () => {
+  test("a lock that stays held is tried 5 times, then fails saying so in git's words too", async () => {
     const locked = vi
       .fn<() => Promise<string>>()
       .mockRejectedValue(new Error("could not lock config file"));
-    await expect(retryOnLock(locked)).rejects.toThrow("could not lock");
-    expect(locked).toHaveBeenCalledTimes(2);
-  });
+    await expect(retryOnLock(locked)).rejects.toThrow(
+      /refused 5 times over 4s.*could not lock config file/,
+    );
+    expect(locked).toHaveBeenCalledTimes(5);
+    // every try refused: 3.75 s of waits
+  }, 15_000);
 
   test("any other failure is not retried", async () => {
     const other = vi
