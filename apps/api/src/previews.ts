@@ -382,11 +382,12 @@ export function logRead(
  * multi-line value sent a line at a time and a token that starts an entry. Each redaction's spans are
  * mapped to the separator-free join and the two are united, so whichever join a value matches in, it is
  * replaced. The text is built from that union: `[redacted]` for each united span, and, when `newlines` is
- * set, a newline at each boundary between pieces that no span covers.
+ * set, a newline at each boundary between pieces that no span covers. A value or token split by a line
+ * boundary and a chunk boundary at once matches neither join; that shape waits on SKY-348.
  *
  * A piece may be empty: an empty entry is a blank line in the newline join, which a value with a blank line
- * in it (an encrypted PEM's, after its headers) needs to match. So boundaries can repeat, and the text
- * shows one newline where several meet: an empty entry shows as nothing.
+ * in it (an encrypted PEM's, after its headers) needs to match. So boundaries can repeat, and `newlines`
+ * puts one newline where several meet: an empty entry shows as nothing.
  */
 function joinRedacted(
   pieces: readonly string[],

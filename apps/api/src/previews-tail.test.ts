@@ -333,8 +333,8 @@ test("a secret with a blank line in it, sent as lines with an empty entry for th
 
 test("a margin ending past a secret that shrank starts the tail where the margin's end moved to", () => {
   // a 30-character secret before character 8,192 shrinks to `[redacted]`, 20 shorter: the margin ends 20
-  // characters earlier in what is shown, right where the `t` start. Counted at the secret's own width, it
-  // would end 20 characters late
+  // characters earlier in what is shown, right where the 800 `t` start. Counted at the secret's own width,
+  // it would end 20 characters late
   const secret = "q7Zr2mK9vX-preview-secret-valu";
   expect(secret).toHaveLength(30);
   const text = `${"h".repeat(100)}${secret}${"h".repeat(8_062)}${"t".repeat(800)}`;
@@ -342,7 +342,7 @@ test("a margin ending past a secret that shrank starts the tail where the margin
   expect(v2Tail([text], [secret], true)).toBe("t".repeat(800));
 });
 
-test("a margin ending past the newlines a read without its own gets counts them", () => {
+test("a margin's end, in a read with no newlines of its own, counts the newlines shown before it", () => {
   // 82 entries of 100 `h`, then 800 `t`: the margin's 8,192 characters end 92 into the 82nd entry, with 81
   // newlines shown before it
   const entries = [
