@@ -204,17 +204,22 @@ const help = (io: Io) => `Usage:
       from a give-up until a delivery of any type succeeds. A delivery
       gives up after its 30th attempt, at once when the server refuses
       the URL or its address, or when it is dropped (more than 6 hours
-      after its event, or once its request closed) with a failed attempt
-      behind it and nothing of its type delivered since its last
-      attempt; run.resumed, run.withdrawn, run.finished, run.stopped and
-      run.failed are never dropped for age. Recovery is judged per type,
-      and the run's runner.warning names the type. Then the newest
-      attempt's status or error kind and its attempt number, whether or
-      not its delivery was since dropped, and how many deliveries failed
-      in a row when there are any, such as
+      after its event, or once its request closed after an attempt that
+      didn't get a 429) with a failed attempt behind it and nothing of
+      its type delivered since its last attempt; run.resumed,
+      run.withdrawn, run.finished, run.stopped and run.failed are never
+      dropped for age. A drop's give-up sets FAILING only when nothing of
+      any type was delivered since that attempt. Each give-up warns its
+      run with a runner.warning naming the type, at most once an hour per
+      webhook and type; the next warning counts the ones held back. Then
+      the newest attempt's status or error kind and its attempt number,
+      whether or not its delivery was since dropped, and how many
+      deliveries failed in a row when there are any, such as
       "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
-      failed in a row". That part is for reading; a script reads
-      lastAttempt, failedStreak and failing from --json.
+      failed in a row". FAILING can sit beside a last 2xx with no count
+      when a delivery goes through in the same batch as a give-up. That
+      part is for reading; a script reads lastAttempt, failedStreak and
+      failing from --json.
   sky webhook deliveries <id> [--limit=<1-100>] [--cursor=<cursor>]
       [options]
       Print "<created> <status> <event type> <run> attempts <n> [last

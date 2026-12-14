@@ -299,8 +299,9 @@ export function createDispatcher({
 }) {
   const agent = guardedAgent(lookup);
   const stopping = new AbortController();
-  // per `${webhookId} ${event type}`: when its run last got a give-up warning, and the give-ups held
-  // back since; in memory only, so a restart warns afresh
+  // per `${webhookId} ${event type}`: when a give-up of that webhook and type last warned its run, and
+  // the give-ups held back since; in memory only, so a restart warns afresh. Written only once the
+  // transaction that decided it commits (`remember`)
   const warned = new Map<string, { at: number; held: number }>();
   let timer: NodeJS.Timeout | undefined;
   let inflight: Promise<void> | null = null;
@@ -395,14 +396,35 @@ export function createDispatcher({
     }
   }
 
+  /** A write to `warned` that a give-up decided, applied once its transaction commits. */
+  type WarnedWrite = { key: string; at: number; held: number } | null;
+
   /**
-   * Flags the webhook as failing, if it isn't already, and tells the run the delivery was for (a
-   * delivery can't outlive its run: the event row references it): at most once per webhook and event
-   * type each `WARN_WINDOW_MS`, the give-ups held back in between counted into the next warning. The
-   * window is kept in memory, best effort: a restart forgets it and warns at the next give-up. The
-   * warning names the webhook, the event and its type, what ended the delivery when `cause` says, and
-   * what the receiver answered, never its URL or secret. It is skipped for a `runner.warning` delivery:
-   * a webhook subscribed to those would otherwise warn about its own warnings.
+   * Applies a give-up's write to `warned` after its transaction committed, so a rollback leaves the
+   * window as it was. Keys past their window that hold nothing back go too. One that holds a count
+   * stays until its key gives up again, so that count reaches the next warning: the map is bounded by
+   * webhooks times event types, and a key that never gives up again (its webhook deleted, its type
+   * unsubscribed, its receiver fixed) stays for the life of the process, its count unreported.
+   */
+  function remember(write: WarnedWrite) {
+    if (!write) return;
+    for (const [key, entry] of warned) {
+      if (write.at - entry.at >= WARN_WINDOW_MS && entry.held === 0)
+        warned.delete(key);
+    }
+    warned.set(write.key, { at: write.at, held: write.held });
+  }
+
+  /**
+   * Flags the webhook as failing, if it isn't already and `flag` allows, and tells the run the
+   * delivery was for (a delivery can't outlive its run: the event row references it): at most once per
+   * webhook and event type each `WARN_WINDOW_MS`, the give-ups held back in between counted into the
+   * next warning, whose run is the only one told; a held give-up's own run gets no warning. The window
+   * is kept in memory, best effort: a restart forgets it and warns at the next give-up. The warning
+   * names the webhook, the event and its type, what ended the delivery when `cause` says, and what the
+   * receiver answered, never its URL or secret. It is skipped for a `runner.warning` delivery: a
+   * webhook subscribed to those would otherwise warn about its own warnings. Returns the write to
+   * `warned` it decided on, for the caller to `remember` once its transaction commits.
    */
   function markFailing(
     tx: Tx,
@@ -411,28 +433,24 @@ export function createDispatcher({
     error: string | null,
     at: string,
     attempts: number,
-    cause?: string,
-  ) {
-    tx.update(webhooks)
-      .set({ failingSince: at })
-      .where(and(eq(webhooks.id, row.webhookId), isNull(webhooks.failingSince)))
-      .run();
-    if (row.event.type === "runner.warning") return;
-    const t = now().getTime();
-    // a key past its window goes once it holds nothing back; one that does keeps its count for its
-    // next warning, so the map holds at most one entry per webhook and event type
-    for (const [key, entry] of warned) {
-      if (t - entry.at >= WARN_WINDOW_MS && entry.held === 0)
-        warned.delete(key);
+    { cause, flag = true }: { cause?: string; flag?: boolean } = {},
+  ): WarnedWrite {
+    if (flag) {
+      tx.update(webhooks)
+        .set({ failingSince: at })
+        .where(
+          and(eq(webhooks.id, row.webhookId), isNull(webhooks.failingSince)),
+        )
+        .run();
     }
+    if (row.event.type === "runner.warning") return null;
+    const t = now().getTime();
     const key = `${row.webhookId} ${row.event.type}`;
     const entry = warned.get(key);
     if (entry && t - entry.at < WARN_WINDOW_MS) {
-      entry.held += 1;
-      return;
+      return { key, at: entry.at, held: entry.held + 1 };
     }
     const held = entry?.held ?? 0;
-    warned.set(key, { at: t, held: 0 });
     const last =
       status === null ? (errorKind(error) ?? "error") : `status ${status}`;
     const why = cause ? ` (${cause})` : "";
@@ -443,6 +461,7 @@ export function createDispatcher({
     recordEvent(tx, row.event.runId, "runner.warning", {
       message: `webhook ${row.webhookId} gave up delivering evt_${row.event.id} (${row.event.type}) after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}${why}; last result: ${last}${more}`,
     });
+    return { key, at: t, held: 0 };
   }
 
   /**
@@ -483,10 +502,16 @@ export function createDispatcher({
   }
 
   /**
-   * Whether the webhook delivered an event of `row`'s type at or after `since`. A tie counts, as it
-   * does for the webhook's failed streak, which a delivery at that moment also ends.
+   * Whether `row`'s webhook delivered an event at or after `since`: of `type` when given, of any type
+   * otherwise. A tie counts, as it does for the webhook's failed streak, which a delivery at that
+   * moment also ends.
    */
-  function recoveredSince(tx: Tx, row: Due, since: string): boolean {
+  function deliveredSince(
+    tx: Tx,
+    row: Due,
+    since: string,
+    type?: EventType,
+  ): boolean {
     return (
       tx
         .select({ id: webhookDeliveries.id })
@@ -497,7 +522,7 @@ export function createDispatcher({
             eq(webhookDeliveries.webhookId, row.webhookId),
             eq(webhookDeliveries.status, "delivered"),
             gte(webhookDeliveries.lastAttemptAt, since),
-            eq(events.type, row.event.type),
+            type === undefined ? undefined : eq(events.type, type),
           ),
         )
         .get() !== undefined
@@ -508,25 +533,29 @@ export function createDispatcher({
    * Fails a stale row without sending it, keeping its attempts, last attempt time and the status that
    * attempt got; its error says why it went unsent, followed by `; last: ` and the attempt's own
    * error when it had one. A drop with a failed attempt behind it, whether its event aged out or its
-   * request closed, is a give-up on a receiver that wasn't answering, flagged as the 30th failed
-   * attempt would be, unless the webhook has delivered an event of the same type at or after that
-   * attempt: the receiver is back for that type. So the rows an outage left pending drop without a
-   * give-up once a delivery of their type has gone through; one of a type with no traffic since the
-   * receiver recovered still gives up, as that event was lost. A closed `run.waiting` with a failed
-   * attempt behind it means the request's notification never arrived. Recovery is judged per type, so
-   * a receiver that takes one type and rejects another still gives up on the rejected one; the
-   * `failing` that sets is cleared by the next delivery of any type, and the run's warning, naming the
-   * event and its type, is what stays. A drop with no attempt behind it says nothing about the
-   * receiver.
+   * request closed, is a give-up on a receiver that wasn't answering, unless the webhook has delivered
+   * an event of the same type at or after that attempt: the receiver is back for that type. So the
+   * rows an outage left pending drop without a give-up once a delivery of their type has gone
+   * through; one of a type with no traffic since the receiver recovered still gives up, as that event
+   * was lost. A closed `run.waiting` with a failed attempt behind it means the request's notification
+   * never arrived, except when that attempt got a 429: the receiver answered and asked for time, and
+   * the request closed inside the hold, so that drop is no give-up. An aged-out drop gives up whatever
+   * its last status. A give-up warns the run, and sets `failing` only when the webhook has delivered
+   * nothing of any type since the attempt: `failing` means nothing has gone through since a give-up,
+   * as a delivery of any type clears it. So a receiver that takes one type and rejects another is
+   * warned about the rejected one but not flagged, and the warning, naming the event and its type, is
+   * the record. A drop with no attempt behind it says nothing about the receiver.
    */
   function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
     let givingUp = false;
+    let write: WarnedWrite = null;
     db.transaction((tx) => {
       // only a drop after a failed attempt can give up, so only then is recovery worth reading
       givingUp =
         row.attempts > 0 &&
         row.lastAttemptAt !== null &&
-        !recoveredSince(tx, row, row.lastAttemptAt);
+        !(!aged && row.lastStatus === 429) &&
+        !deliveredSince(tx, row, row.lastAttemptAt, row.event.type);
       tx.update(webhookDeliveries)
         .set({
           status: "failed",
@@ -538,20 +567,24 @@ export function createDispatcher({
         })
         .where(eq(webhookDeliveries.id, row.id))
         .run();
-      if (givingUp) {
-        markFailing(
+      if (givingUp && row.lastAttemptAt !== null) {
+        write = markFailing(
           tx,
           row,
           row.lastStatus,
           row.lastError,
           now().toISOString(),
           row.attempts,
-          aged
-            ? `its event aged past ${maxAgeMs / 3_600_000}h`
-            : "its request closed",
+          {
+            cause: aged
+              ? `its event aged past ${maxAgeMs / 3_600_000}h`
+              : "its request closed",
+            flag: !deliveredSince(tx, row, row.lastAttemptAt),
+          },
         );
       }
     });
+    remember(write);
     const line = `webhook ${row.webhookId} evt_${row.event.id}: dropped after ${row.attempts}/${MAX_ATTEMPTS} attempts: ${reason}`;
     log(givingUp ? `warn: ${line}; giving up` : line);
   }
@@ -603,6 +636,7 @@ export function createDispatcher({
           ).toISOString();
     const holdUntil = status === 429 ? nextAttemptAt : undefined;
     const at = now().toISOString();
+    let write: WarnedWrite = null;
     db.transaction((tx) => {
       tx.update(webhookDeliveries)
         .set({
@@ -621,7 +655,7 @@ export function createDispatcher({
           .where(eq(webhooks.id, row.webhookId))
           .run();
       }
-      if (failed) markFailing(tx, row, status, error, at, attempts);
+      if (failed) write = markFailing(tx, row, status, error, at, attempts);
       if (!holdUntil) return;
       tx.update(webhookDeliveries)
         .set({ nextAttemptAt: holdUntil })
@@ -635,6 +669,7 @@ export function createDispatcher({
         )
         .run();
     });
+    remember(write);
     if (delivered) return;
     const outcome = status === null ? error : `status ${status}`;
     const held = holdUntil ? `; webhook held until ${holdUntil}` : "";
@@ -706,7 +741,16 @@ export function createDispatcher({
         .filter((s) => s.stale === null)
         .map((s) => attempt(s.row).catch((err: unknown) => thrown.push(err))),
     );
-    for (const { row, stale: why } of stale) if (why) drop(row, why);
+    // each drop is tried, so one that throws leaves the others done; it stays pending, to be judged
+    // again next batch, and its error joins the sends' behind them
+    for (const { row, stale: why } of stale) {
+      if (!why) continue;
+      try {
+        drop(row, why);
+      } catch (err) {
+        thrown.push(err);
+      }
+    }
     if (thrown.length > 0) throw thrown[0];
     return due.length === BATCH;
   }

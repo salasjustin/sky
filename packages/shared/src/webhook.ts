@@ -80,7 +80,11 @@ export const Webhook = z.object({
    * failed attempt; absent until the webhook has had an attempt
    */
   failedStreak: z.int().min(0).optional(),
-  /** true once a delivery gave up after its last attempt, until the next delivered one; absent otherwise */
+  /**
+   * true once a delivery gave up and set it, until the webhook's next delivered one; absent otherwise.
+   * A give-up after the 30th attempt or at once when refused always sets it; a dropped delivery's
+   * give-up sets it only when nothing of any type was delivered since its last attempt
+   */
   failing: z.literal(true).optional(),
 });
 export type Webhook = z.infer<typeof Webhook>;
