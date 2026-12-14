@@ -24,7 +24,7 @@ export type Memory = {
  * platform-managed memory can report it, so the row says nothing of what a new process can claim.
  * A v2 sprite's row can mislead without tripping that guard: an idle 16,015 MB one read used 9,599
  * then 15,000 MB, available 6,416 then 1,015 MB, seconds apart, with buff/cache 723 MB, while it had
- * committed 427 MB (see `readCommitted`).
+ * committed 417 MB (see `readCommitted`).
  */
 export function parseFree(stdout: string): Memory | undefined {
   if (!/^\s+total\s.*\savailable$/m.test(stdout)) return undefined;
