@@ -350,10 +350,11 @@ export type PriorCut = "bytes" | "chars" | { marginEnd: number };
  *
  * The entries are joined as they came when any of them holds a newline: the stream then carries its own,
  * an entry can be a chunk that ends mid-line, and a newline Sky put after it would split the line and any
- * secret across it. Only when none holds one are the entries lines with their newline taken off, and
- * `separator` goes between them. A read is classed as a whole, not boundary by boundary: a chunk that ends
- * mid-line and a line without its newline look the same. The one read this can't tell is a chunked one
- * with no newline in it at all, a single long line, which gets `separator` between its chunks.
+ * secret across it. Only when none holds one are the entries taken for lines sent without their newline,
+ * as a stream of whole lines may send them (the org-level stream is unmeasured, SKY-348), and `separator`
+ * goes between them. A read is classed as a whole, not boundary by boundary: a chunk that ends mid-line and
+ * a line without its newline look the same. The one read this can't tell is a chunked one with no newline
+ * in it at all, a single long line, which gets `separator` between its chunks.
  */
 export function logRead(
   entries: readonly (string | undefined)[],
@@ -362,7 +363,7 @@ export function logRead(
 ): { text: string; priorCut?: PriorCut } {
   const parts: string[] = [];
   let length = 0;
-  // nothing goes between entries that carry their own newlines
+  // when any entry holds a newline the read carries its own, and nothing goes between any of its entries
   const between = entries.some((entry) => entry?.includes("\n"))
     ? ""
     : separator;
@@ -419,13 +420,13 @@ function charsCoveringBytes(text: string, bytes: number): number {
  * When the output was cut, a secret the cut split leaves its fragment in a margin at the front, and the
  * tail must not start before the margin's end. When the window cut it, the margin is the window's first
  * `REDACTION_MARGIN` characters. When it was cut before Sky read it (`priorCut`), the margin is counted in
- * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, or the read's first
- * `LOG_MARGIN_ENTRIES` entries, where the read measured them. Redaction moves that end: secrets inside the
- * margin shrink it, or grow it when a value is shorter than `[redacted]`. Secrets after the margin shrink
- * the window, which can pull a tail taken from the end back into the margin. So the window is redacted
- * once, the margin's end is mapped through that same redaction, and the tail starts at that end or
- * `OUTPUT_TAIL` from the end, whichever is later. A secret that crosses the margin's end becomes one
- * `[redacted]`, which the tail keeps.
+ * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, its first
+ * `REDACTION_MARGIN` characters, or the read's first `LOG_MARGIN_ENTRIES` entries, where the read measured
+ * them. Redaction moves that end: secrets inside the margin shrink it, or grow it when a value is shorter
+ * than `[redacted]`. Secrets after the margin shrink the window, which can pull a tail taken from the end
+ * back into the margin. So the window is redacted once, the margin's end is mapped through that same
+ * redaction, and the tail starts at that end or `OUTPUT_TAIL` from the end, whichever is later. A secret
+ * that crosses the margin's end becomes one `[redacted]`, which the tail keeps.
  */
 export const redactedTail = (
   output: string,

@@ -267,8 +267,9 @@ export function stubSprites() {
     /**
      * What a service's log holds, for `GET …/services/:name/logs`; none unless set. A string is output: on
      * Sprites 1, each newline-ended line of it is one entry, and so is a last piece with no newline, as a
-     * progress bar writes. An object is a Sprites 1 entry: `stderr` output, or one that is not output, such
-     * as `{ type: "exit" }`.
+     * progress bar writes; on Sprites 2, it is one `log` event's `data` as given, a chunk that may end
+     * mid-line or hold several lines. An object is a Sprites 1 entry: `stderr` output, or one that is not
+     * output, such as `{ type: "exit" }`.
      */
     serviceLogs: undefined as
       | ((sprite: string, service: string) => (string | ServiceLogEntry)[])

@@ -213,7 +213,7 @@ test("a cut read with fewer entries than its margin is all margin, and shows not
   expect(redactedTail(read.text, [], read.priorCut)).toBe("");
 });
 
-// item 1: how a read's entries are joined
+// how a read's entries are joined
 test("a secret split across two entries, its prefix ending one and its rest starting the next, is redacted", () => {
   const secret = "q7Zr2mK9vX-preview-secret-value";
   const read = logRead(

@@ -2760,7 +2760,7 @@ const interleaved = (count: number) =>
         },
   );
 
-// the secret item 1 and 2's v2 reads plant, and the two halves a read can hold of it
+// the secret the Sprites 2 reads below plant, whole or in part
 const V2_SECRET = "q7Zr2mK9vX-preview-secret-value";
 const v2LogEvent = (data: string, pad = 0) =>
   JSON.stringify({
@@ -2868,8 +2868,8 @@ test.each(["watch", "port"] as const)(
 test.each(["watch", "port"] as const)(
   "a Sprites 2 %s read of a chunk flood shows its last 1,500 characters, not nothing",
   async (path) => {
-    // 140 chunks of 8 lines of about 1,000 characters each, near the 8,192 ceiling: Sky's cap keeps the last
-    // 1 MiB, about 128 chunks, fewer than an entry margin's 160 would need
+    // 140 chunks of 8 lines of about 1,000 characters each, under the sprite's 8,192-character chunk ceiling:
+    // Sky's cap keeps the last 1 MiB, about 128 chunks, which a margin of 160 entries would cover whole
     const chunks = Array.from({ length: 140 }, (_, c) =>
       Array.from(
         { length: 8 },

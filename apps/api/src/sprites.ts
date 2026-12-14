@@ -355,16 +355,16 @@ export type V2ServiceDefinition = {
 export const V2_LOG_READ_MAX = 1_048_576;
 
 /**
- * How long a v2 log read's reply must be, in characters over every event it holds (output or not), for the
- * read to be taken as cut even when Sky's own `V2_LOG_READ_MAX` didn't cut it. The sprite keeps a window
- * of its newest events and drops the oldest with no signal at all: on the sprite-local socket the window
- * measured about 195-200 KB, with `truncated` false on every event and no header or body key saying so.
- * The window drops only what it couldn't hold, so a reply under this floor, from a service that wrote a few
- * KB, had nothing before it and is whole. At or past it, Sky assumes the drop happened and the read's head
- * may be the back half of a secret. The floor is an assumption about the org-level stream's window, which
- * is unmeasured (SKY-348): 16,384 (twice `REDACTION_MARGIN`) sits about 12 times under the sprite-local
- * window, so a smaller org-level window still clears it. If SKY-348 measures a window at or under this
- * floor, the floor moves down with it.
+ * How long a v2 log read's reply must be, in characters of its NDJSON with every line counted (output or
+ * not), for the read to be taken as cut even when Sky's own `V2_LOG_READ_MAX` didn't cut it. The sprite
+ * keeps a window of its newest events and drops the oldest with no signal at all: on the sprite-local
+ * socket the window measured about 195-200 KB, with `truncated` false on every event and no header or body
+ * key saying so. The window drops only what it couldn't hold, so a reply shorter than the window had
+ * nothing before it: one under this floor is taken as whole, and at or past it Sky assumes the drop
+ * happened and the read's head may be the back half of a secret. The floor is an assumption about the
+ * org-level stream's window, which is unmeasured (SKY-348): 16,384 (twice `REDACTION_MARGIN`) sits about
+ * 12 times under the sprite-local window, so a smaller org-level window still clears it. If SKY-348
+ * measures a window at or under this floor, the floor moves down with it.
  */
 export const V2_LOG_CUT_FLOOR = 16_384;
 
