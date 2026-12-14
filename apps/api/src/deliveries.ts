@@ -39,13 +39,23 @@ const TIMEOUT_MS = 30_000;
 const MAX_ATTEMPTS = 30;
 const FIRST_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 3_600_000;
-// A delivery whose event is older than this is dropped unattempted, whatever its attempts left; a
-// `run.withdrawn` is exempt. The backoff makes 14 attempts inside it, the last five an hour apart, and
+// A delivery whose event is older than this is dropped unattempted, whatever its attempts left; one
+// of `NEVER_STALE` is exempt. The backoff makes 14 attempts inside it, the last five an hour apart, and
 // the 15th comes due past it (the 14th or 15th, with jitter), so a receiver back from an outage of a
 // few hours still gets every event, within an hour of recovering; one down longer catches up from
 // `GET /v1/events` instead of being woken for each of up to a day of stale events. Under a day, so it
 // ends a delivery before the 30th attempt would.
 const MAX_AGE_MS = 6 * 3_600_000;
+// The events that end a run or close a request. Each tells a receiver to stop: late is harmless, and
+// missing it leaves a receiver that heard `run.waiting` waiting on a run that is over. The API's own
+// endings (a stop, a wait timeout) send `run.stopped` or `run.failed` and no `run.withdrawn`, so all
+// four are exempt; they still give up after 30 attempts.
+const NEVER_STALE: ReadonlySet<EventType> = new Set([
+  "run.withdrawn",
+  "run.finished",
+  "run.failed",
+  "run.stopped",
+]);
 // the CHECK on webhook_deliveries.last_error
 const MAX_ERROR_LENGTH = 1000;
 
@@ -217,9 +227,16 @@ const errorKinds: [RegExp, DeliveryErrorKind][] = [
   [/certificate|\bSSL\b|\bTLS\b|self[- ]signed|ERR_TLS/i, "tls"],
 ];
 
-/** The kind of a stored `last_error`, read from the text `describeError` wrote; null for no error. */
+/** The `last_error` of a delivery dropped unsent; see `staleness`. */
+export const isStale = (error: string | null) =>
+  error?.startsWith("stale:") ?? false;
+
+/**
+ * The kind of a stored `last_error`, read from the text `describeError` wrote; null for no error, and
+ * for a stale drop's: that is no failed attempt, and the `stale:` text says what it is instead.
+ */
 export function errorKind(error: string | null): DeliveryErrorKind | null {
-  if (error === null) return null;
+  if (error === null || isStale(error)) return null;
   return errorKinds.find(([pattern]) => pattern.test(error))?.[1] ?? "other";
 }
 
@@ -385,12 +402,11 @@ export function createDispatcher({
   /**
    * Why `row` is no longer worth sending, or null when it is: its event is past the age cap, or it is
    * a `run.waiting` whose request is no longer the open one of a waiting run (answered, withdrawn, or
-   * the run moved on). A `run.withdrawn` is never stale, however old: a receiver that heard the request
-   * still needs to hear it closed, and a late one only tells it to stop. It gives up after 30 attempts.
+   * the run moved on). An event of `NEVER_STALE` is never stale, however old.
    */
   function staleness(row: Due): { aged: boolean; reason: string } | null {
     const { event } = row;
-    if (event.type === "run.withdrawn") return null;
+    if (NEVER_STALE.has(event.type)) return null;
     if (now().getTime() - Date.parse(event.ts) > maxAgeMs) {
       return {
         aged: true,
@@ -421,8 +437,8 @@ export function createDispatcher({
   }
 
   /**
-   * Fails a stale row without sending it, keeping its attempts and last attempt time; its status is
-   * cleared, as nothing answered the drop, and its error says why it went unsent. One aged out after a failed attempt
+   * Fails a stale row without sending it, keeping its attempts, last attempt time and the status that
+   * attempt got; its error says why it went unsent. One aged out after a failed attempt
    * is a give-up on a receiver that wasn't answering, flagged as the 30th failed attempt would be;
    * a closed request says nothing about the receiver.
    */
@@ -432,7 +448,6 @@ export function createDispatcher({
       tx.update(webhookDeliveries)
         .set({
           status: "failed",
-          lastStatus: null,
           lastError: reason.slice(0, MAX_ERROR_LENGTH),
         })
         .where(eq(webhookDeliveries.id, row.id))

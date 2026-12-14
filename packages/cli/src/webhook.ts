@@ -34,9 +34,10 @@ const webhookLine = (w: ApiWebhook) => {
 
 const deliveryLine = (d: ApiDelivery) => {
   const head = `${d.createdAt} ${d.status} ${d.eventType} ${d.runId} attempts ${d.attempts}`;
-  // a delivery dropped unsent says why in its own words; no attempt outcome goes with it
-  if (d.lastStatus === null && d.lastError?.startsWith("stale:")) {
-    return `${head} ${d.lastError}`;
+  // a delivery dropped unsent says why in its own words, after the status its last attempt got
+  if (d.lastError?.startsWith("stale:")) {
+    const last = d.lastStatus === null ? "" : ` last ${d.lastStatus},`;
+    return `${head}${last} ${d.lastError}`;
   }
   const last =
     d.lastStatus === null && d.lastError === null

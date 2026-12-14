@@ -333,6 +333,21 @@ test("webhook list shows the last attempt, the failed streak and the failing fla
   );
 });
 
+test("webhook list shows a webhook whose attempted deliveries were all dropped by its streak and flag alone", async () => {
+  server.use(
+    http.get(`${apiUrl}/v1/webhooks`, () =>
+      // the API passes over dropped rows for lastAttempt, and still counts them in the streak
+      HttpResponse.json({
+        data: [{ ...created, failing: true, failedStreak: 2 }],
+      }),
+    ),
+  );
+  const list = await runCli(["webhook", "list"]);
+  expect(list.stdout).toBe(
+    "whk_1 standard https://hooks.example.com/x run.waiting env_1 | FAILING, 2 failed in a row\n",
+  );
+});
+
 const delivery = {
   id: 7,
   eventType: "run.finished",
@@ -436,9 +451,47 @@ test("--help documents webhook deliveries and the list summary", async () => {
     'webhook deliveries: the page {"data": [deliveries], "nextCursor"?: …}',
   );
   expect(text).toContain(
-    '"| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 30), 13 failed in a row"',
+    '"| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 14), 13 failed in a row"',
   );
   expect(text).toContain(
     "a script reads lastAttempt, failedStreak and failing from --json",
+  );
+});
+
+test("webhook deliveries prints a dropped row's stale reason, after the status its last attempt kept", async () => {
+  server.use(
+    http.get(`${apiUrl}/v1/webhooks/whk_1/deliveries`, () =>
+      HttpResponse.json({
+        data: [
+          {
+            ...delivery,
+            eventType: "claude.Message",
+            attempts: 14,
+            lastStatus: 503,
+            lastError: "stale: event older than 6h, not sent",
+            lastErrorKind: null,
+          },
+          {
+            ...delivery,
+            id: 6,
+            eventType: "claude.Message",
+            attempts: 0,
+            lastStatus: null,
+            lastError: "stale: event older than 6h, not sent",
+            lastErrorKind: null,
+            lastAttemptAt: null,
+          },
+        ],
+      }),
+    ),
+  );
+  const r = await runCli(["webhook", "deliveries", "whk_1"]);
+  expect(r.code).toBe(0);
+  expect(r.stdout).toBe(
+    [
+      "2026-11-20T09:00:00.000Z failed claude.Message run_1 attempts 14 last 503, stale: event older than 6h, not sent",
+      "2026-11-20T09:00:00.000Z failed claude.Message run_1 attempts 0 stale: event older than 6h, not sent",
+      "",
+    ].join("\n"),
   );
 });

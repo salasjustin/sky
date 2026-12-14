@@ -205,7 +205,7 @@ const help = (io: Io) => `Usage:
       refuses the URL or its address) until a delivery succeeds, the last
       attempt's status or error, its attempt number, and how many
       deliveries failed in a row, such as
-      "| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 30), 13
+      "| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 14), 13
       failed in a row". That part is for reading; a script reads
       lastAttempt, failedStreak and failing from --json.
   sky webhook deliveries <id> [--limit=<1-100>] [--cursor=<cursor>]
