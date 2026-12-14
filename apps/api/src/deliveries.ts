@@ -64,6 +64,10 @@ const NEVER_STALE: ReadonlySet<EventType> = new Set([
 ]);
 // the CHECK on webhook_deliveries.last_error
 const MAX_ERROR_LENGTH = 1000;
+// A give-up's `runner.warning` goes out at most once per webhook and event type in this long; the
+// ones held back are counted into the next. A receiver rejecting one type gives up each time a
+// request closes, every few minutes, and a delivery of another type clears `failing` between them.
+const WARN_WINDOW_MS = 3_600_000;
 
 /**
  * The `Sky-Signature` header for one delivery: `t=<unix seconds>,v1=<hex>`, where hex is
@@ -295,6 +299,9 @@ export function createDispatcher({
 }) {
   const agent = guardedAgent(lookup);
   const stopping = new AbortController();
+  // per `${webhookId} ${event type}`: when its run last got a give-up warning, and the give-ups held
+  // back since; in memory only, so a restart warns afresh
+  const warned = new Map<string, { at: number; held: number }>();
   let timer: NodeJS.Timeout | undefined;
   let inflight: Promise<void> | null = null;
   let again = false;
@@ -389,11 +396,13 @@ export function createDispatcher({
   }
 
   /**
-   * Flags the webhook as failing and, when this give-up is the one that flips it to failing, tells the
-   * run the delivery was for (a delivery can't outlive its run: the event row references it). Later
-   * give-ups while it stays failing post nothing, until a delivered attempt clears the flag. The warning
-   * names the webhook and what the receiver answered, never its URL or secret, and is skipped for a
-   * `runner.warning` delivery: a webhook subscribed to those would otherwise warn about its own warnings.
+   * Flags the webhook as failing, if it isn't already, and tells the run the delivery was for (a
+   * delivery can't outlive its run: the event row references it): at most once per webhook and event
+   * type each `WARN_WINDOW_MS`, the give-ups held back in between counted into the next warning. The
+   * window is kept in memory, best effort: a restart forgets it and warns at the next give-up. The
+   * warning names the webhook, the event and its type, what ended the delivery when `cause` says, and
+   * what the receiver answered, never its URL or secret. It is skipped for a `runner.warning` delivery:
+   * a webhook subscribed to those would otherwise warn about its own warnings.
    */
   function markFailing(
     tx: Tx,
@@ -402,20 +411,37 @@ export function createDispatcher({
     error: string | null,
     at: string,
     attempts: number,
+    cause?: string,
   ) {
-    const flipped =
-      tx
-        .update(webhooks)
-        .set({ failingSince: at })
-        .where(
-          and(eq(webhooks.id, row.webhookId), isNull(webhooks.failingSince)),
-        )
-        .run().changes > 0;
-    if (!flipped || row.event.type === "runner.warning") return;
+    tx.update(webhooks)
+      .set({ failingSince: at })
+      .where(and(eq(webhooks.id, row.webhookId), isNull(webhooks.failingSince)))
+      .run();
+    if (row.event.type === "runner.warning") return;
+    const t = now().getTime();
+    // a key past its window goes once it holds nothing back; one that does keeps its count for its
+    // next warning, so the map holds at most one entry per webhook and event type
+    for (const [key, entry] of warned) {
+      if (t - entry.at >= WARN_WINDOW_MS && entry.held === 0)
+        warned.delete(key);
+    }
+    const key = `${row.webhookId} ${row.event.type}`;
+    const entry = warned.get(key);
+    if (entry && t - entry.at < WARN_WINDOW_MS) {
+      entry.held += 1;
+      return;
+    }
+    const held = entry?.held ?? 0;
+    warned.set(key, { at: t, held: 0 });
     const last =
       status === null ? (errorKind(error) ?? "error") : `status ${status}`;
+    const why = cause ? ` (${cause})` : "";
+    const more =
+      held === 0
+        ? ""
+        : `; ${held} more of this type ${held === 1 ? "was" : "were"} given up since the last warning`;
     recordEvent(tx, row.event.runId, "runner.warning", {
-      message: `webhook ${row.webhookId} gave up delivering evt_${row.event.id} (${row.event.type}) after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}; last result: ${last}`,
+      message: `webhook ${row.webhookId} gave up delivering evt_${row.event.id} (${row.event.type}) after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}${why}; last result: ${last}${more}`,
     });
   }
 
@@ -481,20 +507,23 @@ export function createDispatcher({
   /**
    * Fails a stale row without sending it, keeping its attempts, last attempt time and the status that
    * attempt got; its error says why it went unsent, followed by `; last: ` and the attempt's own
-   * error when it had one. One aged out after a failed attempt is a give-up on a receiver that
-   * wasn't answering, flagged as the 30th failed attempt would be, unless the webhook has delivered
-   * an event of the same type at or after that attempt: the receiver is back for that type, and the
-   * rows the outage left pending age out quietly. Recovery is judged per type, so a receiver that
-   * takes one type and rejects another still gives up on the rejected one; the `failing` that sets is
-   * cleared by the next delivery of any type, and the run's warning, naming the event and its type,
-   * is what stays. A closed request says nothing about the receiver.
+   * error when it had one. A drop with a failed attempt behind it, whether its event aged out or its
+   * request closed, is a give-up on a receiver that wasn't answering, flagged as the 30th failed
+   * attempt would be, unless the webhook has delivered an event of the same type at or after that
+   * attempt: the receiver is back for that type. So the rows an outage left pending drop without a
+   * give-up once a delivery of their type has gone through; one of a type with no traffic since the
+   * receiver recovered still gives up, as that event was lost. A closed `run.waiting` with a failed
+   * attempt behind it means the request's notification never arrived. Recovery is judged per type, so
+   * a receiver that takes one type and rejects another still gives up on the rejected one; the
+   * `failing` that sets is cleared by the next delivery of any type, and the run's warning, naming the
+   * event and its type, is what stays. A drop with no attempt behind it says nothing about the
+   * receiver.
    */
   function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
     let givingUp = false;
     db.transaction((tx) => {
-      // only an age-out after a failed attempt can give up, so only then is recovery worth reading
+      // only a drop after a failed attempt can give up, so only then is recovery worth reading
       givingUp =
-        aged &&
         row.attempts > 0 &&
         row.lastAttemptAt !== null &&
         !recoveredSince(tx, row, row.lastAttemptAt);
@@ -517,11 +546,14 @@ export function createDispatcher({
           row.lastError,
           now().toISOString(),
           row.attempts,
+          aged
+            ? `its event aged past ${maxAgeMs / 3_600_000}h`
+            : "its request closed",
         );
       }
     });
     const line = `webhook ${row.webhookId} evt_${row.event.id}: dropped after ${row.attempts}/${MAX_ATTEMPTS} attempts: ${reason}`;
-    log(givingUp ? `warn: ${line}` : line);
+    log(givingUp ? `warn: ${line}; giving up` : line);
   }
 
   async function attempt(row: Due): Promise<void> {

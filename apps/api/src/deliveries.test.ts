@@ -1734,7 +1734,7 @@ test.each([
   },
 );
 
-test("a refused delivery warns once per failing stretch, and again after a delivered attempt clears it", async () => {
+test("a refused delivery warns once an hour for its event type, flag or no flag, and counts the give-ups held back", async () => {
   const refusedUrl = "https://10.0.0.5/hook";
   await failedBlocked(() => {}, refusedUrl);
   const id = webhookIdOf();
@@ -1745,14 +1745,13 @@ test("a refused delivery warns once per failing stretch, and again after a deliv
   expect(warnings(first)).toHaveLength(1);
   expect(warnings(first)[0]).toContain("after 1 attempt;");
 
-  // a second refusal while the webhook is still failing posts nothing
+  // a second refusal inside the hour, while the webhook is still failing, is held back
   const second = runningRun("second");
   await finished(second.runId, second.token);
   await dispatcher.drain();
   expect(deliveries().map((d) => d.status)).toEqual(["failed", "failed"]);
   expect((await summaryOf(id)).failing).toBe(true);
   expect(warnings(second.runId)).toEqual([]);
-  expect(warnings(first)).toHaveLength(1);
 
   // fixed, a delivered attempt clears the flag
   db.$client.prepare("update webhooks set url = ?").run(subscriberUrl);
@@ -1762,15 +1761,25 @@ test("a refused delivery warns once per failing stretch, and again after a deliv
   await dispatcher.drain();
   expect(await summaryOf(id)).not.toHaveProperty("failing");
 
-  // refused again, it is a new stretch and warns again
+  // refused again inside the hour: the flag is set again, the warning still held back
   db.$client.prepare("update webhooks set url = ?").run(refusedUrl);
   advance(1_000);
   const third = runningRun("third");
   await finished(third.runId, third.token);
   await dispatcher.drain();
-  expect(warnings(third.runId)).toHaveLength(1);
-  expect(warnings(third.runId)[0]).toContain("after 1 attempt;");
   expect((await summaryOf(id)).failing).toBe(true);
+  expect(warnings(third.runId)).toEqual([]);
+
+  // past the hour, the next one warns and counts the two held back
+  advance(HOUR);
+  const fourth = runningRun("fourth");
+  await finished(fourth.runId, fourth.token);
+  await dispatcher.drain();
+  expect(warnings(fourth.runId)).toEqual([
+    expect.stringMatching(
+      /\(run\.finished\) after 1 attempt; last result: blocked_address; 2 more of this type were given up since the last warning$/,
+    ),
+  ]);
   expect(warnings(second.runId)).toEqual([]);
 });
 
@@ -1858,7 +1867,7 @@ test("a give-up with no response from the receiver warns with the error kind, no
   expect(message).not.toMatch(/fetch|Failed|TypeError|status/);
 });
 
-test("a give-up while the webhook is already failing posts no second warning", async () => {
+test("a give-up of a type whose last warning is over an hour old warns again, while the webhook stays failing", async () => {
   const id = await subscribe(["run.finished"]);
   subscriber([]);
   const first = runningRun("first");
@@ -1869,7 +1878,10 @@ test("a give-up while the webhook is already failing posts no second warning", a
   await giveUp();
   expect(deliveries().map((d) => d.status)).toEqual(["failed", "failed"]);
   expect(warnings(first.runId)).toHaveLength(1);
-  expect(warnings(second.runId)).toEqual([]);
+  // 30 hourly attempts later: a new window, and nothing held back in the last
+  expect(warnings(second.runId)).toEqual([
+    expect.not.stringContaining("more of this type"),
+  ]);
   expect((await summaryOf(id)).failing).toBe(true);
 });
 
@@ -2457,9 +2469,10 @@ test("a delivery that ages out after failed attempts flags the webhook and warns
     lastError: "stale: event older than 6h, not sent",
   });
   expect(logs.at(-1)).toBe(
-    `warn: webhook ${webhookId} evt_${id}: dropped after ${tried}/30 attempts: stale: event older than 6h, not sent`,
+    `warn: webhook ${webhookId} evt_${id}: dropped after ${tried}/30 attempts: stale: event older than 6h, not sent; giving up`,
   );
-  expect(logs.filter((l) => l.includes("giving up"))).toEqual([]);
+  // not the attempt-exhausted wording: no attempt line gives up
+  expect(logs.filter((l) => / failed: .*; giving up$/.test(l))).toEqual([]);
   const summary = await summaryOf(webhookId);
   expect(summary.failing).toBe(true);
   expect(summary.failedStreak).toBe(1);
@@ -2471,7 +2484,9 @@ test("a delivery that ages out after failed attempts flags the webhook and warns
   });
   const [message, ...more] = warnings(runId);
   expect(more).toEqual([]);
-  expect(message).toContain(`after ${tried} attempts; last result: status 503`);
+  expect(message).toContain(
+    `after ${tried} attempts (its event aged past 6h); last result: status 503`,
+  );
 });
 
 test("a stale drop's last_error and log line differ from an attempts-exhausted failure's", async () => {
@@ -2613,7 +2628,7 @@ test("a run.waiting is dropped once its run waits on a newer request, and the ne
   expect(deliveryOf(newer)?.status).toBe("delivered");
 });
 
-test("a run.waiting that closes after a failed attempt is dropped with its attempt and status kept, and flags nothing", async () => {
+test("a run.waiting that closes after a failed attempt is dropped with its attempt and status kept, and gives up", async () => {
   const webhookId = await subscribe(["run.waiting"]);
   const received = subscriber([500, 200]);
   const waiting = await waitingRun();
@@ -2638,14 +2653,16 @@ test("a run.waiting that closes after a failed attempt is dropped with its attem
     lastError: `stale: request ${waiting.requestId} is closed, not sent`,
   });
   expect(logs.at(-1)).toBe(
-    `webhook ${webhookId} evt_${waiting.eventId}: dropped after 1/30 attempts: stale: request ${waiting.requestId} is closed, not sent`,
+    `warn: webhook ${webhookId} evt_${waiting.eventId}: dropped after 1/30 attempts: stale: request ${waiting.requestId} is closed, not sent; giving up`,
   );
-  // a closed request says nothing about the receiver, even one that failed before
+  // its notification failed and the request closed before a retry: the run hears it was lost
   const summary = await summaryOf(webhookId);
-  expect(summary.failing).toBeUndefined();
+  expect(summary.failing).toBe(true);
   expect(summary.failedStreak).toBe(1);
   expect(summary.lastAttempt).toMatchObject({ status: 500, attempt: 1 });
-  expect(warnings(waiting.runId)).toEqual([]);
+  expect(warnings(waiting.runId)).toEqual([
+    `webhook ${webhookId} gave up delivering evt_${waiting.eventId} (run.waiting) after 1 attempt (its request closed); last result: status 500`,
+  ]);
 });
 
 test("a run.waiting both aged and closed after a failed attempt drops as aged and flags the webhook", async () => {
@@ -2666,12 +2683,16 @@ test("a run.waiting both aged and closed after a failed attempt drops as aged an
     lastStatus: 500,
     lastError: "stale: event older than 6h, not sent",
   });
-  expect(logs.at(-1)).toMatch(/^warn: .*: dropped after 1\/30 attempts: /);
+  expect(logs.at(-1)).toMatch(
+    /^warn: .*: dropped after 1\/30 attempts: stale: event older than 6h, not sent; giving up$/,
+  );
   const summary = await summaryOf(webhookId);
   expect(summary.failing).toBe(true);
   expect(summary.lastAttempt).toMatchObject({ status: 500, attempt: 1 });
   expect(warnings(waiting.runId)).toEqual([
-    expect.stringContaining("after 1 attempt; last result: status 500"),
+    expect.stringContaining(
+      "after 1 attempt (its event aged past 6h); last result: status 500",
+    ),
   ]);
 });
 
@@ -3186,10 +3207,10 @@ test("of two failing rows, the first to age out gives up with a warn: line and a
   backdate(first, new Date(clock.getTime() - AGE_CAP - 1));
   await dispatcher.drain();
   expect(logs).toContain(
-    `warn: webhook ${webhookId} evt_${first}: dropped after 1/30 attempts: stale: event older than 6h, not sent`,
+    `warn: webhook ${webhookId} evt_${first}: dropped after 1/30 attempts: stale: event older than 6h, not sent; giving up`,
   );
   expect(warnings(runIdOf("first"))).toEqual([
-    `webhook ${webhookId} gave up delivering evt_${first} (claude.Message) after 1 attempt; last result: status 503`,
+    `webhook ${webhookId} gave up delivering evt_${first} (claude.Message) after 1 attempt (its event aged past 6h); last result: status 503`,
   ]);
   expect((await summaryOf(webhookId)).failing).toBe(true);
 });
@@ -3216,7 +3237,9 @@ test("recover, then break again: the row before the recovery ages out quietly, t
   const reason =
     "dropped after 1/30 attempts: stale: event older than 6h, not sent";
   expect(logs).toContain(`webhook ${webhookId} evt_${before}: ${reason}`);
-  expect(logs).toContain(`warn: webhook ${webhookId} evt_${after}: ${reason}`);
+  expect(logs).toContain(
+    `warn: webhook ${webhookId} evt_${after}: ${reason}; giving up`,
+  );
   expect(warnings(runIdOf("before"))).toEqual([]);
   expect(warnings(runIdOf("after"))).toHaveLength(1);
   expect((await summaryOf(webhookId)).failing).toBe(true);
@@ -3262,10 +3285,10 @@ test("a receiver that takes one event type and rejects another gives up on the r
   backdate(rejected, new Date(clock.getTime() - AGE_CAP - 1));
   await dispatcher.drain();
   expect(logs.at(-1)).toBe(
-    `warn: webhook ${webhookId} evt_${rejected}: dropped after 1/30 attempts: stale: event older than 6h, not sent`,
+    `warn: webhook ${webhookId} evt_${rejected}: dropped after 1/30 attempts: stale: event older than 6h, not sent; giving up`,
   );
   expect(warnings(runIdOf("rejected"))).toEqual([
-    `webhook ${webhookId} gave up delivering evt_${rejected} (run.waiting) after 1 attempt; last result: status 500`,
+    `webhook ${webhookId} gave up delivering evt_${rejected} (run.waiting) after 1 attempt (its event aged past 6h); last result: status 500`,
   ]);
   // failing for one type, delivering another: the summary says both
   const summary = await summaryOf(webhookId);
@@ -3316,4 +3339,74 @@ test("a stale row batched with the first delivery after a recovery drops after i
     `webhook ${webhookId} evt_${failed}: dropped after 1/30 attempts: stale: event older than 6h, not sent`,
   );
   expect((await summaryOf(webhookId)).failing).toBeUndefined();
+});
+
+test("a receiver that rejects every run.waiting and takes everything else is flagged and warned as each request closes", async () => {
+  const webhookId = await subscribe(["claude.Message", "run.waiting"]);
+  answeringByType({ "claude.Message": 200, "run.waiting": 503 });
+  const waiting = await waitingRun("rejected");
+  await dispatcher.drain();
+  expect(deliveryOf(waiting.eventId)).toMatchObject({ lastStatus: 503 });
+  advance(1_000);
+  // everything else goes through, after the rejected attempt
+  await postCapped("claude.Message", "taken");
+  await dispatcher.drain();
+
+  expect((await answer(waiting.agentId, waiting.requestId)).status).toBe(200);
+  advance(HOUR);
+  await dispatcher.drain();
+  expect(deliveryOf(waiting.eventId)?.status).toBe("failed");
+  expect(logs.at(-1)).toBe(
+    `warn: webhook ${webhookId} evt_${waiting.eventId}: dropped after 1/30 attempts: stale: request ${waiting.requestId} is closed, not sent; giving up`,
+  );
+  expect(warnings(waiting.runId)).toEqual([
+    `webhook ${webhookId} gave up delivering evt_${waiting.eventId} (run.waiting) after 1 attempt (its request closed); last result: status 503`,
+  ]);
+  expect((await summaryOf(webhookId)).failing).toBe(true);
+});
+
+test("two give-ups of one type in a batch log two give-ups and post one warning; the next hour's counts the one held back", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  subscriber(Array(10).fill(503));
+  const first = await postCapped("claude.Message", "first");
+  const second = await postCapped("claude.Message", "second");
+  await dispatcher.drain();
+  advance(HOUR);
+  for (const id of [first, second]) {
+    backdate(id, new Date(clock.getTime() - AGE_CAP - 1));
+  }
+  await dispatcher.drain();
+  const reason =
+    "dropped after 1/30 attempts: stale: event older than 6h, not sent; giving up";
+  expect(logs).toContain(`warn: webhook ${webhookId} evt_${first}: ${reason}`);
+  expect(logs).toContain(`warn: webhook ${webhookId} evt_${second}: ${reason}`);
+  expect([
+    ...warnings(runIdOf("first")),
+    ...warnings(runIdOf("second")),
+  ]).toHaveLength(1);
+
+  advance(HOUR);
+  const third = await postCapped("claude.Message", "third");
+  await dispatcher.drain();
+  advance(HOUR);
+  backdate(third, new Date(clock.getTime() - AGE_CAP - 1));
+  await dispatcher.drain();
+  expect(warnings(runIdOf("third"))).toEqual([
+    `webhook ${webhookId} gave up delivering evt_${third} (claude.Message) after 1 attempt (its event aged past 6h); last result: status 503; 1 more of this type was given up since the last warning`,
+  ]);
+});
+
+test("the warning window is per event type: two types giving up in the same hour each warn", async () => {
+  await subscribe(["claude.Message", "run.waiting"]);
+  answeringByType({ "claude.Message": 503, "run.waiting": 503 });
+  const message = await postCapped("claude.Message", "message");
+  const waiting = await postCapped("run.waiting", "waiting");
+  await dispatcher.drain();
+  advance(HOUR);
+  for (const id of [message, waiting]) {
+    backdate(id, new Date(clock.getTime() - AGE_CAP - 1));
+  }
+  await dispatcher.drain();
+  expect(warnings(runIdOf("message"))).toHaveLength(1);
+  expect(warnings(runIdOf("waiting"))).toHaveLength(1);
 });
