@@ -36,7 +36,8 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
  * How old a git lock file in the agent's own worktree gitdir must be for Sky to take it for one
  * whose git died (a run cut by `runner_timeout`, a killed sprite) and delete it. A live git
  * holds `index.lock` for as long as it runs, a `git add` hashing a large tree included: seconds on a
- * sprite. 30 s is well past that, and still short beside the locks this is for, left by a run that
+ * sprite, though a checkout or add that runs an LFS smudge or another content filter holds it for
+ * as long as the filter takes, which can be minutes. 30 s is well past the usual case, and still short beside the locks this is for, left by a run that
  * ended tens of minutes before. Age alone can't tell a dead git from a slow one: a lock's mtime is
  * set when it is made, and a `git commit` under a long hook holds it for minutes. Nor is the
  * previous run's runner sure to be gone at the next start: on `runner_timeout` the API frees the
@@ -51,9 +52,9 @@ export const STALE_LOCK_MS = 30_000;
  * git working in the worktree, or one it can't inspect, was found. A stuck git (a `git commit` whose
  * hook never returns, one left by a runner killed outright, which the next run's cleanup never ends)
  * would otherwise fail every follow-up at its commit. 10 minutes is far past any hook that is still
- * making progress. A process with the lock open is never subject to it: deleting a lock its git
- * holds open makes that git's rename of the lock fail, or, once another git has made a new lock,
- * renames that one over the index and leaves it corrupt for every later run.
+ * making progress. A process with the lock open is never subject to it: deleting a lock a git holds
+ * open makes that git's rename of the lock fail, or, once another git has made a new lock, has it
+ * rename that one over the index, leaving the index corrupt for every later run.
  */
 export const LOCK_HELD_MAX_MS = 600_000;
 
@@ -127,8 +128,9 @@ const LOCKING_COMMANDS = new Set([
   "revert",
 ]);
 /**
- * git's own commands, as far as Sky names one: a command line's subcommand outside this set, an
- * alias say, is never put in a message, and a git running one counts as taking a lock.
+ * The git subcommands Sky recognizes, and so names in a message. One outside this set, an alias say
+ * or a real git command missing here, is never put in a message, and a git running it counts as
+ * taking a lock.
  */
 const GIT_COMMANDS = new Set([
   ...LOCKING_COMMANDS,
@@ -250,7 +252,7 @@ function gitSubcommand(args: string[]): string | undefined {
   return undefined;
 }
 
-/** A git's subcommand as a message may show it: one of git's own, else a mark that it is another. */
+/** A git's subcommand as a message may show it: one in `GIT_COMMANDS`, else a mark that Sky doesn't know it. */
 const shownCommand = (sub: string | undefined) =>
   sub === undefined
     ? ""
@@ -260,9 +262,9 @@ const shownCommand = (sub: string | undefined) =>
 
 /**
  * What the live processes in `procRoot` hold: the files each has open; the working directory of
- * each git running a command that takes a lock (`LOCKING_COMMANDS`), or one that isn't among git's
- * own (`GIT_COMMANDS`), as an alias for `commit` is, as a git running a hook holds
- * its lock with no file open while it waits in its worktree; and any git whose links can't be read
+ * each git running a command that takes a lock (`LOCKING_COMMANDS`) or one Sky doesn't recognize
+ * (outside `GIT_COMMANDS`, as an alias for `commit` is), since a git running a hook holds its lock
+ * with no file open while it waits in its worktree; and any git whose links can't be read
  * at all (another user's, a `sudo git`), which may hold anything. A process is git when its `exe`
  * is (a binary replaced mid-run reads `git (deleted)`), else when its `comm` is, for one whose `exe`
  * can't be read. The runner and its ancestors are left out, and so are zombies. Undefined when
@@ -349,8 +351,8 @@ function holding(holder: Holder): string {
  * be a live git's and stays, and so does an older one a live process holds (`liveHolders`), named
  * in a warning with its pid and what to do. One a process has open stays however old; one held only
  * by inference stays until it is `LOCK_HELD_MAX_MS` old, and past that is removed anyway, saying so.
- * A `procRoot` that can't be read leaves age to decide, with one warning
- * saying so. Each removal is told to `warn`, and so is one that failed, which leaves the lock for the
+ * A `procRoot` that can't be read leaves age to decide, with one warning saying so. Each removal is
+ * told to `warn`, and so is one that failed, which leaves the lock for the
  * commit's error to name. A directory that isn't a linked worktree's gitdir (`…/worktrees/<name>`
  * with its `commondir` file), the shared clone's `.git` above all, is left untouched. Never throws,
  * and never signals a process. Returns what it removed.

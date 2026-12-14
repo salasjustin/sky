@@ -251,7 +251,7 @@ const withLock = async (name: string, ageS: number) => {
 test("a run's start removes an index.lock a dead run left minutes ago and logs it, and the commit then goes through", async () => {
   const { path, lock, warned, start } = await withLock("index.lock", 37 * 60);
   expect(lock).toBe(join(repoDir, ".git", "worktrees", "agt_1", "index.lock"));
-  writeFileSync(join(path, "work.txt"), "16 minutes of it\n");
+  writeFileSync(join(path, "work.txt"), "a finished run's work\n");
   await start(fakeProcs({ exe: "/usr/bin/node", open: [], cwd: path }));
   expect(existsSync(lock)).toBe(false);
   expect(warned).toEqual([
@@ -360,7 +360,7 @@ test("the warning names a holder by pid, executable and git subcommand, and carr
 
 test("another user's git, seen only by its world-readable command line, is named without it", async () => {
   const { lock, warned, start } = await withLock("index.lock", 40);
-  // no exe, fd or cwd to read: a git of another uid, pushing with a token in its URL
+  // no exe, fd or cwd to read: a git of another uid, pushing with a password in its URL
   await start(fakeProcs({ comm: "git", args: leaky("push") }));
   expect(existsSync(lock)).toBe(true);
   expect(warned).toHaveLength(1);
