@@ -347,13 +347,50 @@ export type V2ServiceDefinition = {
   needs?: string[];
 };
 
-// an NDJSON body's lines, parsed. Sprites 2 reports an operation that failed after its stream started as
-// an `error` line under a 200, which throws here
+/**
+ * How much of a v2 service log's NDJSON is read, from its end. A log read sends no line limit (the spec
+ * gives the route only `follow` and `timeout_ms`, so Sky's v2 path sends neither the SDK's `lines` nor
+ * anything else), and an app's retained log can be any size, so the reader keeps the last 1 MiB itself
+ * rather than relying on the server. A `log` line's JSON around its data is about 95 characters, so even a
+ * log of one-character lines leaves more than the 9,692 characters a preview's `redactedTail` windows:
+ * a secret printed across lines that this cut splits then lies in that window's margin, which drops it.
+ */
+export const V2_LOG_READ_MAX = 1_048_576;
+
+// the last `max` characters of a body, read as a stream so no more than twice that is ever held; the first
+// line is dropped when anything was cut, since the cut goes through it
+async function lastLines(res: Response, max: number): Promise<string> {
+  if (!res.body) return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  let cut = false;
+  for await (const chunk of res.body) {
+    text += decoder.decode(chunk, { stream: true });
+    if (text.length > 2 * max) {
+      text = text.slice(-max);
+      cut = true;
+    }
+  }
+  text += decoder.decode();
+  if (text.length > max) {
+    text = text.slice(-max);
+    cut = true;
+  }
+  if (!cut) return text;
+  const newline = text.indexOf("\n");
+  return newline < 0 ? "" : text.slice(newline + 1);
+}
+
+// an NDJSON body's lines, parsed; with `max`, only those in its last `max` characters. Sprites 2 reports an
+// operation that failed after its stream started as an `error` line under a 200, which throws here
 async function v2Events(
   res: Response,
   what: string,
+  max?: number,
 ): Promise<Record<string, unknown>[]> {
-  const events = (await res.text())
+  const events = (
+    max === undefined ? await res.text() : await lastLines(res, max)
+  )
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => JSON.parse(line) as Record<string, unknown>);
@@ -439,8 +476,9 @@ export function v2ServiceStatus(
 }
 
 /**
- * The output a v2 service's log holds, line by line: no follow, so the answer is what is buffered. `known`,
- * with the server's secrets, is kept out of a failed read's error.
+ * The output a v2 service's log holds, line by line: no follow, so the answer is what is buffered, and only
+ * the lines in its last `V2_LOG_READ_MAX` characters of NDJSON are parsed. `known`, with the server's
+ * secrets, is kept out of a failed read's error.
  */
 export async function v2ServiceLogs(
   ops: SpriteOps,
@@ -455,7 +493,7 @@ export async function v2ServiceLogs(
     signal,
     known: [...ops.secrets.values(), ...known],
   });
-  return (await v2Events(res, `reading the log of ${service}`))
+  return (await v2Events(res, `reading the log of ${service}`, V2_LOG_READ_MAX))
     .filter((e) => e.type === "log" && typeof e.data === "string")
     .map((e) => String(e.data).replace(/\n$/, ""))
     .join("\n");

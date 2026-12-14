@@ -314,14 +314,23 @@ function failureOf(
 
 /**
  * The last `OUTPUT_TAIL` characters of `output`, taken after it is redacted: a raw cut can split a secret,
- * and the fragment it leaves no longer matches `known`. Only the last `OUTPUT_TAIL + REDACTION_MARGIN` are
- * redacted, so a whole service log (a v2 log read has no line limit) never holds the event loop; a secret the
- * first cut splits leaves its fragment in the margin, which the second drops.
+ * and the fragment it leaves no longer matches `known`. Only a window of the last `OUTPUT_TAIL +
+ * REDACTION_MARGIN` characters is redacted, so a whole service log never holds the event loop. When that
+ * window cut the output, a secret the cut split leaves its fragment in the window's first `REDACTION_MARGIN`
+ * characters, and redaction can move where those end: each whole secret after them shrinks to `[redacted]`,
+ * and a value shorter than that grows. So the margin is redacted on its own to measure its redacted length,
+ * and the tail never starts before it.
  */
-export const redactedTail = (output: string, known: readonly string[]) =>
-  redact(output.trim().slice(-(OUTPUT_TAIL + REDACTION_MARGIN)), known).slice(
-    -OUTPUT_TAIL,
-  );
+export const redactedTail = (output: string, known: readonly string[]) => {
+  const text = output.trim();
+  const window = text.slice(-(OUTPUT_TAIL + REDACTION_MARGIN));
+  const redacted = redact(window, known);
+  const marginEnd =
+    window.length < text.length
+      ? redact(window.slice(0, REDACTION_MARGIN), known).length
+      : 0;
+  return redacted.slice(Math.max(redacted.length - OUTPUT_TAIL, marginEnd));
+};
 
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {

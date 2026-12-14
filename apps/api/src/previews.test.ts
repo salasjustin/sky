@@ -2620,6 +2620,47 @@ test(
   V2_TEST_MS,
 );
 
+test.each([
+  ["the app's runtime read after the watch", "runtime"],
+  ["the app's log read after the watch", "watch-log"],
+  ["the app's log read at the port wait", "port-log"],
+] as const)(
+  "on Sprites 2 a failed read of %s keeps no fragment of an env secret its error's 300-character cut would split",
+  async (_, read) => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    const secret = "q7Zr2mK9vX-preview-secret-value";
+    seedSecret(envId, "API_SECRET", secret);
+    // the failed read's body echoes the secret across character 300
+    const head = "x".repeat(290);
+    server.use(
+      http.get(
+        `https://api.sprites.dev/v1/sprites/:name/services/${PREVIEW_APP_SERVICE}${read === "runtime" ? "" : "/logs"}`,
+        () => new HttpResponse(`${head}${secret} unavailable`, { status: 503 }),
+      ),
+    );
+    if (read === "watch-log") {
+      wire.serviceRuntime = (_, service) =>
+        service === PREVIEW_APP_SERVICE
+          ? { running: false }
+          : { running: true };
+    }
+    if (read === "port-log") appUp = false;
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    const fragment = secret.slice(0, 300 - head.length);
+    // the read failed, and its error was logged
+    expect(logs.join("\n")).toContain("failed with status 503");
+    expect(rowOf(agentId)?.detail ?? "").not.toContain(fragment);
+    expect(logs.join("\n")).not.toContain(fragment);
+  },
+  V2_TEST_MS,
+);
+
 test(
   "on Sprites 2 a read of the app service that fails after the watch fails the start with that error, not as a service gone",
   async () => {

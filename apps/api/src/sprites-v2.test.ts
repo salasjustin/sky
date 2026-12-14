@@ -679,3 +679,27 @@ test.each([
     expect(err?.message).not.toContain(secret.slice(0, 300 - head.length));
   },
 );
+
+test("a v2 log read parses only the lines in its last 1 MiB of NDJSON, dropping the line the cut went through", async () => {
+  wire.sprites.add(v2);
+  const lines = [
+    "FIRST-LINE",
+    ...Array.from({ length: 12_000 }, (_, i) => `line ${i} ${"z".repeat(90)}`),
+  ];
+  wire.serviceLogs = () => lines;
+  const log = await v2ServiceLogs(opsFor(), v2, "web", never);
+  expect(log).not.toContain("FIRST-LINE");
+  expect(log.endsWith(`line 11999 ${"z".repeat(90)}`)).toBe(true);
+  // whole lines only: the first one kept is one the cut didn't touch
+  expect(log.split("\n")[0]).toMatch(/^line \d+ z{90}$/);
+  expect(log.split("\n").length).toBeLessThan(lines.length);
+});
+
+test("a v2 log of one-character lines cut at 1 MiB still holds more than a preview's redaction window", async () => {
+  wire.sprites.add(v2);
+  wire.serviceLogs = () => Array.from({ length: 30_000 }, () => "x");
+  const log = await v2ServiceLogs(opsFor(), v2, "sky-preview-app", never);
+  expect(log.split("\n").length).toBeLessThan(30_000);
+  // a preview's tail redacts a window of 1,500 + 8,192 characters; past it, the margin covers the read's cut
+  expect(log.length).toBeGreaterThan(1_500 + 8_192);
+});
