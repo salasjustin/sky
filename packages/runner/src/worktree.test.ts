@@ -13,6 +13,7 @@ import {
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { RunRollup } from "@sky/shared";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { recordPublished } from "./published.js";
@@ -34,6 +35,11 @@ import {
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return { ...actual, rm: vi.fn(actual.rm) };
+});
+// the real `setTimeout` the commit's retry sleeps with, which a test reads the waits from
+vi.mock("node:timers/promises", async (original) => {
+  const actual = await original<typeof import("node:timers/promises")>();
+  return { ...actual, setTimeout: vi.fn(actual.setTimeout) };
 });
 // the real `existsSync`, which a test makes report a process gone between two reads of `/proc`
 vi.mock("node:fs", async (original) => {
@@ -83,6 +89,7 @@ afterEach(() => {
   // back to the real `rm` and `existsSync`, so a failure one test queued never reaches the next
   vi.mocked(rm).mockReset();
   vi.mocked(existsSync).mockReset();
+  vi.mocked(sleep).mockReset();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
@@ -602,6 +609,63 @@ test("with no boot time to read, a git Sky can't inspect may hold any lock, so t
   writeFileSync(join(procRoot, "stat"), "cpu 1 2 3\n");
   await start(procRoot);
   expect(existsSync(lock)).toBe(true);
+});
+
+test("a git Sky can't inspect that started within a second after the lock may hold it, as `btime` is whole seconds", async () => {
+  const { lock, start } = await withLock("index.lock", 40);
+  // 500 ms after the lock was made, inside the second `btime` may be off by
+  await start(fakeProcs(hiddenGit(4242, { startedAt: Date.now() - 39_500 })));
+  expect(existsSync(lock)).toBe(true);
+});
+
+test("a git Sky can't inspect whose start field isn't a number may hold any lock, so the lock stays", async () => {
+  const { lock, start } = await withLock("index.lock", 40);
+  const procRoot = fakeProcs(hiddenGit(4242));
+  // a `stat` long enough to carry field 22, which reads `x`
+  writeFileSync(
+    join(procRoot, "4242", "stat"),
+    `4242 (git) S 1 4242 4242 0 -1 ${Array(13).fill(0).join(" ")} x 0 0\n`,
+  );
+  await start(procRoot);
+  expect(existsSync(lock)).toBe(true);
+});
+
+test("of two gits Sky can't inspect, one started after the lock doesn't hide one started before it, which is named", async () => {
+  const { lock, warned, start } = await withLock("index.lock", 40);
+  await start(
+    fakeProcs(
+      // listed first, and started after the lock: it can't hold it
+      hiddenGit(4242, { startedAt: Date.now() - 10_000 }),
+      // started before the lock: it may
+      hiddenGit(4243, { startedAt: Date.now() - 100_000 }),
+    ),
+  );
+  expect(existsSync(lock)).toBe(true);
+  expect(warned).toEqual([
+    expect.stringContaining(
+      "process 4243 (git add) is a git Sky can't inspect, which may have it open",
+    ),
+  ]);
+});
+
+// these assume the suite doesn't run as root: there `getuid()` is 0, the uid the fixtures give
+// another user's process, and the `sudo kill` cases fail loudly rather than pass
+test("a git of another user working in the worktree gets `sudo kill` too", async () => {
+  const { path, warned, start } = await withLock("index.lock", 40);
+  await start(fakeProcs({ ...gitIn(path, "commit"), uid: 0 }));
+  expect(warned).toEqual([
+    expect.stringContaining(
+      "process 4242 (git commit) is a git working in this agent's worktree. End it (sudo kill 4242)",
+    ),
+  ]);
+});
+
+test("a name with `git-` inside it, not at its start, is not git", async () => {
+  const { path, lock, start } = await withLock("index.lock", 40);
+  await start(
+    fakeProcs({ exe: "/usr/bin/foo-git-commit", open: [], cwd: path }),
+  );
+  expect(existsSync(lock)).toBe(false);
 });
 
 test("the remedy is `sudo kill` for a holder of another user, or one whose user can't be read", async () => {
@@ -1294,6 +1358,24 @@ test("by default the commit tries 5 times over 3.75 s of waits before it fails",
   expect(took).toBeGreaterThanOrEqual(3700);
   expect(took).toBeLessThan(8000);
 }, 15_000);
+
+test("the commit's waits between tries are 250, 500, 1000 and 2000 ms, in that order", async () => {
+  const { path, lock } = await withLock("index.lock", 40);
+  writeFileSync(join(path, "work.txt"), "w\n");
+  // read the waits, and skip them
+  vi.mocked(sleep).mockResolvedValue(undefined);
+  await expect(
+    commitAll({
+      cwd: path,
+      agentId: "agt_1",
+      runId: "run_2",
+      procRoot: fakeProcs({ exe: "/usr/bin/node", open: [lock] }),
+    }),
+  ).rejects.toThrow(`git refused 5 times over 4s for ${lock}`);
+  expect(vi.mocked(sleep).mock.calls.map(([ms]) => ms)).toEqual([
+    250, 500, 1000, 2000,
+  ]);
+});
 
 test("the sweep returns each lock it removed, with its age", async () => {
   const path = await ensureWorktree({

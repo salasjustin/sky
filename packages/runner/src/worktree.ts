@@ -326,7 +326,8 @@ type Holders = {
   /** The working directory of each live git running a command that takes a lock, or one Sky doesn't know. */
   gitCwds: { cwd: string; holder: Holder }[];
   /**
-   * Each live git on the sprite whose `/proc` links can't be read, in pid order, with when it
+   * Each live git on the sprite whose `/proc` links can't be read, in `readdirSync`'s string order of
+   * their pids, with when it
    * started (epoch ms; undefined when that can't be read): it may hold any lock made after it started.
    */
   hidden: { startedAt: number | undefined; holder: Holder }[];
@@ -334,7 +335,14 @@ type Holders = {
 
 // `/proc` counts a process's start in clock ticks since boot, at USER_HZ, 100 on x86 and arm
 const TICKS_PER_SECOND = 100;
-// `btime` is whole seconds, so a start time read from `/proc` can be up to a second off
+// `btime` is whole seconds, so a start time read from `/proc` can be up to a second off. The bound
+// mixes the lock's wall-clock mtime with `btime`, which `/proc/stat` recomputes as the wall clock
+// less time since boot, so it holds only while the clock doesn't step forward against boot time. On
+// 2026-12-14, on a v2 sprite of 8192 MB created with `auto_idle: suspend` (sky-design), `btime` read
+// 1797156359 before and after a run sat idle past its wait window with no keep-awake lease (wall
+// clock and uptime each advanced 512.5 s, and CLOCK_BOOTTIME equalled CLOCK_MONOTONIC, so the guest
+// never saw a suspend of its own); whether the host paused the VM in that time can't be seen from
+// inside it. A plain NTP step forward while a lock is held remains a case the bound gets wrong.
 const START_SLACK_MS = 1000;
 
 /** When the sprite booted, in epoch ms, from `/proc/stat`'s `btime`; undefined when that can't be read. */
@@ -480,8 +488,8 @@ function liveHolders(procRoot: string): Holders | undefined {
     const cwd = link(`${procRoot}/${pid}/cwd`);
     if (exe === undefined && fds === undefined && cwd === undefined) {
       // a git that exited mid-scan reads the same as one Sky may not read: only one still there
-      // counts. Every one is kept, and the first that may hold a given lock is named; any of them
-      // would be right
+      // counts. Every one is kept, since the first may have started after a given lock and not
+      // count for it while a later one does; the first that may hold the lock is the one named
       if (existsSync(`${procRoot}/${pid}/stat`)) {
         holders.hidden.push({
           startedAt: startedAt(procRoot, pid, booted),
@@ -500,7 +508,9 @@ function liveHolders(procRoot: string): Holders | undefined {
 /**
  * The live process holding `lock`, made at `madeAt` (epoch ms): one with it open; else a git Sky
  * can't inspect that started before the lock was made, or whose start can't be read, since git opens
- * its locks close-on-exec and a git started later can't have inherited one; else a locking git
+ * its locks close-on-exec, so a git it exec'd later can't have inherited one (a child it forks
+ * without exec, as `git maintenance run --detach` does, keeps its descriptor, but that lock is the
+ * shared `objects/maintenance.lock`, which no sweep touches); else a locking git
  * working in one of `dirs`. A git Sky can't inspect outranks one it read: the ceiling removes a lock
  * the second holds, and the first may have it open.
  */

@@ -854,6 +854,25 @@ describe("runCodexSession", () => {
     });
   });
 
+  test("the start's refresh notes reach the thread's instructions", async () => {
+    // an agent's existing worktree continuing a GitHub branch: the start notes that, with no connector
+    await ensureWorktree({
+      repoDir: config.repoDir,
+      worktreesDir: config.worktreesDir,
+      agentId: config.agentId,
+    });
+    config.startBranch = "feature/login";
+
+    expect(await run()).toBe(0);
+
+    expect(threadInstructions()).toContain(
+      "What the runner's refresh from GitHub at the start of this run did.",
+    );
+    expect(threadInstructions()).toContain(
+      "- This worktree continues the existing GitHub branch `feature/login`",
+    );
+  });
+
   test("a run whose commit meets a lock a process holds open fails with `commit failed:`, and the commit's sweep posts why", async () => {
     const cwd = await ensureWorktree({
       repoDir: config.repoDir,
