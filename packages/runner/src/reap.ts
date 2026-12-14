@@ -182,7 +182,7 @@ export async function endSessionProcesses({
       `runner: ending the session's processes failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  // a pid alone where the comm, which whoever built the binary chose, isn't a plain word
+  // a pid alone where the comm isn't a plain word (`SAFE_NAME`)
   const named = (procs: Map<number, Proc>) =>
     [...procs]
       .map(([id, proc]) =>

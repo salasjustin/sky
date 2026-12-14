@@ -309,8 +309,8 @@ type Holder = {
   pid: number;
   /**
    * What follows `process <pid>` in a message, safe to post: ` (<name>)` when its executable's name
-   * is a plain word (` (node)`), for a git ` (git <subcommand>)` when Sky recognizes the subcommand
-   * (` (git commit)`), else nothing. Never its arguments, which can carry a credential (a
+   * is a plain word (` (node)`), for a git ` (git <subcommand>)` with the subcommand as
+   * `shownCommand` shows it (` (git commit)`), else nothing. Never its arguments, which can carry a credential (a
    * `-c http.extraHeader=…`, a URL with a password), a private path or a commit message, and which
    * `/proc` shows for every user's processes.
    */
@@ -332,9 +332,9 @@ type Holders = {
   hidden: { startedAt: number | undefined; holder: Holder }[];
 };
 
-// `/proc` counts a process's start in clock ticks since boot, at USER_HZ, which Linux fixes at 100
+// `/proc` counts a process's start in clock ticks since boot, at USER_HZ, 100 on x86 and arm
 const TICKS_PER_SECOND = 100;
-// `btime` is whole seconds, so a start time read from `/proc` can be up to a second early or late
+// `btime` is whole seconds, so a start time read from `/proc` can be up to a second off
 const START_SLACK_MS = 1000;
 
 /** When the sprite booted, in epoch ms, from `/proc/stat`'s `btime`; undefined when that can't be read. */
@@ -358,7 +358,7 @@ function startedAt(
   if (booted === undefined) return undefined;
   try {
     const stat = readFileSync(`${procRoot}/${pid}/stat`, "utf8").trimEnd();
-    // fields from the 3rd on follow the last `)`, the comm before it may hold spaces and parentheses
+    // the comm may hold spaces and `)`, so fields from the 3rd on are counted from the last `)`
     const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
     if (ticks === undefined || !/^\d+$/.test(ticks)) return undefined;
     return booted + (Number(ticks) * 1000) / TICKS_PER_SECOND;
@@ -455,8 +455,8 @@ function liveHolders(procRoot: string): Holders | undefined {
       exe === undefined
         ? proc.comm
         : basename(exe).replace(/ \(deleted\)$/, "");
-    // a git started by its git-core name (`git-commit`, as hooks and wrappers do) runs that
-    // subcommand; a third-party `git-lfs` then reads as one Sky doesn't know, which holds
+    // a git started by its git-core name (`git-commit`) runs that subcommand; a third-party
+    // `git-lfs` then reads as one Sky doesn't know, which counts as holding
     const coreName = /^git-([\w-]+)$/.exec(name)?.[1];
     const isGit = name === "git" || coreName !== undefined;
     // the arguments are read for git's subcommand alone, and never leave this function
@@ -480,8 +480,8 @@ function liveHolders(procRoot: string): Holders | undefined {
     const cwd = link(`${procRoot}/${pid}/cwd`);
     if (exe === undefined && fds === undefined && cwd === undefined) {
       // a git that exited mid-scan reads the same as one Sky may not read: only one still there
-      // counts. Every one is kept, and the first that may hold a given lock is the one named: any of
-      // them is a right answer, so which is first matters to no one
+      // counts. Every one is kept, and the first that may hold a given lock is named; any of them
+      // would be right
       if (existsSync(`${procRoot}/${pid}/stat`)) {
         holders.hidden.push({
           startedAt: startedAt(procRoot, pid, booted),

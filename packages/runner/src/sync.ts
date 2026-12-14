@@ -2016,13 +2016,13 @@ export function prepareWorktree(
 }
 
 /**
- * What the agent is told when the start left a git lock to a live process: without it, it meets
- * `index.lock exists` and removes the lock a live git still holds.
+ * What the agent is told when the start left a git lock to a live process: without it, the agent
+ * meets `index.lock exists` and may remove the lock a live git still holds.
  */
 export const LOCK_NOTE =
-  "The runner left a git lock file in this worktree in place because a live process holds it. Don't remove a `.lock` file yourself, even when git says it exists: removing one under a running git can corrupt this worktree's index. Wait for git to let it go; if it doesn't, say in your summary that the run's commit may fail because of it.";
+  "A live process holds a git lock file in this worktree's gitdir, so the runner didn't remove it. Don't remove a `.lock` file yourself, even when git says it exists: removing one under a running git can corrupt this worktree's index. Wait for that process to let it go; if it doesn't, say in your summary that the run's commit may fail because of it.";
 
-/** The start-of-run section for a lock left in place, under its own heading; none without one. */
+/** The start-of-run section, under its own heading, for a lock the start left in place; empty when it left none. */
 export const lockNoteSection = (lockNote: string | undefined): string[] =>
   lockNote ? [`A git lock the runner left in place:\n- ${lockNote}`] : [];
 
@@ -2055,7 +2055,7 @@ async function prepareLocked(
   // the start's lock lines go to the run's log and, as `runner.warning`s, to the API
   const lockWarn = warnAndReport(deps.warn, deps.report);
   const notes: string[] = [];
-  // set however many locks were left: the note is one
+  // one note however many locks were left
   let lockNote: string | undefined;
   const onLockKept = () => {
     lockNote = LOCK_NOTE;
