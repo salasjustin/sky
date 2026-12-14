@@ -434,7 +434,7 @@ export const webhookDeliveries = sqliteTable(
     createdAt: createdAt(),
   },
   (t) => [
-    // a webhook's newest attempt and its failed streak, as `webhook_id = ? and last_attempt_at > ?`
+    // a webhook's newest attempt, as `webhook_id = ? and last_attempt_at is not null`, newest first
     index("webhook_deliveries_webhook_id_last_attempt_at").on(
       t.webhookId,
       t.lastAttemptAt,

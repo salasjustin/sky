@@ -37,7 +37,7 @@ const deliveryLine = (d: ApiDelivery) => {
   const head = `${d.createdAt} ${d.status} ${d.eventType} ${d.runId} attempts ${d.attempts}`;
   // a delivery dropped unsent says why in its own words, after the status its last attempt got
   if (d.lastError?.startsWith(STALE_ERROR_PREFIX)) {
-    const last = d.lastStatus === null ? "" : ` last ${d.lastStatus},`;
+    const last = d.lastStatus === null ? "" : ` last ${d.lastStatus}`;
     return `${head}${last} ${d.lastError}`;
   }
   const last =

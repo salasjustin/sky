@@ -201,14 +201,17 @@ const help = (io: Io) => `Usage:
       Print "<id> <format> <url> <types> [<env ids>]" per webhook; secrets
       are never printed. Once the webhook has had a delivery attempt, the
       line goes on with " | " and how its deliveries are going: FAILING
-      from a give-up (after the 30th attempt, at once when the server
-      refuses the URL or its address, or when a delivery that had failed
-      is dropped more than 6 hours after its event with nothing of its
-      type delivered since; run.resumed, run.withdrawn, run.finished,
-      run.stopped and run.failed are never dropped for age) until a
-      delivery succeeds; the newest attempt's status or error kind and
-      its attempt number, whether or not its delivery was since dropped;
-      and how many deliveries failed in a row, such as
+      from a give-up until a delivery of any type succeeds. A delivery
+      gives up after its 30th attempt, at once when the server refuses
+      the URL or its address, or when it is dropped (more than 6 hours
+      after its event, or once its request closed) with a failed attempt
+      behind it and nothing of its type delivered since its last
+      attempt; run.resumed, run.withdrawn, run.finished, run.stopped and
+      run.failed are never dropped for age. Recovery is judged per type,
+      and the run's runner.warning names the type. Then the newest
+      attempt's status or error kind and its attempt number, whether or
+      not its delivery was since dropped, and how many deliveries failed
+      in a row when there are any, such as
       "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
       failed in a row". That part is for reading; a script reads
       lastAttempt, failedStreak and failing from --json.
@@ -218,7 +221,7 @@ const help = (io: Io) => `Usage:
       <status>]" per delivery, newest first, or "... [last <error kind>
       (<error>)]" when its last attempt got no response: status is
       pending, delivered or failed. A delivery dropped before its next
-      attempt ends "[last <status>,] stale: <why>" instead, with "; last:
+      attempt ends "[last <status>] stale: <why>" instead, with "; last:
       <error>" when its last attempt got no status. --limit is at most
       100 (20 without it); when older deliveries remain, a note on stderr
       gives the --cursor for the next page, which --json output also

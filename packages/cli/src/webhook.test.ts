@@ -445,10 +445,10 @@ test("--help documents webhook deliveries and the list summary", async () => {
     "a script reads lastAttempt, failedStreak and failing from --json",
   );
   expect(text).toContain(
-    'A delivery dropped before its next attempt ends "[last <status>,] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
+    'A delivery dropped before its next attempt ends "[last <status>] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
   );
   expect(text).toContain(
-    "or when a delivery that had failed is dropped more than 6 hours after its event with nothing of its type delivered since; run.resumed, run.withdrawn, run.finished, run.stopped and run.failed are never dropped for age",
+    "or when it is dropped (more than 6 hours after its event, or once its request closed) with a failed attempt behind it and nothing of its type delivered since its last attempt; run.resumed, run.withdrawn, run.finished, run.stopped and run.failed are never dropped for age",
   );
   expect(text).toContain(
     'or "... [last <error kind> (<error>)]" when its last attempt got no response',
@@ -486,7 +486,7 @@ test("webhook deliveries prints a dropped row's stale reason, after the status i
   expect(r.code).toBe(0);
   expect(r.stdout).toBe(
     [
-      "2026-11-20T09:00:00.000Z failed claude.Message run_1 attempts 14 last 503, stale: event older than 6h, not sent",
+      "2026-11-20T09:00:00.000Z failed claude.Message run_1 attempts 14 last 503 stale: event older than 6h, not sent",
       "2026-11-20T09:00:00.000Z failed claude.Message run_1 attempts 0 stale: event older than 6h, not sent",
       "",
     ].join("\n"),
