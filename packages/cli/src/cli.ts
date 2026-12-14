@@ -208,20 +208,21 @@ const help = (io: Io) => `Usage:
       own last attempt didn't get a 429) with a failed attempt behind it
       and nothing of its type delivered since its last attempt;
       run.resumed, run.withdrawn, run.finished, run.stopped and
-      run.failed are never dropped for age. A drop's give-up sets FAILING
-      only when nothing of any type was delivered since that attempt, so
-      a receiver rejecting one type while another type gets through
-      between its attempts and drops never shows FAILING; a give-up on a
-      runner.warning delivery always flags, because no warning can be
-      sent about it. A give-up warns its run with a runner.warning naming
-      the type, at most once an hour per webhook and type; one held back
-      warns no run, and the next warning counts it. Then the newest
-      attempt's status or error kind and its attempt number, whether or
-      not its delivery was since dropped, and how many deliveries failed
-      in a row when there are any, such as
+      run.failed are never dropped for age. A give-up on a runner.warning
+      delivery always sets FAILING, as no warning can be sent about it;
+      any other drop's give-up sets it only when nothing of any type was
+      delivered since that attempt, so a delivery of another type between
+      that attempt and the drop leaves FAILING off. A give-up warns its
+      run with a runner.warning naming the type, at most once an hour per
+      webhook and type; one held back warns no run, and the next warning
+      counts it. Then the newest attempt's status or error kind and its
+      attempt number, whether or not its delivery was since dropped, and
+      how many deliveries failed in a row when there are any, such as
       "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
-      failed in a row". That part is for reading; a script reads
-      lastAttempt, failedStreak and failing from --json.
+      failed in a row". FAILING can sit beside a last 2xx with no count
+      when a give-up that always sets it comes after a delivery went
+      through. That part is for reading; a script reads lastAttempt,
+      failedStreak and failing from --json.
   sky webhook deliveries <id> [--limit=<1-100>] [--cursor=<cursor>]
       [options]
       Print "<created> <status> <event type> <run> attempts <n> [last

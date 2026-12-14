@@ -544,13 +544,13 @@ export function createDispatcher({
    * the request closed inside the hold, so that drop is no give-up. The exemption reads the row's own
    * last attempt, so a row whose last attempt got a 503 and then sat behind another row's
    * webhook-wide 429 hold still gives up, and flags. An aged-out drop gives up whatever its last
-   * status. A give-up warns the run, and sets `failing` only when the webhook has delivered nothing of
-   * any type since the row's last attempt: `failing` means nothing has gone through since a give-up,
-   * as a delivery of any type clears it. A give-up whose rejected type had a delivery of another type
-   * land between its last attempt and its drop is therefore warned about but not flagged, and the
-   * warning, naming the event and its type, is the record. A give-up on a `runner.warning` delivery
-   * always flags, because no warning can be sent about it. A drop with no attempt behind it says
-   * nothing about the receiver.
+   * status. A give-up on a `runner.warning` delivery always flags, because no warning can be sent
+   * about it. Any other give-up warns the run, and sets `failing` only when the webhook has delivered
+   * nothing of any type since the row's last attempt: `failing` means nothing has gone through since a
+   * give-up, as a delivery of any type clears it. A give-up whose rejected type had a delivery of
+   * another type land between its last attempt and its drop is therefore warned about but not
+   * flagged, and the warning, naming the event and its type, is the record. A drop with no attempt
+   * behind it says nothing about the receiver.
    */
   function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
     let givingUp = false;
