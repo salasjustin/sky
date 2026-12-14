@@ -149,7 +149,7 @@ test("invalid UTF-8 in a byte margin leaves the split key's fragment out, the ma
 
 test("a read's entry margin past the window's own margin starts the tail where the entries end, counted in the window", () => {
   // 160 lines of 100 characters, then 40 short ones: the window (the last 9,692 characters) starts inside
-  // the long lines, and the line margin ends 9,463 characters into it, past the window's own 8,192
+  // the long lines, and the entry margin ends 9,463 characters into it, past the window's own 8,192
   const long = Array.from(
     { length: 160 },
     (_, i) => `${"l".repeat(96)}${String(i).padStart(3, "0")}`,
@@ -162,7 +162,7 @@ test("a read's entry margin past the window's own margin starts the tail where t
 });
 
 test("a read's entry margin is measured in the output as read, before its leading whitespace is trimmed", () => {
-  // 3 blank lines lead the read, and its first 5 entries end after `secret-tail`: trimmed, the text starts
+  // 3 blank lines lead the read, and the margin it measured ends after `secret-tail`: trimmed, the text starts
   // 3 characters later, and so does the margin's end in it
   const text = "\n\n\nsecret-tail\nshown 1\nshown 2";
   const marginEnd = "\n\n\nsecret-tail\n".length;
@@ -197,4 +197,18 @@ test("a cut read's margin counts the entries that aren't output, and a read that
   const read = logRead(entries, true, "");
   expect(read.priorCut).toEqual({ marginEnd: read.text.indexOf("p0") });
   expect(logRead(entries, false, "").priorCut).toBeUndefined();
+});
+
+test("a byte margin that ends inside a three-byte character takes the character whole", () => {
+  // 8,190 bytes, then a 日 holding the 8,191st to 8,193rd: the margin's 8,192nd byte is its second, so the
+  // margin ends after it, and the 1,000 `y` past it show. A 日 counted short would show a `y` fewer
+  const kept = `${"x".repeat(8_190)}日${"y".repeat(1_000)}`;
+  expect(redactedTail(kept, [], "bytes")).toBe("y".repeat(1_000));
+});
+
+test("a cut read with fewer entries than its margin is all margin, and shows nothing", () => {
+  // the sprite cut it, so a split secret may sit in any of it
+  const read = logRead(["first", "second"], true, "\n");
+  expect(read.priorCut).toEqual({ marginEnd: "first\nsecond".length });
+  expect(redactedTail(read.text, [], read.priorCut)).toBe("");
 });

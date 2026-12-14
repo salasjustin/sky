@@ -429,7 +429,7 @@ describe("redactionSteps", () => {
     const url = `postgres://app:${password}@db.internal:5432/app`;
     const text = `connecting to ${url} as app (password ${password})`;
     // in either order an environment may list them: the shorter first fails with no sort, the longer first
-    // fails with the order reversed
+    // fails with a shortest-first sort
     for (const known of [
       [password, url],
       [url, password],

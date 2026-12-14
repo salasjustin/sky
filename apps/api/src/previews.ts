@@ -63,6 +63,9 @@ import {
 const WATCH_MS = 2_000;
 const WATCH = `${WATCH_MS / 1000}s`;
 const OUTPUT_TAIL = 1500;
+// the most of a v2 runtime's `error` a failed start's detail carries, in front of the log's tail: past it,
+// the detail's own cap would drop the newest output, the part an operator reads first
+const V2_ERROR_MAX = 200;
 
 /** How long the one-off production build may run before it is stopped. */
 export const BUILD_CAP_MS = 15 * 60_000;
@@ -562,9 +565,10 @@ export function createPreviews({
         return logRead(lines, cut, "\n");
       },
     ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
+    // redacted before it is cut, so a secret across the cut leaves no fragment
     const reason =
       typeof runtime?.error === "string" && runtime.error
-        ? ` (${runtime.error})`
+        ? ` (${cut(redact(runtime.error, known), V2_ERROR_MAX)})`
         : "";
     const tail = output.text.trim()
       ? `: ${redactedTail(output.text, known, output.priorCut)}`

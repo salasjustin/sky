@@ -7,7 +7,7 @@ import {
 } from "@fly/sprites";
 import type { SpritesVersion } from "@sky/shared";
 import type { Leases } from "./leases.js";
-import { type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
+import { cut, type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import type { SpriteHealth } from "./sprite-health.js";
 
 /**
@@ -499,14 +499,17 @@ export async function v2ServiceRuntime(
     : {};
 }
 
-/** The most of a v2 runtime's own `status` or `state` string that is passed on. */
+/**
+ * The most of a v2 runtime's own `status` or `state` string that is passed on, before `cut` marks how much
+ * it dropped.
+ */
 export const V2_STATUS_MAX = 64;
 
 /**
  * How a v2 service is doing, from its `runtime`: `missing` when there is no such service, `running` or
  * `stopped` from a boolean `running`, else a `status` or `state` string, redacted by `known` and cut to
- * `V2_STATUS_MAX` characters, else `unknown`. The string is the sprite's and reaches the status route's
- * body and a failed start's detail.
+ * `V2_STATUS_MAX` characters with `cut`'s marker, else `unknown`. The string is the sprite's and reaches the
+ * status route's body and a failed start's detail.
  */
 export function v2ServiceStatus(
   runtime: Record<string, unknown> | undefined,
@@ -518,7 +521,7 @@ export function v2ServiceStatus(
   }
   const status = runtime.status ?? runtime.state;
   return typeof status === "string"
-    ? redact(status, known).slice(0, V2_STATUS_MAX)
+    ? cut(redact(status, known), V2_STATUS_MAX)
     : "unknown";
 }
 

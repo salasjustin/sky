@@ -99,13 +99,17 @@ const invalidName = () =>
   );
 
 /**
- * A Sprites 1 service log entry that is not output: one of the types the SDK's `ServiceLogEvent` lists
- * besides `stdout` and `stderr`. A log read counts it as one of the lines it was asked for.
+ * A Sprites 1 service log entry given as an object: output on `stderr`, split into its lines as a string's
+ * are on `stdout`, or an entry that is not output, one of the other types the SDK's `ServiceLogEvent` lists.
+ * A log read counts each line of output, and each entry that is not output, as one of the lines it was asked
+ * for.
  */
-export type ServiceLogEntry = {
-  type: "exit" | "error" | "complete" | "started" | "stopping" | "stopped";
-  [key: string]: unknown;
-};
+export type ServiceLogEntry =
+  | { type: "stderr"; data: string }
+  | {
+      type: "exit" | "error" | "complete" | "started" | "stopping" | "stopped";
+      [key: string]: unknown;
+    };
 
 /**
  * A service as the Sprites API holds it: the request body of the PUT that made it. Sprites 1's carries
@@ -263,7 +267,8 @@ export function stubSprites() {
     /**
      * What a service's log holds, for `GET …/services/:name/logs`; none unless set. A string is output: on
      * Sprites 1, each newline-ended line of it is one entry, and so is a last piece with no newline, as a
-     * progress bar writes. An object is a Sprites 1 entry that is not output, such as `{ type: "exit" }`.
+     * progress bar writes. An object is a Sprites 1 entry: `stderr` output, or one that is not output, such
+     * as `{ type: "exit" }`.
      */
     serviceLogs: undefined as
       | ((sprite: string, service: string) => (string | ServiceLogEntry)[])
@@ -845,20 +850,28 @@ export function stubSprites() {
             { type: "logs_status", service, status: "complete" },
           ];
         } else {
-          // Sprites 1 answers `?lines=N` with the log's last N entries: each newline-ended piece of output is
-          // one, so is a piece with no newline, and so is an entry that is not output
-          const lines = held.flatMap<string | ServiceLogEntry>((entry) =>
+          // Sprites 1 answers `?lines=N` with the log's last N entries: each newline-ended piece of output, on
+          // `stdout` or `stderr`, is one, so is a piece with no newline, and so is an entry that is not output
+          const pieces = (data: string) => [
+            ...(data.match(/[^\n]*\n|[^\n]+$/g) ?? []),
+          ];
+          const lines = held.flatMap<object>((entry) =>
             typeof entry === "string"
-              ? [...(entry.match(/[^\n]*\n|[^\n]+$/g) ?? [])]
-              : [entry],
+              ? pieces(entry).map((data) => ({
+                  type: "stdout",
+                  data,
+                  timestamp: 1,
+                }))
+              : entry.type === "stderr"
+                ? pieces(String(entry.data)).map((data) => ({
+                    type: "stderr",
+                    data,
+                    timestamp: 1,
+                  }))
+                : [entry],
           );
           const asked = new URL(request.url).searchParams.get("lines");
-          events = (asked === null ? lines : lines.slice(-Number(asked))).map(
-            (line) =>
-              typeof line === "string"
-                ? { type: "stdout", data: line, timestamp: 1 }
-                : line,
-          );
+          events = asked === null ? lines : lines.slice(-Number(asked));
         }
         return new HttpResponse(
           events.map((e) => JSON.stringify(e)).join("\n"),

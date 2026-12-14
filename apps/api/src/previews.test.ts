@@ -2609,8 +2609,8 @@ test.each([
     18,
     (ok: string[]) => `[redacted]\n${ok.join("\n")}`,
   ],
-  // the key's 52 lines, then 155: the read's 200 lines start 7 lines into the key, and the line margin
-  // (160 lines) keeps the key's 45 lines left in the read out; one of 40 lines would show 5
+  // the key's 52 lines, then 155: the read's 200 entries start 7 lines into the key, and the entry margin
+  // (160 entries) keeps the key's 45 lines left in the read out; a margin of 40 would show 5
   [
     "split by the read",
     0,
@@ -2683,14 +2683,14 @@ async function v1PortWaitShows(
 
 test.each([
   // a read the sprite answered with fewer entries than Sky asked for was not cut: all of it shows
-  ["6", 6, false],
-  ["161", 161, false],
-  ["199, one short of the 200 asked for,", 199, false],
+  ["well short of the 200 asked for", 6, false],
+  ["just past the 160-entry margin", 161, false],
+  ["one short of the 200 asked for", 199, false],
   // a read that holds all 200 may have been cut, so its first 160 entries are its margin
-  ["200, exactly the 200 asked for,", 200, true],
-  ["230, cut to the last 200 by the read,", 230, true],
+  ["of exactly the 200 asked for", 200, true],
+  ["longer than the 200 asked for", 230, true],
 ] as const)(
-  "a Sprites 1 log of %s lines (%i) is taken as cut: %s",
+  "a Sprites 1 log %s, %i entries, is taken as cut: %s",
   async (_, count, cut) => {
     const lines = Array.from({ length: count }, (_, i) => `l${i}`);
     const shown = await v1PortWaitShows(lines.map((line) => `${line}\n`));
@@ -2747,6 +2747,91 @@ test("a Sprites 1 progress bar, its writes ending in no newline, shows none of a
     key,
   );
   expect(shown).toBe(".".repeat(40));
+});
+
+/** `count` log lines, alternating between `stdout` and `stderr`, the first on `stdout`. */
+const interleaved = (count: number) =>
+  Array.from({ length: count }, (_, i) =>
+    i % 2 === 0
+      ? { line: `out ${i}`, entry: `out ${i}\n` as string | ServiceLogEntry }
+      : {
+          line: `err ${i}`,
+          entry: { type: "stderr", data: `err ${i}\n` } as ServiceLogEntry,
+        },
+  );
+
+test.each([
+  ["stops in the watch", "watch"],
+  ["never listens", "port"],
+] as const)(
+  "a Sprites 2 app that %s, its log read cut through a key, shows none of the key",
+  async (_, path) => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    const { lines, key } = pemLines();
+    seedSecret(envId, "DEPLOY_KEY", key);
+    // each event carries 5,000 characters of JSON beside its line, so the read's last 1 MiB of NDJSON holds
+    // about 200 events: it starts inside the key, and their lines are far shorter than the window, so only
+    // the read's own cut can keep the key's lines left in it out
+    const ok = Array.from({ length: 200 }, (_, i) => `ok ${i}`);
+    const event = (data: string) =>
+      JSON.stringify({ type: "log", data, pad: "p".repeat(5_000) });
+    const reply = [...lines, ...ok].map(event).join("\n");
+    // the cut lands inside the key's events: past the first, before the last
+    const cutAt = reply.length - 1_048_576;
+    expect(cutAt).toBeGreaterThan(reply.indexOf(event(lines[1] ?? "")));
+    expect(cutAt).toBeLessThan(reply.indexOf(event(lines.at(-1) ?? "")));
+    server.use(
+      http.get(
+        `https://api.sprites.dev/v1/sprites/:name/services/${PREVIEW_APP_SERVICE}/logs`,
+        () => new HttpResponse(reply),
+      ),
+    );
+    if (path === "port") appUp = false;
+    else {
+      wire.serviceRuntime = (_, service) =>
+        service === PREVIEW_APP_SERVICE
+          ? { running: false }
+          : { running: true };
+    }
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    const detail = rowOf(agentId)?.detail ?? "";
+    // the read's margin of 160 entries holds the key's lines it kept, and some of the output after them
+    const shown = detail.slice(detail.indexOf(": ") + 2).split("\n");
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThan(ok.length);
+    expect(shown).toEqual(ok.slice(-shown.length));
+    const body = JSON.stringify(await (await state(agentId)).json());
+    for (const seen of [detail, body, logs.join("\n")]) {
+      expect(seen).not.toContain("Qx7Kp");
+      expect(seen).not.toContain("PRIVATE KEY");
+    }
+  },
+  V2_TEST_MS,
+);
+
+test("a Sprites 1 log's stderr shows beside its stdout, in the order the sprite sent them", async () => {
+  const lines = interleaved(30);
+  const shown = await v1PortWaitShows(lines.map(({ entry }) => entry));
+  expect(shown).toBe(lines.map(({ line }) => line).join("\n"));
+});
+
+test("a Sprites 1 read counts a stderr line as one entry, as it counts a stdout line", async () => {
+  // 230 lines, half on each stream: the read's 200 entries are its last 200 lines whichever stream they
+  // came on, and its margin's 160 leave the last 40 to show
+  const lines = interleaved(230);
+  const shown = await v1PortWaitShows(lines.map(({ entry }) => entry));
+  expect(shown).toBe(
+    lines
+      .slice(-40)
+      .map(({ line }) => line)
+      .join("\n"),
+  );
 });
 
 test.each([
@@ -2835,6 +2920,95 @@ test.each([
     }
     await reaches(agentId, "failed");
     expect(rowOf(agentId)).toMatchObject({ failure: "command", detail });
+  },
+  V2_TEST_MS,
+);
+
+test.each([
+  // 195 characters, then the secret: redacted first, it is `[redacted]` that the 200-character cap cuts
+  [
+    "a secret across its cap",
+    `${"e".repeat(195)}q7Zr2mK9vX-preview-secret-value then more`,
+    `${"e".repeat(195)}[reda\n…[truncated 15 chars]`,
+  ],
+  // a long error keeps its first 200 characters, and the log's tail still follows it
+  [
+    "far past its cap",
+    "x".repeat(1_000),
+    `${"x".repeat(200)}\n…[truncated 800 chars]`,
+  ],
+] as const)(
+  "on Sprites 2 a runtime error %s is redacted, then cut, in front of the log's tail",
+  async (_, error, reason) => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    seedSecret(envId, "API_SECRET", "q7Zr2mK9vX-preview-secret-value");
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE
+        ? { running: false, error }
+        : { running: true };
+    wire.serviceLogs = () => ["the newest line\n"];
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    expect(rowOf(agentId)?.detail).toBe(
+      `${PREVIEW_APP_SERVICE} was stopped within 2s of starting (${reason}): the newest line`,
+    );
+  },
+  V2_TEST_MS,
+);
+
+// a status the sprite reports with an env secret across `V2_STATUS_MAX`: unless it is redacted before that cap,
+// the cap leaves a fragment no later redaction matches. 60 + `[redacted]` is 70, 6 past the cap
+const STATUS_SECRET = "q7Zr2mK9vX-preview-secret-value";
+const secretStatus = `${"s".repeat(60)}${STATUS_SECRET}`;
+const statusShown = `${"s".repeat(60)}[red\n…[truncated 6 chars]`;
+
+test(
+  "on Sprites 2 a status holding an env secret fails the watch with it redacted before its cap",
+  async () => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    seedSecret(envId, "API_SECRET", STATUS_SECRET);
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE
+        ? { status: secretStatus }
+        : { running: true };
+    wire.serviceLogs = () => ["app log\n"];
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    expect(rowOf(agentId)?.detail).toBe(
+      `${PREVIEW_APP_SERVICE} was ${statusShown} within 2s of starting: app log`,
+    );
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 the status route shows a status holding an env secret redacted before its cap",
+  async () => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    seedSecret(envId, "API_SECRET", STATUS_SECRET);
+    await started(agentId, { build: "none", start: "pnpm start", port: 5173 });
+    wire.serviceRuntime = (_, service) =>
+      service === PREVIEW_APP_SERVICE
+        ? { status: secretStatus }
+        : { running: true };
+    const body = (await (await state(agentId)).json()) as {
+      preview: { services: { app: string; proxy: string } };
+    };
+    expect(body.preview.services).toEqual({
+      app: statusShown,
+      proxy: "running",
+    });
   },
   V2_TEST_MS,
 );
@@ -3093,6 +3267,151 @@ test(
     expect(logs.join("\n")).toContain(`listing the services of ${name} failed`);
   },
   V2_TEST_MS,
+);
+
+// each error-log site of a preview, driven to fail with an SDK error that quotes its reply whole, the reply
+// carrying one of the server's own secrets: the site's line must hold it redacted
+const ECHOED = "webhook-signing-key-for-tests-0123456789";
+const failingDeletes = () =>
+  server.use(
+    http.delete(
+      "https://api.sprites.dev/v1/sprites/:name/services/:service",
+      () => new HttpResponse(`refused for ${ECHOED}`, { status: 503 }),
+    ),
+  );
+const appExits = () => {
+  wire.serviceEvents = (_, service) =>
+    service === PREVIEW_APP_SERVICE
+      ? [{ type: "exit", exit_code: 1, timestamp: 1 }]
+      : [{ type: "complete", timestamp: 1 }];
+};
+const NO_BUILD = { build: "none", start: "pnpm start", port: 5173 };
+
+test.each([
+  [
+    "taking down a start that failed in its job",
+    "taking down the failed preview of",
+    async (agentId: AgentId) => {
+      appExits();
+      failingDeletes();
+      await startedBuilding(agentId, NO_BUILD);
+      await reaches(agentId, "failed");
+    },
+  ],
+  [
+    "ending the running preview to start another",
+    "ending the preview of",
+    async (agentId: AgentId, envId: EnvironmentId) => {
+      await started(agentId, NO_BUILD);
+      failingDeletes();
+      expect((await start(seedAgent(envId), NO_BUILD)).status).toBe(502);
+    },
+  ],
+  [
+    "ending a start that failed before its job",
+    "ending the failed preview of",
+    async (agentId: AgentId) => {
+      wire.serviceEvents = (_, service) =>
+        service === PREVIEW_PROXY_SERVICE
+          ? [{ type: "exit", exit_code: 1, timestamp: 1 }]
+          : [{ type: "complete", timestamp: 1 }];
+      failingDeletes();
+      expect((await start(agentId, NO_BUILD)).status).toBe(502);
+      // the row stays for a retry to finish, as a failed end leaves it; this test clears it
+      db.delete(previews).run();
+    },
+  ],
+  [
+    "the preview job",
+    "the preview job of",
+    async (agentId: AgentId) => {
+      // the job's own state writes fail, so the job itself rejects
+      const update = db.update.bind(db);
+      const spy = vi.spyOn(db, "update").mockImplementation(((
+        table: Parameters<typeof db.update>[0],
+      ) => {
+        if (table === previews) throw new Error(`db refused ${ECHOED}`);
+        return update(table);
+      }) as typeof db.update);
+      try {
+        await startedBuilding(agentId, NO_BUILD);
+        await vi.waitFor(() =>
+          expect(logs.some((l) => l.startsWith("the preview job of"))).toBe(
+            true,
+          ),
+        );
+      } finally {
+        spy.mockRestore();
+        db.delete(previews).run();
+      }
+    },
+  ],
+  [
+    "the sweep of an expired preview",
+    "ending the expired preview of",
+    async (agentId: AgentId) => {
+      const { preview } = await started(agentId, {
+        ...NO_BUILD,
+        ttlSeconds: 60,
+      });
+      failingDeletes();
+      const ops = {
+        client: new SpritesClient(spritesToken),
+        log: (line: string) => logs.push(line),
+        secrets: KnownSecrets.fromConfig(config),
+        timeoutMs: 5_000,
+        longTimeoutMs: 5_000,
+      };
+      const later = new Date(Date.parse(preview.expiresAt) + 1000);
+      expect(await sweepExpiredPreviews(db, ops, ops.log, later)).toBe(0);
+    },
+  ],
+  [
+    "archiving the agent",
+    "stopping the preview of",
+    async (agentId: AgentId) => {
+      await started(agentId, NO_BUILD);
+      failingDeletes();
+      const res = await app.request(`/v1/agents/${agentId}/archive`, {
+        method: "POST",
+        headers: headers(),
+      });
+      expect(res.ok).toBe(false);
+    },
+  ],
+  [
+    "starting through the route",
+    "starting the preview of",
+    async (agentId: AgentId) => {
+      server.use(
+        http.get(
+          "https://api.sprites.dev/v1/sprites/:name",
+          () => new HttpResponse(`unavailable for ${ECHOED}`, { status: 503 }),
+        ),
+      );
+      expect((await start(agentId, NO_BUILD)).status).toBe(502);
+    },
+  ],
+  [
+    "stopping through the route",
+    "stopping the preview of",
+    async (agentId: AgentId) => {
+      await started(agentId, NO_BUILD);
+      failingDeletes();
+      expect((await stop(agentId)).ok).toBe(false);
+    },
+  ],
+] as const)(
+  "%s logs its error with the server's secrets redacted",
+  async (_, prefix, drive) => {
+    const envId = readyEnv();
+    const agentId = seedAgent(envId);
+    await drive(agentId, envId);
+    const line = logs.find((l) => l.startsWith(prefix));
+    expect(line).toBeDefined();
+    expect(line).toContain("[redacted]");
+    expect(line).not.toContain(ECHOED);
+  },
 );
 
 test("the preview endpoints need a valid key", async () => {

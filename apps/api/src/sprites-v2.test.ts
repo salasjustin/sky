@@ -626,16 +626,19 @@ test.each([
   expect(v2ServiceStatus(runtime)).toBe(status);
 });
 
-test("a v2 runtime's own status string is redacted, then cut to 64 characters", () => {
+test("a v2 runtime's own status string is redacted, then cut to 64 characters with a marker", () => {
   const secret = "q7Zr2mK9vX-preview-secret-value";
   expect(v2ServiceStatus({ status: `crashed: ${secret}` }, [secret])).toBe(
     "crashed: [redacted]",
   );
-  // redacted before it is cut: a secret across the cut leaves no fragment
+  // redacted before it is cut: a secret across the cut leaves no fragment. 60 + `[redacted]` is 70
   expect(
     v2ServiceStatus({ status: `${"s".repeat(60)}${secret}` }, [secret]),
-  ).toBe(`${"s".repeat(60)}[red`);
-  expect(v2ServiceStatus({ state: "x".repeat(500) })).toBe("x".repeat(64));
+  ).toBe(`${"s".repeat(60)}[red\n…[truncated 6 chars]`);
+  expect(v2ServiceStatus({ state: "x".repeat(500) })).toBe(
+    `${"x".repeat(64)}\n…[truncated 436 chars]`,
+  );
+  expect(v2ServiceStatus({ state: "x".repeat(64) })).toBe("x".repeat(64));
 });
 
 test("a v2 service's log is its log lines joined, one per line; an error event under a 200 throws", async () => {
@@ -879,4 +882,51 @@ test("a v2 runtime read whose reply isn't valid JSON fails with a fixed message,
   expect(err?.message).toBe(
     "reading service web failed: the sprite replied with invalid JSON",
   );
+});
+
+test("a malformed v2 log line's position is counted in bytes, past a line that isn't ASCII", async () => {
+  wire.sprites.add(v2);
+  const logged: string[] = [];
+  const ops = { ...opsFor(), log: (line: string) => logged.push(line) };
+  const first = JSON.stringify({ type: "log", data: "日本語のログ" });
+  // its bytes and its characters differ, so only a byte count lands the offset on the second line's start
+  expect(Buffer.byteLength(first)).not.toBe(first.length);
+  server.use(
+    http.get(
+      `${SERVICES}/web/logs`,
+      () => new HttpResponse(`${first}\n{"type":"log","data":\n`),
+    ),
+  );
+  expect(await v2ServiceLogs(ops, v2, "web", never)).toEqual({
+    lines: ["日本語のログ"],
+    cut: false,
+  });
+  expect(logged).toContain(
+    `sprite ${v2} reading the log of web: skipped 1 line that wasn't valid JSON, the first at line 2 (byte ${Buffer.byteLength(first) + 1}) of what was read`,
+  );
+});
+
+test("a v2 log read of exactly 1 MiB is whole, and one a character longer is cut", async () => {
+  wire.sprites.add(v2);
+  const rest = Array.from({ length: 100 }, (_, i) =>
+    JSON.stringify({ type: "log", data: `l${i}` }),
+  ).join("\n");
+  // a first line whose data is padded so the whole reply is `size` characters
+  const padFor = (size: number) =>
+    "h".repeat(
+      size - rest.length - 1 - JSON.stringify({ type: "log", data: "" }).length,
+    );
+  for (const [size, cut] of [
+    [1_048_576, false],
+    [1_048_577, true],
+  ] as const) {
+    const body = `${JSON.stringify({ type: "log", data: padFor(size) })}\n${rest}`;
+    expect(body).toHaveLength(size);
+    server.use(http.get(`${SERVICES}/web/logs`, () => new HttpResponse(body)));
+    const read = await v2ServiceLogs(opsFor(), v2, "web", never);
+    expect(read.cut).toBe(cut);
+    // a cut read drops its first line, which the cut went through
+    expect(read.lines[0]).toBe(cut ? "l0" : padFor(size));
+    expect(read.lines.at(-1)).toBe("l99");
+  }
 });
