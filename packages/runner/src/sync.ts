@@ -2015,6 +2015,17 @@ export function prepareWorktree(
   );
 }
 
+/**
+ * What the agent is told when the start left a git lock to a live process: without it, it meets
+ * `index.lock exists` and removes the lock a live git still holds.
+ */
+export const LOCK_NOTE =
+  "The runner left a git lock file in this worktree in place because a live process holds it. Don't remove a `.lock` file yourself, even when git says it exists: removing one under a running git can corrupt this worktree's index. Wait for git to let it go; if it doesn't, say in your summary that the run's commit may fail because of it.";
+
+/** The start-of-run section for a lock left in place, under its own heading; none without one. */
+export const lockNoteSection = (lockNote: string | undefined): string[] =>
+  lockNote ? [`A git lock the runner left in place:\n- ${lockNote}`] : [];
+
 type PrepareConfig = {
   repoDir: string;
   worktreesDir: string;
@@ -2025,7 +2036,13 @@ type PrepareConfig = {
 /** The default branch's tip GitHub reported when the run's refresh succeeded, and when. */
 export type Refreshed = { branch: string; sha: string; at: Date };
 
-type Prepared = { cwd: string; notes: string[]; refreshed?: Refreshed };
+type Prepared = {
+  cwd: string;
+  notes: string[];
+  refreshed?: Refreshed;
+  /** `LOCK_NOTE`, when the start left a git lock to a live process. */
+  lockNote?: string;
+};
 
 async function prepareLocked(
   config: PrepareConfig,
@@ -2038,14 +2055,10 @@ async function prepareLocked(
   // the start's lock lines go to the run's log and, as `runner.warning`s, to the API
   const lockWarn = warnAndReport(deps.warn, deps.report);
   const notes: string[] = [];
-  // the agent would otherwise meet `index.lock exists` and remove the lock a live git still holds
-  let lockKept = false;
+  // set however many locks were left: the note is one
+  let lockNote: string | undefined;
   const onLockKept = () => {
-    if (lockKept) return;
-    lockKept = true;
-    notes.push(
-      "A git lock file in this worktree's gitdir is held by a live process, so the runner left it in place; its runner.warning names the process. Don't remove a `.lock` file yourself, even when git says it exists: removing one under a running git can corrupt this worktree's index. Wait for that process to finish, or say which pid holds it.",
-    );
+    lockNote = LOCK_NOTE;
   };
   let refreshed: Refreshed | undefined;
   const { startBranch } = config;
@@ -2111,21 +2124,27 @@ async function prepareLocked(
       );
     }
   };
+  const done = (cwd: string): Prepared => ({
+    cwd,
+    notes,
+    ...(refreshed && { refreshed }),
+    ...(lockNote && { lockNote }),
+  });
   const continueStartBranch = async (cwd: string) => {
-    if (!startBranch) return { cwd, notes, refreshed };
+    if (!startBranch) return done(cwd);
     // the repo's config, shared by every worktree, and `git config` fails outright while another
     // run holds its lock, so it is written only when it changes; the key is per branch
     const key = `branch.${branch}.${REMOTE_BRANCH_KEY}`;
     const held = await g(["config", "--get", key]).catch(() => "");
     if (held !== startBranch) await g(["config", key, startBranch]);
     // `publish` reads the checked-out branch's key, which is not this one
-    if (!onBranch) return { cwd, notes, refreshed };
+    if (!onBranch) return done(cwd);
     // a rebuilt agent restarts from its own published branch: nothing to tell apart
-    if (startBranch === branch) return { cwd, notes, refreshed };
+    if (startBranch === branch) return done(cwd);
     notes.push(
       `This worktree continues the existing GitHub branch \`${startBranch}\`; \`publish\` updates that branch (and its open pull request), not \`${branch}\`.`,
     );
-    return { cwd, notes, refreshed };
+    return done(cwd);
   };
   const connectorId = deps.env[CONNECTOR_ENV];
   if (!connectorId) {

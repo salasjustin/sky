@@ -121,7 +121,7 @@ import {
   withSessionGitConfig,
 } from "./session.js";
 import { stepTimer } from "./startup-steps.js";
-import { prepareWorktree, type Refreshed } from "./sync.js";
+import { lockNoteSection, prepareWorktree, type Refreshed } from "./sync.js";
 import { commitAll, diffRollup, headSha } from "./worktree.js";
 
 /** The fx release Sky installs on every sprite that runs it (`provision.ts`) and was tested against. */
@@ -412,6 +412,8 @@ export function fxInstructions(options: {
   refreshed?: Refreshed;
   checks: string[];
   notes: string[];
+  /** What the agent is told of a git lock the start left in place; see `prepareWorktree`. */
+  lockNote?: string;
   /** What the agent is called in the instructions; `fx` when absent. */
   agent?: string;
   /** The memory cap the run's work is under, in MB; none when it is not capped. */
@@ -443,6 +445,7 @@ export function fxInstructions(options: {
         ...options.notes.map((note) => `- ${note}`),
       ].join("\n"),
     );
+  parts.push(...lockNoteSection(options.lockNote));
   return parts.join("\n\n");
 }
 
@@ -622,8 +625,9 @@ export async function runAcpSession(
   let cwd: string;
   let notes: string[];
   let refreshed: Refreshed | undefined;
+  let lockNote: string | undefined;
   try {
-    ({ cwd, notes, refreshed } = await step("worktree", () =>
+    ({ cwd, notes, refreshed, lockNote } = await step("worktree", () =>
       prepareWorktree(config, {
         env: { ...env, ...deps.connector, ...config.sessionEnv },
         warn,
@@ -1358,6 +1362,7 @@ export async function runAcpSession(
       refreshed,
       checks: config.checks,
       notes,
+      ...(lockNote && { lockNote }),
       ...(config.memoryCapMb !== undefined && {
         memoryCapMb: config.memoryCapMb,
       }),

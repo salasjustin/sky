@@ -202,20 +202,47 @@ type FakeProc = {
   open?: string[];
   /** Its working directory; no `cwd` link when absent. */
   cwd?: string;
+  /** Its real uid; Sky's own when absent, no `status` to read when null. */
+  uid?: number | null;
+  /** When it started, epoch ms; a `stat` too short to carry it when absent. */
+  startedAt?: number;
 };
-/** A `/proc` holding just `procs`, 4242 first. */
+// when the fake sprite booted, a day before the frozen clock
+const BOOTED_AT = new Date("2026-12-13T12:00:00Z").getTime();
+/** A `/proc` holding just `procs`, 4242 first, booted at `BOOTED_AT`. */
 const fakeProcs = (...procs: FakeProc[]) => {
   const procRoot = join(root, "proc");
   mkdirSync(procRoot, { recursive: true });
+  writeFileSync(
+    join(procRoot, "stat"),
+    `cpu 1 2 3\nbtime ${BOOTED_AT / 1000}\n`,
+  );
   procs.forEach((proc, i) => {
     const pid = proc.pid ?? 4242 + i;
     const dir = join(procRoot, String(pid));
     mkdirSync(dir);
     const comm = proc.comm ?? proc.exe?.split("/").pop() ?? "git";
+    // fields 3 to 22 of a real `stat`: state, ppid, 17 others, then the start in ticks since boot
+    const rest =
+      proc.startedAt === undefined
+        ? [pid, pid, 0, -1]
+        : [
+            pid,
+            pid,
+            0,
+            -1,
+            ...Array(13).fill(0),
+            ((proc.startedAt - BOOTED_AT) * 100) / 1000,
+          ];
     writeFileSync(
       join(dir, "stat"),
-      `${pid} (${comm}) ${proc.state ?? "S"} ${proc.ppid ?? 1} ${pid} ${pid} 0 -1\n`,
+      `${pid} (${comm}) ${proc.state ?? "S"} ${proc.ppid ?? 1} ${rest.join(" ")}\n`,
     );
+    if (proc.uid !== null)
+      writeFileSync(
+        join(dir, "status"),
+        `Name:\t${comm}\nUid:\t${proc.uid ?? process.getuid?.()}\t0\t0\t0\n`,
+      );
     if (proc.exe) symlinkSync(proc.exe, join(dir, "exe"));
     if (proc.args)
       writeFileSync(join(dir, "cmdline"), `${proc.args.join("\0")}\0`);
@@ -441,6 +468,7 @@ test("a git running a command that isn't one of git's own, an alias say, keeps a
 
 test.each([
   "--attr-source",
+  "--shallow-file",
   "--git-dir",
   "--work-tree",
   "--namespace",
@@ -505,11 +533,103 @@ test("a lock a git Sky can't inspect may have open is kept past LOCK_HELD_MAX_MS
     LOCK_HELD_MAX_MS / 1000 + 60,
   );
   // a `sudo git add`: no exe, fd or cwd to read, so its descriptor on the lock can't be seen
-  await start(fakeProcs({ comm: "git", args: ["git", "add", "."] }));
+  await start(fakeProcs({ comm: "git", args: ["git", "add", "."], uid: 0 }));
   expect(existsSync(lock)).toBe(true);
   expect(warned).toEqual([
-    `runner: left the git lock ${lock} (660s old): process 4242 (git add) is a git Sky can't inspect, which may have it open. Sky never removes a lock a process may have open, however old: end it (kill 4242) and launch a follow-up`,
+    `runner: left the git lock ${lock} (660s old): process 4242 (git add) is a git Sky can't inspect, which may have it open. Sky never removes a lock a process may have open, however old: end it (sudo kill 4242) and launch a follow-up`,
   ]);
+});
+
+// a `sudo git` Sky can't inspect, and a `git commit` it read working in the worktree
+const hiddenGit = (pid: number, extra: Partial<FakeProc> = {}): FakeProc => ({
+  pid,
+  comm: "git",
+  args: ["git", "add", "."],
+  uid: 0,
+  ...extra,
+});
+const cwdGit = (path: string, pid: number): FakeProc => ({
+  ...gitIn(path, "commit"),
+  pid,
+});
+
+test.each([
+  ["listed first", 4242, 4243],
+  ["listed second", 4243, 4242],
+])(
+  "past LOCK_HELD_MAX_MS, a git Sky can't inspect outranks one it read working in the worktree, %s",
+  async (_, hiddenPid, cwdPid) => {
+    const { path, lock, warned, start } = await withLock(
+      "index.lock",
+      LOCK_HELD_MAX_MS / 1000 + 60,
+    );
+    await start(fakeProcs(hiddenGit(hiddenPid), cwdGit(path, cwdPid)));
+    expect(existsSync(lock)).toBe(true);
+    expect(warned).toEqual([
+      `runner: left the git lock ${lock} (660s old): process ${hiddenPid} (git add) is a git Sky can't inspect, which may have it open. Sky never removes a lock a process may have open, however old: end it (sudo kill ${hiddenPid}) and launch a follow-up`,
+    ]);
+  },
+);
+
+test("a git Sky can't inspect that started after the lock was made can't hold it, so the lock goes", async () => {
+  const { lock, warned, start } = await withLock("index.lock", 40);
+  // started 10 s ago, 30 s after the lock: git opens its locks close-on-exec, so none was inherited
+  await start(fakeProcs(hiddenGit(4242, { startedAt: Date.now() - 10_000 })));
+  expect(existsSync(lock)).toBe(false);
+  expect(warned).toEqual([
+    `runner: removed the stale git lock ${lock} (40s old), left by a git that died`,
+  ]);
+});
+
+test("a git Sky can't inspect that started before the lock was made may hold it, so the lock stays", async () => {
+  const { lock, start } = await withLock("index.lock", 40);
+  await start(fakeProcs(hiddenGit(4242, { startedAt: Date.now() - 100_000 })));
+  expect(existsSync(lock)).toBe(true);
+});
+
+test("a git Sky can't inspect whose start can't be read may hold any lock, so the lock stays", async () => {
+  const { lock, start } = await withLock("index.lock", 40);
+  // a `stat` too short to carry a start time
+  await start(fakeProcs(hiddenGit(4242)));
+  expect(existsSync(lock)).toBe(true);
+});
+
+test("with no boot time to read, a git Sky can't inspect may hold any lock, so the lock stays", async () => {
+  const { lock, start } = await withLock("index.lock", 40);
+  const procRoot = fakeProcs(
+    hiddenGit(4242, { startedAt: Date.now() - 10_000 }),
+  );
+  writeFileSync(join(procRoot, "stat"), "cpu 1 2 3\n");
+  await start(procRoot);
+  expect(existsSync(lock)).toBe(true);
+});
+
+test("the remedy is `sudo kill` for a holder of another user, or one whose user can't be read", async () => {
+  const { lock, warned, start } = await withLock("index.lock", 40);
+  await start(fakeProcs({ exe: "/usr/bin/node", open: [lock], uid: 0 }));
+  expect(warned.at(-1)).toContain("end it (sudo kill 4242)");
+  rmSync(join(root, "proc"), { recursive: true });
+  await start(fakeProcs({ exe: "/usr/bin/node", open: [lock], uid: null }));
+  expect(warned.at(-1)).toContain("end it (sudo kill 4242)");
+  rmSync(join(root, "proc"), { recursive: true });
+  await start(fakeProcs({ exe: "/usr/bin/node", open: [lock] }));
+  expect(warned.at(-1)).toContain("end it (kill 4242)");
+});
+
+test("the commit's failure gives `sudo kill` for a holder of another user", async () => {
+  const { path } = await withLock("index.lock", 40);
+  writeFileSync(join(path, "work.txt"), "w\n");
+  await expect(
+    commitAll({
+      cwd: path,
+      agentId: "agt_1",
+      runId: "run_2",
+      lockRetryDelaysMs: NO_WAIT,
+      procRoot: fakeProcs(hiddenGit(4242)),
+    }),
+  ).rejects.toThrow(
+    "process 4242 (git add) is a git Sky can't inspect, which may have it open, so Sky never removes it, however old: end it (sudo kill 4242)",
+  );
 });
 
 test("a lock at LOCK_HELD_MAX_MS exactly is past the ceiling, and 1 ms before is not", async () => {
@@ -587,37 +707,64 @@ test.each([
   ],
   ["a name longer than 32 characters", "a".repeat(33)],
   ["a space", "my tool"],
+  ["a newline, `^` and `$` matching it per line", "node\nrunner: removed x"],
+  ["nothing at all", ""],
 ])(
-  "a process whose own name holds %s is named `a process`",
+  "a process whose own name holds %s is named by its pid alone",
   async (_, name) => {
     const { lock, warned, start } = await withLock("index.lock", 40);
-    await start(fakeProcs({ exe: `/opt/${name}`, open: [lock] }));
+    // an empty name can only come from `comm`, an `exe` always has a basename
+    await start(
+      fakeProcs({
+        ...(name && { exe: `/opt/${name}` }),
+        comm: name,
+        open: [lock],
+      }),
+    );
     expect(warned).toHaveLength(1);
-    expect(warned[0]).toContain("process 4242 (name withheld) has it open");
-    expect(warned[0]).not.toContain(name);
+    expect(warned[0]).toContain(
+      `left the git lock ${lock} (40s old): process 4242 has it open.`,
+    );
   },
 );
 
-test("a process with a plain name up to 32 characters is named by it", async () => {
-  const { lock, warned, start } = await withLock("index.lock", 40);
-  const name = `py.thon-3+${"x".repeat(22)}`;
-  await start(fakeProcs({ exe: `/usr/bin/${name}`, open: [lock] }));
-  expect(warned[0]).toContain(`process 4242 (${name}) has it open`);
+test.each([`py.thon-3+${"x".repeat(22)}`, "MyTool_2"])(
+  "a process with a plain name up to 32 characters, `%s`, is named by it",
+  async (name) => {
+    const { lock, warned, start } = await withLock("index.lock", 40);
+    await start(fakeProcs({ exe: `/usr/bin/${name}`, open: [lock] }));
+    expect(warned[0]).toContain(`process 4242 (${name}) has it open`);
+  },
+);
+
+test("a `gitk` working in the worktree is not git and holds nothing", async () => {
+  const { path, lock, start } = await withLock("index.lock", 40);
+  await start(
+    fakeProcs({
+      exe: "/usr/bin/gitk",
+      args: ["gitk", "commit"],
+      open: [],
+      cwd: path,
+    }),
+  );
+  expect(existsSync(lock)).toBe(false);
 });
 
-test.each(["git-lfs", "gitk", "git-remote-https"])(
-  "a `%s` working in the worktree is not git and holds nothing",
-  async (exe) => {
-    const { path, lock, start } = await withLock("index.lock", 40);
+test.each([
+  ["git-commit", "git commit"],
+  ["git-lfs", "git <a command Sky doesn't know, perhaps an alias>"],
+  ["git-remote-https", "git <a command Sky doesn't know, perhaps an alias>"],
+])(
+  "a git started by its git-core name `%s` working in the worktree keeps a stale lock",
+  async (exe, label) => {
+    const { path, lock, warned, start } = await withLock("index.lock", 40);
     await start(
-      fakeProcs({
-        exe: `/usr/bin/${exe}`,
-        args: [exe, "commit"],
-        open: [],
-        cwd: path,
-      }),
+      fakeProcs({ exe: `/usr/lib/git-core/${exe}`, open: [], cwd: path }),
     );
-    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(lock)).toBe(true);
+    expect(warned[0]).toContain(
+      `process 4242 (${label}) is a git working in this agent's worktree`,
+    );
   },
 );
 
@@ -671,6 +818,185 @@ test.each([
       `process 4242 (git ${sub}) is a git Sky can't inspect`,
     );
   },
+);
+
+// git 2.53.0's builtins (`git --list-cmds=builtins`), as Sky must class each, spelled out here
+// rather than read from the code, so a command moved or dropped there fails here
+const READ_ONLY = [
+  "annotate",
+  "archive",
+  "blame",
+  "cat-file",
+  "check-attr",
+  "check-ignore",
+  "check-mailmap",
+  "check-ref-format",
+  "cherry",
+  "column",
+  "count-objects",
+  "diff-pairs",
+  "diff-tree",
+  "fmt-merge-msg",
+  "for-each-ref",
+  "format-patch",
+  "get-tar-commit-id",
+  "grep",
+  "help",
+  "interpret-trailers",
+  "last-modified",
+  "log",
+  "ls-files",
+  "ls-remote",
+  "ls-tree",
+  "mailinfo",
+  "mailsplit",
+  "merge-base",
+  "name-rev",
+  "patch-id",
+  "pickaxe",
+  "range-diff",
+  "rev-list",
+  "rev-parse",
+  "shortlog",
+  "show",
+  "show-branch",
+  "show-index",
+  "show-ref",
+  "stripspace",
+  "var",
+  "verify-commit",
+  "verify-pack",
+  "verify-tag",
+  "version",
+  "whatchanged",
+];
+const LOCKING = [
+  "add",
+  "am",
+  "apply",
+  "backfill",
+  "bisect",
+  "branch",
+  "bugreport",
+  "bundle",
+  "checkout",
+  "checkout--worker",
+  "checkout-index",
+  "cherry-pick",
+  "clean",
+  "clone",
+  "commit",
+  "commit-graph",
+  "commit-tree",
+  "config",
+  "credential",
+  "credential-cache",
+  "credential-cache--daemon",
+  "credential-store",
+  "describe",
+  "diagnose",
+  "diff",
+  "diff-files",
+  "diff-index",
+  "difftool",
+  "fast-export",
+  "fast-import",
+  "fetch",
+  "fetch-pack",
+  "for-each-repo",
+  "fsck",
+  "fsck-objects",
+  "fsmonitor--daemon",
+  "gc",
+  "hash-object",
+  "hook",
+  "index-pack",
+  "init",
+  "init-db",
+  "maintenance",
+  "merge",
+  "merge-file",
+  "merge-index",
+  "merge-ours",
+  "merge-recursive",
+  "merge-recursive-ours",
+  "merge-recursive-theirs",
+  "merge-subtree",
+  "merge-tree",
+  "mergetool",
+  "mktag",
+  "mktree",
+  "multi-pack-index",
+  "mv",
+  "notes",
+  "pack-objects",
+  "pack-redundant",
+  "pack-refs",
+  "prune",
+  "prune-packed",
+  "pull",
+  "push",
+  "read-tree",
+  "rebase",
+  "receive-pack",
+  "reflog",
+  "refs",
+  "remote",
+  "remote-ext",
+  "remote-fd",
+  "repack",
+  "replace",
+  "replay",
+  "repo",
+  "rerere",
+  "reset",
+  "restore",
+  "revert",
+  "rm",
+  "send-pack",
+  "sparse-checkout",
+  "stage",
+  "stash",
+  "status",
+  "submodule--helper",
+  "switch",
+  "symbolic-ref",
+  "tag",
+  "unpack-file",
+  "unpack-objects",
+  "update-index",
+  "update-ref",
+  "update-server-info",
+  "upload-archive",
+  "upload-archive--writer",
+  "upload-pack",
+  "worktree",
+  "write-tree",
+];
+
+test.each([
+  ["only reads", READ_ONLY, false],
+  ["may write a lock", LOCKING, true],
+])(
+  "every git builtin that %s is recognized and classed as such",
+  async (_, commands, keeps) => {
+    const { path, lock, warned, start } = await withLock("index.lock", 40);
+    const wrong: string[] = [];
+    for (const sub of commands) {
+      rmSync(join(root, "proc"), { recursive: true, force: true });
+      plantLock(lock, 40);
+      warned.length = 0;
+      await start(fakeProcs(gitIn(path, sub)));
+      const kept = existsSync(lock);
+      // a recognized one is named by it; one not kept leaves a removal line instead
+      const named = keeps
+        ? warned[0]?.includes(`process 4242 (git ${sub}) is a git working`)
+        : warned[0]?.startsWith("runner: removed the stale git lock");
+      if (kept !== keeps || !named) wrong.push(sub);
+    }
+    expect(wrong).toEqual([]);
+  },
+  30_000,
 );
 
 test("`submodule` is a shell script, not a git Sky names: a git running it is named as one Sky doesn't know", async () => {
@@ -1055,7 +1381,8 @@ test("a path that would resolve inside the gitdir is still refused when it is re
   expect(await lockInside(gitDir, join(dirname(gitDir), "x.lock"))).toBe(false);
 });
 
-test("an old lock in the shared clone is never removed, config.lock and sky-repo.lock included", async () => {
+/** The agent's worktree, and an hour-old `config.lock`, `sky-repo.lock` and branch lock in the shared clone. */
+const withCloneLocks = async () => {
   const path = await ensureWorktree({
     repoDir,
     worktreesDir,
@@ -1063,46 +1390,77 @@ test("an old lock in the shared clone is never removed, config.lock and sky-repo
   });
   writeFileSync(join(path, "work.txt"), "w\n");
   const shared = join(repoDir, ".git");
-  const configLock = plantLock(join(shared, "config.lock"), 3600);
-  const repoLock = plantLock(join(shared, "sky-repo.lock"), 3600);
   mkdirSync(join(shared, "refs", "heads", "claude"), { recursive: true });
-  const branchLock = plantLock(
-    join(shared, "refs", "heads", "claude", "agt_1.lock"),
-    3600,
+  const configLock = plantLock(join(shared, "config.lock"), 3600);
+  const locks = [
+    configLock,
+    plantLock(join(shared, "sky-repo.lock"), 3600),
+    plantLock(join(shared, "refs", "heads", "claude", "agt_1.lock"), 3600),
+  ];
+  return { path, shared, configLock, locks };
+};
+/** A commit step git refused with `said`, every try. */
+const refusedAtCommit = (path: string, said: string) =>
+  retryOnLock(
+    async () => {
+      throw new Error(said);
+    },
+    { gitDir: gitDirOf(path), delaysMs: NO_WAIT, atCommit: true },
   );
-  const locks = [configLock, repoLock, branchLock];
 
-  // a run's start sweeps only the agent's own gitdir
-  await ensureWorktree({ repoDir, worktreesDir, agentId: "agt_1" });
+test("a run's start sweeps only the agent's own gitdir, never the shared clone's locks", async () => {
+  const { locks } = await withCloneLocks();
+  await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+    procRoot: fakeProcs(),
+  });
   for (const lock of locks) expect(existsSync(lock)).toBe(true);
-  // the commit takes the branch's ref lock in the shared clone
+});
+
+test("the commit leaves the branch's ref lock in the shared clone, saying it may be another run's", async () => {
+  const { path, locks } = await withCloneLocks();
   await expect(
     commitAll({
       cwd: path,
       agentId: "agt_1",
       runId: "run_2",
       lockRetryDelaysMs: NO_WAIT,
+      procRoot: fakeProcs(),
     }),
   ).rejects.toThrow(
     /agt_1\.lock, 3600s old; it is outside this agent's own worktree gitdir and may be another run's, so Sky left it/,
   );
-  const atCommit = (said: string) =>
-    retryOnLock(
-      async () => {
-        throw new Error(said);
-      },
-      { gitDir: gitDirOf(path), delaysMs: NO_WAIT, atCommit: true },
-    );
+  for (const lock of locks) expect(existsSync(lock)).toBe(true);
+});
+
+test("a refusal naming the clone's config.lock is said to be outside the agent's gitdir", async () => {
+  const { path, configLock } = await withCloneLocks();
   await expect(
-    atCommit(`fatal: Unable to create '${configLock}': File exists.`),
+    refusedAtCommit(
+      path,
+      `fatal: Unable to create '${configLock}': File exists.`,
+    ),
   ).rejects.toThrow(/config\.lock, 3600s old; it is outside/);
+  expect(existsSync(configLock)).toBe(true);
+});
+
+test("a refusal that names no lock says Sky removes none it can't name", async () => {
+  const { path } = await withCloneLocks();
   await expect(
-    atCommit("error: could not lock config file .git/config: File exists"),
+    refusedAtCommit(
+      path,
+      "error: could not lock config file .git/config: File exists",
+    ),
   ).rejects.toThrow(
     /^git refused 5 times over 0s for a lock it didn't name; Sky removes no lock it can't name\. git said: error: could not lock config file/,
   );
-  // the sweep handed the clone's own gitdir sweeps nothing
-  expect(await clearStaleLocks(shared)).toEqual([]);
+});
+
+test("the sweep handed the shared clone's own gitdir sweeps nothing", async () => {
+  const { shared, locks } = await withCloneLocks();
+  expect(await clearStaleLocks(shared, { procRoot: fakeProcs() })).toEqual([]);
   for (const lock of locks) expect(existsSync(lock)).toBe(true);
 });
 
@@ -1134,29 +1492,48 @@ test("a link in the agent's gitdir to the shared clone leads nowhere the sweep d
   expect(existsSync(configLock)).toBe(true);
 });
 
-test("a path that climbs out with `..`, or a relative one, is never the agent's; a directory named `..foo` is", async () => {
+test("a path that climbs out of the gitdir with `..` is never the agent's, into the clone or into another agent's gitdir", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
+  // agt_2's gitdir exists, so the path resolves and it is the escape check that refuses it
+  const other = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_2",
+  });
+  const gitDir = gitDirOf(path);
+  expect(realpathSync(join(gitDir, "..", "agt_2"))).toBe(gitDirOf(other));
+  expect(
+    await lockInside(gitDir, join(gitDir, "..", "..", "config.lock")),
+  ).toBe(false);
+  expect(await lockInside(gitDir, `${gitDir}/../agt_2/index.lock`)).toBe(false);
+});
+
+test("a relative path is never the agent's, and a refusal naming one says Sky can't place it", async () => {
   const path = await ensureWorktree({
     repoDir,
     worktreesDir,
     agentId: "agt_1",
   });
   const gitDir = gitDirOf(path);
-  expect(
-    await lockInside(gitDir, join(gitDir, "..", "..", "config.lock")),
-  ).toBe(false);
-  expect(await lockInside(gitDir, `${gitDir}/../agt_2/index.lock`)).toBe(false);
   expect(await lockInside(gitDir, "index.lock")).toBe(false);
   await expect(
-    retryOnLock(
-      async () => {
-        throw new Error("fatal: Unable to create 'index.lock': File exists.");
-      },
-      { gitDir, delaysMs: NO_WAIT, atCommit: true },
-    ),
+    refusedAtCommit(path, "fatal: Unable to create 'index.lock': File exists."),
   ).rejects.toThrow(
     /for index\.lock, a relative path Sky can't place; Sky left it/,
   );
-  // inside the gitdir, though its name starts with two dots
+});
+
+test("a directory in the gitdir whose name starts with two dots is inside it", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
+  const gitDir = gitDirOf(path);
   mkdirSync(join(gitDir, "..foo"));
   const dotted = plantLock(join(gitDir, "..foo", "x.lock"), 3600);
   expect(await lockInside(gitDir, dotted)).toBe(true);
@@ -1169,7 +1546,7 @@ test("a path that climbs out with `..`, or a relative one, is never the agent's;
   expect(existsSync(dotted)).toBe(false);
 });
 
-test("with no agent worktree gitdir to be found, nothing is swept and the failure says Sky couldn't identify it", async () => {
+test("the agent's gitdir is found only for its own worktree under its own id", async () => {
   const path = await ensureWorktree({
     repoDir,
     worktreesDir,
@@ -1178,6 +1555,14 @@ test("with no agent worktree gitdir to be found, nothing is swept and the failur
   expect(await agentGitDir(repoDir, "agt_1")).toBeUndefined();
   expect(await agentGitDir(path, "agt_2")).toBeUndefined();
   expect(await agentGitDir(path, "agt_1")).toBe(gitDirOf(path));
+});
+
+test("with no agent worktree gitdir to be found, the commit removes nothing and its failure says Sky couldn't identify it", async () => {
+  const path = await ensureWorktree({
+    repoDir,
+    worktreesDir,
+    agentId: "agt_1",
+  });
   writeFileSync(join(path, "work.txt"), "w\n");
   const lock = plantLock(join(gitDirOf(path), "index.lock"), 3600);
   // the agent id doesn't name this worktree's gitdir

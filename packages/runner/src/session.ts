@@ -115,6 +115,7 @@ import {
 } from "./settings-guard.js";
 import {
   DEFAULT_MAX_COMMITS,
+  lockNoteSection,
   prepareWorktree,
   type Refreshed,
 } from "./sync.js";
@@ -291,6 +292,8 @@ export function sessionOptions(
   publishing = false,
   /** The memory budget, for a run whose user-level rules it could not be written into. */
   budget?: string,
+  /** What the agent is told of a git lock the start left in place; see `prepareWorktree`. */
+  lockNote?: string,
 ): Options {
   return {
     cwd,
@@ -359,6 +362,7 @@ export function sessionOptions(
         ...(notes.length > 0
           ? [[NOTES_HEADING, ...notes.map((note) => `- ${note}`)].join("\n")]
           : []),
+        ...lockNoteSection(lockNote),
       ].join("\n\n"),
     },
     // the approval policy holds calls in the PreToolUse hook; everything else runs unasked
@@ -840,8 +844,9 @@ export async function runSession(
   let cwd: string;
   let notes: string[];
   let refreshed: Refreshed | undefined;
+  let lockNote: string | undefined;
   try {
-    ({ cwd, notes, refreshed } = await prepareWorktree(config, {
+    ({ cwd, notes, refreshed, lockNote } = await prepareWorktree(config, {
       // what the session's own `publish` reads, so the sync looks where it publishes
       env: { ...process.env, ...deps.connector, ...config.sessionEnv },
       warn,
@@ -1730,6 +1735,7 @@ export async function runSession(
         refreshed,
         publishing,
         budget,
+        lockNote,
       ),
     });
     for await (const message of stream) {

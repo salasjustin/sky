@@ -2,6 +2,12 @@ import { readdirSync, readFileSync } from "node:fs";
 
 export type Proc = { ppid: number; zombie: boolean; comm: string };
 
+/**
+ * A process's own name as a message may show it: whoever built the binary chose it, and a `)` or a
+ * newline in it could forge a line of the runner's log.
+ */
+export const SAFE_NAME = /^[\w.+-]{1,32}$/;
+
 /** One process from its `stat`; undefined once it has exited. */
 function readProc(procRoot: string, pid: number | string): Proc | undefined {
   try {
@@ -176,8 +182,13 @@ export async function endSessionProcesses({
       `runner: ending the session's processes failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // a pid alone where the comm, which whoever built the binary chose, isn't a plain word
   const named = (procs: Map<number, Proc>) =>
-    [...procs].map(([id, proc]) => `${proc.comm}[${id}]`).join(" ");
+    [...procs]
+      .map(([id, proc]) =>
+        SAFE_NAME.test(proc.comm) ? `${proc.comm}[${id}]` : `[${id}]`,
+      )
+      .join(" ");
   if (ended.size > 0) {
     warn(
       `runner: ended ${ended.size} process(es) the session left running: ${named(ended)}`,

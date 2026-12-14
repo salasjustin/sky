@@ -48,6 +48,7 @@ import {
 } from "./fx.js";
 import { policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
+import { LOCK_NOTE } from "./sync.js";
 import { fakeProc } from "./testing/fake-proc.js";
 import { ensureWorktree } from "./worktree.js";
 
@@ -947,23 +948,72 @@ describe("runFxSession", () => {
     const left = new Date(Date.now() - 37 * 60 * 1000);
     utimesSync(lock, left, left);
     writeFileSync(join(cwd, "work.txt"), "the run's work\n");
-    fakeProc.holdOpen(lock, ["git", "commit", "-m", "fix the login flow"]);
+    fakeProc.holdOpen(lock, [
+      "git",
+      "-c",
+      "http.extraHeader=AUTHORIZATION: basic c2VjcmV0LXRva2Vu",
+      "commit",
+      "-m",
+      "fix the login flow",
+      "https://ci-user:hunter2-password@git.example.com/acme/r.git",
+    ]);
 
     expect(await run()).toBe(1);
 
     expect(existsSync(lock)).toBe(true);
-    const kept = ofType("runner.warning").filter((e) =>
-      e.payload.message.startsWith(`left the git lock ${lock} `),
+    // the agent was told, under a heading of its own
+    expect(promptText()).toContain(
+      `A git lock the runner left in place:\n- ${LOCK_NOTE}`,
     );
-    // once at the start, once by the sweep before the commit's last try
-    expect(kept).toHaveLength(2);
-    expect(kept[0]?.runId).toBe(config.runId);
+    const kept = events.filter(
+      (e) =>
+        e.type === "runner.warning" &&
+        e.payload.message.startsWith(`left the git lock ${lock} `),
+    );
+    // once at the start, once by the sweep before the commit's last try, each the run's own and
+    // naming the pid
+    expect(kept).toEqual([
+      {
+        runId: config.runId,
+        type: "runner.warning",
+        payload: {
+          message: expect.stringContaining(
+            "process 4242 (git commit) has it open",
+          ),
+        },
+      },
+      {
+        runId: config.runId,
+        type: "runner.warning",
+        payload: {
+          message: expect.stringContaining(
+            "process 4242 (git commit) has it open",
+          ),
+        },
+      },
+    ]);
+    // both before the run's end
+    const failedAt = events.findIndex((e) => e.type === "run.failed");
+    expect(events.lastIndexOf(kept[1] as RunnerEventPost)).toBeLessThan(
+      failedAt,
+    );
+    expect(events.at(-1)?.type).toBe("run.failed");
     const failed = ofType("run.failed");
     expect(failed).toHaveLength(1);
     expect(String(failed[0]?.payload.error)).toMatch(
       /^commit failed: git refused 5 times over 0s for \S+index\.lock, \d+s old, in this agent's worktree gitdir; process 4242 \(git commit\) has it open/,
     );
-    expect(JSON.stringify(events)).not.toContain("fix the login flow");
+    const everything = `${JSON.stringify(events)}\n${warnings.join("\n")}`;
+    for (const part of [
+      "extraHeader",
+      "c2VjcmV0",
+      "hunter2",
+      "ci-user",
+      "git.example.com",
+      "fix the login flow",
+    ]) {
+      expect(everything).not.toContain(part);
+    }
   });
   const permissionReplies = () =>
     sent()

@@ -122,6 +122,7 @@ import { scratchDirOf, withSessionGitConfig } from "./session.js";
 import { stepTimer } from "./startup-steps.js";
 import {
   DEFAULT_MAX_COMMITS,
+  lockNoteSection,
   prepareWorktree,
   type Refreshed,
 } from "./sync.js";
@@ -421,6 +422,8 @@ export function codexInstructions(options: {
   refreshed?: Refreshed;
   checks: string[];
   notes: string[];
+  /** What the agent is told of a git lock the start left in place; see `prepareWorktree`. */
+  lockNote?: string;
   /** The memory cap the run's work is under, in MB; none when it is not capped. */
   memoryCapMb?: number;
 }): string {
@@ -460,6 +463,7 @@ export function codexInstructions(options: {
         ...options.notes.map((note) => `- ${note}`),
       ].join("\n"),
     );
+  parts.push(...lockNoteSection(options.lockNote));
   return parts.join("\n\n");
 }
 
@@ -845,8 +849,9 @@ export async function runCodexSession(
   let cwd: string;
   let notes: string[];
   let refreshed: Refreshed | undefined;
+  let lockNote: string | undefined;
   try {
-    ({ cwd, notes, refreshed } = await step("worktree", () =>
+    ({ cwd, notes, refreshed, lockNote } = await step("worktree", () =>
       prepareWorktree(config, {
         env: { ...env, ...deps.connector, ...config.sessionEnv },
         warn,
@@ -1232,6 +1237,7 @@ export async function runCodexSession(
       refreshed,
       checks: config.checks,
       notes,
+      ...(lockNote && { lockNote }),
       ...(config.memoryCapMb !== undefined && {
         memoryCapMb: config.memoryCapMb,
       }),

@@ -13,7 +13,7 @@ import {
 } from "@sky/shared";
 import { REMOTE_BRANCH_KEY } from "./publish.js";
 import { readPublished, STARTS } from "./published.js";
-import { type Proc, processes } from "./reap.js";
+import { type Proc, processes, SAFE_NAME } from "./reap.js";
 
 const run = promisify(execFile);
 
@@ -302,29 +302,84 @@ const GIT_OPTIONS_WITH_VALUE = new Set([
   "--super-prefix",
   "--config-env",
   "--attr-source",
+  "--shallow-file",
 ]);
 
 type Holder = {
   pid: number;
   /**
-   * What the process is, safe to post: its executable's name when that is a plain word (`node`),
-   * else `name withheld`, and for a git the subcommand when Sky recognizes it (`git commit`). Never its
-   * arguments, which can carry a credential (a
+   * What follows `process <pid>` in a message, safe to post: ` (<name>)` when its executable's name
+   * is a plain word (` (node)`), for a git ` (git <subcommand>)` when Sky recognizes the subcommand
+   * (` (git commit)`), else nothing. Never its arguments, which can carry a credential (a
    * `-c http.extraHeader=…`, a URL with a password), a private path or a commit message, and which
    * `/proc` shows for every user's processes.
    */
   label: string;
   /** How it holds: the lock open, a locking git working in the agent's dirs, or a git Sky can't inspect. */
   how: "open" | "cwd" | "hidden";
+  /** Whether it runs as Sky's own user, so a plain `kill` can end it; false when that can't be read. */
+  ours: boolean;
 };
 type Holders = {
   /** What each process has open, by the file's path. */
   open: Map<string, Holder>;
   /** The working directory of each live git running a command that takes a lock, or one Sky doesn't know. */
   gitCwds: { cwd: string; holder: Holder }[];
-  /** A live git whose `/proc` links can't be read: it may hold any lock. */
-  hidden: Holder | undefined;
+  /**
+   * Each live git on the sprite whose `/proc` links can't be read, in pid order, with when it
+   * started (epoch ms; undefined when that can't be read): it may hold any lock made after it started.
+   */
+  hidden: { startedAt: number | undefined; holder: Holder }[];
 };
+
+// `/proc` counts a process's start in clock ticks since boot, at USER_HZ, which Linux fixes at 100
+const TICKS_PER_SECOND = 100;
+// `btime` is whole seconds, so a start time read from `/proc` can be up to a second early or late
+const START_SLACK_MS = 1000;
+
+/** When the sprite booted, in epoch ms, from `/proc/stat`'s `btime`; undefined when that can't be read. */
+function bootedAt(procRoot: string): number | undefined {
+  try {
+    const btime = /^btime (\d+)$/m.exec(
+      readFileSync(`${procRoot}/stat`, "utf8"),
+    )?.[1];
+    return btime === undefined ? undefined : Number(btime) * 1000;
+  } catch {
+    return undefined;
+  }
+}
+
+/** When `pid` started, in epoch ms, from its `stat`'s 22nd field; undefined when that can't be read. */
+function startedAt(
+  procRoot: string,
+  pid: number,
+  booted: number | undefined,
+): number | undefined {
+  if (booted === undefined) return undefined;
+  try {
+    const stat = readFileSync(`${procRoot}/${pid}/stat`, "utf8").trimEnd();
+    // fields from the 3rd on follow the last `)`, the comm before it may hold spaces and parentheses
+    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    if (ticks === undefined || !/^\d+$/.test(ticks)) return undefined;
+    return booted + (Number(ticks) * 1000) / TICKS_PER_SECOND;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `pid`'s real uid, from its `status`, is Sky's own; false when either can't be read. */
+function ownedByUs(procRoot: string, pid: number): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined) return false;
+  try {
+    const real = /^Uid:\s+(\d+)/m.exec(
+      readFileSync(`${procRoot}/${pid}/status`, "utf8"),
+    )?.[1];
+    return real !== undefined && Number(real) === uid;
+  } catch {
+    return false;
+  }
+}
 
 /** The file a `/proc` link points to; undefined for another user's process or one gone mid-scan. */
 const link = (path: string) => {
@@ -357,10 +412,6 @@ function gitSubcommand(args: string[]): string | undefined {
   }
   return undefined;
 }
-
-// a process's own name as a message may show it: whoever built the binary chose it, and a `)` or a
-// newline in it could forge a line of the runner's log
-const SAFE_NAME = /^[\w.+-]{1,32}$/;
 
 /** A git's subcommand as a message may show it: one in `GIT_COMMANDS`, else a mark that Sky doesn't know it. */
 const shownCommand = (sub: string | undefined) =>
@@ -395,7 +446,8 @@ function liveHolders(procRoot: string): Holders | undefined {
   ) {
     spared.add(up);
   }
-  const holders: Holders = { open: new Map(), gitCwds: [], hidden: undefined };
+  const holders: Holders = { open: new Map(), gitCwds: [], hidden: [] };
+  const booted = bootedAt(procRoot);
   for (const [pid, proc] of all) {
     if (proc.zombie || spared.has(pid)) continue;
     const exe = link(`${procRoot}/${pid}/exe`);
@@ -403,56 +455,79 @@ function liveHolders(procRoot: string): Holders | undefined {
       exe === undefined
         ? proc.comm
         : basename(exe).replace(/ \(deleted\)$/, "");
+    // a git started by its git-core name (`git-commit`, as hooks and wrappers do) runs that
+    // subcommand; a third-party `git-lfs` then reads as one Sky doesn't know, which holds
+    const coreName = /^git-([\w-]+)$/.exec(name)?.[1];
+    const isGit = name === "git" || coreName !== undefined;
     // the arguments are read for git's subcommand alone, and never leave this function
     const args = name === "git" ? argsOf(procRoot, pid) : undefined;
-    const sub = args && gitSubcommand(args);
-    const label =
-      name === "git"
-        ? `git${shownCommand(sub)}`
-        : SAFE_NAME.test(name)
-          ? name
-          : "name withheld";
+    const sub = coreName ?? (args && gitSubcommand(args));
+    const label = isGit
+      ? ` (git${shownCommand(sub)})`
+      : SAFE_NAME.test(name)
+        ? ` (${name})`
+        : "";
+    const ours = ownedByUs(procRoot, pid);
     let fds: string[] | undefined;
     try {
       fds = readdirSync(`${procRoot}/${pid}/fd`);
     } catch {}
     for (const fd of fds ?? []) {
       const file = link(`${procRoot}/${pid}/fd/${fd}`);
-      if (file) holders.open.set(file, { pid, label, how: "open" });
+      if (file) holders.open.set(file, { pid, label, how: "open", ours });
     }
-    if (name !== "git") continue;
+    if (!isGit) continue;
     const cwd = link(`${procRoot}/${pid}/cwd`);
     if (exe === undefined && fds === undefined && cwd === undefined) {
-      // a git that exited mid-scan reads the same as one Sky may not read: only one still there counts
+      // a git that exited mid-scan reads the same as one Sky may not read: only one still there
+      // counts. Every one is kept, and the first that may hold a given lock is the one named: any of
+      // them is a right answer, so which is first matters to no one
       if (existsSync(`${procRoot}/${pid}/stat`)) {
-        holders.hidden ??= { pid, label, how: "hidden" };
+        holders.hidden.push({
+          startedAt: startedAt(procRoot, pid, booted),
+          holder: { pid, label, how: "hidden", ours },
+        });
       }
       continue;
     }
     if (cwd && sub && (LOCKING_COMMANDS.has(sub) || !GIT_COMMANDS.has(sub))) {
-      holders.gitCwds.push({ cwd, holder: { pid, label, how: "cwd" } });
+      holders.gitCwds.push({ cwd, holder: { pid, label, how: "cwd", ours } });
     }
   }
   return holders;
 }
 
-/** The live process holding `lock`: one with it open, else a locking git working in one of `dirs`, else a git Sky can't inspect. */
+/**
+ * The live process holding `lock`, made at `madeAt` (epoch ms): one with it open; else a git Sky
+ * can't inspect that started before the lock was made, or whose start can't be read, since git opens
+ * its locks close-on-exec and a git started later can't have inherited one; else a locking git
+ * working in one of `dirs`. A git Sky can't inspect outranks one it read: the ceiling removes a lock
+ * the second holds, and the first may have it open.
+ */
 function holderOf(
   holders: Holders,
   lock: string,
   dirs: string[],
+  madeAt: number,
 ): Holder | undefined {
   return (
     holders.open.get(lock) ??
+    holders.hidden.find(
+      ({ startedAt }) =>
+        startedAt === undefined || startedAt <= madeAt + START_SLACK_MS,
+    )?.holder ??
     holders.gitCwds.find(({ cwd }) => dirs.some((dir) => within(dir, cwd)))
-      ?.holder ??
-    holders.hidden
+      ?.holder
   );
 }
 
+/** How the person ends a holder: a plain `kill` reaches only Sky's own user's processes. */
+const killCommand = (holder: Holder) =>
+  `${holder.ours ? "" : "sudo "}kill ${holder.pid}`;
+
 /** Who holds a lock and how, for a warning or a failure. */
 function holding(holder: Holder): string {
-  const who = `process ${holder.pid} (${holder.label})`;
+  const who = `process ${holder.pid}${holder.label}`;
   return holder.how === "open"
     ? `${who} has it open`
     : holder.how === "cwd"
@@ -514,19 +589,19 @@ export async function clearStaleLocks(
         );
       }
     }
-    const holder = holders && holderOf(holders, path, dirs);
+    const holder = holders && holderOf(holders, path, dirs, Date.now() - ageMs);
     if (holder?.how === "open" || holder?.how === "hidden") {
       // removing a lock its git has open breaks that git's rename of it, and can leave a corrupt
       // index; a git Sky can't inspect (a `sudo git add`) may have it open with no way to tell
       warn(
-        `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. Sky never removes a lock a process ${holder.how === "open" ? "has" : "may have"} open, however old: end it (kill ${holder.pid}) and launch a follow-up`,
+        `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. Sky never removes a lock a process ${holder.how === "open" ? "has" : "may have"} open, however old: end it (${killCommand(holder)}) and launch a follow-up`,
       );
       onKept(path);
       continue;
     }
     if (holder && ageMs < LOCK_HELD_MAX_MS) {
       warn(
-        `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. End it (kill ${holder.pid}) and launch a follow-up, or Sky removes the lock anyway once it is ${seconds(LOCK_HELD_MAX_MS)} old`,
+        `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. End it (${killCommand(holder)}) and launch a follow-up, or Sky removes the lock anyway once it is ${seconds(LOCK_HELD_MAX_MS)} old`,
       );
       onKept(path);
       continue;
@@ -642,9 +717,14 @@ async function lockFailure(
   const holders = liveHolders(at.procRoot);
   const holder =
     holders &&
-    holderOf(holders, named, await agentDirs(at.gitDir, at.worktree));
+    holderOf(
+      holders,
+      named,
+      await agentDirs(at.gitDir, at.worktree),
+      Date.now() - ageMs,
+    );
   const next = holder
-    ? `${holding(holder)}${holder.how === "open" ? ", and Sky never removes a lock a process has open, however old" : holder.how === "hidden" ? ", so Sky never removes it, however old" : ""}: end it (kill ${holder.pid}), then launch a follow-up, whose start removes the lock`
+    ? `${holding(holder)}${holder.how === "open" ? ", and Sky never removes a lock a process has open, however old" : holder.how === "hidden" ? ", so Sky never removes it, however old" : ""}: end it (${killCommand(holder)}), then launch a follow-up, whose start removes the lock`
     : ageMs >= STALE_LOCK_MS
       ? "no live process was found holding it; a follow-up's start removes it"
       : `a follow-up's start removes it once it is ${seconds(STALE_LOCK_MS)} old, if no live process holds it then`;
