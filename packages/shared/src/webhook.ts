@@ -84,12 +84,12 @@ export const Webhook = z.object({
   /**
    * true from a give-up that flags until the webhook's next delivered one; absent otherwise. A give-up
    * after the 30th attempt or at once when refused always flags. A dropped delivery is a give-up only
-   * when it has a failed attempt behind it and nothing of its event type was delivered since that
-   * attempt, so a drop with no attempt, and a drop whose type was delivered since, are neither a
+   * when it has a failed attempt behind it and nothing of its event type was delivered since its
+   * last attempt, so a drop with no attempt, and a drop whose type was delivered since, are neither a
    * give-up nor a flag. Nor is a `run.waiting` drop whose request closed after its last attempt got a
-   * 429, as the receiver asked for time; the same row still gives up when it ages out. A `runner.warning`
-   * delivery's give-up always flags, because no warning can be sent about it; any other drop's give-up
-   * flags when nothing of any type was delivered since its last attempt
+   * 429, as the receiver asked for time; a drop whose event aged out gives up whatever its last
+   * status. A `runner.warning` delivery's give-up always flags, because no warning can be sent about
+   * it; any other drop's give-up flags when nothing of any type was delivered since its last attempt
    */
   failing: z.literal(true).optional(),
 });

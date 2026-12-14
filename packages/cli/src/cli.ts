@@ -208,9 +208,9 @@ const help = (io: Io) => `Usage:
       own last attempt didn't get a 429) with a failed attempt behind it
       and nothing of its type delivered since its last attempt;
       run.resumed, run.withdrawn, run.finished, run.stopped and
-      run.failed are never dropped for age. So a run.waiting receiver
-      answering 429 on every try never shows FAILING as its requests
-      close; only its failed-in-a-row count grows. A give-up on a
+      run.failed are never dropped for age. A run.waiting receiver that
+      answers 429 on every try never gets FAILING from its requests
+      closing; only its failed-in-a-row count grows. A give-up on a
       runner.warning delivery always sets FAILING, as no warning can be
       sent about it; any other drop's give-up sets it only when nothing
       of any type was delivered since that attempt, so a delivery of

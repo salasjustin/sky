@@ -585,8 +585,8 @@ export function createDispatcher({
             cause: aged
               ? `its event aged past ${maxAgeMs / 3_600_000}h`
               : "its request closed",
-            // a runner.warning give-up gets no warning, so the flag is its only signal in
-            // `sky webhook list`
+            // a runner.warning give-up can't warn its run, so past the log line the flag is its
+            // only record
             flag:
               row.event.type === "runner.warning" ||
               !deliveredSince(tx, row, row.lastAttemptAt),
@@ -752,11 +752,10 @@ export function createDispatcher({
         .map((s) => attempt(s.row).catch((err: unknown) => thrown.push(err))),
     );
     // each drop is tried, so one that throws leaves the others done; it stays pending, to be judged
-    // again next batch. Its error is logged here every time: the batch rethrows only the first error,
-    // so this line repeats the drain's when the drop's error is that first one, and exists so a drop
-    // is never the error the drain leaves out (a send's error comes before it). A drop that threw
-    // every time would be selected first at every tick, so each drain would stop after its first
-    // batch; no input is known to make one throw like that
+    // again next batch. Its error is logged here every time, as the batch rethrows only the first
+    // error and a send's comes before it; when the drop's is that first one, the drain logs it again.
+    // A drop that threw every time would be selected first at every tick, so each drain would stop
+    // after its first batch; no input is known to make one throw like that
     for (const { row, stale: why } of stale) {
       if (!why) continue;
       try {

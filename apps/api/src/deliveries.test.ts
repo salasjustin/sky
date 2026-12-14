@@ -3792,7 +3792,8 @@ test("a dropped runner.warning delivery with another type delivered since its at
   backdate(warning, new Date(clock.getTime() - AGE_CAP - 1));
   await dispatcher.drain();
   expect(deliveryOf(warning)?.status).toBe("failed");
-  // no warning can be sent about it, so the flag is its only signal, beside a last 200 and no streak
+  // no warning can be sent about it, so past the log the flag is its only record, beside a last 200
+  // and no streak
   const summary = await summaryOf(webhookId);
   expect(summary.failing).toBe(true);
   expect(summary.lastAttempt).toMatchObject({ status: 200, attempt: 1 });
@@ -3887,7 +3888,7 @@ test("a same-batch delivery of another type doesn't stop a drop's give-up; it on
   expect(received).toEqual(["run.waiting"]);
   await dispatcher.drain();
   // one drain sent it and dropped the request: the send settled first, so it went through after
-  // the attempt
+  // the request's last attempt
   expect(received).toEqual(["run.waiting", "claude.Message"]);
   expect(deliveryOf(taken)?.status).toBe("delivered");
   expect(warnings(waiting.runId)).toHaveLength(1);
@@ -3935,7 +3936,7 @@ test("a row whose own last attempt got a 503, held behind another row's 429, giv
   expect((await summaryOf(webhookId)).failing).toBe(true);
 });
 
-test("a runner.warning drop with a runner.warning delivered since its attempt gives up nothing and flags nothing", async () => {
+test("a runner.warning drop with a runner.warning delivered since its attempt is no give-up and sets no flag", async () => {
   const webhookId = await subscribe(["runner.warning"]);
   subscriber([503, 200]);
   const { runId, token } = runningRun("warned");
