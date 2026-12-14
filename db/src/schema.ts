@@ -442,8 +442,10 @@ export const webhookDeliveries = sqliteTable(
     // a webhook's deliveries by outcome and time: the dispatcher's recovery check
     // (`webhook_id = ? and status = 'delivered' and last_attempt_at >= ?`, then each match's event
     // type from `events`), and the summary's `max(last_attempt_at)` of its delivered ones, read from
-    // the index alone. Not partial on 'delivered': Drizzle binds the literal as a parameter, so the
-    // planner would never pick it
+    // the index alone, as is the summary's failed-streak count (`status in ('failed', 'pending') and
+    // last_attempt_at > ?`), which reads the other statuses, so the index can't be partial on
+    // 'delivered'; nor would that help the recovery check, as Drizzle binds the literal as a parameter
+    // and the planner would never pick it
     index("webhook_deliveries_webhook_id_status_last_attempt_at").on(
       t.webhookId,
       t.status,
