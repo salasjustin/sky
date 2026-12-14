@@ -14,6 +14,7 @@ import {
   clientFor,
   ensureSprite,
   execCapped,
+  execLogged,
   keepSpriteAwake,
   NO_BETA_TOKEN,
   putV2Service,
@@ -591,6 +592,7 @@ test("a refused v2 PUT keeps no fragment of a secret its 300-character cut would
     (e: unknown) => e as Error,
   );
   expect(err?.message).toContain("failed with status 400");
+  expect(err?.message).toContain(`${"x".repeat(290)}[redacted]`);
   expect(err?.message).not.toContain(secret.slice(0, 10));
 });
 
@@ -676,6 +678,7 @@ test.each([
       (e: unknown) => e as Error,
     );
     expect(err?.message).toContain("failed with status 503");
+    expect(err?.message).toContain(`${head}[redacted]`);
     expect(err?.message).not.toContain(secret.slice(0, 300 - head.length));
   },
 );
@@ -703,4 +706,65 @@ test("a v2 log of one-character lines cut at 1 MiB still holds more than a previ
   // a preview's tail redacts a window of the log's last 1,500 + 8,192 characters; with more than that kept, the
   // read's cut falls before the window, so a secret the cut splits never reaches the tail
   expect(log.length).toBeGreaterThan(1_500 + 8_192);
+});
+
+// a preview build's tail: 1,500 characters to show and the 8,192-byte margin
+const TAIL_BYTES = 1_500 + 8_192;
+const logged = (name: string) =>
+  execLogged(opsFor(), name, ["pnpm", "build"], {
+    op: "build",
+    log: "/tmp/sky-build.log",
+    tailBytes: TAIL_BYTES,
+  });
+
+test.each([
+  ["v1", spriteNameFor("env_a")],
+  ["v2", v2],
+])(
+  "a %s logged exec's tail is cut exactly when its log is longer than tailBytes",
+  async (_, name) => {
+    wire.sprites.add(name);
+    wire.exec = () => ({ exitCode: 1, stderr: "x".repeat(TAIL_BYTES) });
+    expect(await logged(name)).toEqual({
+      exitCode: 1,
+      tail: "x".repeat(TAIL_BYTES),
+      cut: false,
+    });
+    // one byte more: the byte past tailBytes comes back, and says so
+    wire.exec = () => ({ exitCode: 1, stderr: "x".repeat(TAIL_BYTES + 1) });
+    expect(await logged(name)).toEqual({
+      exitCode: 1,
+      tail: "x".repeat(TAIL_BYTES + 1),
+      cut: true,
+    });
+  },
+);
+
+test("a logged exec's tail cut inside a character starts at the next whole one", async () => {
+  const name = spriteNameFor("env_a");
+  wire.sprites.add(name);
+  // 12,000 bytes of a two-byte character: the 9,693 bytes kept start on the second byte of one
+  wire.exec = () => ({ exitCode: 1, stderr: "é".repeat(6_000) });
+  const out = await logged(name);
+  expect(out.cut).toBe(true);
+  expect(out.tail).toBe("é".repeat(4_846));
+});
+
+test("a short log whose bytes aren't valid UTF-8 is not read as cut", async () => {
+  const name = spriteNameFor("env_a");
+  wire.sprites.add(name);
+  wire.exec = () => ({ exitCode: 1, stderr: "a" });
+  // 9,000 bytes, a thousand of them invalid: decoded, each becomes a three-byte replacement character
+  const bytes = Buffer.concat([
+    Buffer.alloc(8_000, "a"),
+    Buffer.alloc(1_000, 0xff),
+  ]);
+  wire.afterExec = (call) => {
+    if (call.includes("pnpm build")) {
+      wire.files.set("/tmp/sky-build.log.tail", new Uint8Array(bytes));
+    }
+  };
+  const out = await logged(name);
+  expect(out.cut).toBe(false);
+  expect(out.tail).toBe(bytes.toString("utf8"));
 });

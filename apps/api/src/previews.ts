@@ -318,30 +318,81 @@ function failureOf(
   return redact(`${service} ${how}${tail}`, known);
 }
 
+/** How many lines of a Sprites 1 service log the port wait reads, from its end. */
+const V1_LOG_READ_LINES = 200;
+/**
+ * The margin of a Sprites 1 log read, in lines: a multi-line secret the read's cut splits (a PEM key is a
+ * line per 64 characters) leaves its remaining lines at the read's start, and the tail never starts before
+ * the end of this many. 160 covers a key past `REDACTION_MARGIN` characters, and leaves the last 40 lines,
+ * what the read used to be, to show.
+ */
+const V1_LOG_MARGIN_LINES = 160;
+
+/**
+ * How output was cut before Sky read it, which sets the unit its margin is counted in: `bytes` for a log's
+ * tail `tail -c` kept on the sprite (`REDACTION_MARGIN` bytes), `lines` for a Sprites 1 service log read by
+ * its last lines (`V1_LOG_MARGIN_LINES` lines).
+ */
+export type PriorCut = "bytes" | "lines";
+
+// the length of the shortest prefix of `text` holding at least `bytes` bytes of UTF-8, or all of it
+function charsCoveringBytes(text: string, bytes: number): number {
+  let at = 0;
+  let count = 0;
+  for (const ch of text) {
+    if (count >= bytes) break;
+    const cp = ch.codePointAt(0) ?? 0;
+    count += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    at += ch.length;
+  }
+  return at;
+}
+
+// the length of `text`'s first `lines` lines, each with its newline, or all of it
+function charsCoveringLines(text: string, lines: number): number {
+  let at = 0;
+  for (let i = 0; i < lines; i++) {
+    const newline = text.indexOf("\n", at);
+    if (newline < 0) return text.length;
+    at = newline + 1;
+  }
+  return at;
+}
+
 /**
  * The last `OUTPUT_TAIL` characters of `output`, taken after it is redacted: a raw cut can split a secret,
  * and the fragment it leaves no longer matches `known`. Only a window of the last `OUTPUT_TAIL +
  * REDACTION_MARGIN` characters is redacted, so a whole service log never holds the event loop.
  *
- * When the output was cut, by that window or already on the sprite (`alreadyCut`, as a build log's tail is), a
- * secret the cut split leaves its fragment in the window's first `REDACTION_MARGIN` characters, and the tail
- * must not start before the margin's end. Two effects move that end in the redacted text: secrets inside the
- * margin shrink or grow it (a value shorter than `[redacted]` grows), and secrets after it shrink the window,
- * which can pull a tail taken from the end back into the margin. So the window is redacted once, the
- * margin's end is mapped through that same redaction, and the tail starts at the later of the two. A secret
- * that crosses the margin's end becomes one `[redacted]`, which the tail keeps.
+ * When the output was cut, a secret the cut split leaves its fragment in a margin at the front, and the
+ * tail must not start before the margin's end. When the window cut it, the margin is the window's first
+ * `REDACTION_MARGIN` characters. When it was cut before Sky read it (`priorCut`), the margin is counted in
+ * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, or its first
+ * `V1_LOG_MARGIN_LINES` lines. Redaction moves that end: secrets inside the margin shrink it, or grow it
+ * when a value is shorter than `[redacted]`. Secrets after the margin shrink the window, which can pull a
+ * tail taken from the end back into the margin. So the window is redacted once, the margin's end is mapped
+ * through that same redaction, and the tail starts at that end or `OUTPUT_TAIL` from the end, whichever is
+ * later. A secret that crosses the margin's end becomes one `[redacted]`, which the tail keeps.
  */
 export const redactedTail = (
   output: string,
   known: readonly string[],
-  alreadyCut = false,
+  priorCut?: PriorCut,
 ) => {
   const text = output.trim();
   const window = text.slice(-(OUTPUT_TAIL + REDACTION_MARGIN));
-  const margin =
-    alreadyCut || window.length < text.length
-      ? Math.min(REDACTION_MARGIN, window.length)
-      : 0;
+  const dropped = text.length - window.length;
+  // where the prior cut's margin ends in `text`
+  const priorEnd =
+    priorCut === "bytes"
+      ? charsCoveringBytes(text, REDACTION_MARGIN)
+      : priorCut === "lines"
+        ? charsCoveringLines(text, V1_LOG_MARGIN_LINES)
+        : 0;
+  const margin = Math.min(
+    window.length,
+    Math.max(dropped > 0 ? REDACTION_MARGIN : 0, priorEnd - dropped),
+  );
   const { text: redacted, at: marginEnd } = redactAt(window, known, margin);
   return redacted.slice(Math.max(redacted.length - OUTPUT_TAIL, marginEnd));
 };
@@ -466,7 +517,8 @@ export function createPreviews({
       },
     );
     const status = v2ServiceStatus(runtime);
-    // `unknown` is a runtime this can't read; the wait for the app's port still fails an app that never listens
+    // `unknown` is a runtime `v2ServiceStatus` can't read; the wait for the app's port still fails an app
+    // that never listens
     if (["running", "starting", "unknown"].includes(status)) return;
     const output = await spriteCall(
       sprites,
@@ -677,7 +729,11 @@ export function createPreviews({
     }
     if (out === undefined) return;
     if (out.exitCode !== 0) {
-      const tail = redactedTail(out.tail, s.known, out.cut);
+      const tail = redactedTail(
+        out.tail,
+        s.known,
+        out.cut ? "bytes" : undefined,
+      );
       throw new CommandFailed(
         `the build exited ${out.exitCode}${tail ? `: ${tail}` : ""}`,
       );
@@ -688,34 +744,42 @@ export function createPreviews({
 
   /** The tail of the app service's output, redacted; empty when it can't be read. */
   async function appOutput(s: Start): Promise<string> {
-    const text = await spriteCall(
+    const { text, priorCut } = await spriteCall(
       sprites,
       s.spriteName,
       { op: "service-logs", known: s.known },
-      async (signal) => {
-        // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` lines
+      async (signal): Promise<{ text: string; priorCut?: PriorCut }> => {
+        // the SDK's log reader takes Sprites 1's events (`stdout`, `stderr`); Sprites 2 sends `log` lines.
+        // A v2 read's own cut falls before `redactedTail`'s window, so it needs no margin of its own
         if (spriteVersionOf(s.spriteName) === "v2") {
-          return v2ServiceLogs(
-            sprites,
-            s.spriteName,
-            PREVIEW_APP_SERVICE,
-            signal,
-            s.known,
-          );
+          return {
+            text: await v2ServiceLogs(
+              sprites,
+              s.spriteName,
+              PREVIEW_APP_SERVICE,
+              signal,
+              s.known,
+            ),
+          };
         }
         const stream = await clientFor(sprites, s.spriteName)
           .sprite(s.spriteName)
-          .getServiceLogs(PREVIEW_APP_SERVICE, { lines: 40 });
+          .getServiceLogs(PREVIEW_APP_SERVICE, { lines: V1_LOG_READ_LINES });
         let out = "";
         for await (const event of stream) {
           if (event.type === "stdout" || event.type === "stderr") {
             out += event.data ?? "";
           }
         }
-        return out;
+        // a read that came back with every line it asked for may have been cut by the sprite, at a line
+        const lines = out ? out.replace(/\n$/, "").split("\n").length : 0;
+        return {
+          text: out,
+          priorCut: lines >= V1_LOG_READ_LINES ? "lines" : undefined,
+        };
       },
-    ).catch(() => "");
-    return redactedTail(text, s.known);
+    ).catch((): { text: string; priorCut?: PriorCut } => ({ text: "" }));
+    return redactedTail(text, s.known, priorCut);
   }
 
   /** Polls until the app listens on its port; throws `CommandFailed` with its output when it doesn't in time. */
@@ -1061,11 +1125,17 @@ export function createPreviews({
         )
         .get();
       if (!row) return null;
+      // a service read's error can echo its definition, whose env holds the environment's secrets
+      const known = appEnv(
+        found.agent.envId,
+        found.base,
+        row.port,
+      ).secretValues;
       // Sprites 2's list carries no runtime, so there each service is read on its own
       const services = await spriteCall(
         sprites,
         found.spriteName,
-        { op: "services-list" },
+        { op: "services-list", known },
         async (signal) => {
           if (spriteVersionOf(found.spriteName) === "v2") {
             const [app, proxy] = await Promise.all(
@@ -1077,6 +1147,7 @@ export function createPreviews({
                       found.spriteName,
                       service,
                       signal,
+                      known,
                     ),
                   ),
               ),

@@ -7,6 +7,7 @@ import {
   redact,
   redactAt,
   redactDeep,
+  redactionSteps,
 } from "./redact.js";
 
 const secrets = {
@@ -241,5 +242,161 @@ describe("redactAt", () => {
     const inside = redactAt(text, [long], text.indexOf(long) + 7);
     expect(inside.text.slice(inside.at)).toBe("[redacted] rest");
     expect(redactAt(text, [long], 3).at).toBe(3);
+  });
+});
+
+/**
+ * An independent `redactAt`: the text as characters, each carrying the span of `text` it came from. A
+ * replacement's `[redacted]` carries the whole span it replaced, so an offset lands at the first character
+ * whose span ends past it. The matches are found as `redact` finds them; the offset arithmetic is not shared.
+ */
+function mappedByOracle(text: string, known: readonly string[], at: number) {
+  type Piece = { ch: string; from: number; to: number };
+  let pieces: Piece[] = [...text.split("")].map((ch, i) => ({
+    ch,
+    from: i,
+    to: i + 1,
+  }));
+  for (const step of redactionSteps(known)) {
+    const s = pieces.map((p) => p.ch).join("");
+    const spans: [number, number][] = [];
+    if (typeof step === "string") {
+      for (
+        let i = s.indexOf(step);
+        i >= 0;
+        i = s.indexOf(step, i + step.length)
+      ) {
+        spans.push([i, i + step.length]);
+      }
+    } else {
+      for (const m of s.matchAll(step))
+        spans.push([m.index, m.index + m[0].length]);
+    }
+    const next: Piece[] = [];
+    let i = 0;
+    for (const [start, end] of spans) {
+      next.push(...pieces.slice(i, start));
+      const replaced = pieces.slice(start, end);
+      const from = Math.min(...replaced.map((p) => p.from));
+      const to = Math.max(...replaced.map((p) => p.to));
+      for (const ch of "[redacted]") next.push({ ch, from, to });
+      i = end;
+    }
+    next.push(...pieces.slice(i));
+    pieces = next;
+  }
+  const landed = pieces.findIndex((p) => p.to > at);
+  return {
+    text: pieces.map((p) => p.ch).join(""),
+    at: landed < 0 ? pieces.length : landed,
+  };
+}
+
+describe("redactAt against an independent mapping", () => {
+  // a small seeded generator, so a failure names a case that reproduces
+  const random = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const values = [
+    "s3cr3t-value-ABCDEFGH",
+    "ab3",
+    "xy",
+    'qu"o\\te-val',
+    "ted]ab3",
+  ];
+  const pieces = [
+    ...values,
+    ...values.map((v) => v.slice(1)),
+    ...values.map((v) => v.slice(0, -1)),
+    JSON.stringify('qu"o\\te-val').slice(1, -1),
+    "[redacted]",
+    "redacted]",
+    `sk-${"Q".repeat(16)}`,
+    `ghp_${"z".repeat(20)}`,
+    " ",
+    "\n",
+    "-",
+    "a",
+    "b3",
+  ];
+
+  test("gives redact's text and the same offset, at every offset of 1,000 generated mixes", () => {
+    const next = random(274);
+    for (let n = 0; n < 1_000; n++) {
+      const text = Array.from(
+        { length: 1 + Math.floor(next() * 8) },
+        () => pieces[Math.floor(next() * pieces.length)] ?? "",
+      ).join("");
+      const known = values.filter(() => next() < 0.6);
+      if (next() < 0.5) known.reverse();
+      const expected = redact(text, known);
+      for (let at = 0; at <= text.length; at++) {
+        const got = redactAt(text, known, at);
+        const want = mappedByOracle(text, known, at);
+        expect(want.text, `oracle text, case ${n}`).toBe(expected);
+        expect(
+          got,
+          `case ${n}: ${JSON.stringify({ text, known, at })}`,
+        ).toEqual(want);
+      }
+    }
+  });
+
+  const secret = "SECRET-value";
+  test.each([
+    [
+      "at a match's start",
+      `ab ${secret} cd`,
+      [secret],
+      3,
+      "ab [redacted] cd",
+      3,
+    ],
+    [
+      "at a match's end",
+      `ab ${secret} cd`,
+      [secret],
+      3 + secret.length,
+      "ab [redacted] cd",
+      13,
+    ],
+    ["inside a match", `ab ${secret} cd`, [secret], 7, "ab [redacted] cd", 3],
+    [
+      "between two adjacent matches",
+      `${secret}${secret}!`,
+      [secret],
+      secret.length,
+      "[redacted][redacted]!",
+      10,
+    ],
+    [
+      "inside the second of two adjacent matches",
+      `${secret}${secret}!`,
+      [secret],
+      secret.length + 4,
+      "[redacted][redacted]!",
+      10,
+    ],
+    [
+      "past both of two adjacent matches",
+      `${secret}${secret}!`,
+      [secret],
+      2 * secret.length,
+      "[redacted][redacted]!",
+      20,
+    ],
+    [
+      "in a secret that overlaps a literal [redacted] in the input",
+      "x [redacted]ab3 y",
+      ["ted]ab3"],
+      12,
+      "x [redac[redacted] y",
+      8,
+    ],
+  ] as const)("an offset %s", (_, text, known, at, out, mapped) => {
+    expect(redactAt(text, known, at)).toEqual({ text: out, at: mapped });
   });
 });

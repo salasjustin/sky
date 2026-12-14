@@ -182,8 +182,13 @@ export function escapedForms(secret: string): string[] {
   return [...forms];
 }
 
-// what `redact` replaces, in order: each known value and its escaped forms, then the token patterns
-function* redactionSteps(known: readonly string[]): Generator<string | RegExp> {
+/**
+ * What `redact` and `redactAt` replace, in order: each known value and its escaped forms, then the token
+ * patterns. Exported for the test that checks `redactAt`'s offsets against an independent mapping.
+ */
+export function* redactionSteps(
+  known: readonly string[],
+): Generator<string | RegExp> {
   for (const secret of known) {
     if (!secret) continue;
     yield secret;

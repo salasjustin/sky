@@ -815,7 +815,13 @@ export function stubSprites() {
         const name = String(params.name);
         const service = String(params.service);
         wire.calls.push(`service-logs ${name} ${service}`);
-        const lines = wire.serviceLogs?.(name, service) ?? [];
+        const held = wire.serviceLogs?.(name, service) ?? [];
+        // Sprites 1 answers `?lines=N` with the log's last N lines, each entry here being one
+        const asked = new URL(request.url).searchParams.get("lines");
+        const lines =
+          spriteVersionOf(name) === "v1" && asked !== null
+            ? held.slice(-Number(asked))
+            : held;
         // Sprites 2 sends each line as a `log` event, then a `logs_status`
         const events =
           spriteVersionOf(name) === "v2"

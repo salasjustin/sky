@@ -2511,6 +2511,37 @@ test.each([
   V2_TEST_MS,
 );
 
+test.each([
+  // 12,000 bytes of a three-byte character: the 9,693 bytes kept are 3,231 characters, and the margin's
+  // 8,192 bytes are 2,731 of them (the character that holds the 8,192nd included), leaving 500
+  ["v1", "a three-byte character", "日".repeat(4_000), "日".repeat(500)],
+  ["v2", "a three-byte character", "日".repeat(4_000), "日".repeat(500)],
+  // 12,000 bytes of a two-byte character: the cut lands on the second byte of one, which is dropped, so
+  // the 9,692 bytes left are 4,846 characters, and the margin's 8,192 bytes are 4,096 of them, leaving 750
+  [
+    "v1",
+    "a two-byte character cut through",
+    "é".repeat(6_000),
+    "é".repeat(750),
+  ],
+] as const)(
+  "a %s build log of %s, cut on the sprite, shows what follows its margin in bytes",
+  async (version, _, output, shown) => {
+    const { envId } = version === "v2" ? readyV2Env() : { envId: readyEnv() };
+    const agentId = seedAgent(envId);
+    wire.exec = (argv, s) =>
+      argv.at(-1) === "pnpm build"
+        ? { exitCode: 1, stderr: output }
+        : modelSprite(argv, s);
+    await startedBuilding(agentId);
+    await reaches(agentId, "failed");
+    const detail = rowOf(agentId)?.detail ?? "";
+    expect(detail).toBe(`the build exited 1: ${shown}`);
+    expect(detail.length - "the build exited 1: ".length).toBe(shown.length);
+  },
+  V2_TEST_MS,
+);
+
 test("a build log shorter than its tail keeps all of its output, redacted", async () => {
   const envId = readyEnv();
   const agentId = seedAgent(envId);
@@ -2526,6 +2557,112 @@ test("a build log shorter than its tail keeps all of its output, redacted", asyn
     "the build exited 1: compiling\n[redacted] rejected",
   );
 });
+
+/** A 52-line PEM key, as a 4096-bit key prints, one log line each, and the key as one value. */
+function pemLines() {
+  const lines = [
+    "-----BEGIN PRIVATE KEY-----",
+    ...Array.from({ length: 50 }, (_, i) =>
+      `L${String(i).padStart(2, "0")}${"Qx7Kp".repeat(13)}`.slice(0, 64),
+    ),
+    "-----END PRIVATE KEY-----",
+  ];
+  return { lines, key: lines.join("\n") };
+}
+
+test.each([
+  // 150 lines, the key's 52, then 18: the 200 lines read hold the whole key, where the old 40-line read
+  // started 22 lines into it and showed those 22 raw
+  [
+    "whole in the read",
+    150,
+    18,
+    (ok: string[]) => `[redacted]\n${ok.join("\n")}`,
+  ],
+  // the key's 52 lines, then 155: the read's 200 lines start 45 lines into the key, and the line margin
+  // (160 lines) keeps all 45 out; one of 40 lines would show 5
+  ["split by the read", 0, 155, (ok: string[]) => ok.slice(-40).join("\n")],
+] as const)(
+  "a Sprites 1 app that never listens, its log holding a multi-line key %s, shows none of the key",
+  async (_, before, after, shown) => {
+    const envId = readyEnv();
+    const agentId = seedAgent(envId);
+    const { lines, key } = pemLines();
+    seedSecret(envId, "DEPLOY_KEY", key);
+    appUp = false;
+    const ok = Array.from({ length: after }, (_, i) => `ok ${i}`);
+    wire.serviceLogs = () =>
+      [
+        ...Array.from({ length: before }, (_, i) => `line ${i}`),
+        ...lines,
+        ...ok,
+      ].map((line) => `${line}\n`);
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    expect(rowOf(agentId)?.detail).toBe(
+      `the app didn't listen on port 5173 within 0.4s of starting: ${shown(ok)}`,
+    );
+  },
+);
+
+test.each([
+  ["a v1 app that exits in the watch", "v1", "watch"],
+  ["a v1 app that never listens", "v1", "port"],
+  ["a v2 app that stops in the watch", "v2", "watch"],
+  ["a v2 app that never listens", "v2", "port"],
+] as const)(
+  "%s: a key its output's window splits at the front stays out, and one crossing the margin's end is kept as [redacted]",
+  async (_, version, path) => {
+    const { envId } = version === "v2" ? readyV2Env() : { envId: readyEnv() };
+    const agentId = seedAgent(envId);
+    // a PEM-sized key, its body a run no other text here contains
+    const key = `-----BEGIN PRIVATE KEY-----${"MIIJQgIBADANBgkqhkiG9w0BAQEFAASC".repeat(101)}-----END PRIVATE KEY-----`;
+    seedSecret(envId, "DEPLOY_KEY", key);
+    const last = "\nnpm ERR! listen EADDRINUSE";
+    // the window (1,500 + 8,192 characters) starts a quarter of the way into one copy of the key; two whole
+    // copies follow, the second crossing the margin's end, then a last line
+    const split = Math.floor(key.length / 4);
+    const copies = `\n${key}\n${key}`;
+    const filler = "f".repeat(
+      1_500 + 8_192 - (key.length - split) - copies.length - last.length,
+    );
+    const output = `${"p".repeat(100)}${key}${filler}${copies}${last}`;
+    if (path === "port") {
+      appUp = false;
+      wire.serviceLogs = () => [output];
+    } else if (version === "v1") {
+      wire.serviceEvents = (_, service) =>
+        service === PREVIEW_APP_SERVICE
+          ? [
+              { type: "stderr", data: output, timestamp: 1 },
+              { type: "exit", exit_code: 1, timestamp: 2 },
+            ]
+          : [{ type: "complete", timestamp: 1 }];
+    } else {
+      wire.serviceRuntime = (_, service) =>
+        service === PREVIEW_APP_SERVICE
+          ? { running: false }
+          : { running: true };
+      wire.serviceLogs = () => [output];
+    }
+    await startedBuilding(agentId, {
+      build: "none",
+      start: "pnpm start",
+      port: 5173,
+    });
+    await reaches(agentId, "failed");
+    const how =
+      path === "port"
+        ? "the app didn't listen on port 5173 within 0.4s of starting"
+        : `${PREVIEW_APP_SERVICE} ${version === "v1" ? "exited 1" : "was stopped"} within 2s of starting`;
+    expect(rowOf(agentId)?.detail).toBe(`${how}: [redacted]${last}`);
+  },
+  V2_TEST_MS,
+);
 
 test.each([
   [{ status: "starting" }, null],
@@ -2678,7 +2815,9 @@ test(
     const detail = rowOf(agentId)?.detail ?? "";
     expect(rowOf(agentId)?.failure).toBe("sprite");
     expect(detail).toContain("failed with status 400");
+    expect(detail).toContain(`${head}[redacted]`);
     expect(detail).not.toContain(secret.slice(0, 300 - head.length));
+    expect(logs.join("\n")).toContain(`${head}[redacted]`);
     expect(logs.join("\n")).not.toContain(secret.slice(0, 300 - head.length));
   },
   V2_TEST_MS,
@@ -2717,10 +2856,40 @@ test.each([
     });
     await reaches(agentId, "failed");
     const fragment = secret.slice(0, 300 - head.length);
-    // the read failed, and its error was logged
+    // the read failed, and its error was logged, the echoed secret redacted in it
     expect(logs.join("\n")).toContain("failed with status 503");
-    expect(rowOf(agentId)?.detail ?? "").not.toContain(fragment);
+    expect(logs.join("\n")).toContain(`${head}[redacted]`);
     expect(logs.join("\n")).not.toContain(fragment);
+    const detail = rowOf(agentId)?.detail ?? "";
+    // only the runtime read's error fails the start; a log read's is caught, and the start fails without it
+    if (read === "runtime") expect(detail).toContain(`${head}[redacted]`);
+    expect(detail).not.toContain(fragment);
+  },
+  V2_TEST_MS,
+);
+
+test(
+  "on Sprites 2 a failed service read in the status route keeps no fragment of an env secret its error's 300-character cut would split",
+  async () => {
+    const { envId } = readyV2Env();
+    const agentId = seedAgent(envId);
+    const secret = "q7Zr2mK9vX-preview-secret-value";
+    seedSecret(envId, "API_SECRET", secret);
+    await started(agentId, { build: "none", start: "pnpm start", port: 5173 });
+    const head = "x".repeat(290);
+    server.use(
+      http.get(
+        `https://api.sprites.dev/v1/sprites/:name/services/${PREVIEW_APP_SERVICE}`,
+        () => new HttpResponse(`${head}${secret} unavailable`, { status: 503 }),
+      ),
+    );
+    const res = await state(agentId);
+    expect(res.status).toBe(200);
+    expect(
+      ((await res.json()) as { preview: Record<string, unknown> }).preview,
+    ).not.toHaveProperty("services");
+    expect(logs.join("\n")).toContain(`${head}[redacted]`);
+    expect(logs.join("\n")).not.toContain(secret.slice(0, 300 - head.length));
   },
   V2_TEST_MS,
 );

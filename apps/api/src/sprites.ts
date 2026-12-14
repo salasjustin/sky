@@ -348,18 +348,17 @@ export type V2ServiceDefinition = {
 };
 
 /**
- * How much of a v2 service log's NDJSON is read, from its end, in characters (1,048,576, which is 1 MiB
- * only for ASCII). The spec gives the logs route only `follow` and `timeout_ms`. Sky's v2 path therefore
- * sends no line limit, neither the SDK's `lines` nor anything else, and an app's retained log can be any
- * size, so the reader keeps its last 1,048,576 characters itself rather than relying on the server. A
- * `log` line's JSON around its data is about 95 characters, so even a log of one-character lines leaves
- * more than the `OUTPUT_TAIL + REDACTION_MARGIN` characters a preview's `redactedTail` windows: the
- * read's cut falls before that window, and a secret it splits never reaches the tail.
+ * How much of a v2 service log's NDJSON is read, from its end, in characters (1 MiB only for ASCII). The
+ * spec gives the logs route only `follow` and `timeout_ms`, so Sky sends no line limit, and an app's
+ * retained log can be any size: the reader keeps the last `V2_LOG_READ_MAX` characters itself. A `log`
+ * line's JSON around its data is about 95 characters, so even a log of one-character lines leaves more
+ * than the `OUTPUT_TAIL + REDACTION_MARGIN` characters a preview's `redactedTail` windows: the read's cut
+ * falls before that window, and a secret it splits never reaches the tail.
  */
 export const V2_LOG_READ_MAX = 1_048_576;
 
-// the last `max` characters of a body, read as a stream so no more than twice that is ever held; the first
-// line is dropped when anything was cut, since the cut may go through it
+// the last `max` characters of a body, read as a stream so at most twice that and one chunk is held; the
+// first line is dropped when anything was cut, since the cut may go through it
 async function lastLines(res: Response, max: number): Promise<string> {
   if (!res.body) return "";
   const decoder = new TextDecoder();
@@ -641,8 +640,8 @@ export const LOGGED_EXEC = [
  * so nothing of the command's own output crosses the HTTP exec, only the wrapper's keep-alive dots
  * and the exit frame: its frames carry no length, and output an intermediary re-chunks is misread
  * or rejected. On a nonzero exit, `tail` is the log's last `tailBytes` bytes, and one more when the log
- * is longer, read back over the filesystem API; empty when that read fails. `cut` says the log was
- * longer than `tailBytes`, so `tail` starts partway through it.
+ * is longer, read back as bytes and decoded; empty when that read fails. `cut` says the log was longer
+ * than `tailBytes`, so `tail` starts partway through it, and then at the first whole character.
  */
 export async function execLogged(
   ops: SpriteOps,
@@ -667,15 +666,19 @@ export async function execLogged(
     options,
   );
   if (exitCode === 0) return { exitCode, tail: "", cut: false };
-  const tail = await spriteCall(
+  // the raw bytes, counted as `tail -c` counts them, whatever they decode to
+  const bytes = await spriteCall(
     ops,
     name,
     { op: "read-tail", known: options.known },
-    () => readSpriteText(ops, name, `${log}.tail`),
-  ).catch(() => "");
-  // counted in UTF-8 bytes, as `tail -c` counts; a log whose own bytes aren't valid UTF-8 decodes to
-  // more, and so may read as cut when it wasn't
-  return { exitCode, tail, cut: Buffer.byteLength(tail, "utf8") > tailBytes };
+    (signal) => readBounded(ops, name, `${log}.tail`, tailBytes + 1, signal),
+  ).catch(() => Buffer.alloc(0));
+  const cut = bytes.length > tailBytes;
+  // a cut inside a character leaves its continuation bytes first (at most 3 in UTF-8); they are dropped,
+  // so the text starts at a whole character
+  let start = 0;
+  while (cut && start < 3 && ((bytes[start] ?? 0) & 0xc0) === 0x80) start++;
+  return { exitCode, tail: bytes.subarray(start).toString("utf8"), cut };
 }
 
 /** `CAPPED_EXEC`'s own exit when it could not make its directory or stage the files in it. */
