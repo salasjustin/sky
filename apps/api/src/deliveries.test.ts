@@ -3410,3 +3410,74 @@ test("the warning window is per event type: two types giving up in the same hour
   expect(warnings(runIdOf("message"))).toHaveLength(1);
   expect(warnings(runIdOf("waiting"))).toHaveLength(1);
 });
+
+/** Stores a `run.waiting` event with no `request`, which no writer makes, and its pending delivery. */
+function malformedWaiting(runId: RunId, webhookId: string) {
+  const ts = new Date(Date.now()).toISOString();
+  const eventId = db.$client
+    .prepare(
+      "insert into events (run_id, ts, type, payload) values (?, ?, 'run.waiting', '{}') returning id",
+    )
+    .pluck()
+    .get(runId, ts) as number;
+  db.$client
+    .prepare(
+      "insert into webhook_deliveries (webhook_id, event_id, status, attempts, next_attempt_at) values (?, ?, 'pending', 0, ?)",
+    )
+    .run(webhookId, eventId, ts);
+  return eventId;
+}
+
+test("a row whose staleness can't be judged is logged and sent, and the rest of its batch goes on", async () => {
+  const webhookId = await subscribe(["claude.Message", "run.waiting"]);
+  const received = subscriber([200, 200]);
+  holdQueue();
+  const message = await postCapped("claude.Message", "message");
+  const malformed = malformedWaiting(runIdOf("message"), webhookId);
+  releaseQueue();
+
+  await dispatcher.drain();
+  expect(deliveryOf(message)?.status).toBe("delivered");
+  expect(received.map((r) => JSON.parse(r.body).id).sort()).toEqual(
+    [`evt_${message}`, `evt_${malformed}`].sort(),
+  );
+  expect(logs).toEqual([
+    expect.stringMatching(
+      new RegExp(
+        `^webhook ${webhookId} evt_${malformed}: can't judge whether it is stale, so it is sent: TypeError`,
+      ),
+    ),
+  ]);
+});
+
+test("a send that throws still lets its batch's drops run, and reaches the log", async () => {
+  const webhookId = await subscribe(["claude.Message"]);
+  const received = subscriber([200, 200]);
+  holdQueue();
+  const aged = await postCapped("claude.Message", "aged");
+  const broken = await postCapped("claude.Message", "broken");
+  const fine = await postCapped("claude.Message", "fine");
+  releaseQueue();
+  backdate(aged, new Date(clock.getTime() - AGE_CAP - 1));
+  // the broken row's attempt can't write its outcome
+  db.$client.exec(
+    `create trigger broken_write before update on webhook_deliveries when new.event_id = ${broken} begin select raise(abort, 'broken write'); end`,
+  );
+
+  await dispatcher.drain();
+  expect(received.map((r) => JSON.parse(r.body).id).sort()).toEqual(
+    [`evt_${broken}`, `evt_${fine}`].sort(),
+  );
+  expect(deliveryOf(fine)?.status).toBe("delivered");
+  // the drop after the sends still ran
+  expect(deliveryOf(aged)).toMatchObject({
+    status: "failed",
+    lastError: "stale: event older than 6h, not sent",
+  });
+  expect(logs).toContain(
+    `webhook ${webhookId} evt_${aged}: dropped after 0/30 attempts: stale: event older than 6h, not sent`,
+  );
+  expect(logs).toContainEqual(
+    expect.stringMatching(/^delivering webhooks failed: .*broken write/),
+  );
+});

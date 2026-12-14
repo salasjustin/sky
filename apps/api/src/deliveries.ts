@@ -685,12 +685,29 @@ export function createDispatcher({
       }),
     );
     // judged before any send, as the batch was selected; dropped after the sends, so a delivery in
-    // this batch counts as the recovery an aged-out row of its type checks for
-    const stale = rows.map((row) => ({ row, stale: staleness(row) }));
+    // this batch counts as the recovery an aged-out row of its type checks for. A row that can't be
+    // judged is sent rather than stall the batch, selected first again at every tick
+    const stale = rows.map((row) => {
+      try {
+        return { row, stale: staleness(row) };
+      } catch (err) {
+        log(
+          `webhook ${row.webhookId} evt_${row.event.id}: can't judge whether it is stale, so it is sent: ${err}`,
+        );
+        return { row, stale: null };
+      }
+    });
+    // every send settles before the drops and before the batch ends, so a throw can neither skip the
+    // drops nor free the drain while the batch's other sends are in flight; the first throw is still
+    // thrown, after both, for the drain to log and stop on as before
+    const thrown: unknown[] = [];
     await Promise.all(
-      stale.filter((s) => s.stale === null).map((s) => attempt(s.row)),
+      stale
+        .filter((s) => s.stale === null)
+        .map((s) => attempt(s.row).catch((err: unknown) => thrown.push(err))),
     );
     for (const { row, stale: why } of stale) if (why) drop(row, why);
+    if (thrown.length > 0) throw thrown[0];
     return due.length === BATCH;
   }
 
