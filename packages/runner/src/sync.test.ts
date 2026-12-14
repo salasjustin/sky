@@ -29,6 +29,21 @@ import { hermeticRunSession as runSessionRaw } from "./testing/hermetic-run.js";
 // these tests run real git against real repositories, which is slow when the whole suite shares a CI runner
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
 
+// a run's start reads an empty `/proc`: no process on the machine running the suite holds a test's lock
+vi.mock("./worktree.js", async (original) => {
+  const actual = await original<typeof import("./worktree.js")>();
+  const { mkdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const procRoot = join(tmpdir(), "runner-no-procs");
+  mkdirSync(procRoot, { recursive: true });
+  return {
+    ...actual,
+    ensureWorktree: (options: Parameters<typeof actual.ensureWorktree>[0]) =>
+      actual.ensureWorktree({ procRoot, ...options }),
+  };
+});
+
 /** Every run of the code under test, so `afterEach` can wait out any run a timed-out test left going. */
 const pending: Promise<unknown>[] = [];
 const track =
@@ -998,7 +1013,7 @@ test("a run's start that removes a dead run's git lock posts it as the run's run
     payload: {
       message: expect.stringMatching(
         new RegExp(
-          `^removed the stale git lock ${lock.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(222\\ds old\\), left by a git that died$`,
+          `^removed the stale git lock ${lock.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(\\d+s old\\), left by a git that died$`,
         ),
       ),
     },

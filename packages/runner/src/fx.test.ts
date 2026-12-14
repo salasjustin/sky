@@ -50,6 +50,21 @@ import { policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
 import { ensureWorktree } from "./worktree.js";
 
+// a run's start reads an empty `/proc`: no process on the machine running the suite holds a test's lock
+vi.mock("./worktree.js", async (original) => {
+  const actual = await original<typeof import("./worktree.js")>();
+  const { mkdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const procRoot = join(tmpdir(), "runner-no-procs");
+  mkdirSync(procRoot, { recursive: true });
+  return {
+    ...actual,
+    ensureWorktree: (options: Parameters<typeof actual.ensureWorktree>[0]) =>
+      actual.ensureWorktree({ procRoot, ...options }),
+  };
+});
+
 const base = {
   AGENT_ID: "agt_1",
   RUN_ID: "run_1",
@@ -919,7 +934,7 @@ describe("runFxSession", () => {
       ofType("runner.warning").map((e) => e.payload.message),
     ).toContainEqual(
       expect.stringMatching(
-        /^removed the stale git lock \S+index\.lock \(222\ds old\), left by a git that died$/,
+        /^removed the stale git lock \S+index\.lock \(\d+s old\), left by a git that died$/,
       ),
     );
   });

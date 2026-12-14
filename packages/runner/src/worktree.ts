@@ -42,15 +42,18 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
  * previous run's runner sure to be gone at the next start: on `runner_timeout` the API frees the
  * agent without waiting for it to exit, and a runner killed outright never ends its processes. And
  * the agent's background processes are still alive while the runner commits. So a lock this old is
- * removed only when no live process holds it (`liveHolders`), at a run's start and once more before
- * the commit's last try.
+ * removed, at a run's start and once more before the commit's last try, only when no live process
+ * holds it (`liveHolders`), or once it is `LOCK_HELD_MAX_MS` old and no process has it open.
  */
 export const STALE_LOCK_MS = 30_000;
 /**
- * How long a live holder keeps a stale lock: past this age Sky removes the lock even though a
- * holder was found. A stuck git (a `git commit` whose hook never returns, one left by a runner
- * killed outright, which the next run's cleanup never ends) would otherwise fail every follow-up
- * at its commit. 10 minutes is far past any hook or `git add` that is still making progress.
+ * How long a holder Sky only infers keeps a stale lock: past this age Sky removes the lock though a
+ * git working in the worktree, or one it can't inspect, was found. A stuck git (a `git commit` whose
+ * hook never returns, one left by a runner killed outright, which the next run's cleanup never ends)
+ * would otherwise fail every follow-up at its commit. 10 minutes is far past any hook that is still
+ * making progress. A process with the lock open is never subject to it: deleting a lock its git
+ * holds open makes that git's rename of the lock fail, or, once another git has made a new lock,
+ * renames that one over the index and leaves it corrupt for every later run.
  */
 export const LOCK_HELD_MAX_MS = 600_000;
 
@@ -94,7 +97,7 @@ export async function lockInside(
   gitDir: string,
   lock: string,
 ): Promise<boolean> {
-  // a relative path is relative to a cwd this can't see, so it is never taken for one
+  // a relative path is relative to a cwd this can't see, so it never counts as inside
   if (
     !isAbsolute(lock) ||
     !lock.endsWith(".lock") ||
@@ -123,6 +126,65 @@ const LOCKING_COMMANDS = new Set([
   "cherry-pick",
   "revert",
 ]);
+/**
+ * git's own commands, as far as Sky names one: a command line's subcommand outside this set, an
+ * alias say, is never put in a message, and a git running one counts as taking a lock.
+ */
+const GIT_COMMANDS = new Set([
+  ...LOCKING_COMMANDS,
+  "add",
+  "apply",
+  "blame",
+  "branch",
+  "cat-file",
+  "check-ignore",
+  "checkout",
+  "clean",
+  "clone",
+  "config",
+  "diff",
+  "diff-files",
+  "diff-index",
+  "diff-tree",
+  "fetch",
+  "for-each-ref",
+  "fsck",
+  "gc",
+  "grep",
+  "hash-object",
+  "init",
+  "log",
+  "ls-files",
+  "ls-remote",
+  "ls-tree",
+  "maintenance",
+  "merge-base",
+  "mv",
+  "pull",
+  "push",
+  "read-tree",
+  "reflog",
+  "remote",
+  "reset",
+  "restore",
+  "rev-list",
+  "rev-parse",
+  "rm",
+  "shortlog",
+  "show",
+  "show-ref",
+  "sparse-checkout",
+  "stash",
+  "status",
+  "submodule",
+  "switch",
+  "symbolic-ref",
+  "tag",
+  "update-index",
+  "update-ref",
+  "worktree",
+  "write-tree",
+]);
 // git's own options that take their value as the next argument, before the subcommand
 const GIT_OPTIONS_WITH_VALUE = new Set([
   "-C",
@@ -132,19 +194,25 @@ const GIT_OPTIONS_WITH_VALUE = new Set([
   "--namespace",
   "--super-prefix",
   "--config-env",
+  "--attr-source",
 ]);
 
 type Holder = {
   pid: number;
-  /** Its command line, cut short, else its name. */
-  command: string;
+  /**
+   * What the process is, safe to post: its executable's name, and for a git the subcommand when it
+   * is one of git's own (`git commit`). Never its arguments, which can carry a credential (a
+   * `-c http.extraHeader=…`, a URL with a password), a private path or a commit message, and which
+   * `/proc` shows for every user's processes.
+   */
+  label: string;
   /** How it holds: the lock open, a locking git working in the agent's dirs, or a git Sky can't inspect. */
   how: "open" | "cwd" | "hidden";
 };
 type Holders = {
   /** What each process has open, by the file's path. */
   open: Map<string, Holder>;
-  /** The working directory of each live git running a command that takes a lock. */
+  /** The working directory of each live git running a command that takes a lock, or one Sky doesn't know. */
   gitCwds: { cwd: string; holder: Holder }[];
   /** A live git whose `/proc` links can't be read: it may hold any lock. */
   hidden: Holder | undefined;
@@ -182,9 +250,18 @@ function gitSubcommand(args: string[]): string | undefined {
   return undefined;
 }
 
+/** A git's subcommand as a message may show it: one of git's own, else a mark that it is another. */
+const shownCommand = (sub: string | undefined) =>
+  sub === undefined
+    ? ""
+    : GIT_COMMANDS.has(sub)
+      ? ` ${sub}`
+      : " <a command Sky doesn't know, perhaps an alias>";
+
 /**
  * What the live processes in `procRoot` hold: the files each has open; the working directory of
- * each git running a command that takes a lock (`LOCKING_COMMANDS`), as a git running a hook holds
+ * each git running a command that takes a lock (`LOCKING_COMMANDS`), or one that isn't among git's
+ * own (`GIT_COMMANDS`), as an alias for `commit` is, as a git running a hook holds
  * its lock with no file open while it waits in its worktree; and any git whose links can't be read
  * at all (another user's, a `sudo git`), which may hold anything. A process is git when its `exe`
  * is (a binary replaced mid-run reads `git (deleted)`), else when its `comm` is, for one whose `exe`
@@ -214,35 +291,33 @@ function liveHolders(procRoot: string): Holders | undefined {
       exe === undefined
         ? proc.comm
         : basename(exe).replace(/ \(deleted\)$/, "");
-    const args = argsOf(procRoot, pid);
-    const command = args?.length ? cut(args.join(" ")) : name;
+    // the arguments are read for git's subcommand alone, and never leave this function
+    const args = name === "git" ? argsOf(procRoot, pid) : undefined;
+    const sub = args && gitSubcommand(args);
+    const label = name === "git" ? `git${shownCommand(sub)}` : name;
     let fds: string[] | undefined;
     try {
       fds = readdirSync(`${procRoot}/${pid}/fd`);
     } catch {}
     for (const fd of fds ?? []) {
       const file = link(`${procRoot}/${pid}/fd/${fd}`);
-      if (file) holders.open.set(file, { pid, command, how: "open" });
+      if (file) holders.open.set(file, { pid, label, how: "open" });
     }
     if (name !== "git") continue;
     const cwd = link(`${procRoot}/${pid}/cwd`);
     if (exe === undefined && fds === undefined && cwd === undefined) {
       // a git that exited mid-scan reads the same as one Sky may not read: only one still there counts
       if (existsSync(`${procRoot}/${pid}/stat`)) {
-        holders.hidden ??= { pid, command, how: "hidden" };
+        holders.hidden ??= { pid, label, how: "hidden" };
       }
       continue;
     }
-    const sub = args && gitSubcommand(args);
-    if (cwd && sub && LOCKING_COMMANDS.has(sub)) {
-      holders.gitCwds.push({ cwd, holder: { pid, command, how: "cwd" } });
+    if (cwd && sub && (LOCKING_COMMANDS.has(sub) || !GIT_COMMANDS.has(sub))) {
+      holders.gitCwds.push({ cwd, holder: { pid, label, how: "cwd" } });
     }
   }
   return holders;
 }
-
-const cut = (text: string) =>
-  text.length > 120 ? `${text.slice(0, 119)}…` : text;
 
 /** The live process holding `lock`: one with it open, else a locking git working in one of `dirs`, else a git Sky can't inspect. */
 function holderOf(
@@ -260,7 +335,7 @@ function holderOf(
 
 /** Who holds a lock and how, for a warning or a failure. */
 function holding(holder: Holder): string {
-  const who = `process ${holder.pid} (${holder.command})`;
+  const who = `process ${holder.pid} (${holder.label})`;
   return holder.how === "open"
     ? `${who} has it open`
     : holder.how === "cwd"
@@ -272,8 +347,9 @@ function holding(holder: Holder): string {
  * Deletes the git lock files under the agent's worktree gitdir older than `STALE_LOCK_MS`, left by a
  * git that died holding them, at a run's start and before the commit's last try. A younger one may
  * be a live git's and stays, and so does an older one a live process holds (`liveHolders`), named
- * in a warning with its pid and what to do, until it is `LOCK_HELD_MAX_MS` old: past that it is
- * removed anyway, saying so. A `procRoot` that can't be read leaves age to decide, with one warning
+ * in a warning with its pid and what to do. One a process has open stays however old; one held only
+ * by inference stays until it is `LOCK_HELD_MAX_MS` old, and past that is removed anyway, saying so.
+ * A `procRoot` that can't be read leaves age to decide, with one warning
  * saying so. Each removal is told to `warn`, and so is one that failed, which leaves the lock for the
  * commit's error to name. A directory that isn't a linked worktree's gitdir (`…/worktrees/<name>`
  * with its `commondir` file), the shared clone's `.git` above all, is left untouched. Never throws,
@@ -283,7 +359,7 @@ export async function clearStaleLocks(
   gitDir: string,
   options: {
     warn?: (line: string) => void;
-    /** The agent's worktree, where a locking git working holds the gitdir's locks. */
+    /** The agent's worktree: a locking git whose working directory is in it holds the gitdir's locks. */
     worktree?: string;
     /** `/proc` unless a test points elsewhere. */
     procRoot?: string;
@@ -319,6 +395,13 @@ export async function clearStaleLocks(
       }
     }
     const holder = holders && holderOf(holders, path, dirs);
+    if (holder?.how === "open") {
+      // removing a lock its git has open breaks that git's rename of it, and can leave a corrupt index
+      warn(
+        `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. Sky never removes a lock a process has open, however old: end it (kill ${holder.pid}) and launch a follow-up`,
+      );
+      continue;
+    }
     if (holder && ageMs < LOCK_HELD_MAX_MS) {
       warn(
         `runner: left the git lock ${path} (${seconds(ageMs)} old): ${holding(holder)}. End it (kill ${holder.pid}) and launch a follow-up, or Sky removes the lock anyway once it is ${seconds(LOCK_HELD_MAX_MS)} old`,
@@ -343,7 +426,7 @@ export async function clearStaleLocks(
   return removed;
 }
 
-/** The directories a locking git working in holds the gitdir's locks: the worktree, links resolved, and the gitdir. */
+/** The directories a locking git holds the gitdir's locks from when it works in one: the worktree, links resolved, and the gitdir. */
 async function agentDirs(
   gitDir: string,
   worktree: string | undefined,
@@ -438,10 +521,10 @@ async function lockFailure(
     holders &&
     holderOf(holders, named, await agentDirs(at.gitDir, at.worktree));
   const next = holder
-    ? `${holding(holder)}: end it (kill ${holder.pid}), then launch a follow-up, whose start removes the lock`
+    ? `${holding(holder)}${holder.how === "open" ? ", and Sky never removes a lock a process has open, however old" : ""}: end it (kill ${holder.pid}), then launch a follow-up, whose start removes the lock`
     : ageMs >= STALE_LOCK_MS
       ? "no live process was found holding it; a follow-up's start removes it"
-      : `a follow-up's start removes it once it is ${seconds(STALE_LOCK_MS)} old, if no live git holds it then`;
+      : `a follow-up's start removes it once it is ${seconds(STALE_LOCK_MS)} old, if no live process holds it then`;
   return `${which}, in this agent's worktree gitdir; ${next}${end}`;
 }
 
@@ -459,7 +542,7 @@ export async function ensureWorktree(options: {
   const branch = agentBranch(options.agentId);
   const path = join(options.worktreesDir, options.agentId);
   if (existsSync(path)) {
-    // a run cut mid-git (a `runner_timeout`) leaves its lock behind: clear it before the run works, not at its commit
+    // a run cut mid-git (a `runner_timeout`) leaves its lock behind: clear it before the agent works, not only at the commit
     const gitDir = await agentGitDir(path, options.agentId);
     if (gitDir) {
       await clearStaleLocks(gitDir, {

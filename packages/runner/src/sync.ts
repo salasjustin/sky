@@ -1999,7 +1999,7 @@ export function prepareWorktree(
   deps: {
     env: NodeJS.ProcessEnv;
     warn: (line: string) => void;
-    /** Posts a line as the run's `runner.warning`: told, besides `warn`, of each stale git lock the start removes, leaves or couldn't remove. */
+    /** Posts a line as the run's `runner.warning`: told, besides `warn`, of each line the start's git-lock sweep writes. */
     report?: (message: string) => void;
     /** Seconds to queue for the repo lock; `REPO_LOCK_WAIT_S` when absent. */
     lockWaitS?: number;
