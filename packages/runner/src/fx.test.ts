@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,6 +48,7 @@ import {
 } from "./fx.js";
 import { policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
+import { ensureWorktree } from "./worktree.js";
 
 const base = {
   AGENT_ID: "agt_1",
@@ -895,6 +897,32 @@ describe("runFxSession", () => {
     events.filter(
       (e): e is Extract<RunnerEventPost, { type: T }> => e.type === type,
     );
+
+  test("a run's start that removes a dead run's git lock posts it as the run's runner.warning", async () => {
+    const cwd = await ensureWorktree({
+      repoDir: config.repoDir,
+      worktreesDir: config.worktreesDir,
+      agentId: config.agentId,
+    });
+    const lock = join(
+      git(cwd, "rev-parse", "--absolute-git-dir"),
+      "index.lock",
+    );
+    writeFileSync(lock, "");
+    const left = new Date(Date.now() - 37 * 60 * 1000);
+    utimesSync(lock, left, left);
+
+    expect(await run()).toBe(0);
+
+    expect(existsSync(lock)).toBe(false);
+    expect(
+      ofType("runner.warning").map((e) => e.payload.message),
+    ).toContainEqual(
+      expect.stringMatching(
+        /^removed the stale git lock \S+index\.lock \(222\ds old\), left by a git that died$/,
+      ),
+    );
+  });
   const permissionReplies = () =>
     sent()
       .filter((m) => m.permission)

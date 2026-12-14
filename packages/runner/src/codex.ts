@@ -108,7 +108,12 @@ import {
 } from "./codex-tools.js";
 import { CODEX_KEY_ENV, type Config, waitMsFor } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
-import { type PostEvent, RunEndedError } from "./events.js";
+import {
+  type PostEvent,
+  RunEndedError,
+  warnAndReport,
+  warningReporter,
+} from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
 import { matchesPolicy, policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
@@ -845,6 +850,7 @@ export async function runCodexSession(
       prepareWorktree(config, {
         env: { ...env, ...deps.connector, ...config.sessionEnv },
         warn,
+        report: warningReporter(deps.post, runId),
         signal: deps.signal,
       }),
     ));
@@ -1975,7 +1981,12 @@ export async function runCodexSession(
 
   let commitError: string | undefined;
   try {
-    await commitAll({ cwd, agentId: config.agentId, runId });
+    await commitAll({
+      cwd,
+      agentId: config.agentId,
+      runId,
+      warn: warnAndReport(warn, warningReporter(deps.post, runId)),
+    });
   } catch (error) {
     commitError = `commit failed: ${messageOf(error)}`;
   }

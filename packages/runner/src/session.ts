@@ -70,7 +70,13 @@ import {
 } from "./claude-auth.js";
 import { type Config, longestWaitMs, waitMsFor } from "./config.js";
 import { withoutConnector } from "./connector.js";
-import { ATTEMPT_TIMEOUT_MS, type PostEvent, RunEndedError } from "./events.js";
+import {
+  ATTEMPT_TIMEOUT_MS,
+  type PostEvent,
+  RunEndedError,
+  warnAndReport,
+  warningReporter,
+} from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
 import {
   missingServersWarning,
@@ -839,6 +845,7 @@ export async function runSession(
       // what the session's own `publish` reads, so the sync looks where it publishes
       env: { ...process.env, ...deps.connector, ...config.sessionEnv },
       warn,
+      report: warningReporter(deps.post, runId),
       lockWaitS: repoLockWaitS(config.launchDeadlineMs, launchElapsedMs()),
       // a stop while queued behind another run's setup must not go on to make the worktree
       signal: deps.signal,
@@ -1924,7 +1931,12 @@ export async function runSession(
 
   let commitError: string | undefined;
   try {
-    await commitAll({ cwd, agentId: config.agentId, runId });
+    await commitAll({
+      cwd,
+      agentId: config.agentId,
+      runId,
+      warn: warnAndReport(warn, warningReporter(deps.post, runId)),
+    });
   } catch (error) {
     commitError = `commit failed: ${messageOf(error)}`;
   }

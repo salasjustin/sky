@@ -981,6 +981,30 @@ async function runOnce(
   return { code, posted, append };
 }
 
+test("a run's start that removes a dead run's git lock posts it as the run's runner.warning", async () => {
+  const { cwd } = await prepare();
+  const lock = join(git(cwd, "rev-parse", "--absolute-git-dir"), "index.lock");
+  writeFileSync(lock, "");
+  const left = new Date(Date.now() - 37 * 60 * 1000);
+  utimesSync(lock, left, left);
+
+  const { code, posted } = await runOnce();
+
+  expect(code).toBe(0);
+  expect(existsSync(lock)).toBe(false);
+  expect(posted).toContainEqual({
+    runId: "run_1",
+    type: "runner.warning",
+    payload: {
+      message: expect.stringMatching(
+        new RegExp(
+          `^removed the stale git lock ${lock.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(222\\ds old\\), left by a git that died$`,
+        ),
+      ),
+    },
+  });
+});
+
 test("start branch missing fails the run with a clear message", async () => {
   const { code, posted, append } = await runOnce({
     startBranch: "feature/gone",

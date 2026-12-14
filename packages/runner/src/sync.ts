@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { type AgentId, agentBranch } from "@sky/shared";
+import { warnAndReport } from "./events.js";
 import { anonGitEnabled, fetchOverGit, whyFailed } from "./gitfetch.js";
 import {
   BRANCH_ENV,
@@ -1998,6 +1999,8 @@ export function prepareWorktree(
   deps: {
     env: NodeJS.ProcessEnv;
     warn: (line: string) => void;
+    /** Posts a line as the run's `runner.warning`: told, besides `warn`, of each stale git lock the start removes, leaves or couldn't remove. */
+    report?: (message: string) => void;
     /** Seconds to queue for the repo lock; `REPO_LOCK_WAIT_S` when absent. */
     lockWaitS?: number;
     signal?: AbortSignal;
@@ -2026,8 +2029,14 @@ type Prepared = { cwd: string; notes: string[]; refreshed?: Refreshed };
 
 async function prepareLocked(
   config: PrepareConfig,
-  deps: { env: NodeJS.ProcessEnv; warn: (line: string) => void },
+  deps: {
+    env: NodeJS.ProcessEnv;
+    warn: (line: string) => void;
+    report?: (message: string) => void;
+  },
 ): Promise<Prepared> {
+  // the start's lock lines go to the run's log and, as `runner.warning`s, to the API
+  const lockWarn = warnAndReport(deps.warn, deps.report);
   const notes: string[] = [];
   let refreshed: Refreshed | undefined;
   const { startBranch } = config;
@@ -2116,7 +2125,7 @@ async function prepareLocked(
         `this agent was started on branch ${startBranch}, but ${CONNECTOR_ENV} is not set, so there is no way to fetch it from GitHub`,
       );
     }
-    const cwd = await ensureWorktree({ ...config, warn: deps.warn });
+    const cwd = await ensureWorktree({ ...config, warn: lockWarn });
     await adopt(cwd);
     return continueStartBranch(cwd);
   }
@@ -2205,7 +2214,7 @@ async function prepareLocked(
   }
   const cwd = await ensureWorktree({
     ...config,
-    warn: deps.warn,
+    warn: lockWarn,
     ...(isNew && startBranch && { from: `refs/remotes/origin/${startBranch}` }),
   });
   await adopt(cwd, call && { call, defaultName });
