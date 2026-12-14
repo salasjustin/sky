@@ -383,6 +383,10 @@ export function logRead(
  * mapped to the separator-free join and the two are united, so whichever join a value matches in, it is
  * replaced. The text is built from that union: `[redacted]` for each united span, and, when `newlines` is
  * set, a newline at each boundary between pieces that no span covers.
+ *
+ * A piece may be empty: an empty entry is a blank line in the newline join, which a value with a blank line
+ * in it (an encrypted PEM's, after its headers) needs to match. So boundaries can repeat, and the text
+ * shows one newline where several meet: an empty entry shows as nothing.
  */
 function joinRedacted(
   pieces: readonly string[],
@@ -431,7 +435,7 @@ function joinRedacted(
         parts.push("\n");
         length += 1;
       }
-      bound += 1;
+      while (bound < bounds.length && bounds[bound] === pos) bound += 1;
       continue;
     }
     if (pos === at && landed === undefined) landed = length;
@@ -463,7 +467,9 @@ function joinRedacted(
  * Redaction doesn't depend on how the entries are joined (see `joinRedacted`). Shown, the entries are
  * joined as they came when any of them holds a newline, since the stream then carries its own and an entry
  * may end mid-line; when none holds one they are taken for lines sent without their newline, and a newline
- * goes between them, except across a redacted span.
+ * goes between them, except across a redacted span. That reading can be wrong either way, and leaks nothing
+ * either way: in a read that carries newlines, lines sent without theirs run together; in one that carries
+ * none, a line written in pieces shows a break inside it.
  */
 export function redactedV2Tail(
   read: { entries: readonly string[]; cut: boolean },
@@ -476,13 +482,16 @@ export function redactedV2Tail(
   const start = Math.max(start0, end - (OUTPUT_TAIL + REDACTION_MARGIN));
   const margin =
     read.cut || start > start0 ? Math.min(REDACTION_MARGIN, end - start) : 0;
-  // each entry's part of the window, the empty ones left out
+  // each entry's part of the window: an empty entry inside it is kept, as the newline join needs its blank
+  // line; one at or past the window's edges has nothing to join
   const pieces: string[] = [];
   let offset = 0;
   for (const entry of read.entries) {
     const from = Math.max(start, offset);
     const to = Math.min(end, offset + entry.length);
-    if (to > from) pieces.push(joined.slice(from, to));
+    if (to > from || (entry === "" && offset > start && offset < end)) {
+      pieces.push(joined.slice(from, to));
+    }
     offset += entry.length;
   }
   const newlines = !read.entries.some((entry) => entry.includes("\n"));

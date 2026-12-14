@@ -956,10 +956,20 @@ test("a v2 log read of exactly 1 MiB keeps all of it, and one a character longer
   }
 });
 
-test("the stub refuses a Sprites 2 log a stderr entry rather than dropping it", async () => {
+test("the stub refuses a stderr entry in a Sprites 2 log rather than dropping it", async () => {
   wire.sprites.add(v2);
   wire.serviceLogs = () => ["out\n", { type: "stderr", data: "err\n" }];
   await expect(v2ServiceLogs(opsFor(), v2, "web", never)).rejects.toThrow(
     "the stub's Sprites 2 log takes strings only",
   );
+});
+
+test("a v2 log read's floor counts trimmed output characters, not whitespace and not bytes", async () => {
+  wire.sprites.add(v2);
+  // 23 characters of output and 16,400 newlines: the floor counts what is left after trimming
+  wire.serviceLogs = () => ["boot failed: bad config\n", "\n".repeat(16_400)];
+  expect((await v2ServiceLogs(opsFor(), v2, "web", never)).cut).toBe(false);
+  // 6,000 three-byte characters: 18,000 bytes, but 6,000 characters, under the floor
+  wire.serviceLogs = () => ["日".repeat(6_000)];
+  expect((await v2ServiceLogs(opsFor(), v2, "web", never)).cut).toBe(false);
 });

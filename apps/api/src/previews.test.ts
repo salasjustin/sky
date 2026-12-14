@@ -2865,23 +2865,17 @@ test.each(["watch", "port"] as const)(
 );
 
 test.each(["watch", "port"] as const)(
-  "a Sprites 2 %s read at the output floor is cut, shows its last 1,500 characters, and never the back half of a secret at its head",
+  "a Sprites 2 %s read of one line and a flood of blank lines shows the line",
   async (path) => {
-    // the sprite's window may have dropped what came before, so the head, here a secret's back half that no
-    // redaction can match, sits in the read's margin; at the floor, the margin leaves output to show
-    const head = `${V2_SECRET.slice(10)} as the token\n`;
-    const filler = Array.from(
-      { length: 200 },
-      (_, i) => `${String(i).padStart(3, "0")} ${"f".repeat(80)}\n`,
-    );
-    const lines = [head, ...filler];
-    expect(lines.join("").length).toBeGreaterThanOrEqual(16_384);
-    const { shown, everywhere } = await v2FailureShows(
+    // 23 characters of output and 16,400 newlines: the floor counts output after trimming, as the margin
+    // does, so the read isn't taken as cut and the line isn't left inside a margin with nothing after it
+    const { shown } = await v2FailureShows(
       path,
-      lines.map((line) => v2LogEvent(line)).join("\n"),
+      ["boot failed: bad config\n", "\n".repeat(16_400)]
+        .map((data) => v2LogEvent(data))
+        .join("\n"),
     );
-    expect(shown).toBe(lines.join("").trim().slice(-1_500));
-    expect(everywhere).not.toContain(V2_SECRET.slice(10));
+    expect(shown).toBe("boot failed: bad config");
   },
   V2_TEST_MS,
 );

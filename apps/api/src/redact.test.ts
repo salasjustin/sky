@@ -483,3 +483,10 @@ describe("redactSpans", () => {
     }
   });
 });
+
+test("redactSpans takes a self-overlapping value's matches without overlap, as redact does", () => {
+  // ten `a` hold one `aaaaaaaa` from the start, then two left over: one span, not three overlapping ones
+  expect(redactSpans("aaaaaaaaaa", ["aaaaaaaa"])).toEqual([[0, 8]]);
+  expect(redact("aaaaaaaaaa", ["aaaaaaaa"])).toBe("[redacted]aa");
+  expect(redactSpans("aaaaaaaaaaaaaaaaa", ["aaaaaaaa"])).toEqual([[0, 16]]);
+});

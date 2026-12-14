@@ -355,9 +355,10 @@ export type V2ServiceDefinition = {
 export const V2_LOG_READ_MAX = 1_048_576;
 
 /**
- * How much output a v2 log read must hold, in characters of its `log` entries joined, for the read to be
- * taken as cut even when Sky's own `V2_LOG_READ_MAX` didn't cut it. That is the unit a preview's margin is
- * counted in, so a read the floor takes as cut holds at least twice its margin of output. The sprite keeps
+ * How much output a v2 log read must hold, in characters of its `log` entries joined, its leading and
+ * trailing whitespace left out, for the read to be taken as cut even when Sky's own `V2_LOG_READ_MAX`
+ * didn't cut it. That is the unit, and the same trimmed output, a preview's margin is counted in, so a read
+ * the floor takes as cut holds at least twice its margin of output. The sprite keeps
  * a window of its newest events and drops the oldest with no signal at all: on the sprite-local socket the
  * window measured about 195-200 KB, with `truncated` false on every event and no header or body key saying
  * so. The window drops only what it couldn't hold, so a reply shorter than the window had nothing before
@@ -367,7 +368,9 @@ export const V2_LOG_READ_MAX = 1_048_576;
  * sits about 12 times under the sprite-local window, so a smaller org-level window still clears it. If
  * SKY-348 measures a window at or under this floor, the floor moves down with it. Counting output, not the
  * reply, has one blind spot: a window filled by events far larger than the output they carry can hold
- * under 16,384 characters of output and still have dropped its oldest events.
+ * under 16,384 characters of output and still have dropped its oldest events. One more shape is left
+ * uncovered with it, also waiting on SKY-348: a preview redacts a read's entries joined with nothing and
+ * joined with a newline, so a token split by a line boundary and a chunk boundary at once matches neither.
  */
 export const V2_LOG_CUT_FLOOR = 16_384;
 
@@ -572,8 +575,9 @@ export async function v2ServiceLogs(
   const entries = events
     .filter((e) => e.type === "log" && typeof e.data === "string")
     .map((e) => String(e.data));
-  // the floor counts the output's characters, the unit a preview's margin is counted in
-  const output = entries.reduce((sum, entry) => sum + entry.length, 0);
+  // the floor counts the output's characters after its leading and trailing whitespace, the unit and the
+  // text a preview's margin is counted in
+  const output = entries.join("").trim().length;
   return { entries, cut: cut || output >= V2_LOG_CUT_FLOOR };
 }
 

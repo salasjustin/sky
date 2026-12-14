@@ -848,17 +848,16 @@ export function stubSprites() {
               { status: 500 },
             );
           }
-          // Sprites 2 sends each output entry as a `log` event, then a `logs_status`
+          // Sprites 2 sends each output entry as a `log` event, then a `logs_status`; past the refusal above,
+          // every entry is a string
           events = [
-            ...held
-              .filter((entry) => typeof entry === "string")
-              .map((data, i) => ({
-                type: "log",
-                service,
-                stream: "stdout",
-                data,
-                at_ms: i + 1,
-              })),
+            ...(held as string[]).map((data, i) => ({
+              type: "log",
+              service,
+              stream: "stdout",
+              data,
+              at_ms: i + 1,
+            })),
             { type: "logs_status", service, status: "complete" },
           ];
         } else {

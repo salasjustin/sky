@@ -235,13 +235,15 @@ test("a secret a chunk boundary splits, in a read with no newline at all, is red
   ).toBe("boot failed: token=[redacted] rejected");
 });
 
-test("a secret a chunk cut at 8,192 characters splits is redacted whole", () => {
-  // as reproduced: an 8,192-character chunk ending `DB_PASS=S3cr`, the rest of the value starting the next
+test("a secret a chunk cut at 8,192 characters splits, in a cut read, is kept as [redacted] where the margin ends inside it", () => {
+  // as reproduced: an 8,192-character chunk ending `DB_PASS=S3cr`, the rest of the value starting the next.
+  // The read is cut, so its margin ends at character 8,192: inside the secret, at the chunk boundary. The
+  // tail starts at the secret's `[redacted]`, as `redactAt` puts an offset a match covers
   const secret = "S3cr3tV@lue-0123456789";
   const first = `${"x".repeat(8_192 - "DB_PASS=S3cr".length)}DB_PASS=S3cr`;
   expect(first).toHaveLength(8_192);
-  expect(v2Tail([first, "3tV@lue-0123456789 connecting"], [secret])).toBe(
-    `${"x".repeat(8_180)}DB_PASS=[redacted] connecting`.slice(-1_500),
+  expect(v2Tail([first, "3tV@lue-0123456789 connecting"], [secret], true)).toBe(
+    "[redacted] connecting",
   );
 });
 
@@ -301,6 +303,8 @@ test("an entry with a newline only in its middle marks the read as carrying its 
 });
 
 test("empty entries put no blank line between their neighbours, and a newline-only entry is its own blank line", () => {
+  // the display rule, what an operator sees: redaction keeps the empty entry's blank line in its newline
+  // join (see the blank-line secret below), the shown text doesn't
   expect(v2Tail(["a", "", "b"])).toBe("a\nb");
   expect(v2Tail(["a\n", "\n", "b\n"])).toBe("a\n\nb");
 });
@@ -315,4 +319,113 @@ test("a Sprites 2 read whose head may be missing drops its first 8,192 character
 test("a Sprites 2 margin is counted in characters, not bytes", () => {
   // 9,000 three-byte characters, cut: the margin holds 8,192 of them, not the 2,731 that hold 8,192 bytes
   expect(v2Tail(["日".repeat(9_000)], [], true)).toBe("日".repeat(808));
+});
+
+// round 12: an empty entry in the redaction joins, the margin's end through redaction, the span union
+test("a secret with a blank line in it, sent as lines with an empty entry for the blank, is redacted whole", () => {
+  // the newline join holds `LINEONE1\n\nLINETWO2` only with the empty entry's blank line in it
+  const secret = "LINEONE1\n\nLINETWO2";
+  const shown = v2Tail(["x", "LINEONE1", "", "LINETWO2", "y"], [secret]);
+  expect(shown).toBe("x\n[redacted]\ny");
+  expect(shown).not.toContain("LINEONE1");
+  expect(shown).not.toContain("LINETWO2");
+});
+
+test("a margin ending past a secret that shrank starts the tail where the margin's end moved to", () => {
+  // a 30-character secret before character 8,192 shrinks to `[redacted]`, 20 shorter: the margin ends 20
+  // characters earlier in what is shown, right where the `t` start. Counted at the secret's own width, it
+  // would end 20 characters late
+  const secret = "q7Zr2mK9vX-preview-secret-valu";
+  expect(secret).toHaveLength(30);
+  const text = `${"h".repeat(100)}${secret}${"h".repeat(8_062)}${"t".repeat(800)}`;
+  expect(text.indexOf("t".repeat(800))).toBe(8_192);
+  expect(v2Tail([text], [secret], true)).toBe("t".repeat(800));
+});
+
+test("a margin ending past the newlines a read without its own gets counts them", () => {
+  // 82 entries of 100 `h`, then 800 `t`: the margin's 8,192 characters end 92 into the 82nd entry, with 81
+  // newlines shown before it
+  const entries = [
+    ...Array.from({ length: 82 }, () => "h".repeat(100)),
+    "t".repeat(800),
+  ];
+  expect(v2Tail(entries, [], true)).toBe(
+    `${"h".repeat(8)}\n${"t".repeat(800)}`,
+  );
+});
+
+test("a margin ending exactly at a secret's end starts the tail after its [redacted]", () => {
+  const secret = "q7Zr2mK9vX-preview-secret-valu";
+  const text = `${"h".repeat(8_162)}${secret}${"t".repeat(800)}`;
+  expect(text.indexOf("t".repeat(800))).toBe(8_192);
+  expect(v2Tail([text], [secret], true)).toBe("t".repeat(800));
+});
+
+test("two secrets in one read are both redacted, each matched by both joins", () => {
+  // each secret is in a line of its own, so both joins match it: the same span twice, which the union
+  // makes one, or the second secret would never be reached
+  const first = "q7Zr2mK9vX-first-secret";
+  const second = "W3xY8pL0tR-second-secret";
+  expect(
+    v2Tail([`one ${first} here\n`, `two ${second} here\n`], [first, second]),
+  ).toBe("one [redacted] here\ntwo [redacted] here");
+});
+
+test("touching spans from the two joins are one [redacted], with no newline between them", () => {
+  // a two-line value sent as lines without their newline, which only the newline join matches, then a
+  // secret split across two entries, which only the join with nothing matches. Their spans touch, and the
+  // union makes them one, which covers the boundary between them; left apart, a newline goes between
+  const pem = "LINEONE1\nLINETWO2";
+  const secret = "S3cr3tV@lue-0123456789";
+  expect(
+    v2Tail(
+      ["LINEONE1", "LINETWO2", "S3cr3tV@lue", "-0123456789 ok"],
+      [pem, secret],
+    ),
+  ).toBe("[redacted] ok");
+});
+
+test("a value inside a longer one's span, from the other join, is covered by the longer span", () => {
+  // the long value matches only in the newline join (its lines are entries without their newline), and the
+  // short one inside it only in the join with nothing: the union keeps the long span's end
+  const long = "LINEONE1\nLINETWO2";
+  expect(v2Tail(["x", "LINEONE1", "LINETWO2", "y"], [long, "INEONE1LIN"])).toBe(
+    "x\n[redacted]\ny",
+  );
+});
+
+test("an uncut read longer than the window keeps the window's own margin", () => {
+  // 300 characters before the window, which then holds 8,192 `h`, a secret 20 shorter once redacted, and
+  // 1,470 `t`. The window's cut gives it a margin; without it, the tail would reach back 20 `h` into it
+  const secret = "q7Zr2mK9vX-preview-secret-valu";
+  const text = `${"p".repeat(300)}${"h".repeat(8_192)}${secret}${"t".repeat(1_470)}`;
+  expect(text.length).toBeGreaterThan(9_692);
+  expect(text.length).toBeLessThan(16_384);
+  expect(v2Tail([text], [secret], false)).toBe(
+    `[redacted]${"t".repeat(1_470)}`,
+  );
+});
+
+test("a newline-only entry at the read's edge still marks the read as carrying its own newlines", () => {
+  // the leading `\n` is trimmed out of the window, but the read carries newlines, so nothing is put between
+  expect(v2Tail(["\n", "a", "b"])).toBe("ab");
+});
+
+test("a byte margin counts a four-byte character as four", () => {
+  // 8,188 bytes and a 😀 end at 8,192: counted short, the margin ends a `y` or more later
+  expect(
+    redactedTail(`${"x".repeat(8_188)}😀${"y".repeat(1_000)}`, [], "bytes"),
+  ).toBe("y".repeat(1_000));
+  // 8,187 bytes and two 😀: the first ends at 8,191, the second holds the 8,192nd. Counted long, the margin
+  // ends after the first, and the second shows
+  expect(
+    redactedTail(`${"x".repeat(8_187)}😀😀${"y".repeat(1_000)}`, [], "bytes"),
+  ).toBe("y".repeat(1_000));
+});
+
+test("a value split across three entries is redacted whole", () => {
+  const secret = "S3cr3tV@lue-0123456789";
+  expect(v2Tail(["key=S3cr", "3tV@", "lue-0123456789 ok"], [secret])).toBe(
+    "key=[redacted] ok",
+  );
 });
