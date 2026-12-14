@@ -3584,6 +3584,24 @@ test("a 429 before a closed request neither warns nor flags: the receiver asked 
   expect((await summaryOf(webhookId)).failing).toBeUndefined();
 });
 
+test.each([408, 502])(
+  "a %i before a closed request is a give-up, unlike a 429: it warns and flags",
+  async (status) => {
+    const webhookId = await subscribe(["run.waiting"]);
+    subscriber([status]);
+    const waiting = await waitingRun("answered");
+    await dispatcher.drain();
+    expect(deliveryOf(waiting.eventId)).toMatchObject({ lastStatus: status });
+    expect((await answer(waiting.agentId, waiting.requestId)).status).toBe(200);
+    advance(HOUR);
+    await dispatcher.drain();
+    expect(warnings(waiting.runId)).toEqual([
+      `webhook ${webhookId} gave up delivering evt_${waiting.eventId} (run.waiting) after 1 attempt (its request closed); last result: status ${status}`,
+    ]);
+    expect((await summaryOf(webhookId)).failing).toBe(true);
+  },
+);
+
 test("an aged-out delivery whose last attempt got a 429 still gives up", async () => {
   const webhookId = await subscribe(["claude.Message"]);
   rateLimited("60");
@@ -3653,6 +3671,8 @@ test("a give-up whose warning can't be stored leaves the warning window as it wa
   await dispatcher.drain();
   expect(deliveryOf(id)?.status).toBe("pending");
   expect(warnings(runIdOf("unstored"))).toEqual([]);
+  // the flag rolled back with the rest of the give-up
+  expect((await summaryOf(webhookId)).failing).toBeUndefined();
   expect(logs).toContainEqual(
     expect.stringMatching(/^delivering webhooks failed: .*disk full/),
   );
@@ -3665,6 +3685,7 @@ test("a give-up whose warning can't be stored leaves the warning window as it wa
   expect(warnings(runIdOf("unstored"))).toEqual([
     `webhook ${webhookId} gave up delivering evt_${id} (claude.Message) after 1 attempt (its event aged past 6h); last result: status 503`,
   ]);
+  expect((await summaryOf(webhookId)).failing).toBe(true);
 });
 
 /** Posts a claude.Message per name and drains once, so each has one attempt behind it. */
@@ -3885,7 +3906,13 @@ test("a same-batch delivery of another type doesn't stop a drop's give-up; it on
   expect((await answer(waiting.agentId, waiting.requestId)).status).toBe(200);
   releaseQueue();
   advance(HOUR);
+  // both still wait for the one drain: the other type unsent, the request's row not yet dropped
   expect(received).toEqual(["run.waiting"]);
+  expect(deliveryOf(taken)).toMatchObject({ status: "pending", attempts: 0 });
+  expect(deliveryOf(waiting.eventId)).toMatchObject({
+    status: "pending",
+    attempts: 1,
+  });
   await dispatcher.drain();
   // one drain sent it and dropped the request: the send settled first, so it went through after
   // the request's last attempt
@@ -3983,9 +4010,12 @@ test("a refused give-up whose warning can't be stored rolls back with its row, a
   expect(deliveryOf(id)).toMatchObject({ status: "pending", attempts: 0 });
   expect((await summaryOf(webhookId)).failing).toBeUndefined();
   expect(warnings(runIdOf("refused"))).toEqual([]);
+  expect(logs).toContainEqual(
+    expect.stringMatching(/^delivering webhooks failed: .*disk full/),
+  );
 
+  // the rolled-back row kept its due time, so the next drain tries it again
   db.$client.exec("drop trigger no_warnings");
-  advance(1_000);
   await dispatcher.drain();
   expect(deliveryOf(id)).toMatchObject({ status: "failed", attempts: 1 });
   expect((await summaryOf(webhookId)).failing).toBe(true);
