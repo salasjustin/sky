@@ -2358,7 +2358,7 @@ test.each([
     expect(logs).toEqual([
       `webhook ${webhookId} evt_${waiting.eventId}: dropped after 0/30 attempts: stale: request ${waiting.requestId} is closed, not sent`,
     ]);
-    // a closed request says nothing about the receiver
+    // dropped before any attempt, so its closed request says nothing about the receiver
     expect((await summaryOf(webhookId)).failing).toBeUndefined();
     advance(HOUR);
     await dispatcher.drain();

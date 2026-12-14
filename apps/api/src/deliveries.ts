@@ -272,8 +272,8 @@ export type Dispatcher = ReturnType<typeof createDispatcher>;
  * every other pending delivery of that webhook until then without spending their attempts. Each
  * failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery past the age
  * cap, unless its event ends a run or closes a request, or a `run.waiting` whose request has closed,
- * is failed without its next attempt, whatever attempts went unanswered before it, with a `stale:`
- * error and a `dropped` line of its own.
+ * is failed without its next attempt, whatever attempts it has left, with a `stale:` error and a
+ * `dropped` line of its own.
  */
 export function createDispatcher({
   db,
@@ -685,8 +685,8 @@ export function createDispatcher({
       }),
     );
     // judged before any send, as the batch was selected; dropped after the sends, so a delivery in
-    // this batch counts as the recovery an aged-out row of its type checks for. A row that can't be
-    // judged is sent rather than stall the batch, selected first again at every tick
+    // this batch counts as the recovery a dropped row of its type checks for. A row that can't be
+    // judged is sent: left pending, it would be selected first at every tick and stall the batch
     const stale = rows.map((row) => {
       try {
         return { row, stale: staleness(row) };
@@ -699,7 +699,7 @@ export function createDispatcher({
     });
     // every send settles before the drops and before the batch ends, so a throw can neither skip the
     // drops nor free the drain while the batch's other sends are in flight; the first throw is still
-    // thrown, after both, for the drain to log and stop on as before
+    // thrown, after both, for the drain to log and stop on
     const thrown: unknown[] = [];
     await Promise.all(
       stale
