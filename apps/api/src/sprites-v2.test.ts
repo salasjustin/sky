@@ -643,3 +643,39 @@ test("a v2 service's log is its log lines joined, one per line; an error event u
     "reading the log of web failed: vm_not_running: stopped",
   );
 });
+
+test("a v2 runtime read that fails with anything but a 404 throws, rather than reading as no such service", async () => {
+  wire.sprites.add(v2);
+  server.use(
+    http.get(`${SERVICES}/web`, () =>
+      HttpResponse.json({ error: { code: "internal" } }, { status: 500 }),
+    ),
+  );
+  await expect(v2ServiceRuntime(opsFor(), v2, "web", never)).rejects.toThrow(
+    "failed with status 500",
+  );
+});
+
+test.each([
+  ["runtime", `${SERVICES}/web`, v2ServiceRuntime],
+  ["log", `${SERVICES}/web/logs`, v2ServiceLogs],
+] as const)(
+  "a failed v2 %s read keeps no fragment of a known value its 300-character cut would split",
+  async (_, url, read) => {
+    wire.sprites.add(v2);
+    const secret = "q7Zr2mK9vX-preview-secret-value";
+    const head = "x".repeat(290);
+    server.use(
+      http.get(
+        url,
+        () => new HttpResponse(`${head}${secret} failed`, { status: 503 }),
+      ),
+    );
+    const err = await read(opsFor(), v2, "web", never, [secret]).then(
+      () => undefined,
+      (e: unknown) => e as Error,
+    );
+    expect(err?.message).toContain("failed with status 503");
+    expect(err?.message).not.toContain(secret.slice(0, 300 - head.length));
+  },
+);

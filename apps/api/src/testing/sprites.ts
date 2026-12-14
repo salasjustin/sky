@@ -262,6 +262,8 @@ export function stubSprites() {
     serviceRuntime: undefined as
       | ((sprite: string, service: string) => Record<string, unknown>)
       | undefined,
+    /** When each service create was answered and each service read arrived, `Date.now()`, by `calls` line. */
+    serviceTimes: [] as { call: string; at: number }[],
     serviceStatus: 200,
     serviceDeleteStatus: 204,
   };
@@ -777,6 +779,10 @@ export function stubSprites() {
         const record = (await request.json()) as ServiceRecord;
         const services = wire.services.get(name) ?? new Map();
         services.set(service, record);
+        wire.serviceTimes.push({
+          call: `service-create ${name} ${service}`,
+          at: Date.now(),
+        });
         wire.services.set(name, services);
         // Sprites 2 streams back the sprite as stored (`SpriteEvent`), not the service's output
         const events =
@@ -836,6 +842,10 @@ export function stubSprites() {
       const name = String(params.name);
       const service = String(params.service);
       wire.calls.push(`service-get ${name} ${service}`);
+      wire.serviceTimes.push({
+        call: `service-get ${name} ${service}`,
+        at: Date.now(),
+      });
       const record = wire.services.get(name)?.get(service);
       if (!record) {
         return HttpResponse.json(

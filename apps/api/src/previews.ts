@@ -26,7 +26,7 @@ import {
   WITH_PACKAGE_MANAGERS,
   WORKTREES_DIR,
 } from "./provision.js";
-import { cut, type KnownSecrets, redact } from "./redact.js";
+import { cut, type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import type { BundleInstaller } from "./runner-bundle.js";
 import {
   CONNECTOR_NAMES,
@@ -314,10 +314,14 @@ function failureOf(
 
 /**
  * The last `OUTPUT_TAIL` characters of `output`, taken after it is redacted: a raw cut can split a secret,
- * and the fragment it leaves no longer matches `known`.
+ * and the fragment it leaves no longer matches `known`. Only the last `OUTPUT_TAIL + REDACTION_MARGIN` are
+ * redacted, so a whole service log (a v2 log read has no line limit) never holds the event loop; a secret the
+ * first cut splits leaves its fragment in the margin, which the second drops.
  */
-const redactedTail = (output: string, known: readonly string[]) =>
-  redact(output.trim(), known).slice(-OUTPUT_TAIL);
+export const redactedTail = (output: string, known: readonly string[]) =>
+  redact(output.trim().slice(-(OUTPUT_TAIL + REDACTION_MARGIN)), known).slice(
+    -OUTPUT_TAIL,
+  );
 
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
@@ -435,7 +439,7 @@ export function createPreviews({
           known,
         );
         await sleep(WATCH_MS, signal);
-        return v2ServiceRuntime(sprites, spriteName, service, signal);
+        return v2ServiceRuntime(sprites, spriteName, service, signal, known);
       },
     );
     const status = v2ServiceStatus(runtime);
@@ -445,7 +449,7 @@ export function createPreviews({
       sprites,
       spriteName,
       { op: "service-logs", known },
-      (signal) => v2ServiceLogs(sprites, spriteName, service, signal),
+      (signal) => v2ServiceLogs(sprites, spriteName, service, signal, known),
     ).catch(() => "");
     const reason =
       typeof runtime?.error === "string" && runtime.error
@@ -632,7 +636,8 @@ export function createPreviews({
             op: "preview-build",
             cwd: s.worktree,
             log: `${dir}/build.log`,
-            tailBytes: OUTPUT_TAIL,
+            // redacted, then cut to its last OUTPUT_TAIL, below
+            tailBytes: OUTPUT_TAIL + REDACTION_MARGIN,
             timeoutMs: buildCapMs,
             known: s.known,
             // a stop drops the exec's connection, as the cap does
@@ -649,7 +654,7 @@ export function createPreviews({
     }
     if (out === undefined) return;
     if (out.exitCode !== 0) {
-      const tail = redact(out.tail.trim(), s.known);
+      const tail = redactedTail(out.tail, s.known);
       throw new CommandFailed(
         `the build exited ${out.exitCode}${tail ? `: ${tail}` : ""}`,
       );
@@ -672,6 +677,7 @@ export function createPreviews({
             s.spriteName,
             PREVIEW_APP_SERVICE,
             signal,
+            s.known,
           );
         }
         const stream = await clientFor(sprites, s.spriteName)

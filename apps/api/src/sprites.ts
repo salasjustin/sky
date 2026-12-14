@@ -395,12 +395,14 @@ export async function putV2Service(
  * A v2 service's `runtime` as `GET …/services/{service}` reports it; `undefined` when the sprite has no
  * such service. The spec says what it carries (whether it is running, its process, its last `error`)
  * but leaves its fields unnamed, so the runtime stays untyped and `v2ServiceStatus` reads what it can.
+ * `known`, with the server's secrets, is kept out of a failed read's error.
  */
 export async function v2ServiceRuntime(
   ops: SpriteOps,
   name: string,
   service: string,
   signal: AbortSignal,
+  known: readonly string[] = [],
 ): Promise<Record<string, unknown> | undefined> {
   let res: Response;
   try {
@@ -408,6 +410,7 @@ export async function v2ServiceRuntime(
       path: v2ServicePath(service),
       method: "GET",
       signal,
+      known: [...ops.secrets.values(), ...known],
     });
   } catch (err) {
     if (isNotFound(err)) return undefined;
@@ -435,17 +438,22 @@ export function v2ServiceStatus(
   return typeof status === "string" ? status : "unknown";
 }
 
-/** The output a v2 service's log holds, line by line: no follow, so the answer is what is buffered. */
+/**
+ * The output a v2 service's log holds, line by line: no follow, so the answer is what is buffered. `known`,
+ * with the server's secrets, is kept out of a failed read's error.
+ */
 export async function v2ServiceLogs(
   ops: SpriteOps,
   name: string,
   service: string,
   signal: AbortSignal,
+  known: readonly string[] = [],
 ): Promise<string> {
   const res = await v2Request(clientFor(ops, name), name, {
     path: `${v2ServicePath(service)}/logs`,
     method: "GET",
     signal,
+    known: [...ops.secrets.values(), ...known],
   });
   return (await v2Events(res, `reading the log of ${service}`))
     .filter((e) => e.type === "log" && typeof e.data === "string")
