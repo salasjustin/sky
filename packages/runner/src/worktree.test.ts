@@ -1506,10 +1506,10 @@ test("a path that climbs out of the gitdir with `..` is never the agent's, into 
   });
   const gitDir = gitDirOf(path);
   expect(realpathSync(join(gitDir, "..", "agt_2"))).toBe(gitDirOf(other));
+  expect(await lockInside(gitDir, `${gitDir}/../agt_2/index.lock`)).toBe(false);
   expect(
     await lockInside(gitDir, join(gitDir, "..", "..", "config.lock")),
   ).toBe(false);
-  expect(await lockInside(gitDir, `${gitDir}/../agt_2/index.lock`)).toBe(false);
 });
 
 test("a relative path is never the agent's, and a refusal naming one says Sky can't place it", async () => {
