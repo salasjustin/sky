@@ -357,12 +357,12 @@ export const V2_LOG_READ_MAX = 1_048_576;
 /**
  * How much output a v2 log read must hold, in characters of its `log` entries joined, for the read to be
  * taken as cut even when Sky's own `V2_LOG_READ_MAX` didn't cut it. That is the unit a preview's margin is
- * counted in, so a read taken as cut always holds more than its margin and still shows output. The sprite
- * keeps a window of its newest events and drops the oldest with no signal at all: on the sprite-local
- * socket the window measured about 195-200 KB, with `truncated` false on every event and no header or body
- * key saying so. The window drops only what it couldn't hold, so a read that holds less output than the
- * window had nothing before it: one under this floor is taken as whole, and at or past it Sky assumes the
- * drop happened and the read's head may be the back half of a secret. The floor is an assumption about the
+ * counted in, so a read the floor takes as cut holds at least twice its margin of output. The sprite keeps
+ * a window of its newest events and drops the oldest with no signal at all: on the sprite-local socket the
+ * window measured about 195-200 KB, with `truncated` false on every event and no header or body key saying
+ * so. The window drops only what it couldn't hold, so a reply shorter than the window had nothing before
+ * it. A read with less output than this floor is taken as whole, and at or past it Sky assumes the drop
+ * happened and the read's head may be the back half of a secret. The floor is an assumption about the
  * org-level stream's window, which is unmeasured (SKY-348): 16,384 characters (twice `REDACTION_MARGIN`)
  * sits about 12 times under the sprite-local window, so a smaller org-level window still clears it. If
  * SKY-348 measures a window at or under this floor, the floor moves down with it. Counting output, not the

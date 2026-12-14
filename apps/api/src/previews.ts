@@ -67,7 +67,7 @@ const WATCH = `${WATCH_MS / 1000}s`;
 const OUTPUT_TAIL = 1500;
 // the most of a v2 runtime's `error` a failed start's detail carries, in front of the log's tail. With the
 // error at this cap and its truncation marker, the detail is at most about 1,860 of its 2,000 characters;
-// uncapped, an error past about 340 characters would push the newest output, the part an operator reads
+// uncapped, an error past about 360 characters would push the newest output, the part an operator reads
 // first, off the end of the detail
 const V2_ERROR_MAX = 200;
 
@@ -511,9 +511,9 @@ function charsCoveringBytes(text: string, bytes: number): number {
  * When the output was cut, a secret the cut split leaves its fragment in a margin at the front, and the
  * tail must not start before the margin's end. When the window cut it, the margin is the window's first
  * `REDACTION_MARGIN` characters. When it was cut before Sky read it (`priorCut`), the margin is counted in
- * that cut's own unit: the characters that hold its first `REDACTION_MARGIN` bytes, or the read's first
- * `LOG_MARGIN_ENTRIES` entries, where the read measured them; either is counted after the output's leading
- * whitespace. (A Sprites 2 log read, whose margin is in characters, goes through `redactedV2Tail`.)
+ * that cut's own unit: the characters that hold the first `REDACTION_MARGIN` bytes after the output's
+ * leading whitespace, or the read's first `LOG_MARGIN_ENTRIES` entries, where the read measured them. (A
+ * Sprites 2 log read, whose margin is in characters, goes through `redactedV2Tail`.)
  * Redaction moves that end: secrets inside the margin shrink it, or grow it when a value is shorter
  * than `[redacted]`. Secrets after the margin shrink the window, which can pull a tail taken from the end
  * back into the margin. So the window is redacted once, the margin's end is mapped through that same

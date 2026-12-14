@@ -234,7 +234,7 @@ function stepSpans(out: string, step: string | RegExp): [number, number][] {
 /**
  * The spans of `text` that `redact` replaces, in `text`'s own offsets: each match of each step, mapped back
  * through the replacements the steps before it made (a match over an earlier `[redacted]` covers all of
- * what that one replaced), then sorted and merged where they overlap or touch.
+ * what that one replaced), in order and merged where they overlap or touch.
  */
 export function redactSpans(
   text: string,
