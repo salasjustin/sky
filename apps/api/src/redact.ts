@@ -1,7 +1,8 @@
 import { EVENT_TEXT_MAX, truncationMarker } from "@sky/shared";
 import type { Config } from "./config.js";
 
-const REDACTED = "[redacted]";
+/** What `redact` puts in place of each match. */
+export const REDACTED = "[redacted]";
 
 // shorter values would shred ordinary text wherever they happen to occur
 const MIN_KNOWN_LENGTH = 8;
@@ -182,18 +183,141 @@ export function escapedForms(secret: string): string[] {
   return [...forms];
 }
 
+/**
+ * What `redact`, `redactAt` and `redactSpans` replace, in order: each known value and its escaped forms,
+ * longest value first, then the token patterns. Longest first so that a value inside another (a password
+ * inside a `DATABASE_URL`) can't break up the longer one before it is matched. Exported for the tests that
+ * pin these steps and check `redactAt`'s offsets against an independent mapping.
+ */
+export function* redactionSteps(
+  known: readonly string[],
+): Generator<string | RegExp> {
+  for (const secret of [...known].sort((a, b) => b.length - a.length)) {
+    if (!secret) continue;
+    yield secret;
+    yield* escapedForms(secret);
+  }
+  yield* tokenPatterns;
+}
+
 /** Scrubs credential-shaped strings and every `known` value from text bound for storage, an API response or a log. */
 export function redact(text: string, known: readonly string[]): string {
   let out = text;
-  for (const secret of known) {
-    if (!secret) continue;
-    out = out.split(secret).join(REDACTED);
-    for (const form of escapedForms(secret)) {
-      out = out.split(form).join(REDACTED);
-    }
+  for (const step of redactionSteps(known)) {
+    out =
+      typeof step === "string"
+        ? out.split(step).join(REDACTED)
+        : out.replace(step, REDACTED);
   }
-  for (const pattern of tokenPatterns) out = out.replace(pattern, REDACTED);
   return out;
+}
+
+// the matches one of `redactionSteps` makes in `out`, left to right and without overlap, as `split` and a
+// global `replace` find them
+function stepSpans(out: string, step: string | RegExp): [number, number][] {
+  const spans: [number, number][] = [];
+  if (typeof step === "string") {
+    for (
+      let i = out.indexOf(step);
+      i >= 0;
+      i = out.indexOf(step, i + step.length)
+    ) {
+      spans.push([i, i + step.length]);
+    }
+  } else {
+    for (const m of out.matchAll(step))
+      spans.push([m.index, m.index + m[0].length]);
+  }
+  return spans;
+}
+
+/**
+ * The spans of `text` that `redact` replaces, in `text`'s own offsets: each match of each step, mapped back
+ * through the replacements the steps before it made (a match over an earlier `[redacted]` covers all of
+ * what that one replaced), in order and merged where they overlap or touch.
+ */
+export function redactSpans(
+  text: string,
+  known: readonly string[],
+): [number, number][] {
+  let out = text;
+  // for each character of `out`, the span of `text` it stands for: one character, or a replaced span
+  let from = Array.from({ length: text.length }, (_, i) => i);
+  let to = from.map((i) => i + 1);
+  let marked = from.map(() => false);
+  for (const step of redactionSteps(known)) {
+    const spans = stepSpans(out, step);
+    if (spans.length === 0) continue;
+    const nextFrom: number[] = [];
+    const nextTo: number[] = [];
+    const nextMarked: boolean[] = [];
+    const parts: string[] = [];
+    let i = 0;
+    for (const [start, end] of spans) {
+      parts.push(out.slice(i, start), REDACTED);
+      nextFrom.push(...from.slice(i, start));
+      nextTo.push(...to.slice(i, start));
+      nextMarked.push(...marked.slice(i, start));
+      const lo = Math.min(...from.slice(start, end));
+      const hi = Math.max(...to.slice(start, end));
+      for (let k = 0; k < REDACTED.length; k++) {
+        nextFrom.push(lo);
+        nextTo.push(hi);
+        nextMarked.push(true);
+      }
+      i = end;
+    }
+    parts.push(out.slice(i));
+    nextFrom.push(...from.slice(i));
+    nextTo.push(...to.slice(i));
+    nextMarked.push(...marked.slice(i));
+    out = parts.join("");
+    from = nextFrom;
+    to = nextTo;
+    marked = nextMarked;
+  }
+  const spans: [number, number][] = [];
+  for (let k = 0; k < out.length; k++) {
+    if (!marked[k]) continue;
+    const span: [number, number] = [from[k] ?? 0, to[k] ?? 0];
+    const last = spans.at(-1);
+    if (last && span[0] <= last[1]) last[1] = Math.max(last[1], span[1]);
+    else spans.push(span);
+  }
+  return spans;
+}
+
+/**
+ * `redact`, also reporting where offset `at` of `text` lands in the result: shifted by every replacement
+ * that ends at or before it, and at the start of the `[redacted]` that replaced a match covering it.
+ */
+export function redactAt(
+  text: string,
+  known: readonly string[],
+  at: number,
+): { text: string; at: number } {
+  let out = text;
+  let pos = at;
+  for (const step of redactionSteps(known)) {
+    const spans = stepSpans(out, step);
+    if (spans.length === 0) continue;
+    let shift = 0;
+    let covered: number | undefined;
+    for (const [start, end] of spans) {
+      if (start >= pos) break;
+      if (end > pos) {
+        covered = start + shift;
+        break;
+      }
+      shift += REDACTED.length - (end - start);
+    }
+    pos = covered ?? pos + shift;
+    out =
+      typeof step === "string"
+        ? out.split(step).join(REDACTED)
+        : out.replace(step, REDACTED);
+  }
+  return { text: out, at: pos };
 }
 
 /**

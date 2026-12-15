@@ -897,7 +897,11 @@ export function agentRoutes(
       try {
         await previews.stopForAgent(id, agent.envId);
       } catch (err) {
-        log(`stopping the preview of ${id} failed: ${err}`);
+        log(
+          redact(`stopping the preview of ${id} failed: ${err}`, [
+            ...c.var.secrets.values(),
+          ]),
+        );
         return apiError(
           c,
           502,
@@ -933,7 +937,11 @@ export function agentRoutes(
             c.req.valid("json"),
           );
         } catch (err) {
-          log(`starting the preview of ${id} failed: ${err}`);
+          log(
+            redact(`starting the preview of ${id} failed: ${err}`, [
+              ...c.var.secrets.values(),
+            ]),
+          );
           return apiError(
             c,
             502,
@@ -948,13 +956,6 @@ export function agentRoutes(
             return archived(c);
           case "not_ready":
             return refuseEnv(c, "not_ready");
-          case "v2_unsupported":
-            return apiError(
-              c,
-              400,
-              "preview_unsupported_on_sprites_v2",
-              "previews aren't available on a Sprites 2 environment yet; the beta's service API differs from Sprites 1's. Use a sprites: v1 environment to preview",
-            );
           case "no_worktree":
             return apiError(
               c,
@@ -1005,7 +1006,11 @@ export function agentRoutes(
       try {
         stopped = await previews.stop(id, c.var.principal);
       } catch (err) {
-        log(`stopping the preview of ${id} failed: ${err}`);
+        log(
+          redact(`stopping the preview of ${id} failed: ${err}`, [
+            ...c.var.secrets.values(),
+          ]),
+        );
         return apiError(
           c,
           502,

@@ -7,7 +7,7 @@ import {
 } from "@fly/sprites";
 import type { SpritesVersion } from "@sky/shared";
 import type { Leases } from "./leases.js";
-import { type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
+import { cut, type KnownSecrets, REDACTION_MARGIN, redact } from "./redact.js";
 import type { SpriteHealth } from "./sprite-health.js";
 
 /**
@@ -235,11 +235,14 @@ async function v2Request(
     method = "POST",
     body,
     signal,
+    known = [],
   }: {
     path: string;
     method?: string;
     body?: unknown;
     signal?: AbortSignal;
+    /** Values the error's copy of the answer must not carry, as a body can echo what was sent. */
+    known?: readonly string[];
   },
 ): Promise<Response> {
   const res = await fetch(
@@ -255,9 +258,13 @@ async function v2Request(
     },
   );
   if (!res.ok) {
-    const detail = await res.text().catch(() => "");
+    // redacted before it is cut: a cut through a secret leaves a fragment redaction no longer matches
+    const detail = redact(await res.text().catch(() => ""), known).slice(
+      0,
+      300,
+    );
     throw new APIError(
-      `sprites ${method} ${path || "/"} failed with status ${res.status}${detail ? `: ${detail.slice(0, 300)}` : ""}`,
+      `sprites ${method} ${path || "/"} failed with status ${res.status}${detail ? `: ${detail}` : ""}`,
       { statusCode: res.status },
     );
   }
@@ -326,6 +333,253 @@ export function endKeepAwake(
       await res.body?.cancel().catch(() => {});
     }),
   );
+}
+
+/**
+ * A service as Sprites 2 takes it, at `PUT /v1/sprites/{name}/services/{service}` (`ServiceDefinition`
+ * in the beta-2026-12-01 spec): the fields Sky sends, and `endpoint`, which no service Sky creates sets.
+ * The SDK's `createService` sends Sprites 1's body (`cmd`, `args`, `dir`, `http_port`), which Sprites 2
+ * doesn't take, so a v2 service goes out through `v2Request` instead.
+ */
+export type V2ServiceDefinition = {
+  process?: { argv?: string[]; cwd?: string; env?: Record<string, string> };
+  endpoint?: { port: number; protocol: "http" | "tcp" };
+  needs?: string[];
+};
+
+/**
+ * How much of a v2 service log's NDJSON is read, from its end, in characters (1 MiB only for ASCII). The
+ * spec gives the logs route only `follow` and `timeout_ms`, so Sky sends no line limit, and an app's
+ * retained log can be any size: the reader keeps the last `V2_LOG_READ_MAX` characters itself.
+ */
+export const V2_LOG_READ_MAX = 1_048_576;
+
+/**
+ * How much output a v2 log read must hold, in characters of its `log` entries joined, its leading and
+ * trailing whitespace left out, for the read to be taken as cut even when Sky's own `V2_LOG_READ_MAX`
+ * didn't cut it. A preview's margin is counted in the same characters of the same trimmed text, so a read
+ * the floor takes as cut holds at least twice its margin of output. The sprite keeps a window of its newest
+ * events and drops the oldest with no signal at all: on the sprite-local socket the
+ * window measured about 195-200 KB, with `truncated` false on every event and no header or body key saying
+ * so. The window drops only what it couldn't hold, so a reply shorter than the window had nothing before
+ * it. A read with less output than this floor is taken as whole, and at or past it Sky assumes the drop
+ * happened and the read's head may be the back half of a secret. The floor is an assumption about the
+ * org-level stream's window, which is unmeasured (SKY-348): 16,384 characters (twice `REDACTION_MARGIN`)
+ * sits about 12 times under the sprite-local window, so a smaller org-level window still clears it. If
+ * SKY-348 measures a window at or under this floor, the floor moves down with it. At today's preview window
+ * of 9,692 characters (the tail a preview shows, plus `REDACTION_MARGIN`) the floor changes nothing: a read
+ * it takes as cut holds more output than the window, so the window's own cut gives it the same margin. It
+ * starts to count only if SKY-348 moves it under that window. Counting output, not the reply, has one blind
+ * spot: a window filled by events far larger than the output they carry can hold under 16,384 characters of
+ * output and still have dropped its oldest events.
+ */
+export const V2_LOG_CUT_FLOOR = 16_384;
+
+// the last `max` characters of a body, read as a stream so at most twice that and one chunk is held, and
+// whether anything before them was cut; the first line is dropped when it was, since the cut may go through it
+async function lastLines(
+  res: Response,
+  max: number,
+): Promise<{ text: string; cut: boolean }> {
+  if (!res.body) return { text: "", cut: false };
+  const decoder = new TextDecoder();
+  let text = "";
+  let cut = false;
+  for await (const chunk of res.body) {
+    text += decoder.decode(chunk, { stream: true });
+    if (text.length > 2 * max) {
+      text = text.slice(-max);
+      cut = true;
+    }
+  }
+  text += decoder.decode();
+  if (text.length > max) {
+    text = text.slice(-max);
+    cut = true;
+  }
+  if (!cut) return { text, cut };
+  const newline = text.indexOf("\n");
+  return { text: newline < 0 ? "" : text.slice(newline + 1), cut };
+}
+
+// a reply's JSON, parsed. `JSON.parse`'s own error quotes the text around where it failed, which can be
+// part of a secret the reply echoes, so this throws a fixed message instead
+function parseReply(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${what} failed: the sprite replied with invalid JSON`);
+  }
+}
+
+/**
+ * An NDJSON body's lines, parsed; with `max`, only those in its last `max` characters, and `cut` says
+ * whether anything before them was. A line that isn't valid JSON is skipped and counted, so the rest still
+ * reads, and `ops.log` says how many were skipped and where the first was (its line in what was read and
+ * its byte offset), never what it held. Sprites 2 reports an operation that failed after its stream
+ * started as an `error` line under a 200, which throws here.
+ */
+async function v2Events(
+  ops: SpriteOps,
+  name: string,
+  res: Response,
+  what: string,
+  max?: number,
+): Promise<{ events: Record<string, unknown>[]; cut: boolean }> {
+  const { text, cut } =
+    max === undefined
+      ? { text: await res.text(), cut: false }
+      : await lastLines(res, max);
+  const events: Record<string, unknown>[] = [];
+  let skipped = 0;
+  let first: { line: number; byte: number } | undefined;
+  let byte = 0;
+  for (const [i, line] of text.split("\n").entries()) {
+    if (line.trim()) {
+      try {
+        events.push(JSON.parse(line) as Record<string, unknown>);
+      } catch {
+        skipped += 1;
+        first ??= { line: i + 1, byte };
+      }
+    }
+    byte += Buffer.byteLength(line) + 1;
+  }
+  if (first) {
+    ops.log(
+      `sprite ${name} ${what}: skipped ${skipped === 1 ? "1 line that wasn't" : `${skipped} lines that weren't`} valid JSON, the first at line ${first.line} (byte ${first.byte}) of what was read`,
+    );
+  }
+  const failed = events.find((e) => e.type === "error");
+  if (failed) {
+    const error = failed.error as { code?: string; message?: string } | null;
+    const reason = [error?.code, error?.message].filter(Boolean).join(": ");
+    throw new Error(`${what} failed: ${reason || "no reason given"}`);
+  }
+  return { events, cut };
+}
+
+const v2ServicePath = (service: string) =>
+  `/services/${encodeURIComponent(service)}`;
+
+/**
+ * Creates or replaces a service on a v2 sprite, reading the stream the PUT answers with to its end.
+ * `known` are values the definition carries (its env's secrets), kept out of a refusal's error.
+ */
+export async function putV2Service(
+  ops: SpriteOps,
+  name: string,
+  service: string,
+  definition: V2ServiceDefinition,
+  signal: AbortSignal,
+  known: readonly string[] = [],
+): Promise<void> {
+  const res = await v2Request(clientFor(ops, name), name, {
+    path: v2ServicePath(service),
+    method: "PUT",
+    body: definition,
+    signal,
+    known: [...ops.secrets.values(), ...known],
+  });
+  await v2Events(ops, name, res, `creating service ${service}`);
+}
+
+/**
+ * A v2 service's `runtime` as `GET …/services/{service}` reports it; `undefined` when the sprite has no
+ * such service. The spec says what it carries (whether it is running, its process, its last `error`)
+ * but leaves its fields unnamed, so the runtime stays untyped and `v2ServiceStatus` reads what it can.
+ * `known`, with the server's secrets, is kept out of a failed read's error.
+ */
+export async function v2ServiceRuntime(
+  ops: SpriteOps,
+  name: string,
+  service: string,
+  signal: AbortSignal,
+  known: readonly string[] = [],
+): Promise<Record<string, unknown> | undefined> {
+  let res: Response;
+  try {
+    res = await v2Request(clientFor(ops, name), name, {
+      path: v2ServicePath(service),
+      method: "GET",
+      signal,
+      known: [...ops.secrets.values(), ...known],
+    });
+  } catch (err) {
+    if (isNotFound(err)) return undefined;
+    throw err;
+  }
+  const runtime = (
+    parseReply(await res.text(), `reading service ${service}`) as {
+      data?: { runtime?: unknown };
+    } | null
+  )?.data?.runtime;
+  return runtime && typeof runtime === "object"
+    ? (runtime as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * The most of a v2 runtime's own `status` or `state` string that is passed on, before `cut` marks how much
+ * it dropped.
+ */
+export const V2_STATUS_MAX = 64;
+
+/**
+ * How a v2 service is doing, from its `runtime`: `missing` when there is no such service, `running` or
+ * `stopped` from a boolean `running`, else a `status` or `state` string, redacted by `known` and cut to
+ * `V2_STATUS_MAX` characters with `cut`'s marker, else `unknown`. The string is the sprite's and reaches the
+ * status route's body and a failed start's detail.
+ */
+export function v2ServiceStatus(
+  runtime: Record<string, unknown> | undefined,
+  known: readonly string[] = [],
+): string {
+  if (!runtime) return "missing";
+  if (typeof runtime.running === "boolean") {
+    return runtime.running ? "running" : "stopped";
+  }
+  const status = runtime.status ?? runtime.state;
+  return typeof status === "string"
+    ? cut(redact(status, known), V2_STATUS_MAX)
+    : "unknown";
+}
+
+/**
+ * The output a v2 service's log holds, one entry per `log` event, each one's `data` as the sprite sent it:
+ * an entry may be a raw chunk of output that ends mid-line, or hold several lines, so nothing is taken off
+ * it. No follow, so the answer is what is buffered, and only the events in its last `V2_LOG_READ_MAX`
+ * characters of NDJSON are parsed. `cut` says the read's head may be missing: Sky's own cap cut it, or its
+ * entries hold at least `V2_LOG_CUT_FLOOR` characters of output, past which the sprite's own unsignalled
+ * window drop is assumed. `known`, with the server's secrets, is kept out of a failed read's error.
+ */
+export async function v2ServiceLogs(
+  ops: SpriteOps,
+  name: string,
+  service: string,
+  signal: AbortSignal,
+  known: readonly string[] = [],
+): Promise<{ entries: string[]; cut: boolean }> {
+  const res = await v2Request(clientFor(ops, name), name, {
+    path: `${v2ServicePath(service)}/logs`,
+    method: "GET",
+    signal,
+    known: [...ops.secrets.values(), ...known],
+  });
+  const { events, cut } = await v2Events(
+    ops,
+    name,
+    res,
+    `reading the log of ${service}`,
+    V2_LOG_READ_MAX,
+  );
+  const entries = events
+    .filter((e) => e.type === "log" && typeof e.data === "string")
+    .map((e) => String(e.data));
+  // the floor counts the output's characters without its leading and trailing whitespace, the unit and
+  // the text a preview's margin is counted in
+  const output = entries.join("").trim().length;
+  return { entries, cut: cut || output >= V2_LOG_CUT_FLOOR };
 }
 
 export type ExecOutcome = { exitCode: number; stdout: string; stderr: string };
@@ -468,8 +722,9 @@ export const LOGGED_EXEC = [
  * Runs `argv` like `execInSprite`, but with its stdout and stderr together in `log` in the sprite,
  * so nothing of the command's own output crosses the HTTP exec, only the wrapper's keep-alive dots
  * and the exit frame: its frames carry no length, and output an intermediary re-chunks is misread
- * or rejected. On a nonzero exit, `tail` is the log's last `tailBytes` bytes, read back over the
- * filesystem API; empty when that read fails.
+ * or rejected. On a nonzero exit, `tail` is the log's last `tailBytes` bytes, and one more when the log
+ * is longer, read back as bytes and decoded; empty when that read fails. `cut` says the log was longer
+ * than `tailBytes`, so `tail` starts partway through it, and then at the first whole character.
  */
 export async function execLogged(
   ops: SpriteOps,
@@ -485,21 +740,28 @@ export async function execLogged(
     log: string;
     tailBytes: number;
   },
-): Promise<{ exitCode: number; tail: string }> {
+): Promise<{ exitCode: number; tail: string; cut: boolean }> {
+  // one byte past `tailBytes`: a tail that holds it came from a log longer than `tailBytes`
   const { exitCode } = await execInSprite(
     ops,
     name,
-    ["sh", "-c", LOGGED_EXEC, "sh", log, `${tailBytes}`, ...argv],
+    ["sh", "-c", LOGGED_EXEC, "sh", log, `${tailBytes + 1}`, ...argv],
     options,
   );
-  if (exitCode === 0) return { exitCode, tail: "" };
-  const tail = await spriteCall(
+  if (exitCode === 0) return { exitCode, tail: "", cut: false };
+  // the raw bytes, counted as `tail -c` counts them, whatever they decode to
+  const bytes = await spriteCall(
     ops,
     name,
     { op: "read-tail", known: options.known },
-    () => readSpriteText(ops, name, `${log}.tail`),
-  ).catch(() => "");
-  return { exitCode, tail };
+    (signal) => readBounded(ops, name, `${log}.tail`, tailBytes + 1, signal),
+  ).catch(() => Buffer.alloc(0));
+  const cut = bytes.length > tailBytes;
+  // a cut inside a character leaves its continuation bytes first (at most 3 in UTF-8); they are dropped,
+  // so the text starts at a whole character
+  let start = 0;
+  while (cut && start < 3 && ((bytes[start] ?? 0) & 0xc0) === 0x80) start++;
+  return { exitCode, tail: bytes.subarray(start).toString("utf8"), cut };
 }
 
 /** `CAPPED_EXEC`'s own exit when it could not make its directory or stage the files in it. */
