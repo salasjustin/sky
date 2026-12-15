@@ -3906,7 +3906,6 @@ test("a same-batch delivery of another type doesn't stop a drop's give-up; it on
   expect((await answer(waiting.agentId, waiting.requestId)).status).toBe(200);
   releaseQueue();
   advance(HOUR);
-  // both still wait for the one drain: the other type unsent, the request's row not yet dropped
   expect(received).toEqual(["run.waiting"]);
   expect(deliveryOf(taken)).toMatchObject({ status: "pending", attempts: 0 });
   expect(deliveryOf(waiting.eventId)).toMatchObject({

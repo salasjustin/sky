@@ -51,8 +51,8 @@ const MAX_RETRY_MS = 3_600_000;
 // least 4.8 h (6 h less a 72-minute hourly delay) after the event: a receiver back within 4.8 h of an
 // event still gets it, within about an hour of recovering. One down longer can lose the outage's
 // earliest events, and catches up from `GET /v1/events` instead of being woken for each of up to a
-// day of stale events. Under the day the backoff spans, so it ends a delivery before the backoff's
-// 30th attempt would.
+// day of stale events. The cap is under the day the backoff spans, so it ends a delivery before the
+// backoff's 30th attempt would.
 const MAX_AGE_MS = 6 * 3_600_000;
 // The events that end a run or close a request. Each tells a receiver the wait or the run is over:
 // late is harmless, and missing it leaves a receiver that heard `run.waiting` waiting on a request or
@@ -69,9 +69,9 @@ const NEVER_STALE: ReadonlySet<EventType> = new Set([
 // the CHECK on webhook_deliveries.last_error
 const MAX_ERROR_LENGTH = 1000;
 // A give-up's `runner.warning` goes out at most once per webhook and event type in this long; the
-// ones held back are counted into the next. A receiver rejecting one type and taking the rest gives
-// up each time a request closes, every few minutes, unflagged: the hourly warning, and the count a
-// held give-up adds to the next one, are all that report it.
+// ones held back are counted into the next. A receiver rejecting `run.waiting` and taking the rest
+// gives up each time a request closes, every few minutes, unflagged: the hourly warning, and the
+// count a held give-up adds to the next one, are all that report it.
 const WARN_WINDOW_MS = 3_600_000;
 
 /**
@@ -549,7 +549,7 @@ export function createDispatcher({
    * that drop is no give-up. The check is `!aged && row.lastStatus === 429` and nothing more: it reads
    * the row's own last status, not when the request closed against any hold, so a row whose last
    * attempt got a 503 and then sat behind another row's webhook-wide 429 hold still gives up, and
-   * flags. An aged-out drop is judged like any other drop, whatever its last status: age is checked
+   * flags. An aged-out drop ignores its last status, a 429 included: age is checked
    * before the request, so a request that closed during a hold and is judged after 6 hours is an aged
    * drop. A give-up on a `runner.warning` delivery always flags, because no warning can be sent about
    * it. Any other give-up warns the run, or, when the warning window holds it back, counts into the

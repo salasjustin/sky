@@ -201,37 +201,33 @@ const help = (io: Io) => `Usage:
       Print "<id> <format> <url> <types> [<env ids>]" per webhook; secrets
       are never printed. Once the webhook has had a delivery attempt, the
       line goes on with " | " and how its deliveries are going: FAILING
-      from a give-up until a delivery of any type succeeds. A delivery
-      gives up after its 30th attempt, at once when the server refuses
-      the URL or its address, or when it is dropped (more than 6 hours
-      after its event, or once its run.waiting request closed when its
-      own last attempt didn't get a 429) with a failed attempt behind it
-      and nothing of its type delivered since its last attempt;
-      run.resumed, run.withdrawn, run.finished, run.stopped and
-      run.failed are never dropped for age. A run.waiting delivery whose
-      own last attempt got a 429 is not given up when its request closes
-      before its 30th attempt. A short Retry-After can reach that 30th
-      attempt first, and that give-up always sets FAILING; and once its
-      event is more than 6 hours old it is dropped as aged, which gives
-      up unless its type was delivered since its last attempt. A 429 that
-      arrives after the 30-second timeout is recorded as a timeout, not a
-      429. A give-up on a
-      runner.warning delivery always sets FAILING, as no warning can be
-      sent about it; any other drop's give-up sets it only when nothing
-      of any type was delivered since that attempt, so a delivery of
-      another type between that attempt and the drop leaves FAILING off.
-      A give-up warns its run with a runner.warning naming the type, at
-      most once an hour per webhook and type; one held back warns no
-      run, and the next warning counts it. Then the newest attempt's
-      status or error kind and its attempt number, whether or not its
-      delivery was since dropped, and how many deliveries failed in a row
-      when there are any, such as
+      when it is set, then the newest attempt's status or error kind and
+      its attempt number, whether or not its delivery was since dropped,
+      and how many deliveries failed in a row when there are any, such as
       "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
-      failed in a row". FAILING can sit beside a last 2xx with no count
-      after a runner.warning drop's give-up, which sets it even when
-      another type went through since, as no warning can be sent about
-      it. That part is for reading; a script reads lastAttempt,
-      failedStreak and failing from --json.
+      failed in a row". That part is for reading; a script reads
+      lastAttempt, failedStreak and failing from --json. FAILING is set by
+      a give-up and stays until a delivery of any type succeeds. A
+      delivery gives up after its 30th attempt, at once when the server
+      refuses the URL or its address, or when it is dropped with a failed
+      attempt behind it and nothing of its type delivered since that
+      attempt. A delivery is dropped more than 6 hours after its event,
+      except run.resumed, run.withdrawn, run.finished, run.stopped and
+      run.failed, and a run.waiting one also once its request closes. That
+      close is no give-up when the delivery's last attempt got a 429, as
+      the receiver asked for time. The exemption covers the close only: a
+      short Retry-After can still reach the 30th attempt, and a drop for
+      age ignores the 429. A 429 that arrives after the 30-second timeout
+      is recorded as a timeout, so it gets no exemption. The 30th-attempt
+      and refused give-ups always set FAILING, as does a runner.warning
+      give-up, since no warning can be sent about it. Any other drop's
+      give-up sets it only when nothing of any type was delivered since
+      its last attempt, so a delivery of another type in between leaves
+      FAILING off. So FAILING beside a last 2xx and no count means a
+      runner.warning delivery was dropped and given up after another type
+      went through. A give-up warns its run with a runner.warning naming
+      the type, at most once an hour per webhook and type; one held back
+      warns no run, and the next warning counts it.
   sky webhook deliveries <id> [--limit=<1-100>] [--cursor=<cursor>]
       [options]
       Print "<created> <status> <event type> <run> attempts <n> [last
