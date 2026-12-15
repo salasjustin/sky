@@ -6,10 +6,12 @@ import {
   type AutoApprove,
   apiKeyCredential,
   type BaseProfile,
-  CODEX_GATEWAY_SECRET,
+  CODEX_API_KEY_AUTH,
+  CODEX_OPENAI_API_KEY_SECRET,
   type DrainStatus,
   EnvironmentId,
   FX_CREDENTIAL_SECRETS,
+  FX_GATEWAY_SECRET,
   FX_GOOGLE_AUTH_SECRET,
   GEMINI_API_SECRET,
   GEMINI_KEY_CREDENTIAL,
@@ -75,6 +77,10 @@ import {
   resolvePoolAuth,
 } from "./claude-pool.js";
 import type { UsageProbe } from "./claude-usage.js";
+import {
+  CodexAccountError,
+  type CodexAccountService,
+} from "./codex-accounts.js";
 import type { Config } from "./config.js";
 import { open, runLaunchAad, seal } from "./crypto.js";
 import { mintId } from "./ids.js";
@@ -111,11 +117,12 @@ import {
   AGY_UNAVAILABLE,
   CLAUDE_UNAVAILABLE,
   CODEX_UNAVAILABLE,
+  codexDirectAccessMessage,
+  crossCodexAuthPrompt,
   crossRuntimePrompt,
   effectiveRuntime,
   FX_UNAVAILABLE,
   RUNTIME_VARIABLE,
-  runtimeName,
   withSwitch,
 } from "./runtime.js";
 import {
@@ -371,7 +378,7 @@ const claudeEnv = (auth: ClaudeAuth): [string, string][] =>
 /** A launch refused for want of memory on its sprite; its message is the run's error. */
 class LowMemoryError extends Error {}
 
-/** A Codex, fx or agy launch refused before any sprite work (no gateway key) or by a failed install; its message is the run's error. */
+/** A Codex, fx or agy launch refused before any sprite work (missing runtime credentials) or by a failed install; its message is the run's error. */
 class CodexLaunchError extends Error {}
 
 /**
@@ -613,6 +620,8 @@ type Deps = {
   secrets: KnownSecrets;
   /** Keeps pool subscriptions' usage fresh. */
   usage: UsageProbe;
+  /** Control-plane manager for named ChatGPT Codex subscriptions. */
+  codexAccounts: CodexAccountService;
   sprites: SpriteOps;
   ensureBundle: BundleInstaller;
   log: (line: string) => void;
@@ -771,6 +780,7 @@ export function createLauncher({
   config,
   secrets,
   usage,
+  codexAccounts,
   sprites,
   ensureBundle,
   log,
@@ -1144,12 +1154,13 @@ export function createLauncher({
       .where(eq(environments.id, envId))
       .get();
 
-  /** The name, stored runtime, refresh script and memory limit of the launch's environment. */
+  /** The name, stored runtime, Codex auth selection, refresh script and memory limit of the launch's environment. */
   function envOf(envId: EnvironmentId) {
     const row = db
       .select({
         name: environments.name,
         runtime: environments.runtime,
+        codexAccount: environments.codexAccount,
         refresh: environments.refresh,
         memoryMb: environments.memoryMb,
       })
@@ -1177,19 +1188,22 @@ export function createLauncher({
 
   /**
    * The session the launch resumes and the prompt it gets: as the launch says, unless the agent's
-   * session ran on the other runtime, which can't resume it. Then a fresh session on the agent's
-   * branch, told so at the top of its prompt with the last run's summary.
+   * session ran on another runtime, or (for Codex) another account or provider, which can't resume
+   * it. Then a fresh session on the agent's branch, told so at the top of its prompt with the last
+   * run's summary.
    */
   function sessionFor(
     launch: Launch,
     runtime: Runtime,
     unrecordedRuntime: Runtime,
+    codexAuth: string | null,
   ): { sessionId: string | null; prompt: string } {
     const same = { sessionId: launch.sessionId, prompt: launch.prompt };
     if (!launch.sessionId) return same;
     const agent = db
       .select({
         sessionRuntime: agents.sessionRuntime,
+        sessionCodexAuth: agents.sessionCodexAuth,
         branch: agents.branch,
         remoteBranch: agents.remoteBranch,
       })
@@ -1199,32 +1213,54 @@ export function createLauncher({
     if (!agent) return same;
     // a session from before runtimes were recorded ran on what this launch picks with no runtime stored
     const from = agent.sessionRuntime ?? unrecordedRuntime;
-    if (from === runtime) return same;
-    const last = db
-      .select({ summary: runs.summary })
-      .from(runs)
-      .where(
-        and(
-          eq(runs.agentId, launch.agentId),
-          ne(runs.id, launch.runId),
-          isNotNull(runs.summary),
-        ),
-      )
-      .orderBy(desc(runs.createdAt), desc(sql`${runs}.rowid`))
-      .get();
-    log(
-      `launching ${launch.runId}: the agent's session ran on ${from}, not ${runtime}; starting a fresh session`,
-    );
-    return {
-      sessionId: null,
-      prompt: crossRuntimePrompt({
-        prompt: launch.prompt,
-        from,
-        to: runtime,
-        branch: agent.remoteBranch ?? agent.branch,
-        summary: last?.summary ?? null,
-      }),
-    };
+    const lastSummary = () =>
+      db
+        .select({ summary: runs.summary })
+        .from(runs)
+        .where(
+          and(
+            eq(runs.agentId, launch.agentId),
+            ne(runs.id, launch.runId),
+            isNotNull(runs.summary),
+          ),
+        )
+        .orderBy(desc(runs.createdAt), desc(sql`${runs}.rowid`))
+        .get()?.summary ?? null;
+    if (from !== runtime) {
+      log(
+        `launching ${launch.runId}: the agent's session ran on ${from}, not ${runtime}; starting a fresh session`,
+      );
+      return {
+        sessionId: null,
+        prompt: crossRuntimePrompt({
+          prompt: launch.prompt,
+          from,
+          to: runtime,
+          branch: agent.remoteBranch ?? agent.branch,
+          summary: lastSummary(),
+        }),
+      };
+    }
+    if (runtime === "codex" && codexAuth !== null) {
+      // a Codex session recorded before direct auth existed ran under legacy gateway
+      const prevAuth = agent.sessionCodexAuth ?? "gateway";
+      if (prevAuth !== codexAuth) {
+        log(
+          `launching ${launch.runId}: the agent's Codex thread ran under ${prevAuth}, not ${codexAuth}; starting a fresh thread`,
+        );
+        return {
+          sessionId: null,
+          prompt: crossCodexAuthPrompt({
+            prompt: launch.prompt,
+            from: prevAuth,
+            to: codexAuth,
+            branch: agent.remoteBranch ?? agent.branch,
+            summary: lastSummary(),
+          }),
+        };
+      }
+    }
+    return same;
   }
 
   async function run(launch: Launch, agentToken: string): Promise<void> {
@@ -1258,21 +1294,82 @@ export function createLauncher({
     const runtime = effectiveRuntime(env.runtime, runtimeVariable);
     db.update(runs).set({ runtime }).where(eq(runs.id, launch.runId)).run();
     // before any sprite work: a launch with no usable credential fails at once, not after a dead run.
-    // A Codex or fx run's model calls carry the gateway key, and an agy run's its own credential; none uses a Claude one
+    // Codex uses native OpenAI only (a named ChatGPT subscription or explicit opt-in api-key),
+    // fx uses Google or Vercel AI Gateway, and agy uses its own credential; none uses a Claude one.
     let auth: ClaudeAuth | undefined;
-    if (runtime === "codex" || runtime === "fx") {
-      const name = runtimeName(runtime);
-      // fx runs on Google AI Ultra, a Gemini key or the gateway key; Codex only on the gateway key
-      let credentials: readonly string[] =
-        runtime === "fx" ? FX_CREDENTIAL_SECRETS : [CODEX_GATEWAY_SECRET];
+    let codexAuth: string | null = null;
+    let codexLaunchEnv: [string, string][] = [];
+    if (runtime === "codex") {
+      const model =
+        envVars.get("SKY_CODEX_MODEL") ?? envSecrets.get("SKY_CODEX_MODEL");
+      if (model && !/^gpt-[a-z0-9][a-z0-9._-]{0,194}$/.test(model)) {
+        throw new CodexLaunchError(
+          `${CODEX_UNAVAILABLE} SKY_CODEX_MODEL needs a native GPT model id. Clear the old gateway override or select fx for Vercel AI Gateway.`,
+        );
+      }
+      const selected = env.codexAccount;
+      if (selected === null) {
+        const hasGateway =
+          envSecrets.has(FX_GATEWAY_SECRET) || envVars.has(FX_GATEWAY_SECRET);
+        throw new CodexLaunchError(
+          withSwitch(
+            `${CODEX_UNAVAILABLE} ${codexDirectAccessMessage(env.name, hasGateway)}`,
+            env.name,
+            "claude-code",
+          ),
+        );
+      }
+      if (selected === CODEX_API_KEY_AUTH) {
+        // Explicit opt-in API key must come from the admin-managed env secret, never from run envVars
+        if (!envSecrets.has(CODEX_OPENAI_API_KEY_SECRET)) {
+          throw new CodexLaunchError(
+            withSwitch(
+              `${CODEX_UNAVAILABLE} this environment selects Codex api-key mode but has no ${CODEX_OPENAI_API_KEY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_OPENAI_API_KEY_SECRET} (distinct from project OPENAI_API_KEY and Vercel ${FX_GATEWAY_SECRET})`,
+              env.name,
+              "claude-code",
+            ),
+          );
+        }
+        codexAuth = CODEX_API_KEY_AUTH;
+        codexLaunchEnv = [
+          ["SKY_CODEX_AUTH", "api-key"],
+          ["SKY_CODEX_OPENAI_BASE_URL", config.codexOpenaiBaseUrl],
+        ];
+      } else {
+        try {
+          // Verify and proactively refresh (serialized) in the control plane before any sprite work;
+          // no token is written into the sprite's env file — the runner fetches ephemeral auth over /internal
+          await codexAccounts.issueForRun(selected);
+        } catch (err) {
+          if (err instanceof CodexAccountError) {
+            throw new CodexLaunchError(
+              withSwitch(
+                `${CODEX_UNAVAILABLE} ${err.message}`,
+                env.name,
+                "claude-code",
+              ),
+            );
+          }
+          throw err;
+        }
+        codexAuth = `chatgpt:${selected}`;
+        codexLaunchEnv = [
+          ["SKY_CODEX_AUTH", "chatgpt"],
+          ["SKY_CODEX_ACCOUNT", selected],
+          ["SKY_CODEX_CHATGPT_BASE_URL", config.codexChatgptBaseUrl],
+        ];
+      }
+      db.update(runs).set({ codexAuth }).where(eq(runs.id, launch.runId)).run();
+      log(`launching ${launch.runId}: runtime codex (${codexAuth})`);
+    } else if (runtime === "fx") {
+      // fx runs on Google AI Ultra, a Gemini key or the Vercel AI Gateway
+      let credentials: readonly string[] = FX_CREDENTIAL_SECRETS;
       // a provider the run asks for needs its own credential, which the runner would otherwise only
       // find missing after the sandbox work; a value it would refuse is refused here too
       const provider =
-        runtime === "fx"
-          ? (envVars.get("SKY_FX_PROVIDER") ??
-            envSecrets.get("SKY_FX_PROVIDER") ??
-            "")
-          : "";
+        envVars.get("SKY_FX_PROVIDER") ??
+        envSecrets.get("SKY_FX_PROVIDER") ??
+        "";
       if (provider !== "") {
         if (provider !== "google" && provider !== "gateway") {
           throw new CodexLaunchError(
@@ -1286,16 +1383,14 @@ export function createLauncher({
         credentials =
           provider === "google"
             ? [FX_GOOGLE_AUTH_SECRET, GEMINI_API_SECRET]
-            : [CODEX_GATEWAY_SECRET];
+            : [FX_GATEWAY_SECRET];
       }
       if (!credentials.some((n) => envVars.has(n) || envSecrets.has(n))) {
         throw new CodexLaunchError(
           withSwitch(
             provider !== ""
               ? `fx_unavailable: SKY_FX_PROVIDER is ${provider} but this environment has none of ${credentials.join(" or ")}; set one with sky secret set ${env.name} <name>`
-              : runtime === "fx"
-                ? `fx_unavailable: this environment runs on fx but has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${CODEX_GATEWAY_SECRET}; set one with sky secret set ${env.name} <name>`
-                : `${runtime}_unavailable: this environment runs on ${name} but has no ${CODEX_GATEWAY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_GATEWAY_SECRET}`,
+              : `fx_unavailable: this environment runs on fx but has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${FX_GATEWAY_SECRET}; set one with sky secret set ${env.name} <name>`,
             env.name,
             "claude-code",
           ),
@@ -1360,10 +1455,16 @@ export function createLauncher({
         .run();
       log(`launching ${launch.runId}: Claude credential ${auth.credential}`);
     }
+    // The runner's environment file is also visible during refresh.
+    for (const source of [envSecrets, envVars]) {
+      source.delete(CODEX_OPENAI_API_KEY_SECRET);
+      if (runtime !== "fx") source.delete(FX_GATEWAY_SECRET);
+    }
     const session = sessionFor(
       launch,
       runtime,
       effectiveRuntime(null, runtimeVariable),
+      codexAuth,
     );
     // the cgroup first, so the check below counts against its cap; a sprite that can't take it is
     // launched on uncapped, with one warning on the run
@@ -1492,6 +1593,7 @@ export function createLauncher({
             : [["SKY_REFRESH", env.refresh] as const]),
           // the runtime resolved here, over the env's secret and the run's envVars
           [RUNTIME_VARIABLE, runtime],
+          ...codexLaunchEnv,
           ...(auth ? claudeEnv(auth) : []),
           ["AGENT_TOKEN", agentToken],
         ]),
@@ -1665,10 +1767,41 @@ export function createLauncher({
         credential: runs.claudeCredential,
         agentId: runs.agentId,
         runtime: runs.runtime,
+        codexAuth: runs.codexAuth,
       })
       .from(runs)
       .where(eq(runs.id, runId))
       .get();
+    // Record a ChatGPT subscription usage/rate limit reported by a Codex run (never auto-cycles or retries)
+    if (
+      failed?.runtime === "codex" &&
+      failed.codexAuth?.startsWith("chatgpt:")
+    ) {
+      const accountName = failed.codexAuth.slice("chatgpt:".length);
+      const resetMatch =
+        /resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/.exec(
+          error,
+        );
+      if (resetMatch?.[1]) {
+        const resetAt = new Date(resetMatch[1]);
+        if (
+          !Number.isNaN(resetAt.getTime()) &&
+          resetAt.getTime() > Date.now()
+        ) {
+          codexAccounts.recordLimit(
+            accountName,
+            resetAt,
+            "ChatGPT usage or rate limit reached",
+          );
+        }
+      } else if (/ChatGPT account .*?(?:usage limit|rate limit)/i.test(error)) {
+        codexAccounts.recordLimit(
+          accountName,
+          new Date(Date.now() + 15 * 60_000),
+          "ChatGPT usage or rate limit reached",
+        );
+      }
+    }
     // `failureError` already found nothing left to run it on, and a Codex, fx or agy run has no Claude credential
     // to move off
     if (
@@ -1818,7 +1951,7 @@ export function createLauncher({
    * The error a failed run is stored with: `error`, unless it says the run's runtime can't run. A
    * Claude run whose subscription hit its limit with no credential left to retry on, or whose API
    * key is out of credit (which marks the key so) with no key left to retry on, fails
-   * `claude_unavailable`; a Codex run the runner found refused by the AI Gateway
+   * `claude_unavailable`; a Codex run refused by OpenAI
    * (`codex_unavailable`, `fx_unavailable` for fx, `agy_unavailable` for agy) keeps its words. Either gets the command that moves its environment to
    * the other runtime. Marks a limited subscription as `onRunFailed` does, so the retry it then
    * picks agrees with what this said.

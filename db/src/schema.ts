@@ -49,6 +49,13 @@ export const claudeFallbacks = ["api-key", "none"] as const;
 // an environment's sandbox layout; no CHECK, for the same reason, and the API refuses "per-agent" on a v1 environment
 export const isolations = ["shared", "per-agent"] as const;
 
+// a Codex ChatGPT account's stored health; the CHECK on `status` spells the same list
+export const codexAccountStatuses = [
+  "connected",
+  "revoked",
+  "expired",
+] as const;
+
 // what an API key may do; the CHECK on `role` spells the same list
 export const apiKeyRoles = ["admin", "runs"] as const;
 
@@ -119,6 +126,8 @@ export const environments = sqliteTable(
       .default("api-key"),
     // "claude-code", "codex", "fx" or "agy", set by `sky env set-runtime`; null follows the env's SKY_RUNTIME secret. No CHECK, for the same reason as claude_fallback
     runtime: text({ enum: ["claude-code", "codex", "fx", "agy"] }),
+    // ChatGPT account name or explicit API billing set by `sky env set-codex`; null leaves Codex unconfigured. No CHECK, for the same reason as claude_fallback
+    codexAccount: text("codex_account"),
     // the PM's name, free text capped by OWNER_MAX in @sky/shared; null is not set. No CHECK, for the same reason as claude_fallback
     owner: text(),
     // set when the sprite stopped answering ("unreachable") after three failed calls in a row, with the last error and when; cleared by the next call that gets through and by every reprovision. status stays the provisioning status. No CHECK, for the same reason as claude_fallback
@@ -204,6 +213,8 @@ export const agents = sqliteTable(
     sessionRuntime: text("session_runtime", {
       enum: ["claude-code", "codex", "fx", "agy"],
     }),
+    // the Codex auth binding ("api-key" or "chatgpt:<name>") session_id belongs to; null for non-Codex or pre-migration sessions. No CHECK, for the same reason as archivedAt
+    sessionCodexAuth: text("session_codex_auth"),
     branch: text().$type<`claude/${AgentId}`>().notNull(),
     status: text().$type<AgentStatus>().notNull(),
     createdAt: createdAt(),
@@ -311,6 +322,8 @@ export const runs = sqliteTable(
     claudeCredential: text("claude_credential"),
     // the runtime ("claude-code", "codex", "fx" or "agy") the launch ran it on; null before it is resolved. No CHECK, for the same reason as rollup
     runtime: text({ enum: ["claude-code", "codex", "fx", "agy"] }),
+    // the Codex auth binding ("api-key" or "chatgpt:<name>") this run is authorized for; null for non-Codex runs. No CHECK, for the same reason as rollup
+    codexAuth: text("codex_auth"),
     // the failed run this one retries after a usage limit, on the API key or a pool's next subscription; null for any other run
     retryOf: text("retry_of").$type<RunId>(),
     // what a retry of this run needs from its launch (JSON: the prompt and the run's ids and settings, never its env vars or a credential), so one survives an API restart. Sealed by the API like a run's env values, AAD bound to the run id; the three are all null when none is kept (before the launch is recorded, and once a retry takes it or it is cleared). No CHECK, for the same reason as rollup
@@ -666,5 +679,51 @@ export const runEnvVars = sqliteTable(
     check("run_env_vars_key_version", sql`${c(t.keyVersion)} > 0`),
     check("run_env_vars_expires_at", isoUtc(t.expiresAt)),
     check("run_env_vars_created_at", isoUtc(t.createdAt)),
+  ],
+);
+
+// named ChatGPT subscriptions for Sky Codex; OAuth tokens (access, refresh, id) are AES-256-GCM sealed inside `ciphertext` with AAD bound to `name` and never stored in plaintext
+export const codexAccounts = sqliteTable(
+  "codex_accounts",
+  {
+    name: text().primaryKey(),
+    status: text({ enum: codexAccountStatuses }).notNull().default("connected"),
+    statusReason: text("status_reason"),
+    chatgptAccountId: text("chatgpt_account_id").notNull(),
+    chatgptUserId: text("chatgpt_user_id"),
+    email: text(),
+    planType: text("plan_type").notNull(),
+    workspaceName: text("workspace_name"),
+    accessTokenExpiresAt: text("access_token_expires_at"),
+    limitedUntil: text("limited_until"),
+    limitReason: text("limit_reason"),
+    // sealed JSON of { accessToken, refreshToken, idToken?, accessTokenExpiresAt }; all three present while tokens are held, all three null once wiped on revocation
+    ciphertext: blob({ mode: "buffer" }),
+    nonce: blob({ mode: "buffer" }),
+    keyVersion: integer("key_version"),
+    connectedAt: stampedAt("connected_at"),
+    lastCheckedAt: text("last_checked_at"),
+    lastRefreshedAt: text("last_refreshed_at"),
+    updatedAt: stampedAt("updated_at"),
+  },
+  (t) => [
+    check(
+      "codex_accounts_status",
+      sql`${c(t.status)} in ('connected', 'revoked', 'expired')`,
+    ),
+    check(
+      "codex_accounts_sealed",
+      sql`(${c(t.ciphertext)} is not null and ${c(t.nonce)} is not null and ${c(t.keyVersion)} is not null and ${c(t.keyVersion)} > 0)
+        or (${c(t.ciphertext)} is null and ${c(t.nonce)} is null and ${c(t.keyVersion)} is null)`,
+    ),
+    check(
+      "codex_accounts_access_token_expires_at",
+      isoUtc(t.accessTokenExpiresAt),
+    ),
+    check("codex_accounts_limited_until", isoUtc(t.limitedUntil)),
+    check("codex_accounts_connected_at", isoUtc(t.connectedAt)),
+    check("codex_accounts_last_checked_at", isoUtc(t.lastCheckedAt)),
+    check("codex_accounts_last_refreshed_at", isoUtc(t.lastRefreshedAt)),
+    check("codex_accounts_updated_at", isoUtc(t.updatedAt)),
   ],
 );

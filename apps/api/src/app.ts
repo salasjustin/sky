@@ -1,11 +1,18 @@
 import { readFile } from "node:fs/promises";
 import type { SpritesClient } from "@fly/sprites";
-import type { Db } from "@sky/db";
+import { agents, type Db, environments, events, runs } from "@sky/db";
 import { createMcpHandler } from "@sky/mcp";
+import {
+  CODEX_API_KEY_AUTH,
+  CODEX_OPENAI_API_KEY_SECRET,
+  RunId,
+} from "@sky/shared";
+import { and, eq, gte, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { logger } from "hono/logger";
 import { accountEventRoutes } from "./account-events.js";
 import { adminRoutes } from "./admin.js";
+import { isAgentTokenFor } from "./agent-token.js";
 import { agentRoutes } from "./agents.js";
 import { apiKeyGuard } from "./auth.js";
 import { createBranchChecker } from "./branch-check.js";
@@ -15,6 +22,11 @@ import {
 } from "./claude-credential-routes.js";
 import { createAccountEmails } from "./claude-email.js";
 import { createUsageProbe } from "./claude-usage.js";
+import { codexAccountRoutes } from "./codex-account-routes.js";
+import {
+  createCodexAccountService,
+  registerStoredCodexSecrets,
+} from "./codex-accounts.js";
 import type { Config } from "./config.js";
 import { environmentRoutes } from "./environments.js";
 import { apiError } from "./errors.js";
@@ -30,7 +42,11 @@ import { wakeLaunch } from "./probe.js";
 import { createProvisioner } from "./provision.js";
 import { KnownSecrets } from "./redact.js";
 import { createBundleInstaller } from "./runner-bundle.js";
-import { registerStoredValues, secretRoutes } from "./secrets.js";
+import {
+  openEnvSecrets,
+  registerStoredValues,
+  secretRoutes,
+} from "./secrets.js";
 import { createSpriteHealth, type SpriteHealth } from "./sprite-health.js";
 import { SPRITES_TIMEOUT_MS, type SpriteOps } from "./sprites.js";
 import { uiRoutes } from "./ui.js";
@@ -110,6 +126,18 @@ export function createApp({
 }: AppDeps) {
   const { baseProfiles } = config;
   registerStoredValues(db, config.secretEncryptionKey, secrets, baseProfiles);
+  registerStoredCodexSecrets(db, config.secretEncryptionKey, secrets);
+  // All launches and sign-ins share one refresh queue per account.
+  const codexAccounts = createCodexAccountService({ db, config, secrets, log });
+  closing.addEventListener(
+    "abort",
+    () => {
+      void codexAccounts.close().catch(() => {
+        log("Codex sign-in cleanup failed during shutdown");
+      });
+    },
+    { once: true },
+  );
   const spriteOps: SpriteOps = {
     client: sprites,
     betaClient: spritesBeta,
@@ -142,6 +170,7 @@ export function createApp({
     config,
     secrets,
     usage,
+    codexAccounts,
     sprites: spriteOps,
     ensureBundle,
     log,
@@ -196,7 +225,14 @@ export function createApp({
     .createApp()
     .route(
       "/environments",
-      environmentRoutes(provisioner, spriteOps, log, previews, prLookup),
+      environmentRoutes(
+        provisioner,
+        spriteOps,
+        log,
+        previews,
+        prLookup,
+        codexAccounts,
+      ),
     )
     .route("/environments", secretRoutes())
     .route(
@@ -215,6 +251,7 @@ export function createApp({
     .route("/admin", adminRoutes(launcher))
     .route("/webhooks", webhookRoutes())
     .route("/keys", keyRoutes())
+    .route("/codex-accounts", codexAccountRoutes(codexAccounts))
     .route("/claude-credentials", claudeCredentialRoutes(launcher, emails))
     .route(
       "/",
@@ -223,9 +260,17 @@ export function createApp({
       ),
     );
 
+  const accessLog = logger(log);
   const app = factory
     .createApp()
-    .use(logger(log))
+    .use((c, next) => {
+      // Login polling paths include a private challenge identifier.
+      if (c.req.path.startsWith("/v1/codex-accounts")) {
+        c.header("Cache-Control", "no-store");
+        return next();
+      }
+      return accessLog(c, next);
+    })
     .use(async (c, next) => {
       c.set("db", db);
       c.set("config", config);
@@ -256,6 +301,133 @@ export function createApp({
       }
       return c.json({ status: "ok", db: "ok" } as const, 200);
     })
+    // Only a live runner can request its own launch binding. The caller never
+    // supplies an account, environment, provider address, or secret name.
+    .post("/internal/runs/:runId/codex-login", async (c) => {
+      c.header("Cache-Control", "no-store");
+      const denied = () =>
+        apiError(
+          c,
+          403,
+          "codex_access_denied",
+          "Codex sign-in unavailable for this run",
+        );
+      const id = RunId.safeParse(c.req.param("runId"));
+      const token = /^Bearer ([A-Za-z0-9_-]+)$/.exec(
+        c.req.header("authorization") ?? "",
+      )?.[1];
+      if (
+        !id.success ||
+        !token ||
+        !isAgentTokenFor(config.apiKey, id.data, token)
+      )
+        return denied();
+
+      const previous = c.req.header("x-sky-previous-fingerprint");
+      if (previous !== undefined && !/^[a-f0-9]{64}$/.test(previous))
+        return denied();
+
+      const binding = () => {
+        const row = db
+          .select({
+            envId: environments.id,
+            selected: environments.codexAccount,
+            agentId: agents.id,
+            sessionId: agents.sessionId,
+            auth: runs.codexAuth,
+            status: runs.status,
+            createdAt: runs.createdAt,
+          })
+          .from(runs)
+          .innerJoin(agents, eq(runs.agentId, agents.id))
+          .innerJoin(environments, eq(agents.envId, environments.id))
+          .where(and(eq(runs.id, id.data), eq(runs.runtime, "codex")))
+          .get();
+        if (!row?.selected || row.status === "queued") return;
+        if (
+          row.status !== "starting" &&
+          !(previous && (row.status === "running" || row.status === "waiting"))
+        )
+          return;
+        const expected =
+          row.selected === CODEX_API_KEY_AUTH
+            ? CODEX_API_KEY_AUTH
+            : `chatgpt:${row.selected}`;
+        return row.auth === expected ? row : undefined;
+      };
+
+      try {
+        const run = binding();
+        if (!run?.selected) return denied();
+        if (run.selected === CODEX_API_KEY_AUTH) {
+          if (previous) return denied();
+          const apiKey = openEnvSecrets(
+            db,
+            config.secretEncryptionKey,
+            run.envId,
+            [CODEX_OPENAI_API_KEY_SECRET],
+          ).get(CODEX_OPENAI_API_KEY_SECRET);
+          if (!apiKey) return denied();
+          return c.json({ type: "apiKey" as const, apiKey });
+        }
+
+        const name = run.selected;
+        const account = codexAccounts.get(name);
+        if (
+          account?.status !== "connected" ||
+          account.connectedAt > run.createdAt
+        )
+          return denied();
+        const issued = await codexAccounts.issueForRun(name, {
+          forceRefresh: previous !== undefined,
+          previousTokenFingerprint: previous,
+        });
+        // The run could have ended or the account been replaced during renewal.
+        const current = codexAccounts.get(name);
+        if (
+          closing.aborted ||
+          binding()?.auth !== run.auth ||
+          current?.status !== "connected" ||
+          current.limitedUntil ||
+          current.connectedAt !== account.connectedAt ||
+          current.chatgptAccountId !== issued.chatgptAccountId ||
+          issued.accountName !== name
+        )
+          return denied();
+
+        // A reconnect may reuse a display name. Only resume a thread we can
+        // positively tie to this connection, even after event retention expires.
+        const resumeAllowed =
+          !!run.sessionId &&
+          !!db
+            .select({ id: events.id })
+            .from(events)
+            .innerJoin(runs, eq(events.runId, runs.id))
+            .where(
+              and(
+                eq(runs.agentId, run.agentId),
+                eq(runs.codexAuth, `chatgpt:${name}`),
+                gte(runs.createdAt, current.connectedAt),
+                eq(events.type, "run.started"),
+                sql`json_extract(${events.payload}, '$.sessionId') = ${run.sessionId}`,
+              ),
+            )
+            .get();
+        return c.json({
+          type: "chatgptAuthTokens" as const,
+          accountName: name,
+          accessToken: issued.accessToken,
+          chatgptAccountId: issued.chatgptAccountId,
+          chatgptPlanType: issued.chatgptPlanType,
+          tokenFingerprint: issued.tokenFingerprint,
+          resumeAllowed,
+        });
+      } catch {
+        // Neither upstream responses nor material from the credential store
+        // belongs in a run failure, access log, or error tracker.
+        return denied();
+      }
+    })
     // the runner's own channel, authenticated per run by its agent token rather than the API key
     .route(
       "/internal",
@@ -271,7 +443,11 @@ export function createApp({
   app.onError((err, c) => {
     // a thrown HTTPException (bearerAuth's 401) already carries its enveloped response
     if (err instanceof HTTPException) return err.getResponse();
-    log(`${c.req.method} ${c.req.path} failed: ${err.stack ?? err}`);
+    if (c.req.path.startsWith("/v1/codex-accounts")) {
+      log("Codex account request failed");
+    } else {
+      log(`${c.req.method} ${c.req.path} failed: ${err.stack ?? err}`);
+    }
     return apiError(c, 500, "internal", "internal server error");
   });
   app.notFound((c) => apiError(c, 404, "not_found", "no such route"));

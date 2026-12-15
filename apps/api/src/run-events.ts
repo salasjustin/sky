@@ -7,6 +7,7 @@ import {
   type Event,
   PluginRefresh,
   type RunId,
+  RunRoutingEvidence,
 } from "@sky/shared";
 
 const emitter = new EventEmitter().setMaxListeners(0);
@@ -48,20 +49,29 @@ export function storedRefresh(refresh: unknown): EnvRefresh | null {
   return parsed.success ? parsed.data : null;
 }
 
-/** A stored payload as sent; only a `run.started`'s plugin and refresh records are re-read, and dropped when they don't parse. */
+/** A stored `run.started`'s safe provider/model/billing routing evidence; null when absent or unparseable. */
+export function storedRouting(routing: unknown): RunRoutingEvidence | null {
+  const parsed = RunRoutingEvidence.safeParse(routing);
+  return parsed.success ? parsed.data : null;
+}
+
+/** A stored payload as sent; only a `run.started`'s plugin, refresh and routing records are re-read, and dropped when they don't parse. */
 function presentPayload(type: string, payload: unknown): unknown {
   if (type !== "run.started" || typeof payload !== "object" || payload === null)
     return payload;
-  const { plugins, refresh, ...rest } = payload as {
+  const { plugins, refresh, routing, ...rest } = payload as {
     plugins?: unknown;
     refresh?: unknown;
+    routing?: unknown;
   };
   const parsedPlugins = storedPlugins(plugins);
   const parsedRefresh = storedRefresh(refresh);
+  const parsedRouting = storedRouting(routing);
   return {
     ...rest,
     ...(parsedPlugins && { plugins: parsedPlugins }),
     ...(parsedRefresh && { refresh: parsedRefresh }),
+    ...(parsedRouting && { routing: parsedRouting }),
   };
 }
 

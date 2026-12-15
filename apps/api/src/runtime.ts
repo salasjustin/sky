@@ -76,3 +76,54 @@ export function crossRuntimePrompt(input: {
     input.prompt,
   ].join("\n");
 }
+
+/** Human-readable label for a Codex auth binding (`chatgpt:<name>`, `api-key`, or legacy `gateway`). */
+export function codexAuthLabel(auth: string): string {
+  if (auth === "api-key") return "OpenAI API key (api-key)";
+  if (auth === "gateway") return "Vercel AI Gateway (legacy)";
+  if (auth.startsWith("chatgpt:")) {
+    return `ChatGPT subscription "${auth.slice("chatgpt:".length)}"`;
+  }
+  return auth;
+}
+
+/**
+ * The prompt of a Codex follow-up whose agent's previous Codex thread used a different provider or
+ * account: starts a fresh thread on the agent's branch with the previous run's summary.
+ */
+export function crossCodexAuthPrompt(input: {
+  prompt: string;
+  from: string;
+  to: string;
+  branch: string;
+  summary: string | null;
+}): string {
+  const summary = input.summary?.trim()
+    ? input.summary.trim()
+    : "(the last run recorded no summary)";
+  return [
+    `Note from Sky: this agent's earlier Codex thread ran under ${codexAuthLabel(input.from)}, and this environment now uses ${codexAuthLabel(input.to)}, so that thread can't be resumed and this is a fresh one. The branch \`${input.branch}\` you are on holds the earlier work's commits; read its log and diff for what is done. The last run's summary:`,
+    "",
+    summary,
+    "",
+    "---",
+    "",
+    input.prompt,
+  ].join("\n");
+}
+
+/**
+ * Actionable refusal when an environment tries to switch to or launch Codex without direct OpenAI
+ * authentication configured (including gateway-only environments that only hold `AI_GATEWAY_API_KEY`).
+ */
+export function codexDirectAccessMessage(
+  envName: string,
+  hasGatewayKey: boolean,
+): string {
+  const target = shellWord(envName);
+  const directSetup = `connect a ChatGPT subscription (sky codex-accounts connect <name> && sky env set-codex ${target} <name>) or opt into direct OpenAI API-key billing (sky secret set ${target} SKY_CODEX_OPENAI_API_KEY && sky env set-codex ${target} api-key)`;
+  if (hasGatewayKey) {
+    return `Codex uses the native OpenAI provider only and no longer routes through Vercel AI Gateway (AI_GATEWAY_API_KEY belongs exclusively to fx); to keep using Vercel AI Gateway, switch this environment to fx (${switchCommand(envName, "fx")}), or configure direct Codex access: ${directSetup}`;
+  }
+  return `this environment has no direct Codex authentication configured; ${directSetup}, or to use Vercel AI Gateway switch to fx (${switchCommand(envName, "fx")})`;
+}

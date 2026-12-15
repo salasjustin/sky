@@ -363,6 +363,8 @@ export function internalRoutes(
                 ? {
                     sessionId: event.payload.sessionId,
                     sessionRuntime: run.runtime,
+                    sessionCodexAuth:
+                      run.runtime === "codex" ? run.codexAuth : null,
                   }
                 : {}),
             })

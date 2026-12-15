@@ -7,6 +7,11 @@ import {
   ClaudePoolSet,
   ClaudeRenewalSet,
   ClaudeWeightSet,
+  CodexAccountCheck,
+  CodexAccountDisconnected,
+  CodexAccountList,
+  CodexDeviceLoginPoll,
+  CodexDeviceLoginStart,
   CreatedApiKey,
   DrainStatus,
   Environment,
@@ -275,7 +280,9 @@ export function createApi(config: Config) {
       throw new ApiError(
         res.status,
         `http_${res.status}`,
-        `${method} ${path} returned ${res.status}`,
+        path.startsWith("/v1/codex-accounts/")
+          ? `Codex account request returned ${res.status}`
+          : `${method} ${path} returned ${res.status}`,
       );
     }
     return { status: res.status, json };
@@ -493,7 +500,56 @@ export function createApi(config: Config) {
       );
       return env(status, json);
     },
-    /** Sets the runtime the env's runs use, or null to follow its `SKY_RUNTIME` secret again; 409 `gateway_key_missing` for Codex without the env's AI_GATEWAY_API_KEY, fx with none of FX_GOOGLE_AUTH_JSON, GEMINI_API_KEY and AI_GATEWAY_API_KEY, or agy with neither AGY_OAUTH_TOKEN nor GEMINI_API_KEY, 502 `codex_install_failed`, `fx_install_failed` or `agy_install_failed` when it can't be installed. */
+    async setEnvironmentCodex(id: string, account: string | null) {
+      const { status, json } = await request(
+        "PUT",
+        `/v1/environments/${encodeURIComponent(id)}/codex-account`,
+        { account },
+      );
+      return env(status, json);
+    },
+    async codexAccounts() {
+      const { json } = await request("GET", "/v1/codex-accounts");
+      return CodexAccountList.parse(json);
+    },
+    async checkCodex(name: string) {
+      const { json } = await request(
+        "POST",
+        `/v1/codex-accounts/${encodeURIComponent(name)}/check`,
+        {},
+        { timeoutMs: 120_000 },
+      );
+      return CodexAccountCheck.parse(json);
+    },
+    async disconnectCodex(name: string) {
+      const { json } = await request(
+        "DELETE",
+        `/v1/codex-accounts/${encodeURIComponent(name)}`,
+      );
+      return CodexAccountDisconnected.parse(json);
+    },
+    async connectCodex(name: string) {
+      const { json } = await request(
+        "POST",
+        `/v1/codex-accounts/${encodeURIComponent(name)}/login`,
+        {},
+        { timeoutMs: 90_000 },
+      );
+      const result = CodexDeviceLoginStart.safeParse(json);
+      if (!result.success || result.data.name !== name) {
+        throw new ApiError(502, "bad_response", "Invalid sign-in challenge");
+      }
+      return result.data;
+    },
+    async pollCodex(name: string, id: string) {
+      const { json } = await request(
+        "POST",
+        `/v1/codex-accounts/${encodeURIComponent(name)}/login/${encodeURIComponent(id)}/poll`,
+        {},
+      );
+      return CodexDeviceLoginPoll.parse(json);
+    },
+    /** Selects the runtime only after the server checks its own credentials. */
     async setEnvironmentRuntime(id: string, runtime: Runtime | null) {
       const { status, json } = await request(
         "PUT",

@@ -129,7 +129,7 @@ export const FX_VERSION = "0.0.20";
 /** Where `provision.ts` installs fx; `SKY_FX_BIN` overrides it. */
 export const FX_BIN = "/opt/sky/bin/fx";
 /** The model an fx run on the `gateway` provider uses when `SKY_FX_MODEL` names none, as the AI Gateway names it. */
-export const DEFAULT_FX_MODEL = "anthropic/claude-sonnet-5.5";
+export const DEFAULT_FX_MODEL = "deepseek/deepseek-v4.1-flash";
 /** The model a run on the `google` provider uses when `SKY_FX_MODEL` names none: fx 0.0.20's default for Google AI Ultra. */
 export const DEFAULT_FX_GOOGLE_MODEL = "gemini-4-hydrogen";
 /** The AI Gateway's origin, which fx appends its own paths to; the run's proxy forwards there. */
@@ -149,7 +149,7 @@ export const fxHomeOf = (env: NodeJS.ProcessEnv): string =>
 /** How an fx run reaches its model: Google (AI Ultra's sign-in or a Gemini key) or the Vercel AI Gateway. */
 export type FxProvider = "google" | "gateway";
 
-/** Takes fx's model credentials out of `env`, as `withdrawCodexKey` does the gateway key; `runFxSession` hands them out as narrowly as it can. */
+/** Takes fx's model credentials out of `env`; `runFxSession` hands them out as narrowly as it can. */
 export function withdrawFxCredentials(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
@@ -909,6 +909,20 @@ export async function runAcpSession(
         type: "run.started",
         payload: {
           sessionId: thread,
+          ...(launched.provider &&
+            actual &&
+            /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/.test(actual) && {
+              routing: {
+                provider: launched.provider,
+                model: actual,
+                billingMode:
+                  launched.provider === "gateway"
+                    ? "vercel-gateway"
+                    : deps.gatewayEnv[FX_GOOGLE_AUTH_SECRET]
+                      ? "google-oauth"
+                      : "google-api-key",
+              },
+            }),
           ...(deps.envRefresh && { refresh: deps.envRefresh }),
         },
       },

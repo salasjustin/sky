@@ -114,6 +114,7 @@ const TABLES = [
   "claude_pool",
   "claude_usage",
   "claude_weights",
+  "codex_accounts",
   "credential_renewals",
   "environments",
   "events",
@@ -275,6 +276,7 @@ test("migrating a populated 0000 file keeps every row, cascade children included
       t !== "claude_pool" &&
       t !== "claude_usage" &&
       t !== "claude_weights" &&
+      t !== "codex_accounts" &&
       t !== "credential_renewals" &&
       t !== "previews",
   );
@@ -1545,6 +1547,7 @@ test("migrating a populated 0030 file stamps each environment's status_changed_a
       memory_gb: null,
       cpus: null,
       isolation: "shared",
+      codex_account: null,
     })),
   );
   expect(db.$client.prepare("select * from claude_weights").all()).toEqual([
@@ -1611,6 +1614,7 @@ test("migrating a populated 0031 file adds an empty claude_pool table and keeps 
   migrate(db);
 
   expect(count("claude_pool")).toBe(0);
+  expect(count("codex_accounts")).toBe(0);
   // the columns later migrations add, at their defaults: no memory limit of its own and no pull request, as before
   const [envs, agentRows, ...rest] = [
     "environments",
@@ -1626,6 +1630,7 @@ test("migrating a populated 0031 file adds an empty claude_pool table and keeps 
       memory_gb: null,
       cpus: null,
       isolation: "shared",
+      codex_account: null,
     })),
     (before[1] as object[]).map((row) => ({
       ...row,
@@ -1635,8 +1640,10 @@ test("migrating a populated 0031 file adds an empty claude_pool table and keeps 
       pr_state: null,
       pr_closed_at: null,
       pr_looked_up_at: null,
+      session_codex_auth: null,
     })),
-    ...before.slice(2),
+    (before[2] as object[]).map((row) => ({ ...row, codex_auth: null })),
+    ...before.slice(3),
   ]);
 });
 
@@ -1727,9 +1734,13 @@ test("migrating a populated 0023 file keeps every run column and every child row
 
   migrate(db);
 
-  // 0025 adds `runtime`, null on a run launched before it
+  // Runs launched before 0025 and 0041 have no runtime or Codex account binding.
   expect(db.$client.prepare("select * from runs").all()).toEqual(
-    runBefore.map((row) => ({ ...(row as object), runtime: null })),
+    runBefore.map((row) => ({
+      ...(row as object),
+      runtime: null,
+      codex_auth: null,
+    })),
   );
   expect(
     db.$client.prepare("select * from run_env_vars order by name").all(),
@@ -1849,7 +1860,7 @@ test("the refusal names the pending migrations, the sizes in MB and the fix, on 
     message = err instanceof Error ? err.message : String(err);
   }
   expect(message).toBe(
-    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra, 0036_friendly_scalphunter, 0037_salty_monster_badoon, 0038_lethal_tiger_shark, 0039_brave_master_mold, 0040_curious_slyde needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
+    `not enough free disk space to migrate ${path}: applying 0017_plain_ultimatum, 0018_mute_triathlon, 0019_absurd_eternals, 0020_windy_newton_destine, 0021_magical_klaw, 0022_aberrant_wolverine, 0023_tiny_madame_hydra, 0024_condemned_wild_pack, 0025_empty_bloodscream, 0026_empty_frog_thor, 0027_sleepy_ozymandias, 0028_chemical_lockheed, 0029_lean_nomad, 0030_real_sir_ram, 0031_luxuriant_gamora, 0032_amusing_lady_vermin, 0033_blushing_lady_mastermind, 0034_faithful_adam_destine, 0035_narrow_tigra, 0036_friendly_scalphunter, 0037_salty_monster_badoon, 0038_lethal_tiger_shark, 0039_brave_master_mold, 0040_curious_slyde, 0041_quiet_silver_sable needs ${mb(needed)} (${mb(copied)} of rebuilt tables in the WAL, ${mb(growth)} of file growth, ${mb(MIGRATION_MARGIN_BYTES)} margin) but ${mb(free)} is free; free space on the volume or extend it with fly volumes extend`,
   );
 });
 

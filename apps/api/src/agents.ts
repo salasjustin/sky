@@ -52,6 +52,7 @@ import {
   runError,
   runPlugins,
   runRefresh,
+  runRouting,
   stopActiveRun,
   type Tx,
 } from "./runs.js";
@@ -122,25 +123,29 @@ const presentRunDetail = (
   diff: string | null,
   // the diff's full size in bytes, set only when `diff` is cut short of it
   truncatedFrom: number | null = null,
-) => ({
-  ...presentRun(run, runError(db, run.id)),
-  branch: agent.branch,
-  diff,
-  ...(truncatedFrom === null
-    ? {}
-    : { diffTruncated: true, diffSize: truncatedFrom }),
-  pendingRequest: openRequestOf(db, run.id)?.request ?? null,
-  rollup: run.rollup,
-  compareUrl: run.rollup
-    ? `https://github.com/${repo}/compare/${run.rollup.base}...${compareHead(agent)}`
-    : null,
-  // null until the launch records what it injected
-  secretNames: run.secretNames,
-  // the plugin refresh and the versions the session loaded; null before the run starts, or from an older runner
-  plugins: runPlugins(db, run.id),
-  // what the environment's refresh script did before the run; null when it has none, or from an older runner
-  refresh: runRefresh(db, run.id),
-});
+) => {
+  const routing = runRouting(db, run.id);
+  return {
+    ...presentRun(run, runError(db, run.id)),
+    branch: agent.branch,
+    diff,
+    ...(truncatedFrom === null
+      ? {}
+      : { diffTruncated: true, diffSize: truncatedFrom }),
+    pendingRequest: openRequestOf(db, run.id)?.request ?? null,
+    rollup: run.rollup,
+    compareUrl: run.rollup
+      ? `https://github.com/${repo}/compare/${run.rollup.base}...${compareHead(agent)}`
+      : null,
+    // null until the launch records what it injected
+    secretNames: run.secretNames,
+    // the plugin refresh and the versions the session loaded; null before the run starts, or from an older runner
+    plugins: runPlugins(db, run.id),
+    // what the environment's refresh script did before the run; null when it has none, or from an older runner
+    refresh: runRefresh(db, run.id),
+    ...(routing ? { routing } : {}),
+  };
+};
 
 const presentAgent = (row: AgentRow) => ({
   id: row.id,

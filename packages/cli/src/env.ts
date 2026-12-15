@@ -3,6 +3,7 @@ import {
   ClaudeCredentialName,
   ClaudeFallback,
   ClaudeSubscriptionName,
+  CodexEnvironmentAuth,
   describeUnpublished,
   RebuildCheckSource,
   Runtime,
@@ -228,6 +229,7 @@ export const env: AgentCommand = {
           return 0;
         }
         const lines = [envLine(env), runtimeLine(env)];
+        if (env.codexAccount) lines.push(`codex account: ${env.codexAccount}`);
         if (env.sprites === "v2") lines.push(spritesLine(env));
         if (env.isolation === "per-agent") lines.push(isolationLine);
         const memory = memoryLine(env);
@@ -420,6 +422,28 @@ export const env: AgentCommand = {
         return 0;
       };
     }
+    if (sub === "set-codex") {
+      const [ref, value, ...extra] = rest;
+      const account = CodexEnvironmentAuth.nullable().safeParse(
+        value === "none" ? null : value,
+      );
+      if (!ref || !account.success || extra.length) {
+        throw new UsageError(
+          "env set-codex takes <env> <account|api-key|none>",
+          true,
+        );
+      }
+      return async (api, _io, out) => {
+        const id = await resolveEnvId(api, ref, out);
+        if (id === undefined) return 1;
+        const { raw, env } = await api.setEnvironmentCodex(id, account.data);
+        out.result(
+          raw,
+          `${envLine(env)}\ncodex account: ${env.codexAccount ?? "none"}`,
+        );
+        return 0;
+      };
+    }
     if (sub === "set-runtime") {
       const [ref, runtime, ...extra] = rest;
       if (ref === undefined || runtime === undefined || extra.length > 0) {
@@ -497,7 +521,7 @@ export const env: AgentCommand = {
     }
     throw new UsageError(
       sub === undefined
-        ? "env needs a subcommand: list, show, delete, retry, rebuild, set-claude, set-runtime or set-refresh"
+        ? "env needs a subcommand: list, show, delete, retry, rebuild, set-claude, set-codex, set-runtime or set-refresh"
         : `unknown env subcommand '${sub}'`,
       true,
     );

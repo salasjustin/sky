@@ -234,6 +234,7 @@ test("POST returns 202 provisioning, then the sprite is created, cloned, set up 
     claudePool: null,
     claudeFallback: "api-key",
     runtime: null,
+    codexAccount: null,
     owner: null,
     webhook: null,
     buildingCount: 0,

@@ -288,6 +288,13 @@
       "when": 1797266353735,
       "tag": "0040_curious_slyde",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1797337222304,
+      "tag": "0041_quiet_silver_sable",
+      "breakpoints": true
     }
   ]
 }

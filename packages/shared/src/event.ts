@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { githubHrefOf } from "./agent.js";
+import { RunRoutingEvidence } from "./codex-account.js";
 import { AgentId, EnvironmentId, EventId, RequestId, RunId } from "./ids.js";
 import { Usage } from "./run.js";
 
@@ -286,6 +287,8 @@ const runPayloads = {
     plugins: PluginRefresh.optional(),
     /** The env's refresh script's record; absent when the env has none, and from an older runner. */
     refresh: EnvRefresh.optional(),
+    /** Safe provider, model and billing-mode evidence; absent when unreported or from an older runner. */
+    routing: RunRoutingEvidence.optional(),
   }),
   "run.waiting": z.object({ request: PendingRequest }),
   /** `requestId` closed before anyone answered it (`reason`: why); the run goes back to `running`, or finishes on `run_finished`. */

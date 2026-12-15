@@ -17,6 +17,9 @@ const SPRITES = "https://api.sprites.dev/v1/sprites";
 
 export const testConfig = (overrides: Partial<Config> = {}): Config => ({
   apiKey: "k".repeat(40),
+  codexBin: "/unused/codex",
+  codexChatgptBaseUrl: "https://chatgpt.test/backend-api/",
+  codexOpenaiBaseUrl: "https://openai.test/v1",
   spritesToken,
   dataDir: "/unused",
   port: 8080,
