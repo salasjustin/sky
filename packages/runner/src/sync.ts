@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { type AgentId, agentBranch } from "@sky/shared";
+import { warnAndReport } from "./events.js";
 import { anonGitEnabled, fetchOverGit, whyFailed } from "./gitfetch.js";
 import {
   BRANCH_ENV,
@@ -1998,6 +1999,8 @@ export function prepareWorktree(
   deps: {
     env: NodeJS.ProcessEnv;
     warn: (line: string) => void;
+    /** Posts a line as the run's `runner.warning`: told, besides `warn`, of each line the start's git-lock sweep writes. */
+    report?: (message: string) => void;
     /** Seconds to queue for the repo lock; `REPO_LOCK_WAIT_S` when absent. */
     lockWaitS?: number;
     signal?: AbortSignal;
@@ -2012,6 +2015,17 @@ export function prepareWorktree(
   );
 }
 
+/**
+ * What the agent is told when the start left a git lock to a live process: without it, the agent
+ * meets `index.lock exists` and may remove the lock a live git still holds.
+ */
+export const LOCK_NOTE =
+  "A live process holds a git lock file in this worktree's gitdir, so the runner didn't remove it. Don't remove a `.lock` file yourself, even when git says it exists: removing one under a running git can corrupt this worktree's index. Wait for that process to let it go; if it doesn't, say in your summary that the run's commit may fail because of it.";
+
+/** The start-of-run section, under its own heading, for a lock the start left in place; empty when it left none. */
+export const lockNoteSection = (lockNote: string | undefined): string[] =>
+  lockNote ? [`A git lock the runner left in place:\n- ${lockNote}`] : [];
+
 type PrepareConfig = {
   repoDir: string;
   worktreesDir: string;
@@ -2022,13 +2036,30 @@ type PrepareConfig = {
 /** The default branch's tip GitHub reported when the run's refresh succeeded, and when. */
 export type Refreshed = { branch: string; sha: string; at: Date };
 
-type Prepared = { cwd: string; notes: string[]; refreshed?: Refreshed };
+type Prepared = {
+  cwd: string;
+  notes: string[];
+  refreshed?: Refreshed;
+  /** `LOCK_NOTE`, when the start left a git lock to a live process. */
+  lockNote?: string;
+};
 
 async function prepareLocked(
   config: PrepareConfig,
-  deps: { env: NodeJS.ProcessEnv; warn: (line: string) => void },
+  deps: {
+    env: NodeJS.ProcessEnv;
+    warn: (line: string) => void;
+    report?: (message: string) => void;
+  },
 ): Promise<Prepared> {
+  // the start's lock lines go to the run's log and, as `runner.warning`s, to the API
+  const lockWarn = warnAndReport(deps.warn, deps.report);
   const notes: string[] = [];
+  // one note however many locks were left
+  let lockNote: string | undefined;
+  const onLockKept = () => {
+    lockNote = LOCK_NOTE;
+  };
   let refreshed: Refreshed | undefined;
   const { startBranch } = config;
   const branch = agentBranch(config.agentId);
@@ -2093,21 +2124,27 @@ async function prepareLocked(
       );
     }
   };
+  const done = (cwd: string): Prepared => ({
+    cwd,
+    notes,
+    ...(refreshed && { refreshed }),
+    ...(lockNote && { lockNote }),
+  });
   const continueStartBranch = async (cwd: string) => {
-    if (!startBranch) return { cwd, notes, refreshed };
+    if (!startBranch) return done(cwd);
     // the repo's config, shared by every worktree, and `git config` fails outright while another
     // run holds its lock, so it is written only when it changes; the key is per branch
     const key = `branch.${branch}.${REMOTE_BRANCH_KEY}`;
     const held = await g(["config", "--get", key]).catch(() => "");
     if (held !== startBranch) await g(["config", key, startBranch]);
     // `publish` reads the checked-out branch's key, which is not this one
-    if (!onBranch) return { cwd, notes, refreshed };
+    if (!onBranch) return done(cwd);
     // a rebuilt agent restarts from its own published branch: nothing to tell apart
-    if (startBranch === branch) return { cwd, notes, refreshed };
+    if (startBranch === branch) return done(cwd);
     notes.push(
       `This worktree continues the existing GitHub branch \`${startBranch}\`; \`publish\` updates that branch (and its open pull request), not \`${branch}\`.`,
     );
-    return { cwd, notes, refreshed };
+    return done(cwd);
   };
   const connectorId = deps.env[CONNECTOR_ENV];
   if (!connectorId) {
@@ -2116,7 +2153,7 @@ async function prepareLocked(
         `this agent was started on branch ${startBranch}, but ${CONNECTOR_ENV} is not set, so there is no way to fetch it from GitHub`,
       );
     }
-    const cwd = await ensureWorktree(config);
+    const cwd = await ensureWorktree({ ...config, warn: lockWarn, onLockKept });
     await adopt(cwd);
     return continueStartBranch(cwd);
   }
@@ -2205,6 +2242,8 @@ async function prepareLocked(
   }
   const cwd = await ensureWorktree({
     ...config,
+    warn: lockWarn,
+    onLockKept,
     ...(isNew && startBranch && { from: `refs/remotes/origin/${startBranch}` }),
   });
   await adopt(cwd, call && { call, defaultName });

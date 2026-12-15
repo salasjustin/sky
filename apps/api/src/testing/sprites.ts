@@ -98,14 +98,32 @@ const invalidName = () =>
     { status: 400 },
   );
 
-/** A service as the Sprites API holds it: the request body of the PUT that made it. */
+/**
+ * A Sprites 1 service log entry given as an object: output on `stderr`, split into its lines as a string's
+ * are on `stdout`, or an entry that is not output, one of the other types the SDK's `ServiceLogEvent` lists.
+ * A log read counts each line of output, and each entry that is not output, as one of the lines it was asked
+ * for.
+ */
+export type ServiceLogEntry =
+  | { type: "stderr"; data: string }
+  | {
+      type: "exit" | "error" | "complete" | "started" | "stopping" | "stopped";
+      [key: string]: unknown;
+    };
+
+/**
+ * A service as the Sprites API holds it: the request body of the PUT that made it. Sprites 1's carries
+ * `cmd`, `args`, `dir`, `env` and `http_port`; Sprites 2's `process` and `endpoint`. Both carry `needs`.
+ */
 export type ServiceRecord = {
-  cmd: string;
+  cmd?: string;
   args?: string[];
   env?: Record<string, string>;
   dir?: string;
   needs?: string[];
   http_port?: number;
+  process?: { argv?: string[]; cwd?: string; env?: Record<string, string> };
+  endpoint?: { port: number; protocol: string };
 };
 
 /** The sprite's URL as the API reports it: `<sprite>-<org>.sprites.app`. */
@@ -246,10 +264,25 @@ export function stubSprites() {
     serviceEvents: undefined as
       | ((sprite: string, service: string) => object[])
       | undefined,
-    /** The lines a service's log holds, for `GET …/services/:name/logs`; none unless set. */
+    /**
+     * What a service's log holds, for `GET …/services/:name/logs`; none unless set. A string is output: on
+     * Sprites 1, each newline-ended line of it is one entry, and so is a last piece with no newline, as a
+     * progress bar writes; on Sprites 2, it is one `log` event's `data` as given, a chunk that may end
+     * mid-line or hold several lines. An object is a Sprites 1 entry: `stderr` output, or one that is not
+     * output, such as `{ type: "exit" }`.
+     */
     serviceLogs: undefined as
-      | ((sprite: string, service: string) => string[])
+      | ((sprite: string, service: string) => (string | ServiceLogEntry)[])
       | undefined,
+    /**
+     * A v2 service's `runtime`, as `GET …/services/:name` answers it; `{ running: true }` unless set. The
+     * spec (beta-2026-12-01) leaves its fields unnamed, so this shape is Sky's reading of it, not a live answer.
+     */
+    serviceRuntime: undefined as
+      | ((sprite: string, service: string) => Record<string, unknown>)
+      | undefined,
+    /** When each service create was answered and each service read arrived, `Date.now()`, by `calls` line. */
+    serviceTimes: [] as { call: string; at: number }[],
     serviceStatus: 200,
     serviceDeleteStatus: 204,
   };
@@ -765,11 +798,28 @@ export function stubSprites() {
         const record = (await request.json()) as ServiceRecord;
         const services = wire.services.get(name) ?? new Map();
         services.set(service, record);
+        wire.serviceTimes.push({
+          call: `service-create ${name} ${service}`,
+          at: Date.now(),
+        });
         wire.services.set(name, services);
-        const events = wire.serviceEvents?.(name, service) ?? [
-          { type: "started", timestamp: 1 },
-          { type: "complete", timestamp: 2 },
-        ];
+        // Sprites 2 streams back the sprite as stored (`SpriteEvent`), not the service's output
+        const events =
+          wire.serviceEvents?.(name, service) ??
+          (spriteVersionOf(name) === "v2"
+            ? [
+                {
+                  type: "sprite",
+                  name,
+                  ref: `test/${name}`,
+                  url: spriteUrlOf(name),
+                  services: Object.fromEntries(services),
+                },
+              ]
+            : [
+                { type: "started", timestamp: 1 },
+                { type: "complete", timestamp: 2 },
+              ]);
         return new HttpResponse(
           `${events.map((e) => JSON.stringify(e)).join("\n")}\n`,
           { headers: { "content-type": "application/x-ndjson" } },
@@ -784,17 +834,86 @@ export function stubSprites() {
         const name = String(params.name);
         const service = String(params.service);
         wire.calls.push(`service-logs ${name} ${service}`);
-        const lines = wire.serviceLogs?.(name, service) ?? [];
+        const held = wire.serviceLogs?.(name, service) ?? [];
+        let events: object[];
+        if (spriteVersionOf(name) === "v2") {
+          // this stub's Sprites 2 log is strings only: an object entry, a `stderr` one included, has no v2 form
+          // here, and the read fails saying so rather than having it dropped
+          const object = held.find((entry) => typeof entry !== "string");
+          if (object) {
+            return HttpResponse.json(
+              {
+                error: `the stub's Sprites 2 log takes strings only; it was given ${JSON.stringify(object)}`,
+              },
+              { status: 500 },
+            );
+          }
+          // Sprites 2 sends each output entry as a `log` event, then a `logs_status`; past the refusal above,
+          // every entry is a string
+          events = [
+            ...(held as string[]).map((data, i) => ({
+              type: "log",
+              service,
+              stream: "stdout",
+              data,
+              at_ms: i + 1,
+            })),
+            { type: "logs_status", service, status: "complete" },
+          ];
+        } else {
+          // Sprites 1 answers `?lines=N` with the log's last N entries: each newline-ended piece of output, on
+          // `stdout` or `stderr`, is one, so is a piece with no newline, and so is an entry that is not output
+          const pieces = (data: string) => [
+            ...(data.match(/[^\n]*\n|[^\n]+$/g) ?? []),
+          ];
+          const lines = held.flatMap<object>((entry) =>
+            typeof entry === "string"
+              ? pieces(entry).map((data) => ({
+                  type: "stdout",
+                  data,
+                  timestamp: 1,
+                }))
+              : entry.type === "stderr"
+                ? pieces(String(entry.data)).map((data) => ({
+                    type: "stderr",
+                    data,
+                    timestamp: 1,
+                  }))
+                : [entry],
+          );
+          const asked = new URL(request.url).searchParams.get("lines");
+          events = asked === null ? lines : lines.slice(-Number(asked));
+        }
         return new HttpResponse(
-          lines
-            .map((data) =>
-              JSON.stringify({ type: "stdout", data, timestamp: 1 }),
-            )
-            .join("\n"),
+          events.map((e) => JSON.stringify(e)).join("\n"),
           { headers: { "content-type": "application/x-ndjson" } },
         );
       },
     ),
+    http.get(`${SPRITES}/:name/services/:service`, ({ request, params }) => {
+      if (!authorized(request, params.name))
+        return new HttpResponse(null, { status: 401 });
+      const name = String(params.name);
+      const service = String(params.service);
+      wire.calls.push(`service-get ${name} ${service}`);
+      wire.serviceTimes.push({
+        call: `service-get ${name} ${service}`,
+        at: Date.now(),
+      });
+      const record = wire.services.get(name)?.get(service);
+      if (!record) {
+        return HttpResponse.json(
+          { error: { code: "service_not_found", message: "not found" } },
+          { status: 404 },
+        );
+      }
+      return HttpResponse.json({
+        data: {
+          ...record,
+          runtime: wire.serviceRuntime?.(name, service) ?? { running: true },
+        },
+      });
+    }),
     http.delete(`${SPRITES}/:name/services/:service`, ({ request, params }) => {
       if (!authorized(request, params.name))
         return new HttpResponse(null, { status: 401 });

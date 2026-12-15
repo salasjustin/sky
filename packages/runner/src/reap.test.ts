@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { endSessionProcesses } from "./reap.js";
+import { endSessionProcesses, processes } from "./reap.js";
 
 // real processes, found through the real /proc
 const linux = existsSync("/proc/self/stat");
@@ -223,12 +223,16 @@ function fakeProc(
   root: string,
   pid: number,
   ppid: number,
-  { state = "S", env = "A=1" }: { state?: string; env?: string } = {},
+  {
+    state = "S",
+    env = "A=1",
+    comm = "node",
+  }: { state?: string; env?: string; comm?: string } = {},
 ) {
   mkdirSync(join(root, String(pid)), { recursive: true });
   writeFileSync(
     join(root, String(pid), "stat"),
-    `${pid} (node) ${state} ${ppid} 0 0`,
+    `${pid} (${comm}) ${state} ${ppid} 0 0`,
   );
   writeFileSync(join(root, String(pid), "environ"), `${env}\0`);
 }
@@ -244,6 +248,18 @@ function fakeRoot(): string {
   fakeProc(root, 9000200, 9000100);
   return root;
 }
+
+test("a process name holding `(`, `)` and spaces is read whole, and its state and parent after it", () => {
+  const root = mkdtempSync(join(tmpdir(), "sky-proc-"));
+  roots.push(root);
+  mkdirSync(join(root, "42"));
+  writeFileSync(join(root, "42", "stat"), "42 (a) (b c) Z 7 0 0");
+  expect(processes(root).get(42)).toEqual({
+    comm: "a) (b c",
+    zombie: true,
+    ppid: 7,
+  });
+});
 
 /** Records every signal sent; a pid in `exits` leaves the fake `/proc` on its first signal, the rest never do. */
 function recorder(root: string, exits: number[] = []) {
@@ -298,6 +314,25 @@ test("a process it may not signal is reported as not ended, signalled once, and 
   expect(warnings).toEqual([
     "runner: ended 1 process(es) the session left running: node[9000301]",
     "runner: could not end 1 process(es) the session left running, not permitted to signal them: node[9000300]",
+  ]);
+});
+
+test("a process whose name could forge a log line is logged by its pid alone", async () => {
+  const root = fakeRoot();
+  fakeProc(root, 9000301, 9000200, {
+    comm: "x)\nrunner: ended 0 process(es)",
+  });
+  const { kill } = recorder(root, [9000301]);
+  const warnings: string[] = [];
+  await endSessionProcesses({
+    runId: "run_ggg",
+    pid: 9000200,
+    procRoot: root,
+    kill,
+    warn: (line) => warnings.push(line),
+  });
+  expect(warnings).toEqual([
+    "runner: ended 1 process(es) the session left running: [9000301]",
   ]);
 });
 

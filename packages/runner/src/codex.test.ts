@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,6 +59,14 @@ import type { LiveWork } from "./heartbeat.js";
 import { runEnvRefresh } from "./refresh.js";
 import type { AwaitDecision } from "./requests.js";
 import type { Seal } from "./seal.js";
+import { LOCK_NOTE } from "./sync.js";
+import { fakeProc } from "./testing/fake-proc.js";
+import { ensureWorktree } from "./worktree.js";
+
+// a run's start and commit read `fakeProc`'s `/proc`: no process on the suite's machine holds a test's lock
+vi.mock("./worktree.js", async (original) =>
+  (await import("./testing/fake-proc.js")).withFakeProc(original),
+);
 
 const base = {
   AGENT_ID: "agt_1",
@@ -667,6 +676,8 @@ describe("runCodexSession", () => {
   let bin: string;
   let logFile: string;
   let events: RunnerEventPost[];
+  /** What the run wrote to its log. */
+  let logged: string[];
   /** The tool each wait was for, and the time it was given to be answered in, from when it was asked. */
   let waitLeft: { tool: string; leftMs: number }[];
   // the seal a run gets: starts the process as it is asked to, and records what it was asked
@@ -708,6 +719,7 @@ describe("runCodexSession", () => {
     chmodSync(bin, 0o755);
     logFile = join(root, "codex.log");
     events = [];
+    logged = [];
     waitLeft = [];
     spawned = [];
     seal = {
@@ -756,6 +768,7 @@ describe("runCodexSession", () => {
     };
   });
   afterEach(() => {
+    fakeProc.reset();
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
@@ -798,7 +811,7 @@ describe("runCodexSession", () => {
       post,
       awaitDecision,
       signal,
-      warn: () => {},
+      warn: (line) => logged.push(line),
       codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
       seal,
       bin,
@@ -815,6 +828,142 @@ describe("runCodexSession", () => {
     events.filter(
       (e): e is Extract<RunnerEventPost, { type: T }> => e.type === type,
     );
+
+  test("a run's start that removes a dead run's git lock posts it as the run's runner.warning", async () => {
+    const cwd = await ensureWorktree({
+      repoDir: config.repoDir,
+      worktreesDir: config.worktreesDir,
+      agentId: config.agentId,
+    });
+    const lock = join(
+      git(cwd, "rev-parse", "--absolute-git-dir"),
+      "index.lock",
+    );
+    writeFileSync(lock, "");
+    const left = new Date(Date.now() - 37 * 60 * 1000);
+    utimesSync(lock, left, left);
+
+    expect(await run()).toBe(0);
+
+    expect(existsSync(lock)).toBe(false);
+    expect(ofType("runner.warning")).toContainEqual({
+      runId: config.runId,
+      type: "runner.warning",
+      payload: {
+        message: expect.stringMatching(
+          /^removed the stale git lock \S+index\.lock \(\d+s old\), left by a git that died$/,
+        ),
+      },
+    });
+  });
+
+  test("the start's refresh notes reach the thread's instructions", async () => {
+    // an agent's existing worktree continuing a GitHub branch, which the start notes even on a run
+    // with no connector
+    await ensureWorktree({
+      repoDir: config.repoDir,
+      worktreesDir: config.worktreesDir,
+      agentId: config.agentId,
+    });
+    config.startBranch = "feature/login";
+
+    expect(await run()).toBe(0);
+
+    expect(threadInstructions()).toContain(
+      "What the runner's refresh from GitHub at the start of this run did.",
+    );
+    expect(threadInstructions()).toContain(
+      "- This worktree continues the existing GitHub branch `feature/login`",
+    );
+  });
+
+  test("a run whose commit meets a lock a process holds open fails with `commit failed:`, and the commit's sweep posts why", async () => {
+    const cwd = await ensureWorktree({
+      repoDir: config.repoDir,
+      worktreesDir: config.worktreesDir,
+      agentId: config.agentId,
+    });
+    const lock = join(
+      git(cwd, "rev-parse", "--absolute-git-dir"),
+      "index.lock",
+    );
+    writeFileSync(lock, "");
+    const left = new Date(Date.now() - 37 * 60 * 1000);
+    utimesSync(lock, left, left);
+    writeFileSync(join(cwd, "work.txt"), "the run's work\n");
+    fakeProc.holdOpen(lock, [
+      "git",
+      "-c",
+      "http.extraHeader=AUTHORIZATION: basic c2VjcmV0LXRva2Vu",
+      "commit",
+      "-m",
+      "fix the login flow",
+      "https://ci-user:hunter2-password@git.example.com/acme/r.git",
+    ]);
+
+    expect(await run()).toBe(1);
+
+    expect(existsSync(lock)).toBe(true);
+    // the agent was told, under a heading of its own
+    expect(threadInstructions()).toContain(
+      `A git lock the runner left in place:\n- ${LOCK_NOTE}`,
+    );
+    const kept = events.filter(
+      (e) =>
+        e.type === "runner.warning" &&
+        e.payload.message.startsWith(`left the git lock ${lock} `),
+    );
+    // once at the start, once by the sweep before the commit's last try, each the run's own and
+    // naming the pid
+    expect(kept).toEqual([
+      {
+        runId: config.runId,
+        type: "runner.warning",
+        payload: {
+          message: expect.stringContaining(
+            "process 4242 (git commit) has it open",
+          ),
+        },
+      },
+      {
+        runId: config.runId,
+        type: "runner.warning",
+        payload: {
+          message: expect.stringContaining(
+            "process 4242 (git commit) has it open",
+          ),
+        },
+      },
+    ]);
+    // both before the run's end
+    const failedAt = events.findIndex((e) => e.type === "run.failed");
+    expect(events.lastIndexOf(kept[1] as RunnerEventPost)).toBeLessThan(
+      failedAt,
+    );
+    expect(events.at(-1)?.type).toBe("run.failed");
+    const failed = ofType("run.failed");
+    expect(failed).toHaveLength(1);
+    expect(String(failed[0]?.payload.error)).toMatch(
+      /^commit failed: git refused 5 times over 0s for \S+index\.lock, \d+s old, in this agent's worktree gitdir; process 4242 \(git commit\) has it open/,
+    );
+    // the operator's log has the lines too, at the start and at the commit's sweep
+    expect(
+      logged.filter((line) =>
+        line.startsWith(`runner: left the git lock ${lock} `),
+      ),
+    ).toHaveLength(2);
+    const everything = `${JSON.stringify(events)}\n${logged.join("\n")}`;
+    for (const part of [
+      "extraHeader",
+      "c2VjcmV0",
+      "hunter2",
+      "ci-user",
+      "git.example.com",
+      "fix the login flow",
+    ]) {
+      expect(everything).not.toContain(part);
+    }
+  });
 
   test("what the env's refresh script left in the Codex home is there when Codex starts, and the run.started carries its record", async () => {
     const codexHome = join(root, "codex-home");

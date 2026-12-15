@@ -1,7 +1,12 @@
 import { HttpResponse, http } from "msw";
 import { expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
-import { createPoster, RunEndedError, warningReporter } from "./events.js";
+import {
+  createPoster,
+  RunEndedError,
+  warnAndReport,
+  warningReporter,
+} from "./events.js";
 
 const url = "https://api.test/internal/events";
 const options = {
@@ -626,6 +631,29 @@ test("a runner.warning reaches the API as an ordinary event post", async () => {
     type: "runner.warning",
     payload: { message: "runner: sprite not held" },
   });
+});
+
+test("warnAndReport writes each line to `warn` as it is and reports it less its `runner: ` prefix", () => {
+  const warned: string[] = [];
+  const reported: string[] = [];
+  const both = warnAndReport(
+    (line) => warned.push(line),
+    (message) => reported.push(message),
+  );
+  both("runner: removed the stale git lock /x/index.lock (40s old)");
+  both("no prefix here, and runner: inside");
+  expect(warned).toEqual([
+    "runner: removed the stale git lock /x/index.lock (40s old)",
+    "no prefix here, and runner: inside",
+  ]);
+  expect(reported).toEqual([
+    "removed the stale git lock /x/index.lock (40s old)",
+    "no prefix here, and runner: inside",
+  ]);
+  // with nothing to report to, it only writes
+  warnAndReport((line) => warned.push(line))("runner: alone");
+  expect(warned.at(-1)).toBe("runner: alone");
+  expect(reported).toHaveLength(2);
 });
 
 const withdrawn = {

@@ -145,6 +145,14 @@ export const warningReporter =
     );
   };
 
+/** A `warn` that also posts each line, less its `runner: ` prefix, through `report`, as a `runner.warning`. */
+export const warnAndReport =
+  (warn: (line: string) => void, report?: (message: string) => void) =>
+  (line: string): void => {
+    warn(line);
+    report?.(line.replace(/^runner: /, ""));
+  };
+
 /**
  * A `run.waiting`, `run.withdrawn` or `run.started` the API refused because it already stopped or
  * failed the run, and recorded how.

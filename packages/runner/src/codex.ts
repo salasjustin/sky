@@ -108,7 +108,12 @@ import {
 } from "./codex-tools.js";
 import { CODEX_KEY_ENV, type Config, waitMsFor } from "./config.js";
 import { CONNECTOR_ENV, CONNECTOR_VARS } from "./connector.js";
-import { type PostEvent, RunEndedError } from "./events.js";
+import {
+  type PostEvent,
+  RunEndedError,
+  warnAndReport,
+  warningReporter,
+} from "./events.js";
 import { createHeartbeat } from "./heartbeat.js";
 import { matchesPolicy, policyOutcome } from "./policy.js";
 import type { AwaitDecision } from "./requests.js";
@@ -117,6 +122,7 @@ import { scratchDirOf, withSessionGitConfig } from "./session.js";
 import { stepTimer } from "./startup-steps.js";
 import {
   DEFAULT_MAX_COMMITS,
+  lockNoteSection,
   prepareWorktree,
   type Refreshed,
 } from "./sync.js";
@@ -416,6 +422,8 @@ export function codexInstructions(options: {
   refreshed?: Refreshed;
   checks: string[];
   notes: string[];
+  /** What the agent is told of a git lock the start left in place; see `prepareWorktree`. */
+  lockNote?: string;
   /** The memory cap the run's work is under, in MB; none when it is not capped. */
   memoryCapMb?: number;
 }): string {
@@ -455,6 +463,7 @@ export function codexInstructions(options: {
         ...options.notes.map((note) => `- ${note}`),
       ].join("\n"),
     );
+  parts.push(...lockNoteSection(options.lockNote));
   return parts.join("\n\n");
 }
 
@@ -840,11 +849,13 @@ export async function runCodexSession(
   let cwd: string;
   let notes: string[];
   let refreshed: Refreshed | undefined;
+  let lockNote: string | undefined;
   try {
-    ({ cwd, notes, refreshed } = await step("worktree", () =>
+    ({ cwd, notes, refreshed, lockNote } = await step("worktree", () =>
       prepareWorktree(config, {
         env: { ...env, ...deps.connector, ...config.sessionEnv },
         warn,
+        report: warningReporter(deps.post, runId),
         signal: deps.signal,
       }),
     ));
@@ -1226,6 +1237,7 @@ export async function runCodexSession(
       refreshed,
       checks: config.checks,
       notes,
+      ...(lockNote && { lockNote }),
       ...(config.memoryCapMb !== undefined && {
         memoryCapMb: config.memoryCapMb,
       }),
@@ -1975,7 +1987,12 @@ export async function runCodexSession(
 
   let commitError: string | undefined;
   try {
-    await commitAll({ cwd, agentId: config.agentId, runId });
+    await commitAll({
+      cwd,
+      agentId: config.agentId,
+      runId,
+      warn: warnAndReport(warn, warningReporter(deps.post, runId)),
+    });
   } catch (error) {
     commitError = `commit failed: ${messageOf(error)}`;
   }
