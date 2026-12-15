@@ -389,11 +389,12 @@ export function logRead(
  * built from the merged spans: `[redacted]` for each, and, when `newlines` is set, a newline at each
  * boundary between pieces that no span covers.
  *
- * One shape none of the three matches whole: a token that starts an entry and that a chunk boundary
- * splits. It shows in part or whole; that waits on SKY-348.
- *
- * A piece may be empty, so boundaries can repeat. `newlines` puts one newline where several meet, so an
- * empty entry shows as nothing, though the newline join reads it as a blank line.
+ * Four shapes none of the three matches, so each can show a secret in the clear: a token that starts an
+ * entry and that a chunk boundary splits, in part or whole (SKY-348); a multi-line value with its lines out
+ * of order or another entry between them, such as interleaved stderr; a value whose line endings differ
+ * from the output's, CRLF against LF either way, since only `\n` is taken off; and a single-line value
+ * with a newline written inside it (a `base64 -w` wrap) in a read that carries its own newlines. All four
+ * are past what exact matching can see.
  */
 function joinRedacted(
   pieces: readonly string[],
@@ -430,6 +431,7 @@ function joinRedacted(
       i >= 0;
       i = lineless.indexOf(line, i + 1)
     ) {
+      // never undefined: `kept` has one entry per character of `lineless`, and `line` isn't empty
       bare.push([kept[i] ?? 0, (kept[i + line.length - 1] ?? 0) + 1]);
     }
   }
@@ -493,9 +495,8 @@ function joinRedacted(
  * may end mid-line; when none holds one they are taken for lines sent without their newline, and a newline
  * goes between them, except across a redacted span. That reading can be wrong either way: in a read that
  * carries newlines, lines sent without theirs run together; in one that carries none, a line written in
- * pieces shows a break inside it. Neither way shows a known value. One shape leaks whichever way the read
- * is shown: a token that starts an entry and that a chunk boundary splits is redacted in part or not at all
- * (SKY-348).
+ * pieces shows a break inside it. Neither way shows a known value that `joinRedacted` matches; the four
+ * shapes it doesn't match, listed there, leak whichever way the read is shown.
  */
 export function redactedV2Tail(
   read: { entries: readonly string[]; cut: boolean },
@@ -508,14 +509,13 @@ export function redactedV2Tail(
   const start = Math.max(start0, end - (OUTPUT_TAIL + REDACTION_MARGIN));
   const margin =
     read.cut || start > start0 ? Math.min(REDACTION_MARGIN, end - start) : 0;
-  // each entry's part of the window: an empty entry inside it is kept, a blank line in the newline join; one
-  // at or past the window's edges has nothing to join
+  // each entry's part of the window, if it has one
   const pieces: string[] = [];
   let offset = 0;
   for (const entry of read.entries) {
     const from = Math.max(start, offset);
     const to = Math.min(end, offset + entry.length);
-    if (to > from || (entry === "" && offset > start && offset < end)) {
+    if (to > from) {
       pieces.push(joined.slice(from, to));
     }
     offset += entry.length;

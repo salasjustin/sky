@@ -303,8 +303,8 @@ test("an entry with a newline only in its middle marks the read as carrying its 
 });
 
 test("empty entries put no blank line between their neighbours, and a newline-only entry is its own blank line", () => {
-  // the display rule, what an operator sees. It hides a blank line the redaction treats as present: the
-  // newline join keeps the empty entry's blank line (see the blank-line secret below), the shown text doesn't
+  // the display rule, what an operator sees: an empty entry has no part of the window, so it is no piece and
+  // shows as nothing, though it may have stood for a blank line
   expect(v2Tail(["a", "", "b"])).toBe("a\nb");
   expect(v2Tail(["a\n", "\n", "b\n"])).toBe("a\n\nb");
 });
@@ -321,10 +321,11 @@ test("a Sprites 2 margin is counted in characters, not bytes", () => {
   expect(v2Tail(["日".repeat(9_000)], [], true)).toBe("日".repeat(808));
 });
 
-// round 12: an empty entry in the redaction joins, the margin's end through redaction, the span union
+// a secret with a blank line in it, the margin's end mapped through redaction, and the merge of spans from
+// different joins
 test("a secret with a blank line in it, sent as lines with an empty entry for the blank, is redacted whole", () => {
-  // the newline join holds `LINEONE1\n\nLINETWO2` only with the empty entry's blank line in it; `lineless`
-  // holds `LINEONE1LINETWO2` with or without it
+  // the empty entry is no piece, so the newline join holds `LINEONE1\nLINETWO2`, not the value; `lineless`
+  // holds `LINEONE1LINETWO2`, the value with its newlines taken off
   const secret = "LINEONE1\n\nLINETWO2";
   const shown = v2Tail(["x", "LINEONE1", "", "LINETWO2", "y"], [secret]);
   expect(shown).toBe("x\n[redacted]\ny");
@@ -473,8 +474,8 @@ test("spans from two joins that overlap partway merge into one [redacted] runnin
 });
 
 test("a trailing empty entry shows no newline after the last line", () => {
-  // an empty entry becomes a piece only inside the window: at its end there is nothing to join it to, and
-  // as a piece it would put a newline after `b`
+  // an entry becomes a piece only when it holds part of the window, which an empty one never does: as a
+  // piece at the window's end it would put a newline after `b`
   expect(v2Tail(["a", "b", ""])).toBe("a\nb");
 });
 
@@ -483,4 +484,31 @@ test("a margin ending exactly on a boundary starts the tail on the next entry, n
   expect(v2Tail(["h".repeat(8_192), "t".repeat(800)], [], true)).toBe(
     "t".repeat(800),
   );
+});
+
+// each join's own mapping back to `flat`, in a shape only that join matches
+
+test("a multi-line value in a read that carries its own newlines is redacted from its first character to its last", () => {
+  // `flat` holds `LINEONE1\n\nLINETWO2` and the newline join the same, neither of them the value; `lineless`
+  // holds `LINEONE1LINETWO2`. Its newlines are taken out of the middle of the read, so `kept` is not the
+  // identity, and its span reaches `flat` only through it: mapped wrong, part of the value shows
+  expect(
+    v2Tail(["x\n", "LINEONE1\n\n", "LINETWO2 ok"], ["LINEONE1\nLINETWO2"]),
+  ).toBe("x\n[redacted] ok");
+});
+
+test("a token that starts an entry with another after it is redacted to its last character", () => {
+  // `flat` holds `mintedghp_…`, with no boundary before the token, and `lineless` is searched for multi-line
+  // values only: just the newline join matches it, and its span's end, past one inserted newline, reaches
+  // `flat` through `toFlat`. With an entry after it, an end mapped one short shows the token's last `A`
+  expect(v2Tail(["minted", `ghp_${"A".repeat(36)}`, "-done"])).toBe(
+    "minted\n[redacted]\n-done",
+  );
+});
+
+test("a known value made only of newlines redacts nothing and ends", () => {
+  // eight newlines pass the eight-character floor on known values. With its newlines taken off, it is empty,
+  // which `lineless` would find at every offset and past its end forever; `flat` and the newline join have
+  // no eight newlines to match
+  expect(v2Tail(["a", "b"], ["\n".repeat(8)])).toBe("a\nb");
 });
