@@ -91,9 +91,9 @@ export const Webhook = z.object({
    * one whose last attempt got a 503 is judged like any other drop, even if it then sat behind
    * another delivery's 429. A drop whose event aged out is judged like any other too, a 429
    * included, and age is checked before the request: a delivery whose event is more than 6 hours old
-   * when its next attempt comes due is an aged drop even when its request had closed. A `runner.warning` delivery's give-up always flags, because no
-   * warning can be sent about it; any other drop's give-up flags when nothing of any type was
-   * delivered since its last attempt
+   * when its next attempt comes due is an aged drop even when its request had closed. A
+   * `runner.warning` delivery's give-up always flags, because no warning can be sent about it; any
+   * other drop's give-up flags when nothing of any type was delivered since its last attempt
    */
   failing: z.literal(true).optional(),
 });
