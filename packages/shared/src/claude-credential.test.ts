@@ -8,9 +8,12 @@ import {
   ClaudePoolInput,
   ClaudeRenewalInput,
   ClaudeSubscriptionName,
+  CredentialProvider,
+  GATEWAY_CREDENTIAL,
   GEMINI_KEY_CREDENTIAL,
   GOOGLE_CREDENTIAL,
   isApiKeyCredential,
+  isEnvironmentHeldCredential,
   isGeminiCredential,
   isKeyCredential,
   weightForPosition,
@@ -113,6 +116,17 @@ test("an environment can be assigned a named API key", () => {
   expect(ClaudeCredentialName.safeParse("api-key:").success).toBe(false);
 });
 
+test("the gateway is an environment-held key, but not an assignable Claude credential", () => {
+  expect(CredentialProvider.parse("gateway")).toBe("gateway");
+  expect(isEnvironmentHeldCredential(GATEWAY_CREDENTIAL)).toBe(true);
+  expect(isEnvironmentHeldCredential(GEMINI_KEY_CREDENTIAL)).toBe(true);
+  expect(isEnvironmentHeldCredential("personal")).toBe(false);
+  expect(isKeyCredential(GATEWAY_CREDENTIAL)).toBe(true);
+  expect(ClaudeCredentialName.safeParse(GATEWAY_CREDENTIAL).success).toBe(
+    false,
+  );
+});
+
 test.each([
   { total: 1, weights: [100] },
   { total: 2, weights: [100, 50] },
@@ -203,6 +217,15 @@ test("a ranked API key carries its position and weight", () => {
   });
   expect(list.exhaustFirst).toBe(true);
   expect(list.data[0]).toMatchObject({ position: 2, weight: 50 });
+});
+
+test("the gateway provider parses, while a credential without one defaults to Claude", () => {
+  const gateway = ClaudeCredentialList.parse({
+    data: [{ ...apiKey, provider: "gateway" }],
+  });
+  expect(gateway.data[0]?.provider).toBe("gateway");
+  const older = ClaudeCredentialList.parse({ data: [apiKey] });
+  expect(older.data[0]?.provider).toBe("claude");
 });
 
 test.each([0, 1.5])("a position of %s is rejected", (position) => {

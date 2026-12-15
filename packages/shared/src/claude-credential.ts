@@ -114,12 +114,19 @@ export const GOOGLE_CREDENTIAL = "google";
 /** The Gemini API key agy (or fx) uses (an environment's `GEMINI_API_KEY` secret), as a credential in the one weighted list. */
 export const GEMINI_KEY_CREDENTIAL = "gemini-api-key";
 
+/** The Vercel AI Gateway key Codex (or fx) uses (an environment's `AI_GATEWAY_API_KEY` secret). */
+export const GATEWAY_CREDENTIAL = "ai-gateway";
+
 /** Whether a credential is one of the two Google ones, an account or the key. */
 export const isGeminiCredential = (credential: string): boolean =>
   credential === GOOGLE_CREDENTIAL || credential === GEMINI_KEY_CREDENTIAL;
 
-/** The provider whose runs a credential serves: Claude Code's, or agy's. */
-export const CredentialProvider = z.enum(["claude", "gemini"]);
+/** Whether a credential is held by environments themselves, rather than by the server. */
+export const isEnvironmentHeldCredential = (credential: string): boolean =>
+  isGeminiCredential(credential) || credential === GATEWAY_CREDENTIAL;
+
+/** The provider whose runs a credential serves: Claude Code's, agy's, or Codex's and fx's. */
+export const CredentialProvider = z.enum(["claude", "gemini", "gateway"]);
 export type CredentialProvider = z.infer<typeof CredentialProvider>;
 
 /** A day of the month an account renews on. A month without it renews on its last day. */
@@ -138,10 +145,10 @@ export type ClaudeRenewalSet = z.infer<typeof ClaudeRenewalSet>;
 
 /** One credential as `GET /v1/claude-credentials` lists it. */
 export const ClaudeCredentialSummary = z.object({
-  /** A subscription's name, an API key's credential (`api-key`, or `api-key:<name>` for a named one), or a Google one (`google`, `gemini-api-key`). */
+  /** A subscription, API key, Google credential, or the `ai-gateway` credential. */
   name: z.string(),
   kind: z.enum(["subscription", "api-key"]),
-  /** Whose runs it serves: Claude Code's, or agy's. */
+  /** Whose runs it serves: Claude Code's, agy's, or Codex's and fx's. */
   provider: CredentialProvider.default("claude"),
   /** The day of the month it renews on, set through the API or the CLI; null when none is on file. */
   renewalDay: RenewalDay.nullable().default(null),
@@ -236,6 +243,8 @@ export type ClaudePoolInput = z.infer<typeof ClaudePoolInput>;
 export const ClaudePoolSet = z.object({ exhaustFirst: z.boolean() });
 export type ClaudePoolSet = z.infer<typeof ClaudePoolSet>;
 
-/** Whether a credential is a pay-per-use key rather than a signed-in account: an Anthropic API key or the Gemini key. */
+/** Whether a credential is a key: an Anthropic API key, the Gemini key, or the Vercel AI Gateway key. */
 export const isKeyCredential = (credential: string): boolean =>
-  isApiKeyCredential(credential) || credential === GEMINI_KEY_CREDENTIAL;
+  isApiKeyCredential(credential) ||
+  credential === GEMINI_KEY_CREDENTIAL ||
+  credential === GATEWAY_CREDENTIAL;

@@ -151,9 +151,9 @@ const help = (io: Io) => `Usage:
       whether it is marked out of credit, its environments (the ones pinned
       to it), its last-seen usage, the pool environments that may use it, its
       weight and the day of the month it renews on. The Google account
-      (google) and the Gemini key (gemini-api-key) are listed once an
-      environment holds their secret. Values are never printed. Needs the
-      admin key.
+      (google), the Gemini key (gemini-api-key) and the Vercel AI Gateway
+      (ai-gateway) are listed once an environment holds their secret. Values
+      are never printed. Needs the admin key.
   sky claude-credentials order <name>... [options]
       Rank credentials, top first, each once, by the name the list prints.
       The ones named take the top places in that order; any left out keep

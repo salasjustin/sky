@@ -357,6 +357,35 @@ test("each row carries its provider's own mark at 16px, named Claude or Gemini",
   expect(mark("gemini-api-key")?.getAttribute("alt")).toBe("Gemini");
 });
 
+test("the gateway row has its name, Vercel triangle and holders, but no meter or dashed track", () => {
+  const page = subs([
+    sub("default"),
+    sub("personal"),
+    sub("work"),
+    apiKey("ai-gateway", {
+      provider: "gateway",
+      environments: [
+        { id: "env_codex_one", name: "codex-one" },
+        { id: "env_codex_two", name: "codex-two" },
+      ],
+    }),
+    apiKey("api-key"),
+    apiKey("api-key:backup"),
+  ]);
+  const row = page.querySelector('[data-name="ai-gateway"]');
+  expect(row?.querySelector(".nm")?.textContent).toBe(
+    "Vercel AI GatewayAPI key",
+  );
+  const mark = row?.querySelector(".shd > svg");
+  expect(mark?.getAttribute("aria-label")).toBe("Vercel");
+  expect(mark?.getAttribute("width")).toBe("16");
+  expect(mark?.querySelector("path")?.getAttribute("fill")).toBe(
+    "currentColor",
+  );
+  expect(row?.querySelector(".meter, .dash, .sum, .use.none")).toBeNull();
+  console.info(`gateway page text: ${JSON.stringify(page.textContent)}`);
+});
+
 test("a row is an accordion, closed by default: a real button with aria-expanded and aria-controls, apart from the handle", () => {
   const toggled: string[] = [];
   const page = subs([sub("a"), sub("b")], {

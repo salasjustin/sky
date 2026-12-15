@@ -388,8 +388,13 @@ test("the pool spends credentials by headroom until exhaustFirst is set, and the
 type Listed = {
   name: string;
   provider?: string;
+  kind?: string;
   renewalDay?: number | null;
   environments?: { id: string; name: string }[];
+  usage?: unknown;
+  limitedUntil?: string | null;
+  outOfCredit?: boolean;
+  poolEnvironments?: { id: string; name: string }[];
   weight: number | null;
   position: number | null;
   weightChangedAt: string | null;
@@ -513,6 +518,33 @@ const readyEnv = (over: Partial<typeof environments.$inferInsert> = {}) => {
 const putSecret = (envId: string, name: string, value = "opaque-google") =>
   call(admin, "PUT", `/v1/environments/${envId}/secrets/${name}`, { value });
 
+test("the gateway is one row when two Codex environments hold its secret and a third does not", async () => {
+  expect((await listed()).some((c) => c.name === "ai-gateway")).toBe(false);
+  const first = readyEnv({ name: "codex-one", runtime: "codex" });
+  const second = readyEnv({ name: "codex-two", runtime: "codex" });
+  readyEnv({ name: "codex-without-key", runtime: "codex" });
+  expect((await putSecret(first, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  expect((await putSecret(second, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  const summary = (await (
+    await call(admin, "GET", "/v1/claude-credentials")
+  ).json()) as { data: Listed[]; exhaustFirst: boolean };
+  console.info(`credential summary: ${JSON.stringify(summary)}`);
+  const gateway = summary.data.find((c) => c.name === "ai-gateway");
+  expect(gateway).toMatchObject({
+    kind: "api-key",
+    provider: "gateway",
+    environments: [
+      { id: first, name: "codex-one" },
+      { id: second, name: "codex-two" },
+    ],
+    usage: null,
+    limitedUntil: null,
+    outOfCredit: false,
+    poolEnvironments: [],
+    weight: null,
+  });
+});
+
 test("the Google account and the Gemini key are rows once an environment holds their secret, with the environments using them", async () => {
   const none = await listed();
   expect(none.map((c) => c.name)).toEqual(ALL);
@@ -596,6 +628,33 @@ test("the Google rows take the order and weights like any other, and an order th
   });
   expect(put.status).toBe(200);
   expect(positions(await listed()).google).toBe(1);
+});
+
+test("the gateway takes an order and a stored weight like every other key", async () => {
+  const kru = readyEnv({ name: "codex-weight", runtime: "codex" });
+  await putSecret(kru, "AI_GATEWAY_API_KEY");
+  const order = ["ai-gateway", ...ALL];
+  const ranked = await putOrder(order);
+  expect(ranked.status).toBe(200);
+  expect(await ranked.json()).toEqual({ order });
+  expect((await listed()).find((c) => c.name === "ai-gateway")).toMatchObject({
+    weight: 100,
+    position: 1,
+    weightChangedAt: expect.any(String),
+  });
+  const weighted = await call(
+    admin,
+    "PUT",
+    "/v1/claude-credentials/ai-gateway/weight",
+    { weight: 7 },
+  );
+  expect(weighted.status).toBe(200);
+  expect(await weighted.json()).toEqual({
+    name: "ai-gateway",
+    weight: 7,
+    wasSet: true,
+  });
+  expect((await listed()).find((c) => c.name === "ai-gateway")?.weight).toBe(7);
 });
 
 test("an environment with no credential set is listed under the default row, and one pinned elsewhere under its own", async () => {
