@@ -4,9 +4,11 @@
   <img alt="sky" src="brand/sky-header-light.svg">
 </picture>
 
-Your Claude Code crew, in the cloud.
+**Self-hosted coding agents for GitHub**
 
-Sky runs Claude Code agents on your own servers while you're away. Point it at a GitHub repo, hand an agent a prompt, and it works in its own session and branch, asks you when it needs an answer or an approval, and tells you when it's done. You drive it from a REST API, a CLI, an MCP server (so a chat bot can dispatch work), and signed webhooks.
+Run Claude Code, [Codex](#codex-runs), [Antigravity](#agy-runs) or [fx](#fx-runs) on your own servers. Point Sky at a GitHub repo and give an agent a task. Each agent works in its own session and branch, asks for approval before publishing changes to GitHub, and tells you when it's done.
+
+Start and manage tasks through the [CLI](#cli), [REST API](#rest-api) or [MCP server](#mcp). Use [signed webhooks](#events) to get updates when an agent needs an answer or finishes a task.
 
 Sky is not affiliated with or endorsed by Anthropic.
 
