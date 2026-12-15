@@ -622,7 +622,7 @@ test.each([
   { afterMs: 1000, kept: true },
   { afterMs: 1010, kept: false },
 ])(
-  "a git Sky can't inspect that started $afterMs ms after the lock was last written: lock kept, $kept",
+  "a git Sky can't inspect that started $afterMs ms after the lock was last written holds it: $kept",
   async ({ afterMs, kept }) => {
     const { lock, start } = await withLock("index.lock", 40);
     await start(
@@ -648,7 +648,7 @@ test.each([
   ["listed first", 4242, 4243],
   ["listed second", 4243, 4242],
 ])(
-  "of two gits Sky can't inspect, one started after the lock doesn't hide one started before it, which is named, %s",
+  "of two gits Sky can't inspect, one started after the lock doesn't hide one started before it, which is named, when the later one is %s",
   async (_, latePid, earlyPid) => {
     const { lock, warned, start } = await withLock("index.lock", 40);
     await start(
