@@ -323,7 +323,8 @@ test("a Sprites 2 margin is counted in characters, not bytes", () => {
 
 // round 12: an empty entry in the redaction joins, the margin's end through redaction, the span union
 test("a secret with a blank line in it, sent as lines with an empty entry for the blank, is redacted whole", () => {
-  // the newline join holds `LINEONE1\n\nLINETWO2` only with the empty entry's blank line in it
+  // the newline join holds `LINEONE1\n\nLINETWO2` only with the empty entry's blank line in it; `lineless`
+  // holds `LINEONE1LINETWO2` with or without it
   const secret = "LINEONE1\n\nLINETWO2";
   const shown = v2Tail(["x", "LINEONE1", "", "LINETWO2", "y"], [secret]);
   expect(shown).toBe("x\n[redacted]\ny");
@@ -423,20 +424,22 @@ test("a byte margin counts a four-byte character as four", () => {
   ).toBe("y".repeat(1_000));
 });
 
-// round 13: a multi-line value whose lines don't arrive one to an entry. Each asserts `redactedV2Tail`'s own
-// output: when the whole value is shown, the outer `redact` downstream would catch it anyway
+// a multi-line value whose lines don't arrive one to an entry, then a partial span overlap, a trailing empty
+// entry and a margin ending on a boundary. These assert `redactedV2Tail`'s output, since a value it missed
+// but showed whole would still be caught by the outer `redact` downstream
 const twoLines = "LINEONE1\nLINETWO2";
 
 test("a multi-line value with an empty entry between its lines, not a blank line of its own, is redacted whole", () => {
-  // the newline join holds `LINEONE1\n\nLINETWO2` and the join with nothing `LINEONE1LINETWO2`: only the
-  // value with its newlines taken off matches
+  // the newline join holds `LINEONE1\n\nLINETWO2` and `flat` `LINEONE1LINETWO2`, neither of them the
+  // value: only `lineless`, searched for the value with its newline taken off, matches
   expect(v2Tail(["x", "LINEONE1", "", "LINETWO2", "y"], [twoLines])).toBe(
     "x\n[redacted]\ny",
   );
 });
 
 test("a multi-line value with one of its lines in two entries is redacted whole", () => {
-  // the newline join holds `LINE\nONE1\nLINETWO2`: a break inside the first line
+  // the newline join holds `LINE\nONE1\nLINETWO2`, a break inside the first line, and `flat` no newline:
+  // only `lineless` matches
   expect(v2Tail(["x", "LINE", "ONE1", "LINETWO2", "y"], [twoLines])).toBe(
     "x\n[redacted]\ny",
   );
@@ -449,18 +452,18 @@ test.each([
   "a multi-line value with %s, which the margin's end falls inside, starts the tail at its [redacted]",
   (_, lines) => {
     // 8,180 `h`, then the value's 16 characters without their newline: the cut read's margin ends at 8,192,
-    // inside `LINETWO2`. Matched by neither join, the tail would start at `TWO2`, which no later `redact` can
-    // tell from output
+    // inside `LINETWO2`. Without `lineless`, the only way that matches it, the tail would start at `TWO2`,
+    // which no later `redact` can tell from output
     expect(
       v2Tail(["h".repeat(8_180), ...lines, "t".repeat(800)], [twoLines], true),
     ).toBe(`[redacted]\n${"t".repeat(800)}`);
   },
 );
 
-test("spans from the two joins that overlap partway are one [redacted] to the later one's end", () => {
-  // the two-line value matches only with its newline (or with it taken off), from `L` to `2`; the secret
-  // starts at `TWO2` and runs into the next entry, which only the join with nothing holds. The union ends
-  // where the secret does, or its `-S3cr3tV@lue` would show
+test("spans from two joins that overlap partway merge into one [redacted] running to the later end", () => {
+  // the two-line value matches in the newline join and `lineless`, from `L` to `2`; the secret starts at
+  // `TWO2` and runs into the next entry, which only `flat` holds whole. The merged span ends where the
+  // secret does, or its `-S3cr3tV@lue` would show
   const secret = "TWO2-S3cr3tV@lue";
   const shown = v2Tail(
     ["x", "LINEONE1", "LINETWO2", "-S3cr3tV@lue ok"],
@@ -470,8 +473,8 @@ test("spans from the two joins that overlap partway are one [redacted] to the la
 });
 
 test("a trailing empty entry shows no newline after the last line", () => {
-  // the newline join keeps an empty entry only between two others: at the window's end there is nothing to
-  // join, and kept, it would put a newline after `b`
+  // an empty entry becomes a piece only inside the window: at its end there is nothing to join it to, and
+  // as a piece it would put a newline after `b`
   expect(v2Tail(["a", "b", ""])).toBe("a\nb");
 });
 

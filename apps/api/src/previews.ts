@@ -377,20 +377,23 @@ export function logRead(
  * separator-free join lands in it (as `redactAt` reports an offset).
  *
  * A Sprites 2 log entry may be a raw chunk that ends mid-line, or a line sent without its newline; at any
- * one boundary the two are the same characters. So the pieces are redacted three ways: joined with nothing,
- * which matches a value or token a chunk boundary split; joined with a newline, which matches a multi-line
- * value sent a line at a time and a token that starts an entry; and joined with nothing and every newline
- * taken off, against each known value that holds a newline with its own taken off, which matches such a
- * value however its lines are cut into entries and whatever empty entries fall between them. Each
- * redaction's spans are mapped to the separator-free join and united, so whichever way a value matches, it
- * is replaced. The text is built from that union: `[redacted]` for each united span, and, when `newlines` is
- * set, a newline at each boundary between pieces that no span covers. A token that starts an entry and
- * that a chunk boundary splits matches no join whole, and shows in part or whole; that shape waits on
- * SKY-348.
+ * one boundary the two are the same characters. So the pieces are redacted three ways, each catching what
+ * the others miss. `flat`, the pieces joined with nothing, matches a value or token a chunk boundary split.
+ * The newline join matches a multi-line value sent a line at a time, and a token that starts an entry.
+ * `lineless`, `flat` with every newline taken off, is searched only for the known values that hold a
+ * newline, each with its own taken off: it matches such a value however its lines are cut into entries,
+ * with empty entries between them or not.
  *
- * A piece may be empty: an empty entry is a blank line in the newline join, so boundaries can repeat. The
- * display hides a blank line the redaction treats as present: `newlines` puts one newline where several
- * boundaries meet, so an empty entry shows as nothing.
+ * Every match becomes a span of `flat` (the newline join's through `toFlat`, `lineless`'s through `kept`),
+ * and spans that overlap or touch merge, so whichever way a value matches, it is replaced. The text is
+ * built from the merged spans: `[redacted]` for each, and, when `newlines` is set, a newline at each
+ * boundary between pieces that no span covers.
+ *
+ * One shape none of the three matches whole: a token that starts an entry and that a chunk boundary
+ * splits. It shows in part or whole; that waits on SKY-348.
+ *
+ * A piece may be empty, so boundaries can repeat. `newlines` puts one newline where several meet, so an
+ * empty entry shows as nothing, though the newline join reads it as a blank line.
  */
 function joinRedacted(
   pieces: readonly string[],
@@ -490,9 +493,9 @@ function joinRedacted(
  * may end mid-line; when none holds one they are taken for lines sent without their newline, and a newline
  * goes between them, except across a redacted span. That reading can be wrong either way: in a read that
  * carries newlines, lines sent without theirs run together; in one that carries none, a line written in
- * pieces shows a break inside it. Neither shows a known value, which is matched with its newlines taken
- * off however its lines were cut into entries. One shape still leaks, whichever way the read is shown: a
- * token that starts an entry and that a chunk boundary splits is redacted in part or not at all (SKY-348).
+ * pieces shows a break inside it. Neither way shows a known value. One shape leaks whichever way the read
+ * is shown: a token that starts an entry and that a chunk boundary splits is redacted in part or not at all
+ * (SKY-348).
  */
 export function redactedV2Tail(
   read: { entries: readonly string[]; cut: boolean },
@@ -505,8 +508,8 @@ export function redactedV2Tail(
   const start = Math.max(start0, end - (OUTPUT_TAIL + REDACTION_MARGIN));
   const margin =
     read.cut || start > start0 ? Math.min(REDACTION_MARGIN, end - start) : 0;
-  // each entry's part of the window: an empty entry inside it is kept, as the newline join needs its blank
-  // line; one at or past the window's edges has nothing to join
+  // each entry's part of the window: an empty entry inside it is kept, a blank line in the newline join; one
+  // at or past the window's edges has nothing to join
   const pieces: string[] = [];
   let offset = 0;
   for (const entry of read.entries) {
