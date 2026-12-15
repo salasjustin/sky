@@ -148,9 +148,9 @@ const help = (io: Io) => `Usage:
       <weight=N|-> <renews=<day>|->" per credential, in the order Sky uses
       them: its place (unranked for an API key no order has ranked), its
       limit or, for an API key (api-key, or api-key:<name> for a named one),
-      whether it is marked out of credit, its environments (the ones pinned
-      to it, or the ones holding an environment-held key), its last-seen usage,
-      the pool environments that may use it, its
+      whether it is marked out of credit, its environments (the ones assigned
+      to it, or holding an environment-held credential's secret), its last-seen
+      usage, the pool environments that may use it, its
       weight and the day of the month it renews on. The Google account
       (google), the Gemini key (gemini-api-key) and the Vercel AI Gateway
       (ai-gateway) are listed once an environment holds their secret. Values

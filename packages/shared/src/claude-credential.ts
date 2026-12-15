@@ -157,7 +157,7 @@ export const ClaudeCredentialSummary = z.object({
    * up; null when neither is known, and the name is all there is to show.
    */
   email: z.string().nullable().default(null),
-  /** The environments assigned this credential. */
+  /** Environments assigned to a server-held credential, or holding an environment-held credential's secret. */
   environments: z.array(z.object({ id: EnvironmentId, name: z.string() })),
   /** While a subscription is at its usage limit, when it resets; null otherwise. */
   limitedUntil: z.iso.datetime().nullable(),

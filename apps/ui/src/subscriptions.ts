@@ -16,7 +16,7 @@ export type Credential = {
   position?: number | null;
   /** The day of the month it renews on; null or absent when none is on file. */
   renewalDay?: number | null;
-  /** The environments assigned this account. */
+  /** Environments assigned to a server-held credential, or holding an environment-held credential's secret. */
   environments?: { id: string; name: string }[];
   usage: {
     fiveHour: Window | null;
@@ -36,7 +36,7 @@ const GOOGLE = "google";
 const GEMINI_KEY = "gemini-api-key";
 const GATEWAY = "ai-gateway";
 
-/** "default (hi@)" is shown as it is; an API key reads "API key" or "API key work". */
+/** "default (hi@)" is shown as it is; environment-held rows have their own names, and other API keys read "API key" or "API key work". */
 export function displayName(c: Pick<Credential, "name" | "kind">) {
   if (c.name === GOOGLE) return "Google account";
   if (c.name === GEMINI_KEY) return "Gemini API key";

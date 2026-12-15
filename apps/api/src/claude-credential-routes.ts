@@ -162,7 +162,8 @@ export function credentialList(
     renewalDay:
       name === GATEWAY_CREDENTIAL ? null : (renewals.get(name) ?? null),
     email: emails.emailOf(name),
-    // the environments on it, an unset one counting as on `default`; a Google row lists the agy environments holding its secret that are pinned to no Google row
+    // the environments on each row: assignments for server-held rows, an unset one counting as
+    // `default`; eligible secret holders for environment-held rows
     environments:
       name === GATEWAY_CREDENTIAL
         ? gateways
