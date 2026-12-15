@@ -37,11 +37,14 @@ const BATCH = 20;
 const TIMEOUT_MS = 30_000;
 // 10 s doubling to the 1 h cap spans about a day over 30 attempts. A 429 spends an attempt like any
 // failure, and the row that got it waits its `Retry-After` instead of the backoff when that parses,
-// clamped to 5 s to 1 h (`retryAfterMs`): a receiver answering 429 with a short one can take a row
-// to its 30th attempt within minutes. The webhook's other pending rows are held until that row's
-// next try and spend nothing while held, but they come due together when the hold ends, and each
-// answered 429 again spends an attempt and holds the rest again: the queue behind a rate-limited
-// receiver is slowed, not spared
+// clamped to 5 s to 1 h (`retryAfterMs`): whole seconds, or anything else `Date.parse` reads as a
+// date, an HTTP-date but also "1.5" or "-1", which read as past dates and so wait the 5 s; a header
+// that is neither, such as "120s" or "", backs off as usual. A receiver answering 429 with a short
+// one can take a row to its 30th attempt within minutes, and a 429 on that 30th attempt fails the
+// row and neither waits nor holds. Otherwise the webhook's other rows pending at that moment are
+// held until that row's next try (a row enqueued during the hold is not: SKY-366) and spend nothing
+// while held, but they come due together when the hold ends, and each answered 429 again spends an
+// attempt and holds the rest again: the queue behind a rate-limited receiver is slowed, not spared
 const MAX_ATTEMPTS = 30;
 const FIRST_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 3_600_000;
@@ -277,13 +280,15 @@ export type Dispatcher = ReturnType<typeof createDispatcher>;
  * Sends due webhook deliveries from the DB, one drain at a time: a 2xx delivers, anything else (a
  * redirect included, never followed) retries with backoff until the 30th attempt fails it. A refused
  * URL or address (`blocked_address`, `url_not_allowed`) fails on the attempt it is refused instead,
- * with no retry. A 429 retries after its `Retry-After` when it parses, clamped to 5 s to 1 h, and
- * after the backoff otherwise, and holds every other pending delivery of that webhook until then. A
- * held delivery spends no attempt while it is held, but the held ones come due together, and each
- * answered 429 again spends an attempt and holds the rest again: the queue behind a rate-limited
- * receiver is slowed, not spared. The batch's sends race, so a delivery of that webhook sent in the
- * same batch is held only when its result lands before the 429's; one landing after keeps the wait
- * it set. Each failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery
+ * with no retry. A 429 retries after its `Retry-After` when it parses (see `MAX_ATTEMPTS`), clamped
+ * to 5 s to 1 h, and after the backoff otherwise, and holds every other delivery of that webhook
+ * pending at that moment until then (one enqueued during the hold is not held: SKY-366); a 429 on
+ * the 30th attempt fails its delivery and neither retries nor holds. A held delivery spends no
+ * attempt while it is held, but the held ones come due together, and each answered 429 again spends
+ * an attempt and holds the rest again: the queue behind a rate-limited receiver is slowed, not
+ * spared. The batch's sends race, so a delivery of that webhook sent in the same batch is held only
+ * when its result lands before the 429's and the wait it set ends before the hold does; one landing
+ * after keeps the wait it set. Each failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery
  * past the age cap, unless its event ends a run or closes a request, or a `run.waiting` whose
  * request has closed, is failed without its next attempt, whatever attempts it has left, with a
  * `stale:` error and a `dropped` line of its own.
@@ -560,14 +565,13 @@ export function createDispatcher({
    * flags when nothing of any type was delivered since that attempt. An aged-out drop ignores its
    * last status, a 429 included: age is checked before the request, so a request that closed during
    * a hold and is judged after 6 hours is an aged drop. A give-up on a `runner.warning` delivery
-   * always flags, because no warning can be sent about
-   * it. Any other give-up warns the run, or, when the warning window holds it back, counts into the
-   * next warning for its webhook and type; and it sets `failing` only when the webhook has delivered
-   * nothing of any type since the row's last attempt: `failing` means nothing has gone through since a
-   * give-up, as a delivery of any type clears it. A give-up whose rejected type had a delivery of
-   * another type land between its last attempt and its drop is therefore warned about but not
-   * flagged, and the warning, naming the event and its type, is the record. A drop with no attempt
-   * behind it says nothing about the receiver.
+   * always flags, because no warning can be sent about it. Any other give-up warns the run, or, when
+   * the warning window holds it back, counts into the next warning for its webhook and type; and it
+   * sets `failing` only when the webhook has delivered nothing of any type since the row's last
+   * attempt: `failing` means nothing has gone through since a give-up, as a delivery of any type
+   * clears it. A give-up whose rejected type had a delivery of another type land between its last
+   * attempt and its drop is therefore warned about but not flagged, and the warning, naming the event
+   * and its type, is the record. A drop with no attempt behind it says nothing about the receiver.
    */
   function drop(row: Due, { aged, reason }: { aged: boolean; reason: string }) {
     let givingUp = false;
