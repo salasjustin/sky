@@ -389,14 +389,16 @@ export function logRead(
  * built from the merged spans: `[redacted]` for each, and, when `newlines` is set, a newline at each
  * boundary between pieces that no span covers.
  *
- * Four shapes none of the three matches, so each can show a secret in the clear:
+ * Four known shapes none of the three matches, so each can show a secret in the clear:
  * - a token that starts an entry and that a chunk boundary splits, in part or whole (SKY-348);
  * - a multi-line value with its lines out of order, or with another entry between them (interleaved stderr);
  * - a value whose line endings differ from the output's, CRLF against LF either way, since only `\n` is taken
  *   off;
  * - a single-line value with a newline written inside it (a `base64 -w` wrap), in a read that carries its
  *   own newlines.
- * All four are past what exact matching can see.
+ *
+ * Any other change to a value's text, such as a prefix on each line or a re-encoding, is past the three as well;
+ * this list is not exhaustive.
  */
 function joinRedacted(
   pieces: readonly string[],
@@ -497,8 +499,10 @@ function joinRedacted(
  * may end mid-line; when none holds one they are taken for lines sent without their newline, and a newline
  * goes between them, except across a redacted span. That reading can be wrong either way: in a read that
  * carries newlines, lines sent without theirs run together; in one that carries none, a line written in
- * pieces shows a break inside it. Neither way shows a known value that `joinRedacted` matches; the four
- * shapes it doesn't match, listed there, leak whichever way the read is shown.
+ * pieces shows a break inside it. Neither way shows a known value that `joinRedacted` matches. The shapes it
+ * doesn't match, listed there, show in the clear whichever way the read is shown, except the wrapped
+ * single-line value: it needs a newline inside an entry, so it shows only when the entries are joined as
+ * they came.
  */
 export function redactedV2Tail(
   read: { entries: readonly string[]; cut: boolean },
