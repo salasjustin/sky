@@ -345,7 +345,7 @@ const TICKS_PER_SECOND = 100;
 // catch-up after a resume that doesn't count the suspended time as time since boot) moves every
 // start later. A step after the lock was last written that exceeds the git's lead (how long before
 // the write it started) plus this slack makes it read as started after that write, so its lock is
-// removed. Whether a sprite's resume steps the clock this way is not settled: see SKY-332.
+// removed. Whether a sprite's resume steps the clock this way is not settled: see SKY-365.
 const START_SLACK_MS = 1000;
 
 /** When the sprite booted, in epoch ms, from `/proc/stat`'s `btime`; undefined when that can't be read. */
