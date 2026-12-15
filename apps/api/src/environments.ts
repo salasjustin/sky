@@ -45,7 +45,10 @@ import {
   buildingSummaries,
   buildingSummaryOf,
 } from "./building.js";
-import { assignmentProblem } from "./claude-credentials.js";
+import {
+  assignmentProblem,
+  hasCredentialListSecret,
+} from "./claude-credentials.js";
 import { poolProblem } from "./claude-pool.js";
 import { applyEnvWebhook } from "./environment-webhook.js";
 import { apiError } from "./errors.js";
@@ -885,6 +888,9 @@ export function environmentRoutes(
             .returning()
             .get();
           if (!row) return apiError(c, 404, "not_found", notFound);
+          if (hasCredentialListSecret(db, id)) {
+            liveEvents.credentialsChanged("secret");
+          }
           return c.json(
             presentEnvironment(c.var.db, row, c.var.config.spriteMemoryLimitMb),
             200,
@@ -1095,6 +1101,7 @@ export function environmentRoutes(
           .set(statusTo("failed"))
           .where(eq(environments.id, id))
           .run();
+        const hadCredentialListSecret = hasCredentialListSecret(db, id);
         db.transaction(
           (tx) => {
             const envAgents = tx
@@ -1129,6 +1136,7 @@ export function environmentRoutes(
           { behavior: "immediate" },
         );
         c.var.secrets.removeRepo(id);
+        if (hadCredentialListSecret) liveEvents.credentialsChanged("secret");
         return c.body(null, 204);
       })
   );

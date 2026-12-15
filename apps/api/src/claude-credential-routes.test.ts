@@ -525,13 +525,18 @@ const readyEnv = (over: Partial<typeof environments.$inferInsert> = {}) => {
 const putSecret = (envId: string, name: string, value = "opaque-google") =>
   call(admin, "PUT", `/v1/environments/${envId}/secrets/${name}`, { value });
 
-test("the gateway is one row when two Codex environments hold its secret and a third does not", async () => {
+test("the gateway is one row with exactly its Codex and fx secret holders", async () => {
   expect((await listed()).some((c) => c.name === "ai-gateway")).toBe(false);
   const first = readyEnv({ name: "codex-one", runtime: "codex" });
-  const second = readyEnv({ name: "codex-two", runtime: "codex" });
+  const second = readyEnv({ name: "fx-two", runtime: "fx" });
   readyEnv({ name: "codex-without-key", runtime: "codex" });
+  const claude = readyEnv({ name: "claude-with-key", runtime: "claude-code" });
   expect((await putSecret(first, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  expect((await putSecret(first, "SKY_RUNTIME", "claude-code")).status).toBe(
+    200,
+  );
   expect((await putSecret(second, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  expect((await putSecret(claude, "AI_GATEWAY_API_KEY")).status).toBe(200);
   db.insert(credentialRenewals)
     .values({
       credential: "ai-gateway",
@@ -543,13 +548,15 @@ test("the gateway is one row when two Codex environments hold its secret and a t
     await call(admin, "GET", "/v1/claude-credentials")
   ).json()) as { data: Listed[]; exhaustFirst: boolean };
   console.info(`credential summary: ${JSON.stringify(summary)}`);
-  const gateway = summary.data.find((c) => c.name === "ai-gateway");
+  const gateways = summary.data.filter((c) => c.name === "ai-gateway");
+  expect(gateways).toHaveLength(1);
+  const gateway = gateways[0];
   expect(gateway).toMatchObject({
     kind: "api-key",
     provider: "gateway",
     environments: [
       { id: first, name: "codex-one" },
-      { id: second, name: "codex-two" },
+      { id: second, name: "fx-two" },
     ],
     usage: null,
     limitedUntil: null,
@@ -789,6 +796,7 @@ test("the gateway alone refuses renewal days, while Google rows still set and cl
     expect(refused.status).toBe(400);
     expect(await refused.json()).toMatchObject({
       error: {
+        code: "invalid_renewal",
         message: expect.stringContaining(
           "a gateway key has no renewal day to set",
         ),

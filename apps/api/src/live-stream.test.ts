@@ -396,6 +396,10 @@ test("setting and deleting a credential-list secret refresh an open stream, whil
     ).status,
   ).toBe(200);
   expect(await framesWithin(s, 400)).toEqual([]);
+  expect(
+    (await call("DELETE", `/v1/environments/${envId}/secrets/FOO`)).status,
+  ).toBe(204);
+  expect(await framesWithin(s, 400)).toEqual([]);
 
   expect((await call("DELETE", gatewaySecret)).status).toBe(204);
   const deleted = await nextOf(s, "claude_credentials.changed");
@@ -408,6 +412,100 @@ test("setting and deleting a credential-list secret refresh an open stream, whil
     deleted.event.data.data.some(({ name }) => name === "ai-gateway"),
   ).toBe(false);
   expect(await framesWithin(s, 300)).toEqual([]);
+});
+
+test("a Google presence secret refreshes an open credentials stream", async () => {
+  const envId = readyEnv(undefined, "agy");
+  const s = await open("?types=claude_credentials.changed");
+  expect(
+    (
+      await call("PUT", `/v1/environments/${envId}/secrets/AGY_OAUTH_TOKEN`, {
+        value: "test-only",
+      })
+    ).status,
+  ).toBe(200);
+  const changed = await nextOf(s, "claude_credentials.changed");
+  expect(changed.event).toEqual({
+    type: "claude_credentials.changed",
+    reason: "secret",
+    data: await credentials(),
+  });
+  expect(changed.event.data.data).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        name: "google",
+        environments: [{ id: envId, name: envId }],
+      }),
+    ]),
+  );
+});
+
+test("deleting an environment refreshes credentials only when it held a presence secret", async () => {
+  const envId = readyEnv(undefined, "codex");
+  const unrelated = readyEnv();
+  expect(
+    (
+      await call(
+        "PUT",
+        `/v1/environments/${envId}/secrets/AI_GATEWAY_API_KEY`,
+        {
+          value: "test-only",
+        },
+      )
+    ).status,
+  ).toBe(200);
+  const s = await open("?types=claude_credentials.changed");
+
+  expect((await call("DELETE", `/v1/environments/${unrelated}`)).status).toBe(
+    204,
+  );
+  expect(await framesWithin(s, 400)).toEqual([]);
+
+  expect((await call("DELETE", `/v1/environments/${envId}`)).status).toBe(204);
+  const deleted = await nextOf(s, "claude_credentials.changed");
+  expect(deleted.event).toEqual({
+    type: "claude_credentials.changed",
+    reason: "secret",
+    data: await credentials(),
+  });
+  expect(
+    deleted.event.data.data.some(({ name }) => name === "ai-gateway"),
+  ).toBe(false);
+});
+
+test("switching a presence holder's runtime refreshes its eligible credential holders", async () => {
+  const envId = readyEnv(undefined, "codex");
+  expect(
+    (
+      await call(
+        "PUT",
+        `/v1/environments/${envId}/secrets/AI_GATEWAY_API_KEY`,
+        {
+          value: "test-only",
+        },
+      )
+    ).status,
+  ).toBe(200);
+  const s = await open("?types=claude_credentials.changed");
+
+  expect(
+    (
+      await call("PUT", `/v1/environments/${envId}/runtime`, {
+        runtime: "claude-code",
+      })
+    ).status,
+  ).toBe(200);
+  const changed = await nextOf(s, "claude_credentials.changed");
+  expect(changed.event).toEqual({
+    type: "claude_credentials.changed",
+    reason: "secret",
+    data: await credentials(),
+  });
+  expect(changed.event.data.data).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ name: "ai-gateway", environments: [] }),
+    ]),
+  );
 });
 
 test("a burst of changes goes out as one frame, with the last change's reason", async () => {

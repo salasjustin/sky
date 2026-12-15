@@ -207,15 +207,22 @@ export const geminiCredentials = (db: Db): string[] => [
   ...geminiHolders(db).keys(),
 ];
 
-const credentialListSecrets: ReadonlySet<string> = new Set([
+const credentialListSecrets = [
   CODEX_GATEWAY_SECRET,
   AGY_OAUTH_SECRET,
   GEMINI_API_SECRET,
-]);
+] as const;
+const credentialListSecretNames: ReadonlySet<string> = new Set(
+  credentialListSecrets,
+);
 
 /** Whether this secret's presence determines a row in the credential list. */
 export const isCredentialListSecret = (name: string): boolean =>
-  credentialListSecrets.has(name);
+  credentialListSecretNames.has(name);
+
+/** Whether the environment holds a secret whose presence determines a credential-list row. */
+export const hasCredentialListSecret = (db: Db, envId: EnvironmentId) =>
+  credentialListSecrets.some((name) => hasSecret(db, envId, name));
 
 /** The environments with a gateway secret, in the credential list's order; values are never opened. */
 export const gatewayHolders = (db: Db) =>
