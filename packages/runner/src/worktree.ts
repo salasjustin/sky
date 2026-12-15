@@ -39,7 +39,7 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
  * sprite, though a checkout or add that runs an LFS smudge or another content filter holds it for
  * as long as the filter takes, which can be minutes. 30 s is well past the usual case, and still short beside the locks this is for, left by a run that
  * ended tens of minutes before. Age alone can't tell a dead git from a slow one: a lock's mtime is
- * set when it is made, and a `git commit` under a long hook holds it for minutes. Nor is the
+ * set when it is last written, and a `git commit` under a long hook holds it for minutes. Nor is the
  * previous run's runner sure to be gone at the next start: on `runner_timeout` the API frees the
  * agent without waiting for it to exit, and a runner killed outright never ends its processes. And
  * the agent's background processes are still alive while the runner commits. So a lock this old is
@@ -335,14 +335,13 @@ type Holders = {
 
 // `/proc` counts a process's start in clock ticks since boot, at USER_HZ, 100 on x86 and arm
 const TICKS_PER_SECOND = 100;
-// `btime` is whole seconds, so a start time read from `/proc` can be up to a second off. The bound
-// mixes the lock's wall-clock mtime with `btime`, which `/proc/stat` recomputes as the wall clock
-// less time since boot, so it holds only while the clock doesn't step forward against boot time. On
-// 2026-12-14, on a v2 sprite of 8192 MB created with `auto_idle: suspend` (sky-design), `btime` read
-// 1797156359 before and after a run sat idle past its wait window with no keep-awake lease (wall
-// clock and uptime each advanced 512.5 s, and CLOCK_BOOTTIME equalled CLOCK_MONOTONIC, so the guest
-// never saw a suspend of its own); whether the host paused the VM in that time can't be seen from
-// inside it. A plain NTP step forward while a lock is held remains a case the bound gets wrong.
+// A start read from `/proc` is `btime` plus ticks since boot, both truncated, so it is early, never
+// late; the slack covers the lock mtime's coarse clock. `/proc/stat` recomputes `btime` as the wall
+// clock less time since boot, so a forward step of the clock after a lock was last written (an NTP
+// correction, or the catch-up after a resume that doesn't count the suspended time as time since
+// boot) by more than this slack plus the git's head start makes a git that started before the lock
+// read as started after it, and its lock is removed. Whether a sprite's resume steps the clock this
+// way is not settled: see SKY-332.
 const START_SLACK_MS = 1000;
 
 /** When the sprite booted, in epoch ms, from `/proc/stat`'s `btime`; undefined when that can't be read. */
@@ -506,7 +505,7 @@ function liveHolders(procRoot: string): Holders | undefined {
 }
 
 /**
- * The live process holding `lock`, made at `madeAt` (epoch ms): one with it open; else a git Sky
+ * The live process holding `lock`, last written at `madeAt` (epoch ms): one with it open; else a git Sky
  * can't inspect that started before the lock was made, or whose start can't be read, since git opens
  * its locks close-on-exec, so a git exec'd after the lock was made can't have inherited one (a child
  * that git forks without exec, as `git maintenance run --detach` does, keeps the descriptor, but
