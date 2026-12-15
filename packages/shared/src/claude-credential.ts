@@ -157,7 +157,10 @@ export const ClaudeCredentialSummary = z.object({
    * up; null when neither is known, and the name is all there is to show.
    */
   email: z.string().nullable().default(null),
-  /** Environments assigned to a server-held credential, or holding an environment-held credential's secret. */
+  /**
+   * Environments assigned to a server-held row, or able to use an environment-held row: Codex and fx
+   * holders for the gateway, agy holders for the Google rows.
+   */
   environments: z.array(z.object({ id: EnvironmentId, name: z.string() })),
   /** While a subscription is at its usage limit, when it resets; null otherwise. */
   limitedUntil: z.iso.datetime().nullable(),
@@ -217,8 +220,8 @@ const firstRepeat = (names: readonly string[]) =>
 
 /**
  * The body that ranks the credentials: the ones it names, top first, by their
- * {@link ClaudeCredentialSummary} `name` (a subscription, `api-key` or `api-key:<name>`); each once. Any it
- * leaves out keep their relative order after them.
+ * {@link ClaudeCredentialSummary} `name` (a subscription, `api-key`, `api-key:<name>`, `google`,
+ * `gemini-api-key` or `ai-gateway`); each once. Any it leaves out keep their relative order after them.
  */
 export const ClaudeOrderInput = z.strictObject({
   order: z

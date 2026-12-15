@@ -15,6 +15,7 @@ import type { Context } from "hono";
 import { z } from "zod";
 import { adminOnly } from "./auth.js";
 import { BASE_ENV_NAMES } from "./base-profile.js";
+import { isCredentialListSecret } from "./claude-credentials.js";
 import {
   envSecretAad,
   open,
@@ -24,6 +25,7 @@ import {
 } from "./crypto.js";
 import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
+import { liveEvents } from "./live-events.js";
 import type { KnownSecrets } from "./redact.js";
 import type { Tx } from "./runs.js";
 import { switchCommand } from "./runtime.js";
@@ -536,6 +538,7 @@ export function secretRoutes() {
           input.connector,
         );
       }
+      if (isCredentialListSecret(name)) liveEvents.credentialsChanged("secret");
       return c.json(present(row), 200);
     })
     .delete("/:id/secrets/:name", envParam, (c) => {
@@ -575,6 +578,7 @@ export function secretRoutes() {
         .returning({ name: secrets.name })
         .get();
       if (!deleted) return apiError(c, 404, "not_found", "no such secret");
+      if (isCredentialListSecret(name)) liveEvents.credentialsChanged("secret");
       return c.body(null, 204);
     });
 }

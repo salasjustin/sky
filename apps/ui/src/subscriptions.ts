@@ -16,7 +16,10 @@ export type Credential = {
   position?: number | null;
   /** The day of the month it renews on; null or absent when none is on file. */
   renewalDay?: number | null;
-  /** Environments assigned to a server-held credential, or holding an environment-held credential's secret. */
+  /**
+   * Environments assigned to a server-held row, or able to use an environment-held row: Codex and fx
+   * holders for the gateway, agy holders for the Google rows.
+   */
   environments?: { id: string; name: string }[];
   usage: {
     fiveHour: Window | null;

@@ -3,6 +3,7 @@ import { agents, type Db, environments, migrate, openDb, runs } from "@sky/db";
 import {
   type AgentId,
   CreatedApiKey,
+  type Environment,
   type EnvironmentId,
   LiveEvent,
   type RunId,
@@ -109,7 +110,10 @@ const listed = async () =>
     data: { id: string }[];
   }>;
 
-function readyEnv(id = `env_${Math.random().toString(36).slice(2)}`) {
+function readyEnv(
+  id = `env_${Math.random().toString(36).slice(2)}`,
+  runtime: Environment["runtime"] = null,
+) {
   const envId = id as EnvironmentId;
   db.insert(environments)
     .values({
@@ -117,6 +121,7 @@ function readyEnv(id = `env_${Math.random().toString(36).slice(2)}`) {
       name: envId,
       repo: "acme/kru",
       setup: "",
+      runtime,
       status: "ready",
       spriteName: spriteNameFor(envId),
       checkpointId: "v1",
@@ -358,6 +363,51 @@ test("a weight set and cleared reach the stream as order changes", async () => {
   expect((await nextOf(s, "claude_credentials.changed")).event).toMatchObject({
     reason: "order",
   });
+});
+
+test("setting and deleting a credential-list secret refresh an open stream, while an unrelated secret stays silent", async () => {
+  const envId = readyEnv(undefined, "codex");
+  const s = await open("?types=claude_credentials.changed");
+  const gatewaySecret = `/v1/environments/${envId}/secrets/AI_GATEWAY_API_KEY`;
+
+  expect(
+    (await call("PUT", gatewaySecret, { value: "test-only" })).status,
+  ).toBe(200);
+  const set = await nextOf(s, "claude_credentials.changed");
+  expect(set.event).toEqual({
+    type: "claude_credentials.changed",
+    reason: "secret",
+    data: await credentials(),
+  });
+  expect(set.event.data.data).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        name: "ai-gateway",
+        environments: [{ id: envId, name: envId }],
+      }),
+    ]),
+  );
+
+  expect(
+    (
+      await call("PUT", `/v1/environments/${envId}/secrets/FOO`, {
+        value: "unrelated",
+      })
+    ).status,
+  ).toBe(200);
+  expect(await framesWithin(s, 400)).toEqual([]);
+
+  expect((await call("DELETE", gatewaySecret)).status).toBe(204);
+  const deleted = await nextOf(s, "claude_credentials.changed");
+  expect(deleted.event).toEqual({
+    type: "claude_credentials.changed",
+    reason: "secret",
+    data: await credentials(),
+  });
+  expect(
+    deleted.event.data.data.some(({ name }) => name === "ai-gateway"),
+  ).toBe(false);
+  expect(await framesWithin(s, 300)).toEqual([]);
 });
 
 test("a burst of changes goes out as one frame, with the last change's reason", async () => {

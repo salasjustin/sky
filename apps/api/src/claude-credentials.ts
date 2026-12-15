@@ -207,6 +207,16 @@ export const geminiCredentials = (db: Db): string[] => [
   ...geminiHolders(db).keys(),
 ];
 
+const credentialListSecrets: ReadonlySet<string> = new Set([
+  CODEX_GATEWAY_SECRET,
+  AGY_OAUTH_SECRET,
+  GEMINI_API_SECRET,
+]);
+
+/** Whether this secret's presence determines a row in the credential list. */
+export const isCredentialListSecret = (name: string): boolean =>
+  credentialListSecrets.has(name);
+
 /** The environments with a gateway secret, in the credential list's order; values are never opened. */
 export const gatewayHolders = (db: Db) =>
   db
@@ -364,9 +374,9 @@ export function setWeight(db: Db, credential: string, weight: number): void {
 }
 
 /**
- * Why `order` can't rank this server's credentials: each name must be a subscription, API key or
- * Google credential it holds, and appear once; a credential it leaves out keeps its relative place
- * after the ones named (see `completeOrder`). Undefined when it can.
+ * Why `order` can't rank this server's credentials: each name must be a subscription, API key,
+ * `google`, `gemini-api-key` or `ai-gateway` it holds, and appear once; a credential it leaves out
+ * keeps its relative place after the ones named (see `completeOrder`). Undefined when it can.
  */
 export function orderProblem(
   config: Config,
