@@ -41,12 +41,12 @@ const TIMEOUT_MS = 30_000;
 // reads, an HTTP-date included; a decimal or signed number such as "1.5" or "-1" is not read as
 // seconds, and V8's lenient date parser may take it for a past date (5 s) or reject it (the
 // backoff). A header that does not parse, such as "120s" or "", backs off as usual. A receiver
-// answering 429 with a short one can take a row to its 30th attempt within minutes, and a 429 on
-// that 30th attempt fails the row and neither waits nor holds. On any earlier attempt, the webhook's
-// other rows pending at that moment are held until that row's next try (a row enqueued during the
-// hold is not: SKY-366) and spend nothing while held, but they come due together when the hold
-// ends, and each answered 429 again spends an attempt and holds the rest again: the queue behind a
-// rate-limited receiver is slowed, not spared
+// answering 429 with a short `Retry-After` can take a row to its 30th attempt within minutes, and
+// a 429 on that 30th attempt fails the row and neither waits nor holds. On any earlier attempt, the
+// webhook's other rows pending at that moment are held until that row's next try (a row enqueued
+// during the hold is not: SKY-366) and spend nothing while held, but they come due together when
+// the hold ends, and each answered 429 again spends an attempt and holds the rest again: the queue
+// behind a rate-limited receiver is slowed, not spared
 const MAX_ATTEMPTS = 30;
 const FIRST_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 3_600_000;
