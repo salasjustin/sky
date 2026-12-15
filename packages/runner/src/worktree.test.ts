@@ -617,12 +617,13 @@ test("with no boot time to read, a git Sky can't inspect may hold any lock, so t
 });
 
 test.each([
-  ["500 ms", 500, true],
-  ["990 ms", 990, true],
-  ["1010 ms", 1010, false],
+  { afterMs: 500, kept: true },
+  { afterMs: 990, kept: true },
+  { afterMs: 1000, kept: true },
+  { afterMs: 1010, kept: false },
 ])(
-  "a git Sky can't inspect that started %s after the lock was last written is %s taken for a possible holder",
-  async (_, afterMs, kept) => {
+  "a git Sky can't inspect that started $afterMs ms after the lock was last written: lock kept, $kept",
+  async ({ afterMs, kept }) => {
     const { lock, start } = await withLock("index.lock", 40);
     await start(
       fakeProcs(hiddenGit(4242, { startedAt: Date.now() - 40_000 + afterMs })),
