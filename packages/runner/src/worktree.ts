@@ -42,7 +42,7 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
  *
  * Age alone can't tell a dead git from a slow one:
  * - a lock's mtime is its last write, and a `git commit` under a long hook holds it for minutes;
- * - the previous run's runner is not sure to be gone at the next start: on `runner_timeout` the API
+ * - the previous run's runner may still be running at the next start: on `runner_timeout` the API
  *   frees the agent without waiting for it to exit, and a runner killed outright never ends its
  *   processes;
  * - the agent's background processes are still alive while the runner commits.
@@ -340,12 +340,12 @@ type Holders = {
 // `/proc` counts a process's start in clock ticks since boot, at USER_HZ, 100 on x86 and arm
 const TICKS_PER_SECOND = 100;
 // A start read from `/proc` is `btime` plus ticks since boot, both truncated, so it is early, never
-// late; the slack covers the lock mtime's coarse clock. `/proc/stat` recomputes `btime` as the wall
-// clock less time since boot, so a forward step of the clock (an NTP correction, or the catch-up
-// after a resume that doesn't count the suspended time as time since boot) moves every start later.
-// A step after a lock was last written that exceeds this slack plus how long before that write the
-// git started makes the git read as started after the write, and its lock is removed. Whether a
-// sprite's resume steps the clock this way is not settled: see SKY-332.
+// late: the slack only has to cover the lock mtime's coarse clock. `/proc/stat` recomputes `btime`
+// as the wall clock less time since boot, so a forward step of the clock (an NTP correction, or the
+// catch-up after a resume that doesn't count the suspended time as time since boot) moves every
+// start later. A step after the lock was last written that exceeds the git's lead (how long before
+// the write it started) plus this slack makes it read as started after that write, so its lock is
+// removed. Whether a sprite's resume steps the clock this way is not settled: see SKY-332.
 const START_SLACK_MS = 1000;
 
 /** When the sprite booted, in epoch ms, from `/proc/stat`'s `btime`; undefined when that can't be read. */
@@ -513,10 +513,13 @@ function liveHolders(procRoot: string): Holders | undefined {
  * The live process holding `lock`, which was last written at `madeAt` (epoch ms), the first of:
  * - one with it open;
  * - a git Sky can't inspect that started before the lock was last written, or whose start can't be
- *   read. Git opens its locks close-on-exec, so a git exec'd after that write can't have inherited
- *   one. (A child that git forks without exec, as `git maintenance run --detach` does, keeps the
- *   descriptor, but that lock is the shared `objects/maintenance.lock`, which no sweep touches.)
+ *   read;
  * - a locking git working in one of `dirs`.
+ *
+ * The start-time bound rests on git opening its locks close-on-exec: a git exec'd after the lock
+ * was last written can't have inherited one. (A child that git forks without exec, as `git
+ * maintenance run --detach` does, keeps the descriptor, but that lock is the shared
+ * `objects/maintenance.lock`, which no sweep touches.)
  *
  * A git Sky can't inspect outranks one it read: the ceiling removes a lock the second holds, and
  * the first may have it open.
