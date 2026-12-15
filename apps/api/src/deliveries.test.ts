@@ -4193,3 +4193,32 @@ test("the age cap's hours are read from the dispatcher's own cap, in the drop's 
     `webhook ${webhookId} gave up delivering evt_${id} (claude.Message) after 1 attempt (its event aged past 2h); last result: status 503`,
   ]);
 });
+
+test("a 429 holds only its own webhook: another webhook's row, pending but not yet due, keeps its due time", async () => {
+  const limitedUrl = "https://limited.example.com/h";
+  const otherUrl = "https://other.example.com/h";
+  await subscribe(["claude.Message"], limitedUrl);
+  const other = await subscribe(["claude.Message"], otherUrl);
+  rateLimited("3600", limitedUrl);
+  holdQueue();
+  const id = await postCapped("claude.Message", "both");
+  releaseQueue();
+  // the other webhook's row is due after the batch, well inside the hour the 429 asks for
+  const due = new Date(clock.getTime() + 60_000).toISOString();
+  db.update(webhookDeliveries)
+    .set({ nextAttemptAt: due })
+    .where(
+      and(
+        eq(webhookDeliveries.webhookId, other as WebhookId),
+        eq(webhookDeliveries.eventId, id),
+      ),
+    )
+    .run();
+  await dispatcher.drain();
+  const otherRow = db
+    .select()
+    .from(webhookDeliveries)
+    .where(eq(webhookDeliveries.webhookId, other as WebhookId))
+    .get();
+  expect(otherRow).toMatchObject({ attempts: 0, nextAttemptAt: due });
+});
