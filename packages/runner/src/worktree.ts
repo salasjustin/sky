@@ -487,8 +487,9 @@ function liveHolders(procRoot: string): Holders | undefined {
     const cwd = link(`${procRoot}/${pid}/cwd`);
     if (exe === undefined && fds === undefined && cwd === undefined) {
       // a git that exited mid-scan reads the same as one Sky may not read: only one still there
-      // counts. Every one is kept, since the first may have started after a given lock and not
-      // count for it while a later one does; the first that may hold the lock is the one named
+      // counts. Every one is kept: the first may have started after a given lock while a later one
+      // started before it, and keeping only the first would remove that lock under a git that may
+      // have it open. The first that may hold the lock is the one named
       if (existsSync(`${procRoot}/${pid}/stat`)) {
         holders.hidden.push({
           startedAt: startedAt(procRoot, pid, booted),
