@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
-import { claudeWeights, type Db, environments, migrate, openDb } from "@sky/db";
+import {
+  claudeWeights,
+  credentialRenewals,
+  type Db,
+  environments,
+  migrate,
+  openDb,
+} from "@sky/db";
 import { CreatedApiKey, type EnvironmentId } from "@sky/shared";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -525,6 +532,13 @@ test("the gateway is one row when two Codex environments hold its secret and a t
   readyEnv({ name: "codex-without-key", runtime: "codex" });
   expect((await putSecret(first, "AI_GATEWAY_API_KEY")).status).toBe(200);
   expect((await putSecret(second, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  db.insert(credentialRenewals)
+    .values({
+      credential: "ai-gateway",
+      day: 17,
+      updatedAt: new Date().toISOString(),
+    })
+    .run();
   const summary = (await (
     await call(admin, "GET", "/v1/claude-credentials")
   ).json()) as { data: Listed[]; exhaustFirst: boolean };
@@ -540,6 +554,7 @@ test("the gateway is one row when two Codex environments hold its secret and a t
     usage: null,
     limitedUntil: null,
     outOfCredit: false,
+    renewalDay: null,
     poolEnvironments: [],
     weight: null,
   });
@@ -752,6 +767,49 @@ test("a variable named google can't be a subscription token, while an API key ma
       },
     },
   });
+});
+
+test("the gateway alone refuses renewal days, while Google rows still set and clear", async () => {
+  const codex = readyEnv({ name: "codex-renewal", runtime: "codex" });
+  await putSecret(codex, "AI_GATEWAY_API_KEY");
+  db.insert(credentialRenewals)
+    .values({
+      credential: "ai-gateway",
+      day: 17,
+      updatedAt: new Date().toISOString(),
+    })
+    .run();
+  for (const method of ["PUT", "DELETE"] as const) {
+    const refused = await call(
+      admin,
+      method,
+      "/v1/claude-credentials/ai-gateway/renewal",
+      method === "PUT" ? { day: 17 } : undefined,
+    );
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({
+      error: {
+        message: expect.stringContaining(
+          "a gateway key has no renewal day to set",
+        ),
+      },
+    });
+  }
+  expect(db.select().from(credentialRenewals).all()).toEqual([
+    { credential: "ai-gateway", day: 17, updatedAt: expect.any(String) },
+  ]);
+  const agy = readyEnv({ name: "agy-renewal", runtime: "agy" });
+  await putSecret(agy, "AGY_OAUTH_TOKEN");
+  await putSecret(agy, "GEMINI_API_KEY");
+  for (const name of ["google", "gemini-api-key"]) {
+    const path = `/v1/claude-credentials/${name}/renewal`;
+    expect((await call(admin, "PUT", path, { day: 17 })).status).toBe(200);
+    expect((await listed()).find((c) => c.name === name)?.renewalDay).toBe(17);
+    expect((await call(admin, "DELETE", path)).status).toBe(200);
+    expect(
+      (await listed()).find((c) => c.name === name)?.renewalDay,
+    ).toBeNull();
+  }
 });
 
 test("a renewal day is stored per credential, listed, replaced and cleared; admin only", async () => {

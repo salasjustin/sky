@@ -159,7 +159,8 @@ export function credentialList(
         : isGeminiCredential(name)
           ? "gemini"
           : "claude",
-    renewalDay: renewals.get(name) ?? null,
+    renewalDay:
+      name === GATEWAY_CREDENTIAL ? null : (renewals.get(name) ?? null),
     email: emails.emailOf(name),
     // the environments on it, an unset one counting as on `default`; a Google row lists the agy environments holding its secret that are pinned to no Google row
     environments:
@@ -326,6 +327,14 @@ export function claudeCredentialRoutes(
       body(ClaudeRenewalInput),
       (c) => {
         const name = c.req.param("name");
+        if (name === GATEWAY_CREDENTIAL) {
+          return apiError(
+            c,
+            400,
+            "invalid_renewal",
+            "a gateway key has no renewal day to set",
+          );
+        }
         if (!heldCredentials(c.var.config, c.var.db).includes(name)) {
           return noCredential(c, name);
         }
@@ -340,6 +349,14 @@ export function claudeCredentialRoutes(
     )
     .delete("/:name/renewal", adminOnly, (c) => {
       const name = c.req.param("name");
+      if (name === GATEWAY_CREDENTIAL) {
+        return apiError(
+          c,
+          400,
+          "invalid_renewal",
+          "a gateway key has no renewal day to set",
+        );
+      }
       const wasSet = clearRenewalDay(c.var.db, name);
       if (!wasSet && !heldCredentials(c.var.config, c.var.db).includes(name)) {
         return noCredential(c, name);
