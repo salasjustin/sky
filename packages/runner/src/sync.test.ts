@@ -6,10 +6,11 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import type { Options, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { REPO_LOCK_WAIT_S, type RunnerEventPost } from "@sky/shared";
@@ -23,10 +24,17 @@ import { RepoLockBusyError, withRepoLock } from "./repo-lock.js";
 import type { QueryFn } from "./session.js";
 import { git as runnerGit } from "./store.js";
 import * as sync from "./sync.js";
+import { LOCK_NOTE, lockNoteSection } from "./sync.js";
+import { fakeProc } from "./testing/fake-proc.js";
 import { hermeticRunSession as runSessionRaw } from "./testing/hermetic-run.js";
 
 // these tests run real git against real repositories, which is slow when the whole suite shares a CI runner
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
+
+// a run's start and commit read `fakeProc`'s `/proc`: no process on the suite's machine holds a test's lock
+vi.mock("./worktree.js", async (original) =>
+  (await import("./testing/fake-proc.js")).withFakeProc(original),
+);
 
 /** Every run of the code under test, so `afterEach` can wait out any run a timed-out test left going. */
 const pending: Promise<unknown>[] = [];
@@ -154,6 +162,8 @@ beforeEach(async () => {
   execFileSync("git", ["clone", "-q", "--bare", seed, remote]);
   requests = [];
   warnings = [];
+  reported = [];
+  fakeProc.reset();
   fakeGitHub();
   // the sandbox's clone as provisioning leaves it: GitHub's tip, shallow
   await pullRepo({
@@ -327,8 +337,23 @@ const config = (extra: Extra = {}) => ({
   ...extra,
 });
 let warnings: string[] = [];
+// what the start posted as `runner.warning`s
+let reported: string[] = [];
 const prepare = (extra: Extra = {}, env: NodeJS.ProcessEnv = ENV) =>
-  prepareWorktree(config(extra), { env, warn: (line) => warnings.push(line) });
+  prepareWorktree(config(extra), {
+    env,
+    warn: (line) => warnings.push(line),
+    report: (message) => reported.push(message),
+  });
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** An `index.lock` in the worktree at `cwd`'s gitdir, left 37 minutes ago. */
+const plantOldLock = (cwd: string, minutes = 37) => {
+  const lock = join(git(cwd, "rev-parse", "--absolute-git-dir"), "index.lock");
+  writeFileSync(lock, "");
+  const left = new Date(Date.now() - minutes * 60 * 1000);
+  utimesSync(lock, left, left);
+  return lock;
+};
 
 test("fresh worktree starts from the refreshed default branch", async () => {
   const old = git(repoDir, "rev-parse", "origin/HEAD");
@@ -361,6 +386,114 @@ test("no connector: nothing is fetched and behaviour is unchanged", async () => 
   expect(git(repoDir, "rev-parse", "refs/remotes/origin/trunk")).toBe(old);
   expect(notes).toEqual([]);
   expect(requests).toEqual([]);
+});
+
+test.each([
+  ["through the connector", ENV],
+  ["with no connector", {}],
+])(
+  "a follow-up's start %s removes a dead run's git lock and tells the run",
+  async (_, env) => {
+    const { cwd } = await prepare({}, env);
+    const lock = plantOldLock(cwd);
+    warnings = [];
+    reported = [];
+
+    await prepare({}, env);
+
+    expect(existsSync(lock)).toBe(false);
+    expect(warnings).toContainEqual(
+      expect.stringMatching(
+        new RegExp(`^runner: removed the stale git lock ${literal(lock)} `),
+      ),
+    );
+    // and posted, less the log's prefix, as the run's warning
+    expect(reported).toContainEqual(
+      expect.stringMatching(
+        new RegExp(`^removed the stale git lock ${literal(lock)} `),
+      ),
+    );
+  },
+);
+
+test.each([
+  ["has it open", (lock: string) => fakeProc.holdOpen(lock, ["git", "add"])],
+  ["can't be inspected", () => fakeProc.hidden(["git", "add"])],
+  [
+    "works in the worktree",
+    (_: string, cwd: string) => fakeProc.workIn(cwd, ["git", "commit"]),
+  ],
+])(
+  "a start that leaves a lock to a live git that %s tells the agent, apart from the refresh notes, not to remove it",
+  async (_, hold) => {
+    const { cwd } = await prepare();
+    // under the 10 minutes past which a git working in the worktree no longer keeps it
+    const lock = plantOldLock(cwd, 5);
+    hold(lock, cwd);
+
+    const { notes, lockNote } = await prepare();
+
+    expect(existsSync(lock)).toBe(true);
+    expect(lockNote).toBe(LOCK_NOTE);
+    expect(notes.join("\n")).not.toContain(".lock");
+  },
+);
+
+test("the lock note tells the agent not to remove a `.lock` file itself", () => {
+  expect(LOCK_NOTE).toMatch(
+    /Don't remove a `\.lock` file yourself, even when git says it exists/,
+  );
+});
+
+test.each([
+  ["continues another GitHub branch", "feature/login", false],
+  ["was started on its own branch", "claude/agt_1", false],
+  ["was left on a branch it can't be moved off", "feature/login", true],
+])(
+  "a follow-up whose worktree %s still gets the lock note",
+  async (_, startBranch, strand) => {
+    const { cwd } = await prepare({}, {});
+    if (strand) {
+      // on another branch, with a change: the runner leaves it there
+      git(cwd, "switch", "-q", "-c", "elsewhere");
+      writeFileSync(join(cwd, "dirty.txt"), "uncommitted\n");
+    }
+    const lock = plantOldLock(cwd);
+    fakeProc.hidden(["git", "add"]);
+
+    const { lockNote } = await prepare({ startBranch }, {});
+
+    expect(existsSync(lock)).toBe(true);
+    expect(lockNote).toBe(LOCK_NOTE);
+  },
+);
+
+test("two locks left to live processes make one note", async () => {
+  const { cwd } = await prepare();
+  const lock = plantOldLock(cwd);
+  const head = join(dirname(lock), "HEAD.lock");
+  writeFileSync(head, "");
+  const left = new Date(Date.now() - 37 * 60 * 1000);
+  utimesSync(head, left, left);
+  fakeProc.hidden(["git", "add"]);
+
+  const { lockNote } = await prepare();
+
+  expect(existsSync(lock) && existsSync(head)).toBe(true);
+  expect(lockNote).toBe(LOCK_NOTE);
+  expect(lockNoteSection(lockNote)).toEqual([
+    `A git lock the runner left in place:\n- ${LOCK_NOTE}`,
+  ]);
+});
+
+test("a start that leaves no lock gives no lock note", async () => {
+  const { cwd } = await prepare();
+  plantOldLock(cwd);
+
+  const { lockNote } = await prepare();
+
+  expect(lockNote).toBeUndefined();
+  expect(lockNoteSection(lockNote)).toEqual([]);
 });
 
 /** A worktree from an earlier run, holding one commit of the agent's that was never published. */
@@ -954,6 +1087,108 @@ async function runOnce(
     ?.append;
   return { code, posted, append };
 }
+
+test("a run whose commit meets a lock a process holds open fails with `commit failed:`, and the commit's sweep posts why, naming no argument", async () => {
+  const { cwd } = await prepare();
+  const lock = plantOldLock(cwd);
+  writeFileSync(join(cwd, "work.txt"), "the run's work\n");
+  // a git holding the lock open, whose command line carries what must never be posted
+  fakeProc.holdOpen(lock, [
+    "git",
+    "-c",
+    "http.extraHeader=AUTHORIZATION: basic c2VjcmV0LXRva2Vu",
+    "commit",
+    "-m",
+    "fix the login flow",
+    "https://ci-user:hunter2-password@git.example.com/acme/r.git",
+  ]);
+
+  const { code, posted, append } = await runOnce();
+
+  expect(code).toBe(1);
+  expect(existsSync(lock)).toBe(true);
+  // the agent was told, under a heading of its own
+  expect(append).toContain(
+    `A git lock the runner left in place:\n- ${LOCK_NOTE}`,
+  );
+  const left = posted.filter(
+    (e) =>
+      e.type === "runner.warning" &&
+      e.payload.message.startsWith(`left the git lock ${lock} `),
+  );
+  // once at the start, once by the sweep before the commit's last try, each the run's own and
+  // naming the pid
+  expect(left).toEqual([
+    {
+      runId: "run_1",
+      type: "runner.warning",
+      payload: {
+        message: expect.stringContaining(
+          "process 4242 (git commit) has it open",
+        ),
+      },
+    },
+    {
+      runId: "run_1",
+      type: "runner.warning",
+      payload: {
+        message: expect.stringContaining(
+          "process 4242 (git commit) has it open",
+        ),
+      },
+    },
+  ]);
+  // and both before the run's end
+  const failed = posted.at(-1);
+  expect(failed).toMatchObject({ runId: "run_1", type: "run.failed" });
+  const error =
+    failed?.type === "run.failed" ? String(failed.payload.error) : "";
+  expect(error).toMatch(
+    new RegExp(
+      `^commit failed: git refused 5 times over 0s for ${literal(lock)}, \\d+s old, in this agent's worktree gitdir; process 4242 \\(git commit\\) has it open, and Sky never removes a lock a process has open, however old: end it \\(kill 4242\\), then launch a follow-up, whose start removes the lock\\. git said: .*Unable to create '${literal(lock)}': File exists`,
+      "s",
+    ),
+  );
+  // the operator's log has the lines too, at the start and at the commit's sweep
+  expect(
+    warnings.filter((line) =>
+      line.startsWith(`runner: left the git lock ${lock} `),
+    ),
+  ).toHaveLength(2);
+  // nothing the run posted or logged carries the holder's arguments
+  const everything = `${JSON.stringify(posted)}\n${warnings.join("\n")}`;
+  for (const part of [
+    "extraHeader",
+    "c2VjcmV0",
+    "hunter2",
+    "ci-user",
+    "git.example.com",
+    "fix the login flow",
+  ]) {
+    expect(everything).not.toContain(part);
+  }
+});
+
+test("a run's start that removes a dead run's git lock posts it as the run's runner.warning", async () => {
+  const { cwd } = await prepare();
+  const lock = plantOldLock(cwd);
+
+  const { code, posted } = await runOnce();
+
+  expect(code).toBe(0);
+  expect(existsSync(lock)).toBe(false);
+  expect(posted).toContainEqual({
+    runId: "run_1",
+    type: "runner.warning",
+    payload: {
+      message: expect.stringMatching(
+        new RegExp(
+          `^removed the stale git lock ${lock.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(\\d+s old\\), left by a git that died$`,
+        ),
+      ),
+    },
+  });
+});
 
 test("start branch missing fails the run with a clear message", async () => {
   const { code, posted, append } = await runOnce({

@@ -1,6 +1,12 @@
 import { readdirSync, readFileSync } from "node:fs";
 
-type Proc = { ppid: number; zombie: boolean; comm: string };
+export type Proc = { ppid: number; zombie: boolean; comm: string };
+
+/**
+ * A process's own name as a message may show it: whoever built the binary chose it, and a `)` or a
+ * newline in it could forge a line of the runner's log.
+ */
+export const SAFE_NAME = /^[\w.+-]{1,32}$/;
 
 /** One process from its `stat`; undefined once it has exited. */
 function readProc(procRoot: string, pid: number | string): Proc | undefined {
@@ -19,8 +25,8 @@ function readProc(procRoot: string, pid: number | string): Proc | undefined {
   }
 }
 
-/** Every process in `procRoot` by pid; one that exits mid-scan is skipped. */
-function processes(procRoot: string): Map<number, Proc> {
+/** Every process in `procRoot` by pid; one that exits mid-scan is skipped. Throws when `procRoot` can't be read. */
+export function processes(procRoot: string): Map<number, Proc> {
   const all = new Map<number, Proc>();
   for (const name of readdirSync(procRoot)) {
     if (!/^\d+$/.test(name)) continue;
@@ -176,8 +182,13 @@ export async function endSessionProcesses({
       `runner: ending the session's processes failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // a pid alone where the comm isn't a plain word (`SAFE_NAME`)
   const named = (procs: Map<number, Proc>) =>
-    [...procs].map(([id, proc]) => `${proc.comm}[${id}]`).join(" ");
+    [...procs]
+      .map(([id, proc]) =>
+        SAFE_NAME.test(proc.comm) ? `${proc.comm}[${id}]` : `[${id}]`,
+      )
+      .join(" ");
   if (ended.size > 0) {
     warn(
       `runner: ended ${ended.size} process(es) the session left running: ${named(ended)}`,

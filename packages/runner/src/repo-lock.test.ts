@@ -171,12 +171,24 @@ describe("retryOnLock", () => {
     expect(step).toHaveBeenCalledTimes(2);
   });
 
-  test("a second lock refusal is not retried further", async () => {
+  test("a lock that stays held is tried once per wait and once more, then fails in git's words too", async () => {
     const locked = vi
       .fn<() => Promise<string>>()
       .mockRejectedValue(new Error("could not lock config file"));
-    await expect(retryOnLock(locked)).rejects.toThrow("could not lock");
-    expect(locked).toHaveBeenCalledTimes(2);
+    await expect(
+      retryOnLock(locked, { delaysMs: [0, 0, 0, 0], atCommit: true }),
+    ).rejects.toThrow(/refused 5 times over 0s.*could not lock config file/);
+    expect(locked).toHaveBeenCalledTimes(5);
+  });
+
+  test("a failure other than a lock after the retries began is thrown as it is, with no more tries", async () => {
+    const step = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error("could not lock config file"))
+      .mockRejectedValue(new Error("fatal: not a git repository"));
+    const failure = retryOnLock(step, { delaysMs: [0, 0, 0, 0] });
+    await expect(failure).rejects.toThrow(/^fatal: not a git repository$/);
+    expect(step).toHaveBeenCalledTimes(2);
   });
 
   test("any other failure is not retried", async () => {
