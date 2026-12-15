@@ -86,11 +86,13 @@ export const Webhook = z.object({
    * after the 30th attempt or at once when refused always flags. A dropped delivery is a give-up only
    * when it has a failed attempt behind it and nothing of its event type was delivered since its
    * last attempt, so a drop with no attempt, and a drop whose type was delivered since, are neither a
-   * give-up nor a flag. Nor is a `run.waiting` drop whose request closed after its last attempt got a
-   * 429, as the receiver asked for time. A drop whose event aged out ignores the 429: it gives up
-   * unless its type was delivered since its last attempt, whatever that attempt's status.
-   * Age is checked before the request, so a request that closed during a 429 hold and is judged after
-   * 6 hours is an aged drop, not a closed one. A `runner.warning` delivery's give-up always flags,
+   * give-up nor a flag. Nor is a `run.waiting` delivery dropped because the agent's request it asked
+   * was answered or withdrawn, when the row's own last attempt got a 429, as the receiver asked for
+   * time; the row's own last status is all that is read, so one whose last attempt got a 503 gives up.
+   * A drop whose event aged out is judged like any other, whatever its last attempt's status, a 429
+   * included: it gives up when it has a failed attempt behind it and nothing of its type was
+   * delivered since that attempt. Age is checked before the agent's request, so a row past 6 hours
+   * is an aged drop even when that request had closed. A `runner.warning` delivery's give-up always flags,
    * because no warning can be sent about it; any other drop's give-up flags when nothing of any type
    * was delivered since its last attempt
    */
@@ -102,10 +104,11 @@ export const DELIVERY_LIST_DEFAULT_LIMIT = 20;
 export const DELIVERY_LIST_MAX_LIMIT = 100;
 
 /**
- * How a delivery's `lastError` starts once it was dropped before its next attempt: `stale: <why>`,
- * then `; last: <error>` when its last attempt kept an error of its own. It is on the `/v1` wire, in
- * the `lastError` that `GET /v1/webhooks/:id/deliveries` returns, so a client can tell a drop by it;
- * the API writes it and the CLI reads it, both from here.
+ * How a delivery's `lastError` starts once it was dropped before its next attempt. It is on the `/v1`
+ * wire, in the `lastError` that `GET /v1/webhooks/:id/deliveries` returns, so a client can tell a
+ * drop by it. The API writes it and reads it back (to classify a drop's error), and the CLI reads
+ * it; both take it from here. The rest of the text is not part of this constant: `apps/api` alone
+ * appends the why and, when the last attempt kept an error, `; last: ` and that error.
  */
 export const STALE_ERROR_PREFIX = "stale:";
 

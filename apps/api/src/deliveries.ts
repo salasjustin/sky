@@ -35,24 +35,30 @@ import {
 const TICK_MS = 5_000;
 const BATCH = 20;
 const TIMEOUT_MS = 30_000;
-// 10 s doubling to the 1 h cap spans about a day over 30 attempts; a delivery held behind its
-// webhook's 429 spends none, so a rate-limited receiver doesn't burn the queue behind it. The row
-// that got the 429 does spend one, and waits its `Retry-After` (from 5 s) instead of the backoff, so
-// a receiver answering 429 with a short one can reach the 30th attempt within minutes
+// 10 s doubling to the 1 h cap spans about a day over 30 attempts. A 429 whose `Retry-After` parses
+// sets its row's next wait instead, clamped to 5 s to 1 h (`retryAfterMs`); one with no header, or
+// one that doesn't parse, falls back to the backoff. That row spends an attempt each time, so a
+// receiver answering 429 with a short `Retry-After` can reach the 30th attempt within minutes. The
+// 429 also holds the webhook's other pending rows until that row's next try: a held row spends no
+// attempt while it is held, but the held rows come due together when the hold ends, and each one
+// answered 429 again spends an attempt and holds the rest again. A row of the same webhook tried in
+// the same batch writes the wait its own result sets, so a 503 there replaces the hold with its
+// backoff. The queue behind a rate-limited receiver is slowed, not spared
 const MAX_ATTEMPTS = 30;
 const FIRST_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 3_600_000;
 // A delivery whose event is older than this is dropped without its next attempt, whatever its
 // attempts left; one of `NEVER_STALE` is exempt. By the backoff alone, a delivery first tried as its
 // event happens gets 13 to 16 attempts inside it (14 without jitter, the last ones an hour apart);
-// one a backlog holds up gets fewer, as few as none; one answered 429 with a short `Retry-After` can
-// spend all 30 inside it. The next attempt comes due past the cap and drops, about an hour past it
-// at most, since hourly retries are jittered 0.8 to 1.2. So the last attempt inside the cap comes at
-// least 4.8 h (6 h less a 72-minute hourly delay) after the event: a receiver back within 4.8 h of an
-// event still gets it, within about an hour of recovering. One down longer can lose the outage's
+// one a backlog holds up gets fewer, as few as none. The next attempt comes due past the cap and
+// drops, about an hour past it at most, since hourly retries are jittered 0.8 to 1.2. So the last
+// attempt inside the cap comes at least 4.8 h (6 h less a 72-minute hourly delay) after the event: a
+// receiver back within 4.8 h of an event still gets it, within about an hour of recovering. One down longer can lose the outage's
 // earliest events, and catches up from `GET /v1/events` instead of being woken for each of up to a
 // day of stale events. The cap is under the day the backoff spans, so it ends a delivery before the
-// backoff's 30th attempt would.
+// backoff's 30th attempt would. None of this covers a row answered 429 with a short `Retry-After`:
+// its own waits replace the backoff, so it can spend all 30 attempts inside the cap and fail at the
+// 30th without ever reaching the cap.
 const MAX_AGE_MS = 6 * 3_600_000;
 // The events that end a run or close a request. Each tells a receiver the wait or the run is over:
 // late is harmless, and missing it leaves a receiver that heard `run.waiting` waiting on a request or
@@ -273,8 +279,11 @@ export type Dispatcher = ReturnType<typeof createDispatcher>;
  * Sends due webhook deliveries from the DB, one drain at a time: a 2xx delivers, anything else (a
  * redirect included, never followed) retries with backoff until the 30th attempt fails it. A refused
  * URL or address (`blocked_address`, `url_not_allowed`) fails on the attempt it is refused instead,
- * with no retry. A 429 retries after its `Retry-After` when it parses (capped at 1 h), and holds
- * every other pending delivery of that webhook until then without spending their attempts. Each
+ * with no retry. A 429 retries after its `Retry-After` when it parses, clamped to 5 s to 1 h, and
+ * after the backoff otherwise, and holds every other pending delivery of that webhook until then: a
+ * held delivery spends no attempt while it is held, but the held ones come due together and each
+ * 429 again spends an attempt and holds the rest again, and a delivery of that webhook tried in the
+ * same batch keeps the wait its own result sets, so the queue behind it is slowed, not spared. Each
  * failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery past the age
  * cap, unless its event ends a run or closes a request, or a `run.waiting` whose request has closed,
  * is failed without its next attempt, whatever attempts it has left, with a `stale:` error and a
@@ -549,7 +558,7 @@ export function createDispatcher({
    * that drop is no give-up. The check is `!aged && row.lastStatus === 429` and nothing more: it reads
    * the row's own last status, not when the request closed against any hold, so a row whose last
    * attempt got a 503 and then sat behind another row's webhook-wide 429 hold still gives up, and
-   * flags. An aged-out drop ignores its last status, a 429 included: age is checked
+   * flags when nothing of any type was delivered since that attempt. An aged-out drop ignores its last status, a 429 included: age is checked
    * before the request, so a request that closed during a hold and is judged after 6 hours is an aged
    * drop. A give-up on a `runner.warning` delivery always flags, because no warning can be sent about
    * it. Any other give-up warns the run, or, when the warning window holds it back, counts into the
