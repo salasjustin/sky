@@ -38,15 +38,18 @@ const LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
  * `index.lock` for as long as it runs, a `git add` hashing a large tree included: seconds on a
  * sprite, though a checkout or add that runs an LFS smudge or another content filter holds it for
  * as long as the filter takes, which can be minutes. 30 s is well past the usual case, and still
- * short beside the locks this is for, left by a run that ended tens of minutes before. Age alone
- * can't tell a dead git from a slow one: a lock's mtime is set when it is last written, and a
- * `git commit` under a long hook holds it for minutes. Nor is the previous run's runner sure to be
- * gone at the next start: on `runner_timeout` the API frees the agent without waiting for it to
- * exit, and a runner killed outright never ends its processes. And the agent's background processes
- * are still alive while the runner commits. So a lock this old is removed, at a run's start and
- * once more before the commit's last try, only when no live process holds it (`liveHolders`), or
- * once it is `LOCK_HELD_MAX_MS` old and the only holder is a git Sky read and saw working in the
- * worktree without it open.
+ * short beside the locks this is for, left by a run that ended tens of minutes before.
+ *
+ * Age alone can't tell a dead git from a slow one:
+ * - a lock's mtime is its last write, and a `git commit` under a long hook holds it for minutes;
+ * - the previous run's runner is not sure to be gone at the next start: on `runner_timeout` the API
+ *   frees the agent without waiting for it to exit, and a runner killed outright never ends its
+ *   processes;
+ * - the agent's background processes are still alive while the runner commits.
+ *
+ * So a lock this old is removed, at a run's start and once more before the commit's last try, only
+ * when no live process holds it (`liveHolders`), or once it is `LOCK_HELD_MAX_MS` old and the only
+ * holder is a git Sky read and saw working in the worktree without it open.
  */
 export const STALE_LOCK_MS = 30_000;
 /**
@@ -329,7 +332,7 @@ type Holders = {
   /**
    * Each live git on the sprite whose `/proc` links can't be read, in `readdirSync`'s string order of
    * their pids, with when it started (epoch ms; undefined when that can't be read): it may hold any
-   * lock made after it started.
+   * lock last written after it started.
    */
   hidden: { startedAt: number | undefined; holder: Holder }[];
 };
@@ -338,11 +341,11 @@ type Holders = {
 const TICKS_PER_SECOND = 100;
 // A start read from `/proc` is `btime` plus ticks since boot, both truncated, so it is early, never
 // late; the slack covers the lock mtime's coarse clock. `/proc/stat` recomputes `btime` as the wall
-// clock less time since boot, so a forward step of the clock after a lock was last written (an NTP
-// correction, or the catch-up after a resume that doesn't count the suspended time as time since
-// boot), by more than this slack plus how long before that write the git started, makes the git
-// read as started after it, and its lock is removed. Whether a sprite's resume steps the clock this
-// way is not settled: see SKY-332.
+// clock less time since boot, so a forward step of the clock (an NTP correction, or the catch-up
+// after a resume that doesn't count the suspended time as time since boot) moves every start later.
+// A step after a lock was last written that exceeds this slack plus how long before that write the
+// git started makes the git read as started after the write, and its lock is removed. Whether a
+// sprite's resume steps the clock this way is not settled: see SKY-332.
 const START_SLACK_MS = 1000;
 
 /** When the sprite booted, in epoch ms, from `/proc/stat`'s `btime`; undefined when that can't be read. */
@@ -507,13 +510,16 @@ function liveHolders(procRoot: string): Holders | undefined {
 }
 
 /**
- * The live process holding `lock`, last written at `madeAt` (epoch ms): one with it open; else a
- * git Sky can't inspect that started before the lock was last written, or whose start can't be
- * read, since git opens its locks close-on-exec, so a git exec'd after that can't have inherited
- * one (a child that git forks without exec, as `git maintenance run --detach` does, keeps the
- * descriptor, but that lock is the shared `objects/maintenance.lock`, which no sweep touches); else
- * a locking git working in one of `dirs`. A git Sky can't inspect outranks one it read: the ceiling
- * removes a lock the second holds, and the first may have it open.
+ * The live process holding `lock`, which was last written at `madeAt` (epoch ms), the first of:
+ * - one with it open;
+ * - a git Sky can't inspect that started before the lock was last written, or whose start can't be
+ *   read. Git opens its locks close-on-exec, so a git exec'd after that write can't have inherited
+ *   one. (A child that git forks without exec, as `git maintenance run --detach` does, keeps the
+ *   descriptor, but that lock is the shared `objects/maintenance.lock`, which no sweep touches.)
+ * - a locking git working in one of `dirs`.
+ *
+ * A git Sky can't inspect outranks one it read: the ceiling removes a lock the second holds, and
+ * the first may have it open.
  */
 function holderOf(
   holders: Holders,

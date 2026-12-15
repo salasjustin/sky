@@ -583,9 +583,10 @@ test.each([
   },
 );
 
-test("a git Sky can't inspect that started after the lock was made can't hold it, so the lock goes", async () => {
+test("a git Sky can't inspect that started after the lock was last written can't hold it, so the lock goes", async () => {
   const { lock, warned, start } = await withLock("index.lock", 40);
-  // started 10 s ago, 30 s after the lock: git opens its locks close-on-exec, so none was inherited
+  // started 10 s ago, 30 s after the lock was last written: git opens its locks close-on-exec, so
+  // none was inherited
   await start(fakeProcs(hiddenGit(4242, { startedAt: Date.now() - 10_000 })));
   expect(existsSync(lock)).toBe(false);
   expect(warned).toEqual([
@@ -593,7 +594,7 @@ test("a git Sky can't inspect that started after the lock was made can't hold it
   ]);
 });
 
-test("a git Sky can't inspect that started before the lock was made may hold it, so the lock stays", async () => {
+test("a git Sky can't inspect that started before the lock was last written may hold it, so the lock stays", async () => {
   const { lock, start } = await withLock("index.lock", 40);
   await start(fakeProcs(hiddenGit(4242, { startedAt: Date.now() - 100_000 })));
   expect(existsSync(lock)).toBe(true);
@@ -648,14 +649,14 @@ test.each([
   ["listed first", 4242, 4243],
   ["listed second", 4243, 4242],
 ])(
-  "of two gits Sky can't inspect, one started after the lock doesn't hide one started before it, which is named, when the later one is %s",
+  "of two gits Sky can't inspect, one that started after the lock was last written doesn't hide one that started before, which is named, when the later one is %s",
   async (_, latePid, earlyPid) => {
     const { lock, warned, start } = await withLock("index.lock", 40);
     await start(
       fakeProcs(
-        // started after the lock: it can't hold it
+        // started after the lock was last written: it can't hold it
         hiddenGit(latePid, { startedAt: Date.now() - 10_000 }),
-        // started before the lock: it may
+        // started before the lock was last written: it may
         hiddenGit(earlyPid, { startedAt: Date.now() - 100_000 }),
       ),
     );
