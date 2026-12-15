@@ -35,15 +35,13 @@ import {
 const TICK_MS = 5_000;
 const BATCH = 20;
 const TIMEOUT_MS = 30_000;
-// 10 s doubling to the 1 h cap spans about a day over 30 attempts. A 429 whose `Retry-After` parses
-// sets its row's next wait instead, clamped to 5 s to 1 h (`retryAfterMs`); one with no header, or
-// one that doesn't parse, falls back to the backoff. That row spends an attempt each time, so a
-// receiver answering 429 with a short `Retry-After` can reach the 30th attempt within minutes. The
-// 429 also holds the webhook's other pending rows until that row's next try: a held row spends no
-// attempt while it is held, but the held rows come due together when the hold ends, and each one
-// answered 429 again spends an attempt and holds the rest again. A row of the same webhook tried in
-// the same batch writes the wait its own result sets, so a 503 there replaces the hold with its
-// backoff. The queue behind a rate-limited receiver is slowed, not spared
+// 10 s doubling to the 1 h cap spans about a day over 30 attempts. A 429 spends an attempt like any
+// failure, and the row that got it waits its `Retry-After` instead of the backoff when that parses,
+// clamped to 5 s to 1 h (`retryAfterMs`): a receiver answering 429 with a short one can take a row
+// to its 30th attempt within minutes. The webhook's other pending rows are held until that row's
+// next try and spend nothing while held, but they come due together when the hold ends, and each
+// answered 429 again spends an attempt and holds the rest again: the queue behind a rate-limited
+// receiver is slowed, not spared
 const MAX_ATTEMPTS = 30;
 const FIRST_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 3_600_000;
@@ -53,12 +51,12 @@ const MAX_RETRY_MS = 3_600_000;
 // one a backlog holds up gets fewer, as few as none. The next attempt comes due past the cap and
 // drops, about an hour past it at most, since hourly retries are jittered 0.8 to 1.2. So the last
 // attempt inside the cap comes at least 4.8 h (6 h less a 72-minute hourly delay) after the event: a
-// receiver back within 4.8 h of an event still gets it, within about an hour of recovering. One down longer can lose the outage's
-// earliest events, and catches up from `GET /v1/events` instead of being woken for each of up to a
-// day of stale events. The cap is under the day the backoff spans, so it ends a delivery before the
-// backoff's 30th attempt would. None of this covers a row answered 429 with a short `Retry-After`:
-// its own waits replace the backoff, so it can spend all 30 attempts inside the cap and fail at the
-// 30th without ever reaching the cap.
+// receiver back within 4.8 h of an event still gets it, within about an hour of recovering. One
+// down longer can lose the outage's earliest events, and catches up from `GET /v1/events` instead
+// of being woken for each of up to a day of stale events. The cap is under the day the backoff
+// spans, so it ends a delivery before the backoff's 30th attempt would. These counts assume the
+// backoff: a row answered 429 with a short `Retry-After` waits that instead, so it can spend all 30
+// attempts inside the cap and fail at the 30th before ever reaching it.
 const MAX_AGE_MS = 6 * 3_600_000;
 // The events that end a run or close a request. Each tells a receiver the wait or the run is over:
 // late is harmless, and missing it leaves a receiver that heard `run.waiting` waiting on a request or
@@ -280,14 +278,15 @@ export type Dispatcher = ReturnType<typeof createDispatcher>;
  * redirect included, never followed) retries with backoff until the 30th attempt fails it. A refused
  * URL or address (`blocked_address`, `url_not_allowed`) fails on the attempt it is refused instead,
  * with no retry. A 429 retries after its `Retry-After` when it parses, clamped to 5 s to 1 h, and
- * after the backoff otherwise, and holds every other pending delivery of that webhook until then: a
- * held delivery spends no attempt while it is held, but the held ones come due together and each
- * 429 again spends an attempt and holds the rest again, and a delivery of that webhook tried in the
- * same batch keeps the wait its own result sets, so the queue behind it is slowed, not spared. Each
- * failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery past the age
- * cap, unless its event ends a run or closes a request, or a `run.waiting` whose request has closed,
- * is failed without its next attempt, whatever attempts it has left, with a `stale:` error and a
- * `dropped` line of its own.
+ * after the backoff otherwise, and holds every other pending delivery of that webhook until then. A
+ * held delivery spends no attempt while it is held, but the held ones come due together, and each
+ * answered 429 again spends an attempt and holds the rest again: the queue behind a rate-limited
+ * receiver is slowed, not spared. The batch's sends race, so a delivery of that webhook sent in the
+ * same batch is held only when its result lands before the 429's; one landing after keeps the wait
+ * it set. Each failed attempt logs one line; the one that gives up is prefixed `warn:`. A delivery
+ * past the age cap, unless its event ends a run or closes a request, or a `run.waiting` whose
+ * request has closed, is failed without its next attempt, whatever attempts it has left, with a
+ * `stale:` error and a `dropped` line of its own.
  */
 export function createDispatcher({
   db,
@@ -558,9 +557,10 @@ export function createDispatcher({
    * that drop is no give-up. The check is `!aged && row.lastStatus === 429` and nothing more: it reads
    * the row's own last status, not when the request closed against any hold, so a row whose last
    * attempt got a 503 and then sat behind another row's webhook-wide 429 hold still gives up, and
-   * flags when nothing of any type was delivered since that attempt. An aged-out drop ignores its last status, a 429 included: age is checked
-   * before the request, so a request that closed during a hold and is judged after 6 hours is an aged
-   * drop. A give-up on a `runner.warning` delivery always flags, because no warning can be sent about
+   * flags when nothing of any type was delivered since that attempt. An aged-out drop ignores its
+   * last status, a 429 included: age is checked before the request, so a request that closed during
+   * a hold and is judged after 6 hours is an aged drop. A give-up on a `runner.warning` delivery
+   * always flags, because no warning can be sent about
    * it. Any other give-up warns the run, or, when the warning window holds it back, counts into the
    * next warning for its webhook and type; and it sets `failing` only when the webhook has delivered
    * nothing of any type since the row's last attempt: `failing` means nothing has gone through since a
