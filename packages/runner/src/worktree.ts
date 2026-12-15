@@ -437,10 +437,11 @@ const shownCommand = (sub: string | undefined) =>
  * each git running a command that takes a lock (`LOCKING_COMMANDS`) or one Sky doesn't recognize
  * (outside `GIT_COMMANDS`, as an alias for `commit` is), since a git running a hook holds its lock
  * with no file open while it waits in its worktree; and any git whose links can't be read
- * at all (another user's, a `sudo git`), which may hold anything. A process is git when its `exe`
- * is (a binary replaced mid-run reads `git (deleted)`), else when its `comm` is, for one whose `exe`
- * can't be read. The runner and its ancestors are left out, and so are zombies. Undefined when
- * `procRoot` can't be read (no `/proc`, as on macOS). A process that exits mid-scan holds nothing.
+ * at all (another user's, a `sudo git`), which may hold any lock last written after it started.
+ * A process is git when its `exe` is (a binary replaced mid-run reads `git (deleted)`), else when
+ * its `comm` is, for one whose `exe` can't be read. The runner and its ancestors are left out, and
+ * so are zombies. Undefined when `procRoot` can't be read (no `/proc`, as on macOS). A process that
+ * exits mid-scan holds nothing.
  */
 function liveHolders(procRoot: string): Holders | undefined {
   let all: Map<number, Proc>;
@@ -512,8 +513,8 @@ function liveHolders(procRoot: string): Holders | undefined {
 /**
  * The live process holding `lock`, which was last written at `madeAt` (epoch ms), the first of:
  * - one with it open;
- * - a git Sky can't inspect that started before the lock was last written, or whose start can't be
- *   read;
+ * - a git Sky can't inspect that started no later than `START_SLACK_MS` after the lock was last
+ *   written, or whose start can't be read;
  * - a locking git working in one of `dirs`.
  *
  * The start-time bound rests on git opening its locks close-on-exec: a git exec'd after the lock
