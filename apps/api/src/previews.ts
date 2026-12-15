@@ -377,17 +377,20 @@ export function logRead(
  * separator-free join lands in it (as `redactAt` reports an offset).
  *
  * A Sprites 2 log entry may be a raw chunk that ends mid-line, or a line sent without its newline; at any
- * one boundary the two are the same characters. So the pieces are redacted twice: joined with nothing,
- * which matches a value or token a chunk boundary split, and joined with a newline, which matches a
- * multi-line value sent a line at a time and a token that starts an entry. Each redaction's spans are
- * mapped to the separator-free join and the two are united, so whichever join a value matches in, it is
- * replaced. The text is built from that union: `[redacted]` for each united span, and, when `newlines` is
- * set, a newline at each boundary between pieces that no span covers. A value or token split by a line
- * boundary and a chunk boundary at once matches neither join; that shape waits on SKY-348.
+ * one boundary the two are the same characters. So the pieces are redacted three ways: joined with nothing,
+ * which matches a value or token a chunk boundary split; joined with a newline, which matches a multi-line
+ * value sent a line at a time and a token that starts an entry; and joined with nothing and every newline
+ * taken off, against each known value that holds a newline with its own taken off, which matches such a
+ * value however its lines are cut into entries and whatever empty entries fall between them. Each
+ * redaction's spans are mapped to the separator-free join and united, so whichever way a value matches, it
+ * is replaced. The text is built from that union: `[redacted]` for each united span, and, when `newlines` is
+ * set, a newline at each boundary between pieces that no span covers. A token that starts an entry and
+ * that a chunk boundary splits matches no join whole, and shows in part or whole; that shape waits on
+ * SKY-348.
  *
- * A piece may be empty: an empty entry is a blank line in the newline join, which a value with a blank line
- * in it (an encrypted PEM's, after its headers) needs to match. So boundaries can repeat, and `newlines`
- * puts one newline where several meet: an empty entry shows as nothing.
+ * A piece may be empty: an empty entry is a blank line in the newline join, so boundaries can repeat. The
+ * display hides a blank line the redaction treats as present: `newlines` puts one newline where several
+ * boundaries meet, so an empty entry shows as nothing.
  */
 function joinRedacted(
   pieces: readonly string[],
@@ -411,11 +414,28 @@ function joinRedacted(
     }
     return index - before;
   };
+  // `flat` with its newlines taken off, and where each of its characters sits in `flat`
+  const kept: number[] = [];
+  for (let i = 0; i < flat.length; i++) if (flat[i] !== "\n") kept.push(i);
+  const lineless = kept.map((i) => flat[i]).join("");
+  const bare: [number, number][] = [];
+  for (const value of known) {
+    const line = value.replaceAll("\n", "");
+    if (line === value || line === "") continue;
+    for (
+      let i = lineless.indexOf(line);
+      i >= 0;
+      i = lineless.indexOf(line, i + 1)
+    ) {
+      bare.push([kept[i] ?? 0, (kept[i + line.length - 1] ?? 0) + 1]);
+    }
+  }
   const spans = [
     ...redactSpans(flat, known),
     ...redactSpans(pieces.join("\n"), known).map(
       ([start, end]): [number, number] => [toFlat(start), toFlat(end)],
     ),
+    ...bare,
   ].sort((a, b) => a[0] - b[0]);
   const merged: [number, number][] = [];
   for (const span of spans) {
@@ -468,9 +488,11 @@ function joinRedacted(
  * Redaction doesn't depend on how the entries are joined (see `joinRedacted`). Shown, the entries are
  * joined as they came when any of them holds a newline, since the stream then carries its own and an entry
  * may end mid-line; when none holds one they are taken for lines sent without their newline, and a newline
- * goes between them, except across a redacted span. That reading can be wrong either way, and leaks nothing
- * either way: in a read that carries newlines, lines sent without theirs run together; in one that carries
- * none, a line written in pieces shows a break inside it.
+ * goes between them, except across a redacted span. That reading can be wrong either way: in a read that
+ * carries newlines, lines sent without theirs run together; in one that carries none, a line written in
+ * pieces shows a break inside it. Neither shows a known value, which is matched with its newlines taken
+ * off however its lines were cut into entries. One shape still leaks, whichever way the read is shown: a
+ * token that starts an entry and that a chunk boundary splits is redacted in part or not at all (SKY-348).
  */
 export function redactedV2Tail(
   read: { entries: readonly string[]; cut: boolean },

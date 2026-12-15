@@ -303,8 +303,8 @@ test("an entry with a newline only in its middle marks the read as carrying its 
 });
 
 test("empty entries put no blank line between their neighbours, and a newline-only entry is its own blank line", () => {
-  // the display rule, what an operator sees: redaction keeps the empty entry's blank line in its newline
-  // join (see the blank-line secret below), the shown text doesn't
+  // the display rule, what an operator sees. It hides a blank line the redaction treats as present: the
+  // newline join keeps the empty entry's blank line (see the blank-line secret below), the shown text doesn't
   expect(v2Tail(["a", "", "b"])).toBe("a\nb");
   expect(v2Tail(["a\n", "\n", "b\n"])).toBe("a\n\nb");
 });
@@ -423,9 +423,61 @@ test("a byte margin counts a four-byte character as four", () => {
   ).toBe("y".repeat(1_000));
 });
 
-test("a value split across three entries is redacted whole", () => {
-  const secret = "S3cr3tV@lue-0123456789";
-  expect(v2Tail(["key=S3cr", "3tV@", "lue-0123456789 ok"], [secret])).toBe(
-    "key=[redacted] ok",
+// round 13: a multi-line value whose lines don't arrive one to an entry. Each asserts `redactedV2Tail`'s own
+// output: when the whole value is shown, the outer `redact` downstream would catch it anyway
+const twoLines = "LINEONE1\nLINETWO2";
+
+test("a multi-line value with an empty entry between its lines, not a blank line of its own, is redacted whole", () => {
+  // the newline join holds `LINEONE1\n\nLINETWO2` and the join with nothing `LINEONE1LINETWO2`: only the
+  // value with its newlines taken off matches
+  expect(v2Tail(["x", "LINEONE1", "", "LINETWO2", "y"], [twoLines])).toBe(
+    "x\n[redacted]\ny",
+  );
+});
+
+test("a multi-line value with one of its lines in two entries is redacted whole", () => {
+  // the newline join holds `LINE\nONE1\nLINETWO2`: a break inside the first line
+  expect(v2Tail(["x", "LINE", "ONE1", "LINETWO2", "y"], [twoLines])).toBe(
+    "x\n[redacted]\ny",
+  );
+});
+
+test.each([
+  ["an empty entry between its lines", ["LINEONE1", "", "LINETWO2"]],
+  ["one of its lines in two entries", ["LINE", "ONE1", "LINETWO2"]],
+])(
+  "a multi-line value with %s, which the margin's end falls inside, starts the tail at its [redacted]",
+  (_, lines) => {
+    // 8,180 `h`, then the value's 16 characters without their newline: the cut read's margin ends at 8,192,
+    // inside `LINETWO2`. Matched by neither join, the tail would start at `TWO2`, which no later `redact` can
+    // tell from output
+    expect(
+      v2Tail(["h".repeat(8_180), ...lines, "t".repeat(800)], [twoLines], true),
+    ).toBe(`[redacted]\n${"t".repeat(800)}`);
+  },
+);
+
+test("spans from the two joins that overlap partway are one [redacted] to the later one's end", () => {
+  // the two-line value matches only with its newline (or with it taken off), from `L` to `2`; the secret
+  // starts at `TWO2` and runs into the next entry, which only the join with nothing holds. The union ends
+  // where the secret does, or its `-S3cr3tV@lue` would show
+  const secret = "TWO2-S3cr3tV@lue";
+  const shown = v2Tail(
+    ["x", "LINEONE1", "LINETWO2", "-S3cr3tV@lue ok"],
+    [twoLines, secret],
+  );
+  expect(shown).toBe("x\n[redacted] ok");
+});
+
+test("a trailing empty entry shows no newline after the last line", () => {
+  // the newline join keeps an empty entry only between two others: at the window's end there is nothing to
+  // join, and kept, it would put a newline after `b`
+  expect(v2Tail(["a", "b", ""])).toBe("a\nb");
+});
+
+test("a margin ending exactly on a boundary starts the tail on the next entry, not on the newline before it", () => {
+  // 8,192 `h` as one entry, cut: the margin ends at the boundary, where a newline is shown
+  expect(v2Tail(["h".repeat(8_192), "t".repeat(800)], [], true)).toBe(
+    "t".repeat(800),
   );
 });

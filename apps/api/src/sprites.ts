@@ -366,7 +366,10 @@ export const V2_LOG_READ_MAX = 1_048_576;
  * happened and the read's head may be the back half of a secret. The floor is an assumption about the
  * org-level stream's window, which is unmeasured (SKY-348): 16,384 characters (twice `REDACTION_MARGIN`)
  * sits about 12 times under the sprite-local window, so a smaller org-level window still clears it. If
- * SKY-348 measures a window at or under this floor, the floor moves down with it. Counting output, not the
+ * SKY-348 measures a window at or under this floor, the floor moves down with it. At today's preview window
+ * of 9,692 characters (`OUTPUT_TAIL + REDACTION_MARGIN`) the floor changes nothing: a read it takes as cut
+ * holds more output than the window, so the window's own cut gives it the same margin. It is kept as a
+ * guard, for one comparison, because SKY-348 may measure a window under it. Counting output, not the
  * reply, has one blind spot: a window filled by events far larger than the output they carry can hold
  * under 16,384 characters of output and still have dropped its oldest events.
  */

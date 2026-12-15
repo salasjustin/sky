@@ -969,6 +969,9 @@ test("a v2 log read's floor counts trimmed output characters, not whitespace and
   // 23 characters of output and 16,400 newlines: the floor counts what is left after trimming
   wire.serviceLogs = () => ["boot failed: bad config\n", "\n".repeat(16_400)];
   expect((await v2ServiceLogs(opsFor(), v2, "web", never)).cut).toBe(false);
+  // the same flood leading: trimming takes off both ends, not only the trailing one
+  wire.serviceLogs = () => ["\n".repeat(16_400), "boot failed: bad config\n"];
+  expect((await v2ServiceLogs(opsFor(), v2, "web", never)).cut).toBe(false);
   // 6,000 three-byte characters: 18,000 bytes, but 6,000 characters, under the floor
   wire.serviceLogs = () => ["日".repeat(6_000)];
   expect((await v2ServiceLogs(opsFor(), v2, "web", never)).cut).toBe(false);
