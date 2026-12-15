@@ -397,8 +397,8 @@ export function logRead(
  * - a single-line value with a newline written inside it (a `base64 -w` wrap), in a read that carries its
  *   own newlines.
  *
- * Any other change to a value's text, such as a prefix on each line or a re-encoding, is past the three as well;
- * this list is not exhaustive.
+ * Any other change to a value's text, such as a prefix on each line or a re-encoding `redact` doesn't try (base64,
+ * say), is past the three as well; this list is not exhaustive.
  */
 function joinRedacted(
   pieces: readonly string[],
@@ -499,8 +499,8 @@ function joinRedacted(
  * may end mid-line; when none holds one they are taken for lines sent without their newline, and a newline
  * goes between them, except across a redacted span. That reading can be wrong either way: in a read that
  * carries newlines, lines sent without theirs run together; in one that carries none, a line written in
- * pieces shows a break inside it. Neither way shows a known value that `joinRedacted` matches. The shapes it
- * doesn't match, listed there, show in the clear whichever way the read is shown, except the wrapped
+ * pieces shows a break inside it. Neither way shows a known value that `joinRedacted` matches. The known
+ * shapes it doesn't match, listed there, show in the clear whichever way the read is shown, except the wrapped
  * single-line value: it needs a newline inside an entry, so it shows only when the entries are joined as
  * they came.
  */
