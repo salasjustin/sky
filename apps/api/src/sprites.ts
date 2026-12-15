@@ -369,8 +369,8 @@ export const V2_LOG_READ_MAX = 1_048_576;
  * SKY-348 measures a window at or under this floor, the floor moves down with it. At today's preview window
  * of 9,692 characters (the tail a preview shows, plus `REDACTION_MARGIN`) the floor changes nothing: a read
  * it takes as cut holds more output than the window, so the window's own cut gives it the same margin. It
- * starts to count only if SKY-348 moves it under that window. Counting output, not the reply, has one blind spot: a
- * window filled by events far larger than the output they carry can hold under 16,384 characters of
+ * starts to count only if SKY-348 moves it under that window. Counting output, not the reply, has one blind
+ * spot: a window filled by events far larger than the output they carry can hold under 16,384 characters of
  * output and still have dropped its oldest events.
  */
 export const V2_LOG_CUT_FLOOR = 16_384;

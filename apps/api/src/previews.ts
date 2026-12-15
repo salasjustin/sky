@@ -389,12 +389,14 @@ export function logRead(
  * built from the merged spans: `[redacted]` for each, and, when `newlines` is set, a newline at each
  * boundary between pieces that no span covers.
  *
- * Four shapes none of the three matches, so each can show a secret in the clear: a token that starts an
- * entry and that a chunk boundary splits, in part or whole (SKY-348); a multi-line value with its lines out
- * of order or another entry between them, such as interleaved stderr; a value whose line endings differ
- * from the output's, CRLF against LF either way, since only `\n` is taken off; and a single-line value
- * with a newline written inside it (a `base64 -w` wrap) in a read that carries its own newlines. All four
- * are past what exact matching can see.
+ * Four shapes none of the three matches, so each can show a secret in the clear:
+ * - a token that starts an entry and that a chunk boundary splits, in part or whole (SKY-348);
+ * - a multi-line value with its lines out of order, or with another entry between them (interleaved stderr);
+ * - a value whose line endings differ from the output's, CRLF against LF either way, since only `\n` is taken
+ *   off;
+ * - a single-line value with a newline written inside it (a `base64 -w` wrap), in a read that carries its
+ *   own newlines.
+ * All four are past what exact matching can see.
  */
 function joinRedacted(
   pieces: readonly string[],
