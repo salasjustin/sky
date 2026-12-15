@@ -76,17 +76,40 @@ export const Webhook = z.object({
   /** the newest attempt; absent until the webhook has had one */
   lastAttempt: WebhookLastAttempt.optional(),
   /**
-   * deliveries in a row, since the last delivered one, that ended failed or are retrying after a
-   * failed attempt; absent until the webhook has had an attempt
+   * deliveries in a row, since the last delivered one, with a failed attempt behind them, whether they
+   * ended failed or are still retrying; one dropped before any attempt is not counted. Absent until
+   * the webhook has had an attempt
    */
   failedStreak: z.int().min(0).optional(),
-  /** true once a delivery gave up after its last attempt, until the next delivered one; absent otherwise */
+  /**
+   * true from a give-up that flags until the webhook's next delivered one; absent otherwise. A give-up
+   * after the 30th attempt or at once when refused always flags. A dropped delivery is a give-up only
+   * when it has a failed attempt behind it and nothing of its event type was delivered since its
+   * last attempt, so a drop with no attempt, and a drop whose type was delivered since, are neither a
+   * give-up nor a flag. Nor is a `run.waiting` dropped because its request closed, when its own last
+   * attempt got a 429, as the receiver asked for time; only that row's own last status is read, so
+   * one whose last attempt got a 503 is judged like any other drop, even if it then sat behind
+   * another delivery's 429. A drop whose event aged out is judged like any other too, a 429
+   * included, and age is checked before the request: a delivery whose event is more than 6 hours old
+   * when its next attempt comes due is an aged drop even when its request had closed. A
+   * `runner.warning` delivery's give-up always flags, because no warning can be sent about it; any
+   * other drop's give-up flags when nothing of any type was delivered since its last attempt
+   */
   failing: z.literal(true).optional(),
 });
 export type Webhook = z.infer<typeof Webhook>;
 
 export const DELIVERY_LIST_DEFAULT_LIMIT = 20;
 export const DELIVERY_LIST_MAX_LIMIT = 100;
+
+/**
+ * How a delivery's `lastError` starts once it was dropped before its next attempt. It is on the `/v1`
+ * wire, in the `lastError` that `GET /v1/webhooks/:id/deliveries` returns, so a client can tell a
+ * drop by it. The API writes it and reads it back (to classify a drop's error), and the CLI reads
+ * it; both take it from here. `apps/api` alone writes what follows it: the why and, when the last
+ * attempt kept an error, `; last: ` and that error.
+ */
+export const STALE_ERROR_PREFIX = "stale:";
 
 /** One delivery of an event to a webhook. Never carries the request body, headers or signature. */
 export const WebhookDelivery = z.object({
@@ -96,8 +119,17 @@ export const WebhookDelivery = z.object({
   status: z.enum(["pending", "delivered", "failed"]),
   attempts: z.int().min(0),
   lastStatus: z.int().nullable(),
-  /** the failure text, redacted; null when the last attempt got a response */
+  /**
+   * the failure text, redacted: why the last attempt got no response, or, for a dropped delivery, why
+   * it was dropped, starting with `STALE_ERROR_PREFIX`, beside whatever status its last attempt got
+   * (a delivery dropped before any attempt has it with `attempts: 0`). Null on a delivery not dropped,
+   * before its first attempt or when its last attempt got a response
+   */
   lastError: z.string().nullable(),
+  /**
+   * the kind of the failure in `lastError`; for a dropped delivery, of the error its last attempt kept
+   * after `; last: `, so a drop that kept none has a `lastError` and a null kind
+   */
   lastErrorKind: DeliveryErrorKind.nullable(),
   createdAt: z.iso.datetime(),
   /** null until the first attempt */

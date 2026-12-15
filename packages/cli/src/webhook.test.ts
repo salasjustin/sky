@@ -333,6 +333,33 @@ test("webhook list shows the last attempt, the failed streak and the failing fla
   );
 });
 
+test("webhook list prints FAILING beside a last 2xx with no count when the streak is 0", async () => {
+  server.use(
+    http.get(`${apiUrl}/v1/webhooks`, () =>
+      // a runner.warning give-up always flags, even after another type went through
+      HttpResponse.json({
+        data: [
+          {
+            ...created,
+            failing: true,
+            failedStreak: 0,
+            lastAttempt: {
+              at: "2026-11-21T09:30:00.000Z",
+              status: 200,
+              error: null,
+              attempt: 1,
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  const list = await runCli(["webhook", "list"]);
+  expect(list.stdout).toBe(
+    "whk_1 standard https://hooks.example.com/x run.waiting env_1 | FAILING, last 200 at 2026-11-21T09:30:00.000Z (attempt 1)\n",
+  );
+});
+
 const delivery = {
   id: 7,
   eventType: "run.finished",
@@ -365,22 +392,37 @@ test("webhook deliveries prints one line per delivery and points at the next pag
               "TypeError: fetch failed: connect ECONNREFUSED 10.0.0.1:443",
             lastErrorKind: "connection_refused",
           },
+          // dropped after one attempt with no status; the line prints its error, not its kind
+          {
+            ...delivery,
+            id: 5,
+            eventType: "run.waiting",
+            status: "failed",
+            attempts: 1,
+            lastStatus: null,
+            lastError:
+              "stale: request req_1 is closed, not sent; last: timed out after 30s",
+            lastErrorKind: "timeout",
+          },
         ],
-        nextCursor: "6",
+        nextCursor: "5",
       });
     }),
   );
-  const r = await runCli(["webhook", "deliveries", "whk_1", "--limit=2"]);
+  const r = await runCli(["webhook", "deliveries", "whk_1", "--limit=3"]);
   expect(r.code).toBe(0);
-  expect(queries).toEqual(["?limit=2"]);
+  expect(queries).toEqual(["?limit=3"]);
   expect(r.stdout).toBe(
     [
       "2026-11-20T09:00:00.000Z failed run.finished run_1 attempts 30 last 401",
       "2026-11-20T09:00:00.000Z pending run.finished run_1 attempts 2 last connection_refused (TypeError: fetch failed: connect ECONNREFUSED 10.0.0.1:443)",
+      "2026-11-20T09:00:00.000Z failed run.waiting run_1 attempts 1 stale: request req_1 is closed, not sent; last: timed out after 30s",
       "",
     ].join("\n"),
   );
-  expect(r.stderr).toContain("--cursor=6");
+  expect(r.stderr).toContain("--cursor=5");
+  // the stale row's kind is set but unprinted: its line carries the error text instead
+  expect(r.stdout).not.toContain("last timeout");
 });
 
 test("webhook deliveries refuses a bad id, limit or cursor with exit 2 and a stray flag elsewhere", async () => {
@@ -424,9 +466,59 @@ test("--help documents webhook deliveries and the list summary", async () => {
     'webhook deliveries: the page {"data": [deliveries], "nextCursor"?: …}',
   );
   expect(text).toContain(
-    '"| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 30), 13 failed in a row"',
+    '"| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13 failed in a row"',
   );
   expect(text).toContain(
     "a script reads lastAttempt, failedStreak and failing from --json",
+  );
+  expect(text).toContain(
+    'A delivery dropped before its next attempt ends "[last <status>] stale: <why>" instead, with "; last: <error>" when its last attempt got no status.',
+  );
+  expect(text).toContain(
+    "or when it is dropped with a failed attempt behind it and nothing of its type delivered since that attempt. A delivery is dropped more than 6 hours after its event, except run.resumed, run.withdrawn, run.finished, run.stopped and run.failed, and a run.waiting one also once its request closes. That close is no give-up when the delivery's last attempt got a 429, as the receiver asked for time. The exemption covers the close only: a short Retry-After can still reach the 30th attempt, and a drop for age ignores the 429. A 429 that arrives after the 30-second timeout is recorded as a timeout, so it gets no exemption. The 30th-attempt and refused give-ups always set FAILING, as does a runner.warning give-up, since no warning can be sent about it. Any other drop's give-up sets it only when nothing of any type was delivered since its last attempt, so a delivery of another type in between leaves FAILING off.",
+  );
+  expect(text).toContain(
+    "So FAILING beside a last 2xx and no count means a runner.warning delivery was dropped and given up after another type went through.",
+  );
+  expect(text).toContain(
+    'or "... [last <error kind> (<error>)]" when its last attempt got no response',
+  );
+});
+
+test("webhook deliveries prints a dropped row's stale reason, after the status its last attempt kept", async () => {
+  server.use(
+    http.get(`${apiUrl}/v1/webhooks/whk_1/deliveries`, () =>
+      HttpResponse.json({
+        data: [
+          {
+            ...delivery,
+            eventType: "claude.Message",
+            attempts: 14,
+            lastStatus: 503,
+            lastError: "stale: event older than 6h, not sent",
+            lastErrorKind: null,
+          },
+          {
+            ...delivery,
+            id: 6,
+            eventType: "claude.Message",
+            attempts: 0,
+            lastStatus: null,
+            lastError: "stale: event older than 6h, not sent",
+            lastErrorKind: null,
+            lastAttemptAt: null,
+          },
+        ],
+      }),
+    ),
+  );
+  const r = await runCli(["webhook", "deliveries", "whk_1"]);
+  expect(r.code).toBe(0);
+  expect(r.stdout).toBe(
+    [
+      "2026-11-20T09:00:00.000Z failed claude.Message run_1 attempts 14 last 503 stale: event older than 6h, not sent",
+      "2026-11-20T09:00:00.000Z failed claude.Message run_1 attempts 0 stale: event older than 6h, not sent",
+      "",
+    ].join("\n"),
   );
 });

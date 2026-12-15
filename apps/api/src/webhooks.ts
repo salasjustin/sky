@@ -76,7 +76,11 @@ export function secretProblem(
     : 'secret only goes with format "standard" or "openbot"';
 }
 
-/** What a webhook's stored deliveries say about it; nothing before its first attempt. */
+/**
+ * What a webhook's stored deliveries say about it; nothing before its first attempt. `lastAttempt` is
+ * the newest attempt, whether or not its delivery was since dropped: a drop keeps that attempt's
+ * status and error, and `errorKind` reads the error past the drop's `stale:` reason.
+ */
 function health(
   db: Db,
   row: typeof webhooks.$inferSelect,
@@ -110,7 +114,8 @@ function health(
       ),
     )
     .get();
-  // a delivery counts once it ended failed, or is retrying (pending with an attempt behind it)
+  // a delivery counts once it has a failed attempt behind it, whether it ended failed or is still
+  // retrying; one dropped before any attempt has none
   const streak = db
     .select({ n: count() })
     .from(webhookDeliveries)

@@ -201,22 +201,45 @@ const help = (io: Io) => `Usage:
       Print "<id> <format> <url> <types> [<env ids>]" per webhook; secrets
       are never printed. Once the webhook has had a delivery attempt, the
       line goes on with " | " and how its deliveries are going: FAILING
-      from a give-up (after the 30th attempt, or at once when the server
-      refuses the URL or its address) until a delivery succeeds, the last
-      attempt's status or error, its attempt number, and how many
-      deliveries failed in a row, such as
-      "| FAILING, last 401 at 2026-11-21T09:30:00.000Z (attempt 30), 13
+      when it is set, then the newest attempt's status or error kind and
+      its attempt number, whether or not its delivery was since dropped,
+      and how many deliveries failed in a row when there are any, such as
+      "| FAILING, last 503 at 2026-11-21T09:30:00.000Z (attempt 9), 13
       failed in a row". That part is for reading; a script reads
-      lastAttempt, failedStreak and failing from --json.
+      lastAttempt, failedStreak and failing from --json. FAILING is set by
+      a give-up and stays until a delivery of any type succeeds. A
+      delivery gives up after its 30th attempt, at once when the server
+      refuses the URL or its address, or when it is dropped with a failed
+      attempt behind it and nothing of its type delivered since that
+      attempt. A delivery is dropped more than 6 hours after its event,
+      except run.resumed, run.withdrawn, run.finished, run.stopped and
+      run.failed, and a run.waiting one also once its request closes. That
+      close is no give-up when the delivery's last attempt got a 429, as
+      the receiver asked for time. The exemption covers the close only: a
+      short Retry-After can still reach the 30th attempt, and a drop for
+      age ignores the 429. A 429 that arrives after the 30-second timeout
+      is recorded as a timeout, so it gets no exemption. The 30th-attempt
+      and refused give-ups always set FAILING, as does a runner.warning
+      give-up, since no warning can be sent about it. Any other drop's
+      give-up sets it only when nothing of any type was delivered since
+      its last attempt, so a delivery of another type in between leaves
+      FAILING off. So FAILING beside a last 2xx and no count means a
+      runner.warning delivery was dropped and given up after another type
+      went through. A give-up warns its run with a runner.warning naming
+      the type, at most once an hour per webhook and type; one held back
+      warns no run, and the next warning counts it.
   sky webhook deliveries <id> [--limit=<1-100>] [--cursor=<cursor>]
       [options]
       Print "<created> <status> <event type> <run> attempts <n> [last
-      <status|error>]" per delivery, newest first: status is pending,
-      delivered or failed. --limit is at most 100 (20 without it); when
-      older deliveries remain, a note on stderr gives the --cursor for the
-      next page, which --json output also carries as nextCursor. Request
-      bodies, headers and secrets are never printed. A runs key sees only
-      its own webhooks' deliveries.
+      <status>]" per delivery, newest first, or "... [last <error kind>
+      (<error>)]" when its last attempt got no response: status is
+      pending, delivered or failed. A delivery dropped before its next
+      attempt ends "[last <status>] stale: <why>" instead, with "; last:
+      <error>" when its last attempt got no status. --limit is at most
+      100 (20 without it); when older deliveries remain, a note on stderr
+      gives the --cursor for the next page, which --json output also
+      carries as nextCursor. Request bodies, headers and secrets are never
+      printed. A runs key sees only its own webhooks' deliveries.
   sky webhook delete <id> [options]
       Remove a webhook.
   sky admin drain [--timeout=<seconds>] [--wait] [options]
