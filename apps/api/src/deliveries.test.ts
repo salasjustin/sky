@@ -21,6 +21,7 @@ import {
   describeError,
   errorKind,
   openbotSignature,
+  retryAfterMs,
   retryDelayMs,
   signatureHeader,
 } from "./deliveries.js";
@@ -4221,4 +4222,172 @@ test("a 429 holds only its own webhook: another webhook's row, pending but not y
     .where(eq(webhookDeliveries.webhookId, other as WebhookId))
     .get();
   expect(otherRow).toMatchObject({ attempts: 0, nextAttemptAt: due });
+});
+
+/** Sets one delivery's next due time, by its event. */
+const dueAt = (eventId: number, at: Date) =>
+  db
+    .update(webhookDeliveries)
+    .set({ nextAttemptAt: at.toISOString() })
+    .where(eq(webhookDeliveries.eventId, eventId))
+    .run();
+
+test("a 429 on the 30th attempt fails the row and holds nothing: a sibling keeps its due time", async () => {
+  const webhookId = await subscribe(["run.waiting", "claude.Message"]);
+  rateLimited("5");
+  holdQueue();
+  const waiting = await waitingRun("limited");
+  const sibling = await postCapped("claude.Message", "sibling");
+  releaseQueue();
+  // the sibling stays out of the way until the 30th attempt
+  dueAt(sibling, new Date(clock.getTime() + 10 * HOUR));
+  for (let i = 0; i < 29; i++) {
+    await dispatcher.drain();
+    advance(5_000);
+  }
+  expect(deliveryOf(waiting.eventId)).toMatchObject({
+    status: "pending",
+    attempts: 29,
+  });
+  // due before the hold a 30th 429 would ask for, so a hold would move it
+  const due = new Date(clock.getTime() + 2_000);
+  dueAt(sibling, due);
+  await dispatcher.drain();
+  expect(deliveryOf(waiting.eventId)).toMatchObject({
+    status: "failed",
+    attempts: 30,
+  });
+  expect(deliveryOf(sibling)).toMatchObject({
+    attempts: 0,
+    nextAttemptAt: due.toISOString(),
+  });
+  const last = logs.filter((l) =>
+    l.includes(`webhook ${webhookId} evt_${waiting.eventId}: attempt 30/30`),
+  );
+  expect(last).toEqual([
+    `warn: webhook ${webhookId} evt_${waiting.eventId}: attempt 30/30 failed: status 429; giving up`,
+  ]);
+});
+
+test("only a 429 reads Retry-After and holds: a 503 carrying one waits its backoff and moves no sibling", async () => {
+  await subscribe(["claude.Message"]);
+  server.use(
+    http.post(
+      subscriberUrl,
+      () =>
+        new HttpResponse(null, {
+          status: 503,
+          headers: { "Retry-After": "5" },
+        }),
+    ),
+  );
+  holdQueue();
+  const failing = await postCapped("claude.Message", "failing");
+  const sibling = await postCapped("claude.Message", "sibling");
+  releaseQueue();
+  // due after the batch, before the failing row's 10 s backoff ends
+  const due = new Date(clock.getTime() + 7_000);
+  dueAt(sibling, due);
+  await dispatcher.drain();
+  expect(deliveryOf(failing)).toMatchObject({
+    attempts: 1,
+    lastStatus: 503,
+    // the backoff after one attempt, with the test's random of 0.5: 10 s, not the header's 5 s
+    nextAttemptAt: new Date(clock.getTime() + 10_000).toISOString(),
+  });
+  expect(deliveryOf(sibling)).toMatchObject({
+    attempts: 0,
+    nextAttemptAt: due.toISOString(),
+  });
+});
+
+test("a hold never pulls a sibling earlier: one due after the hold ends keeps its own time", async () => {
+  await subscribe(["claude.Message"]);
+  rateLimited("5");
+  holdQueue();
+  const limited = await postCapped("claude.Message", "limited");
+  const sibling = await postCapped("claude.Message", "sibling");
+  releaseQueue();
+  const due = new Date(clock.getTime() + HOUR);
+  dueAt(sibling, due);
+  await dispatcher.drain();
+  expect(deliveryOf(limited)).toMatchObject({ attempts: 1, lastStatus: 429 });
+  expect(deliveryOf(sibling)).toMatchObject({
+    attempts: 0,
+    nextAttemptAt: due.toISOString(),
+  });
+});
+
+test.each([
+  ["first", 60_000],
+  ["last", 10_000],
+] as const)(
+  "in one batch, a 503 whose result lands %s ends at %i ms: the later of the two writes wins",
+  async (order, wait) => {
+    // the 503's result lands before or after the 429's, as each attempt logs after it commits
+    const committed = { "429": () => {}, "503": () => {} };
+    const landed = {
+      "429": new Promise<void>((r) => {
+        committed["429"] = r;
+      }),
+      "503": new Promise<void>((r) => {
+        committed["503"] = r;
+      }),
+    };
+    await dispatcher.stop();
+    dispatcher = createDispatcher({
+      db,
+      signingKey: config.webhookSigningKey,
+      secretEncryptionKey: config.secretEncryptionKey,
+      log: (line) => {
+        logs.push(line);
+        if (line.includes("failed: status 429")) committed["429"]();
+        if (line.includes("failed: status 503")) committed["503"]();
+      },
+      now: () => clock,
+      random: () => 0.5,
+    });
+    await subscribe(["claude.Message"]);
+    holdQueue();
+    const limited = await postCapped("claude.Message", "limited");
+    const failing = await postCapped("claude.Message", "failing");
+    releaseQueue();
+    server.use(
+      http.post(subscriberUrl, async ({ request }) => {
+        const { id } = JSON.parse(await request.text()) as { id: string };
+        if (id === `evt_${limited}`) {
+          if (order === "first") await landed["503"];
+          return new HttpResponse(null, {
+            status: 429,
+            headers: { "Retry-After": "60" },
+          });
+        }
+        if (order === "last") await landed["429"];
+        return new HttpResponse(null, { status: 503 });
+      }),
+    );
+    await dispatcher.drain();
+    expect(deliveryOf(limited)).toMatchObject({ attempts: 1, lastStatus: 429 });
+    expect(deliveryOf(failing)).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      lastStatus: 503,
+      nextAttemptAt: new Date(clock.getTime() + wait).toISOString(),
+    });
+  },
+);
+
+test.each([
+  ["5", 5_000],
+  // Date.parse reads these as dates in 2001, so they are in the past and clamp to the 5 s floor
+  ["1.5", 5_000],
+  ["-1", 5_000],
+  ["+5", 5_000],
+  ["120s", null],
+  ["", null],
+  ["Tue, 15 Dec 2026 12:00:30 GMT", 30_000],
+  // an asctime date, past in any time zone: the date branch, clamped to the floor
+  ["Sun Nov  6 08:49:37 1994", 5_000],
+] as const)("a Retry-After of %j waits %s ms", (header, wait) => {
+  expect(retryAfterMs(header, new Date("2026-12-15T12:00:00.000Z"))).toBe(wait);
 });
