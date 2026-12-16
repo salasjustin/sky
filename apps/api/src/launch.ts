@@ -80,6 +80,7 @@ import type { UsageProbe } from "./claude-usage.js";
 import {
   CodexAccountError,
   type CodexAccountService,
+  canResumeCodexSubscription,
 } from "./codex-accounts.js";
 import type { Config } from "./config.js";
 import { open, runLaunchAad, seal } from "./crypto.js";
@@ -1244,9 +1245,24 @@ export function createLauncher({
     if (runtime === "codex" && codexAuth !== null) {
       // a Codex session recorded before direct auth existed ran under legacy gateway
       const prevAuth = agent.sessionCodexAuth ?? "gateway";
-      if (prevAuth !== codexAuth) {
+      const name = codexAuth.startsWith("chatgpt:")
+        ? codexAuth.slice("chatgpt:".length)
+        : null;
+      const account = name && codexAccounts.get(name);
+      if (
+        prevAuth !== codexAuth ||
+        (name &&
+          (!account ||
+            !canResumeCodexSubscription(
+              db,
+              launch.agentId,
+              launch.sessionId,
+              name,
+              account.connectedAt,
+            )))
+      ) {
         log(
-          `launching ${launch.runId}: the agent's Codex thread ran under ${prevAuth}, not ${codexAuth}; starting a fresh thread`,
+          `launching ${launch.runId}: cannot resume the earlier Codex connection, starting a fresh thread`,
         );
         return {
           sessionId: null,

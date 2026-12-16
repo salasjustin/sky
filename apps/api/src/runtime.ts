@@ -98,8 +98,12 @@ export function crossCodexAuthPrompt(input: {
   const summary = input.summary?.trim()
     ? input.summary.trim()
     : "(no summary is available)";
+  const reason =
+    input.from === input.to
+      ? "Sky cannot confirm that the earlier Codex thread belongs to the current connection"
+      : `this agent's earlier Codex thread ran under ${codexAuthLabel(input.from)}, and this environment now uses ${codexAuthLabel(input.to)}`;
   return [
-    `Note from Sky: this agent's earlier Codex thread ran under ${codexAuthLabel(input.from)}, and this environment now uses ${codexAuthLabel(input.to)}, so that thread can't be resumed and this is a fresh one. The branch \`${input.branch}\` you are on holds the earlier work's commits; read its log and diff for what is done. Most recent available summary:`,
+    `Note from Sky: ${reason}, so that thread can't be resumed and this is a fresh one. The branch \`${input.branch}\` you are on holds the earlier work's commits; read its log and diff for what is done. Most recent available summary:`,
     "",
     summary,
     "",

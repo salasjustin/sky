@@ -788,6 +788,47 @@ test.each([false, true])(
   },
 );
 
+test("a startup key stays available when the run selects Codex", async () => {
+  const envId = readyEnv();
+  await selectOpenAI(envId);
+  const r = await launched(envId, undefined, "go", { SKY_RUNTIME: "codex" });
+  const remove = () =>
+    call(
+      "DELETE",
+      `/v1/environments/${envId}/secrets/SKY_CODEX_OPENAI_API_KEY`,
+    );
+  const replacement = await call(
+    "PUT",
+    `/v1/environments/${envId}/secrets/SKY_CODEX_OPENAI_API_KEY`,
+    { value: "replacement-fixture" },
+  );
+  expect(replacement.status).toBe(409);
+  expect((await remove()).status).toBe(409);
+  expect(await (await loginFor(r)).json()).toEqual({
+    type: "apiKey",
+    apiKey: DIRECT_KEY,
+  });
+  await start(r);
+  await finish(r, "done");
+  expect((await remove()).ok).toBe(true);
+});
+
+test("a reconnected subscription starts fresh with the last available summary", async () => {
+  connectFixture("team-a");
+  const envId = readyEnv({ runtime: "codex", codexAccount: "team-a" });
+  const first = await launched(envId);
+  await start(first, "earlier-session");
+  await finish(first, "Finished the first section.");
+  db.update(codexAccounts).set({ connectedAt: new Date().toISOString() }).run();
+  const next = await launched(envId, first.agent.id, "continue");
+  expect(next.session?.env).not.toHaveProperty("SESSION_ID");
+  expect(next.prompt).toContain("Finished the first section.");
+  expect(next.prompt).toContain("continue");
+  expect(await (await loginFor(next)).json()).toMatchObject({
+    resumeAllowed: false,
+  });
+});
+
 test("an API key cannot change while a Codex run is starting", async () => {
   const envId = readyEnv({ runtime: "codex" });
   await selectOpenAI(envId);

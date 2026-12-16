@@ -1,13 +1,13 @@
 import { readFile } from "node:fs/promises";
 import type { SpritesClient } from "@fly/sprites";
-import { agents, type Db, environments, events, runs } from "@sky/db";
+import { agents, type Db, environments, runs } from "@sky/db";
 import { createMcpHandler } from "@sky/mcp";
 import {
   CODEX_API_KEY_AUTH,
   CODEX_OPENAI_API_KEY_SECRET,
   RunId,
 } from "@sky/shared";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { logger } from "hono/logger";
 import { accountEventRoutes } from "./account-events.js";
@@ -24,6 +24,7 @@ import { createAccountEmails } from "./claude-email.js";
 import { createUsageProbe } from "./claude-usage.js";
 import { codexAccountRoutes } from "./codex-account-routes.js";
 import {
+  canResumeCodexSubscription,
   createCodexAccountService,
   registerStoredCodexSecrets,
 } from "./codex-accounts.js";
@@ -395,24 +396,15 @@ export function createApp({
         )
           return denied();
 
-        // A reconnect may reuse a display name. Only resume a thread we can
-        // positively tie to this connection, even after event retention expires.
         const resumeAllowed =
           !!run.sessionId &&
-          !!db
-            .select({ id: events.id })
-            .from(events)
-            .innerJoin(runs, eq(events.runId, runs.id))
-            .where(
-              and(
-                eq(runs.agentId, run.agentId),
-                eq(runs.codexAuth, `chatgpt:${name}`),
-                gte(runs.createdAt, current.connectedAt),
-                eq(events.type, "run.started"),
-                sql`json_extract(${events.payload}, '$.sessionId') = ${run.sessionId}`,
-              ),
-            )
-            .get();
+          canResumeCodexSubscription(
+            db,
+            run.agentId,
+            run.sessionId,
+            name,
+            current.connectedAt,
+          );
         return c.json({
           type: "chatgptAuthTokens" as const,
           accountName: name,

@@ -10,8 +10,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { codexAccounts, type Db, environments } from "@sky/db";
+import { codexAccounts, type Db, environments, events, runs } from "@sky/db";
 import type {
+  AgentId,
   CodexAccountCheck,
   CodexAccountDisconnected,
   CodexAccountName,
@@ -20,11 +21,35 @@ import type {
   CodexDeviceLoginPoll,
   CodexDeviceLoginStart,
 } from "@sky/shared";
-import { asc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, gte, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Config } from "./config.js";
 import { codexAccountAad, open, type Sealed, seal } from "./crypto.js";
 import { type KnownSecrets, redact } from "./redact.js";
+
+// A reconnect may reuse a name. Only resume sessions tied to this connection.
+export function canResumeCodexSubscription(
+  db: Db,
+  agentId: AgentId,
+  sessionId: string,
+  name: string,
+  connectedAt: string,
+): boolean {
+  return !!db
+    .select({ id: events.id })
+    .from(events)
+    .innerJoin(runs, eq(events.runId, runs.id))
+    .where(
+      and(
+        eq(runs.agentId, agentId),
+        eq(runs.codexAuth, `chatgpt:${name}`),
+        gte(runs.createdAt, connectedAt),
+        eq(events.type, "run.started"),
+        sql`json_extract(${events.payload}, '$.sessionId') = ${sessionId}`,
+      ),
+    )
+    .get();
+}
 
 /** Pinned Codex version spoken in control-plane `initialize`. */
 const CODEX_CLIENT_VERSION = "0.172.0";

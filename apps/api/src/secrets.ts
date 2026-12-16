@@ -445,6 +445,23 @@ export function registerStoredValues(
   }
 }
 
+// The effective runtime can come from a run override, regardless of the stored default.
+const startingWithApiKey = (db: Db, id: EnvironmentId) =>
+  db
+    .select({ id: runs.id })
+    .from(runs)
+    .innerJoin(agents, eq(runs.agentId, agents.id))
+    .where(
+      and(
+        eq(agents.envId, id),
+        eq(runs.status, "starting"),
+        eq(runs.codexAuth, CODEX_API_KEY_AUTH),
+      ),
+    )
+    .get() !== undefined;
+const keyInUse =
+  "Wait for the Codex run to finish starting before changing or removing its OpenAI API key.";
+
 const notFound = "no such environment";
 
 const envParam = zValidator(
@@ -504,28 +521,8 @@ export function secretRoutes() {
       }
       const db = c.var.db;
       if (!envExists(db, id)) return apiError(c, 404, "not_found", notFound);
-      // The runner reads the selected key during startup. Keep it stable until login completes.
-      if (
-        name === CODEX_OPENAI_API_KEY_SECRET &&
-        db
-          .select({ id: runs.id })
-          .from(runs)
-          .innerJoin(agents, eq(runs.agentId, agents.id))
-          .where(
-            and(
-              eq(agents.envId, id),
-              eq(runs.status, "starting"),
-              eq(runs.codexAuth, CODEX_API_KEY_AUTH),
-            ),
-          )
-          .get()
-      ) {
-        return apiError(
-          c,
-          409,
-          "run_active",
-          "Wait for the Codex run to finish starting before replacing its OpenAI API key.",
-        );
+      if (name === CODEX_OPENAI_API_KEY_SECRET && startingWithApiKey(db, id)) {
+        return apiError(c, 409, "run_active", keyInUse);
       }
       const sealed =
         "value" in input
@@ -582,6 +579,8 @@ export function secretRoutes() {
       const name = c.req.param("name");
       // an environment on Codex API-key mode can't lose its direct OpenAI key while running on Codex
       if (name === CODEX_OPENAI_API_KEY_SECRET) {
+        if (startingWithApiKey(c.var.db, id))
+          return apiError(c, 409, "run_active", keyInUse);
         const codexOwner = c.var.db
           .select({
             runtime: environments.runtime,
