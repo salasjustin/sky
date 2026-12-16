@@ -788,6 +788,24 @@ test.each([false, true])(
   },
 );
 
+test("an API key cannot change while a Codex run is starting", async () => {
+  const envId = readyEnv({ runtime: "codex" });
+  await selectOpenAI(envId);
+  const r = await launched(envId);
+  const replace = () =>
+    call("PUT", `/v1/environments/${envId}/secrets/SKY_CODEX_OPENAI_API_KEY`, {
+      value: "replacement-fixture",
+    });
+  expect((await replace()).status).toBe(409);
+  expect(await (await loginFor(r)).json()).toEqual({
+    type: "apiKey",
+    apiKey: DIRECT_KEY,
+  });
+  await start(r);
+  await finish(r, "done");
+  expect((await replace()).status).toBe(200);
+});
+
 test("explicit key billing is only available during startup and never for renewal", async () => {
   const envId = readyEnv({ runtime: "codex" });
   await selectOpenAI(envId);

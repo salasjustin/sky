@@ -1,5 +1,12 @@
 import { zValidator } from "@hono/zod-validator";
-import { type Db, environments, runEnvVars, runs, secrets } from "@sky/db";
+import {
+  agents,
+  type Db,
+  environments,
+  runEnvVars,
+  runs,
+  secrets,
+} from "@sky/db";
 import {
   AGY_CREDENTIAL_SECRETS,
   AGY_OAUTH_SECRET,
@@ -497,6 +504,29 @@ export function secretRoutes() {
       }
       const db = c.var.db;
       if (!envExists(db, id)) return apiError(c, 404, "not_found", notFound);
+      // The runner reads the selected key during startup. Keep it stable until login completes.
+      if (
+        name === CODEX_OPENAI_API_KEY_SECRET &&
+        db
+          .select({ id: runs.id })
+          .from(runs)
+          .innerJoin(agents, eq(runs.agentId, agents.id))
+          .where(
+            and(
+              eq(agents.envId, id),
+              eq(runs.status, "starting"),
+              eq(runs.codexAuth, CODEX_API_KEY_AUTH),
+            ),
+          )
+          .get()
+      ) {
+        return apiError(
+          c,
+          409,
+          "run_active",
+          "Wait for the Codex run to finish starting before replacing its OpenAI API key.",
+        );
+      }
       const sealed =
         "value" in input
           ? seal(

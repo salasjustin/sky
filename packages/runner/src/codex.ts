@@ -588,66 +588,52 @@ const statusesOf = (info: unknown): number[] =>
       )
     : [];
 
-/**
- * A final error that identifies a different cause takes precedence over earlier retries.
- */
+// The latest identifiable cause wins. Keep the reset tied to that exact error.
+function turnLimit(
+  errors: readonly TurnError[],
+): { cause: OpenAiLimit; error: TurnError } | undefined {
+  for (const error of [...errors].reverse()) {
+    const info = error.codexErrorInfo;
+    if (typeof info === "string" && info !== "other") {
+      if (CREDIT_CODES.has(info)) return { cause: "credit", error };
+      if (info === "rateLimitExceeded") return { cause: "rate", error };
+      return undefined;
+    }
+    const text = `${error.message}\n${error.additionalDetails ?? ""}`;
+    const status =
+      statusesOf(info)[0] ??
+      Number(
+        /(?:^|\b(?:status(?: code)?|http(?:\/\d(?:\.\d)?)?)[: =]+)([45]\d\d)\b/im.exec(
+          text,
+        )?.[1],
+      );
+    if (status === 402 || (status === 429 && CREDIT_TEXT.test(text)))
+      return { cause: "credit", error };
+    if (status === 429) return { cause: "rate", error };
+    if (Number.isFinite(status)) return undefined;
+    if (CREDIT_TEXT.test(text)) return { cause: "credit", error };
+    if (RATE_TEXT.test(text)) return { cause: "rate", error };
+    if (info !== null && typeof info === "object") return undefined;
+  }
+  return undefined;
+}
+
 export function openAiLimit(
   errors: readonly TurnError[],
 ): OpenAiLimit | undefined {
-  const last = errors.at(-1);
-  const info = last?.codexErrorInfo;
-  // a final error Codex named as something else (the context window, a refused key) is that, whatever
-  // a retried 429 before it said
-  if (
-    typeof info === "string" &&
-    info !== "other" &&
-    info !== "rateLimitExceeded" &&
-    !CREDIT_CODES.has(info)
-  )
-    return undefined;
-  // a final variant names the failure itself (a dropped stream, a failed connection), so a 429 that
-  // Codex retried past earlier in the run says nothing about it
-  if (last && info !== null && typeof info === "object")
-    return limitNamedBy([last]);
-  return limitNamedBy(errors);
+  return turnLimit(errors)?.cause;
 }
 
 // Preserve only a validated reset time. Provider error text can contain private details.
-function limitReset(errors: readonly TurnError[]): string {
-  for (const error of [...errors].reverse()) {
-    if (!limitNamedBy([error])) continue;
-    const match =
-      /\bresets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/i.exec(
-        `${error.message}\n${error.additionalDetails ?? ""}`,
-      );
-    const reset = z.iso.datetime().safeParse(match?.[1]);
-    if (reset.success && Date.parse(reset.data) > Date.now())
-      return `, resets at ${new Date(reset.data).toISOString()}`;
-    // Earlier retries may refer to an unrelated limit with a different deadline.
-    return "";
-  }
+function limitReset(error: TurnError): string {
+  const match =
+    /\bresets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/i.exec(
+      `${error.message}\n${error.additionalDetails ?? ""}`,
+    );
+  const reset = z.iso.datetime().safeParse(match?.[1]);
+  if (reset.success && Date.parse(reset.data) > Date.now())
+    return `, resets at ${new Date(reset.data).toISOString()}`;
   return "";
-}
-
-function limitNamedBy(errors: readonly TurnError[]): OpenAiLimit | undefined {
-  const codes = errors.map((e) => e.codexErrorInfo);
-  const statuses = codes.flatMap(statusesOf);
-  const text = errors
-    .map((e) => `${e.message}\n${e.additionalDetails ?? ""}`)
-    .join("\n");
-  if (
-    codes.some((c) => typeof c === "string" && CREDIT_CODES.has(c)) ||
-    statuses.includes(402) ||
-    CREDIT_TEXT.test(text)
-  )
-    return "credit";
-  if (
-    codes.includes("rateLimitExceeded") ||
-    statuses.includes(429) ||
-    RATE_TEXT.test(text)
-  )
-    return "rate";
-  return undefined;
 }
 
 const UNAVAILABLE_CAUSE: Record<OpenAiLimit, string> = {
@@ -2221,11 +2207,12 @@ export async function runCodexSession(
   const rollup = ended ? undefined : await rollupOf(cwd, runStart);
   let failure = stopReason ?? streamError;
   if (streamError && !stopReason && turnFailed) {
-    const cause = openAiLimit(turnErrors);
-    if (cause) {
+    const limit = turnLimit(turnErrors);
+    if (limit) {
+      const { cause, error } = limit;
       failure =
         config.codexAuth?.mode === "chatgpt"
-          ? `codex_unavailable: ChatGPT account reached its ${cause === "rate" ? "rate" : "usage"} limit${limitReset(turnErrors)}`
+          ? `codex_unavailable: ChatGPT account reached its ${cause === "rate" ? "rate" : "usage"} limit${limitReset(error)}`
           : codexUnavailable(cause, streamError);
     }
   }

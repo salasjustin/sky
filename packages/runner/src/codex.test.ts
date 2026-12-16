@@ -447,6 +447,46 @@ describe("openAiLimit", () => {
       undefined,
     ],
     [
+      "a generic failure after a 503 must not inherit the preceding 429",
+      [e("HTTP 429"), e("HTTP 503"), e("turn failed", "other")],
+      undefined,
+    ],
+    [
+      "a generic failure after a structured 503 must not inherit the preceding 429",
+      [
+        e("HTTP 429"),
+        e("failed", { httpConnectionFailed: { httpStatusCode: 503 } }),
+        e("turn failed"),
+      ],
+      undefined,
+    ],
+    [
+      "a final bare HTTP 429 after a retried 402",
+      [e("unexpected status 402"), e("HTTP 429", "other")],
+      "rate",
+    ],
+    [
+      "a final bare HTTP 402 after a retried 429",
+      [e("rate limited", "rateLimitExceeded"), e("HTTP 402")],
+      "credit",
+    ],
+    [
+      "an unstructured 503 after a retried 429",
+      [
+        e("rate limited", "rateLimitExceeded"),
+        e("503 Service Unavailable", "other"),
+      ],
+      undefined,
+    ],
+    [
+      "an unmapped 503 after a retried 429",
+      [
+        e("rate limited", "rateLimitExceeded"),
+        e("unexpected status 503 Service Unavailable"),
+      ],
+      undefined,
+    ],
+    [
       "a final variant with another status, after a retried 429",
       [
         e("rate limited", "rateLimitExceeded"),
@@ -2595,20 +2635,23 @@ describe("runCodexSession", () => {
     );
   });
 
-  test("a usage limit without a reset ignores an earlier retry deadline", async () => {
-    config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError(
-      "Rate limit resets at 2099-01-02T03:04:05Z",
-      "rateLimitExceeded",
-    );
-    config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
-      "You've hit your usage limit.",
-      "usageLimitExceeded",
-    );
-    expect(await run(undefined, "failingWith")).toBe(1);
-    expect(ofType("run.failed")[0]?.payload.error).toBe(
-      "codex_unavailable: ChatGPT account reached its usage limit",
-    );
-  });
+  test.each([
+    ["You've hit your usage limit.", "usageLimitExceeded"],
+    ["HTTP 402", "other"],
+  ])(
+    "a usage limit without a reset ignores an earlier retry deadline for %s",
+    async (message, code) => {
+      config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError(
+        "Rate limit resets at 2099-01-02T03:04:05Z",
+        "rateLimitExceeded",
+      );
+      config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(message, code);
+      expect(await run(undefined, "failingWith")).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toBe(
+        "codex_unavailable: ChatGPT account reached its usage limit",
+      );
+    },
+  );
 
   test("a subscription limit never switches to key billing", async () => {
     config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
