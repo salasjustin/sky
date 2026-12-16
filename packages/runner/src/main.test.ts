@@ -281,7 +281,7 @@ const runEnv = (api: string, promptFile: string) => ({
 describe("the env's refresh script", () => {
   test.each([
     ["a Claude Code run", { SKY_RUNTIME: "claude-code" }],
-    ["a Codex run", { SKY_RUNTIME: "codex" }],
+    ["a Codex run", { SKY_RUNTIME: "codex", SKY_CODEX_AUTH: "api-key" }],
   ])(
     "%s runs it before the plugin refresh and the session, with the agent's own env and no credential, connector or gateway key",
     async (_, runtime) => {
@@ -311,7 +311,9 @@ describe("the env's refresh script", () => {
           // the credential variables, the connector and the gateway key, as the API's env file holds them
           SKY_CLAUDE_AUTH: "oauth",
           CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
-          AI_GATEWAY_API_KEY: "gateway-secret",
+          ...(runtime.SKY_RUNTIME !== "codex" && {
+            AI_GATEWAY_API_KEY: "gateway-secret",
+          }),
           GITHUB_CONNECTOR: "conn_1",
           GITHUB_GATEWAY_URL: "https://gateway.test",
           PROJECT_SECRET: "the-projects-own",
@@ -382,7 +384,8 @@ describe("the env's refresh script", () => {
         HOME: runs,
         TMPDIR: runs,
         SKY_RUNTIME: "codex",
-        AI_GATEWAY_API_KEY: "gateway-secret",
+        SKY_CODEX_AUTH: "chatgpt",
+        SKY_CODEX_ACCOUNT: "team-a",
         SKY_CODEX_HOME: override,
         SKY_REFRESH: `printf '%s' "$CODEX_HOME" > '${seen}'`,
       });
@@ -422,7 +425,8 @@ describe("the env's refresh script", () => {
         const { code } = await runBundle({
           ...runEnv(`http://127.0.0.1:${port}`, join(runs, "p.prompt")),
           SKY_RUNTIME: "codex",
-          AI_GATEWAY_API_KEY: "gateway-secret",
+          SKY_CODEX_AUTH: "chatgpt",
+          SKY_CODEX_ACCOUNT: "team-a",
           SKY_CODEX_HOME: codexHome,
           SKY_CODEX_PLUGINS: "kru@kru",
         });

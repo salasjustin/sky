@@ -15,6 +15,7 @@ export const webhookSecretAad = (webhookId: string) => `webhook:${webhookId}`;
 export const runEnvVarAad = (runId: string, name: string) =>
   `run:${runId}:${name}`;
 export const runLaunchAad = (runId: string) => `run-launch:${runId}`;
+export const codexAccountAad = (name: string) => `codex-account:${name}`;
 
 /** AES-256-GCM under `key` with a fresh nonce. */
 export function seal(key: Buffer, plaintext: string, aad: string): Sealed {

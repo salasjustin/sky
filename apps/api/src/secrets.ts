@@ -1,9 +1,18 @@
 import { zValidator } from "@hono/zod-validator";
-import { type Db, environments, runEnvVars, runs, secrets } from "@sky/db";
+import {
+  agents,
+  type Db,
+  environments,
+  runEnvVars,
+  runs,
+  secrets,
+} from "@sky/db";
 import {
   AGY_CREDENTIAL_SECRETS,
   AGY_OAUTH_SECRET,
   type BaseProfiles,
+  CODEX_API_KEY_AUTH,
+  CODEX_OPENAI_API_KEY_SECRET,
   EnvironmentId,
   FX_CREDENTIAL_SECRETS,
   FX_GOOGLE_AUTH_SECRET,
@@ -42,6 +51,12 @@ const reservedNames = new Set<string>([
   "CLAUDE_CODE_OAUTH_TOKEN",
   "SKY_CLAUDE_AUTH",
   "SKY_CLAUDE_API_KEY",
+  "SKY_CODEX_AUTH",
+  "SKY_CODEX_ACCOUNT",
+  "SKY_CODEX_CHATGPT_BASE_URL",
+  "SKY_CODEX_OPENAI_BASE_URL",
+  "SKY_CODEX_ACCESS_TOKEN",
+  "SKY_CODEX_REFRESH_TOKEN",
   "SKY_REFRESH",
   "SKY_MEMORY_CAP_MB",
   "PROMPT",
@@ -92,6 +107,7 @@ const SecretInput = z.union([
 const credentialNames: ReadonlySet<string> = new Set([
   ...AGY_CREDENTIAL_SECRETS,
   ...FX_CREDENTIAL_SECRETS,
+  CODEX_OPENAI_API_KEY_SECRET,
   FX_GOOGLE_AUTH_SECRET,
   AGY_OAUTH_SECRET,
   WEBHOOK_SECRET_NAME,
@@ -429,6 +445,23 @@ export function registerStoredValues(
   }
 }
 
+// The effective runtime can come from a run override, regardless of the stored default.
+const startingWithApiKey = (db: Db, id: EnvironmentId) =>
+  db
+    .select({ id: runs.id })
+    .from(runs)
+    .innerJoin(agents, eq(runs.agentId, agents.id))
+    .where(
+      and(
+        eq(agents.envId, id),
+        eq(runs.status, "starting"),
+        eq(runs.codexAuth, CODEX_API_KEY_AUTH),
+      ),
+    )
+    .get() !== undefined;
+const keyInUse =
+  "Wait for the Codex run to finish starting before changing or removing its OpenAI API key.";
+
 const notFound = "no such environment";
 
 const envParam = zValidator(
@@ -488,6 +521,9 @@ export function secretRoutes() {
       }
       const db = c.var.db;
       if (!envExists(db, id)) return apiError(c, 404, "not_found", notFound);
+      if (name === CODEX_OPENAI_API_KEY_SECRET && startingWithApiKey(db, id)) {
+        return apiError(c, 409, "run_active", keyInUse);
+      }
       const sealed =
         "value" in input
           ? seal(
@@ -541,6 +577,32 @@ export function secretRoutes() {
     .delete("/:id/secrets/:name", envParam, (c) => {
       const { id } = c.req.valid("param");
       const name = c.req.param("name");
+      // an environment on Codex API-key mode can't lose its direct OpenAI key while running on Codex
+      if (name === CODEX_OPENAI_API_KEY_SECRET) {
+        if (startingWithApiKey(c.var.db, id))
+          return apiError(c, 409, "run_active", keyInUse);
+        const codexOwner = c.var.db
+          .select({
+            runtime: environments.runtime,
+            codexAccount: environments.codexAccount,
+            name: environments.name,
+          })
+          .from(environments)
+          .where(eq(environments.id, id))
+          .get();
+        if (
+          codexOwner?.runtime === "codex" &&
+          codexOwner.codexAccount === CODEX_API_KEY_AUTH &&
+          hasSecret(c.var.db, id, name)
+        ) {
+          return apiError(
+            c,
+            409,
+            "credential_required",
+            `${CODEX_OPENAI_API_KEY_SECRET} is required while this environment runs on Codex in api-key mode; switch to a ChatGPT account with sky env set-codex ${codexOwner.name} <account>, or switch runtime: ${switchCommand(codexOwner.name, "claude-code")}`,
+          );
+        }
+      }
       // an environment on agy can't lose its last credential: its next run would fail on it
       const isAgyCredential = (
         AGY_CREDENTIAL_SECRETS as readonly string[]

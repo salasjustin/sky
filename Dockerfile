@@ -19,7 +19,8 @@ WORKDIR /out
 RUN cp -R /repo/apps/api/dist/bundle /repo/apps/api/dist/drizzle . \
   && echo '{"private":true,"type":"module"}' > package.json \
   && npm install --omit=dev --no-package-lock --no-audit --no-fund \
-    "better-sqlite3@$(node -p 'require("/repo/apps/api/node_modules/better-sqlite3/package.json").version')"
+    "better-sqlite3@$(node -p 'require("/repo/apps/api/node_modules/better-sqlite3/package.json").version')" \
+    "@openai/codex@0.172.0"
 
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production \

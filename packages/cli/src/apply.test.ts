@@ -30,6 +30,7 @@ const env = (over: Record<string, unknown> = {}) => ({
   claudePool: null,
   claudeFallback: "api-key",
   runtime: null,
+  codexAccount: null,
   owner: null,
   webhook: null,
   status: "ready",

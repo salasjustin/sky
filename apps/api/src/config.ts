@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   BaseProfiles,
@@ -16,6 +17,24 @@ const bundledCli = fileURLToPath(new URL("./sky.mjs", import.meta.url));
 
 // and the dashboard's files, which GET /ui serves
 const bundledUi = fileURLToPath(new URL("./ui", import.meta.url));
+
+/** Default pinned Codex binary for control-plane managed auth; deploy config overrides with `SKY_CODEX_BIN`. */
+const defaultCodexBin = (): string => {
+  for (const candidate of [
+    fileURLToPath(new URL("../node_modules/.bin/codex", import.meta.url)),
+    "/app/node_modules/.bin/codex",
+    "/opt/sky/node_modules/.bin/codex",
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "codex";
+};
+
+/** Default OpenAI ChatGPT backend URL pinned on Codex runs. */
+export const DEFAULT_CODEX_CHATGPT_BASE_URL =
+  "https://chatgpt.com/backend-api/";
+/** Default OpenAI API base URL pinned on opt-in Codex API-key runs. */
+export const DEFAULT_CODEX_OPENAI_BASE_URL = "https://api.openai.com/v1";
 
 const json = z.string().transform((s, ctx) => {
   try {
@@ -90,6 +109,16 @@ const configSchema = z
       .refine((s) => Buffer.from(s, "base64").length === 32, {
         error: "must decode to 32 bytes",
       }),
+    /** Pinned Codex CLI executable used by the control plane for official managed ChatGPT device sign-in and refresh. */
+    SKY_CODEX_BIN: z.string().min(1).optional(),
+    /** Trusted ChatGPT backend base URL pinned on Codex ChatGPT runs so repo settings can never redirect auth calls. */
+    CODEX_CHATGPT_BASE_URL: z
+      .literal(DEFAULT_CODEX_CHATGPT_BASE_URL)
+      .default(DEFAULT_CODEX_CHATGPT_BASE_URL),
+    /** Trusted OpenAI API base URL pinned on opt-in Codex API-key runs so repo settings can never redirect auth calls. */
+    CODEX_OPENAI_BASE_URL: z
+      .literal(DEFAULT_CODEX_OPENAI_BASE_URL)
+      .default(DEFAULT_CODEX_OPENAI_BASE_URL),
   })
   .refine(
     (e) =>
@@ -138,6 +167,12 @@ export type Config = {
   baseProfiles: BaseProfiles;
   webhookSigningKey: string;
   secretEncryptionKey: Buffer;
+  /** Pinned Codex executable path for control-plane managed ChatGPT sign-in and token refresh. */
+  codexBin: string;
+  /** Trusted ChatGPT backend base URL pinned on ChatGPT-authenticated Codex runs. */
+  codexChatgptBaseUrl: string;
+  /** Trusted OpenAI API base URL pinned on direct API-key Codex runs. */
+  codexOpenaiBaseUrl: string;
 };
 
 type Env = Record<string, string | undefined>;
@@ -262,6 +297,9 @@ export function loadConfig(
         baseProfiles: e.SKY_BASE_PROFILES,
         webhookSigningKey: e.WEBHOOK_SIGNING_KEY,
         secretEncryptionKey: Buffer.from(e.SECRET_ENCRYPTION_KEY, "base64"),
+        codexBin: e.SKY_CODEX_BIN ?? defaultCodexBin(),
+        codexChatgptBaseUrl: e.CODEX_CHATGPT_BASE_URL,
+        codexOpenaiBaseUrl: e.CODEX_OPENAI_BASE_URL,
       },
     };
   }

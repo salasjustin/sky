@@ -6,6 +6,7 @@ import {
   ClaudeFallback,
   ClaudeSubscriptionName,
 } from "./claude-credential.js";
+import { CodexEnvironmentAuth } from "./codex-account.js";
 import { EventType } from "./event.js";
 import { EnvironmentId, WebhookId } from "./ids.js";
 import { Webhook } from "./webhook.js";
@@ -17,8 +18,13 @@ export type EnvironmentStatus = z.infer<typeof EnvironmentStatus>;
 export const Runtime = z.enum(["claude-code", "codex", "fx", "agy"]);
 export type Runtime = z.infer<typeof Runtime>;
 
-/** The env secret a Codex run's model calls carry, and one of the three an fx run can use; switching to Codex needs it. */
-export const CODEX_GATEWAY_SECRET = "AI_GATEWAY_API_KEY";
+/** The env secret an fx run's Vercel AI Gateway calls carry; Vercel AI Gateway belongs exclusively to fx. */
+export const FX_GATEWAY_SECRET = "AI_GATEWAY_API_KEY";
+/** Compatibility alias for `FX_GATEWAY_SECRET`. */
+export const CODEX_GATEWAY_SECRET = FX_GATEWAY_SECRET;
+
+/** The opt-in env secret holding a direct OpenAI API key for Codex runs, distinct from project `OPENAI_API_KEY` and Vercel. */
+export const CODEX_OPENAI_API_KEY_SECRET = "SKY_CODEX_OPENAI_API_KEY";
 
 /** The env secret holding fx's `google-auth.json` (from `fx login google`, a Google AI Ultra sign-in). */
 export const FX_GOOGLE_AUTH_SECRET = "FX_GOOGLE_AUTH_JSON";
@@ -194,6 +200,8 @@ export const Environment = z.object({
   claudeFallback: ClaudeFallback.default("api-key"),
   /** The runtime set by `PUT /v1/environments/:id/runtime`; null follows the env's `SKY_RUNTIME` secret, else Claude Code. */
   runtime: Runtime.nullable().default(null),
+  /** The Codex auth selected by `PUT /v1/environments/:id/codex-account`: a ChatGPT account name, `api-key`, or null (unconfigured). */
+  codexAccount: CodexEnvironmentAuth.nullable().default(null),
   /** The PM's name, free text shown on the dashboard as "PM"; null is not set, and a blank one parses to null. */
   owner: z
     .string()

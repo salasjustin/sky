@@ -40,9 +40,8 @@ import {
   codexConfigToml,
   codexInstructions,
   codexRunOverrides,
-  DEFAULT_CODEX_MODEL,
-  gatewayUnavailable,
   missingCodexPluginWarnings,
+  openAiLimit,
   resolveCodexExecutable,
   runCodexSession,
   toolCallOf,
@@ -84,22 +83,44 @@ describe("SKY_RUNTIME", () => {
     expect(config.codexModel).toBeUndefined();
   });
 
-  test("codex needs the AI Gateway key and no Claude credential", () => {
-    expect(() => loadConfig({ ...base, SKY_RUNTIME: "codex" })).toThrow(
-      /AI_GATEWAY_API_KEY/,
-    );
-    const config = loadConfig({
-      ...base,
-      SKY_RUNTIME: "codex",
-      AI_GATEWAY_API_KEY: "k",
-      SKY_CODEX_MODEL: "openai/gpt-5.4-mini",
+  const codex = {
+    ...base,
+    SKY_RUNTIME: "codex",
+    SKY_CODEX_AUTH: "chatgpt",
+    SKY_CODEX_ACCOUNT: "team-a",
+  };
+
+  test("Codex accepts the launcher's explicit selection without a gateway key", () => {
+    const config = loadConfig({ ...codex, SKY_CODEX_MODEL: "gpt-5.4-mini" });
+    expect(config).toMatchObject({
+      runtime: "codex",
+      codexModel: "gpt-5.4-mini",
+      codexAuth: { mode: "chatgpt", account: "team-a" },
     });
-    expect(config.runtime).toBe("codex");
-    expect(config.codexModel).toBe("openai/gpt-5.4-mini");
+    const byKey = { ...base, SKY_RUNTIME: "codex", SKY_CODEX_AUTH: "api-key" };
+    expect(loadConfig(byKey).codexAuth).toEqual({ mode: "api-key" });
+  });
+
+  test("Codex rejects implicit or mixed billing and non-native models", () => {
+    const bare = { ...base, SKY_RUNTIME: "codex" };
+    for (const invalid of [
+      bare,
+      { ...bare, AI_GATEWAY_API_KEY: "fixture" },
+      { ...bare, OPENAI_API_KEY: "fixture" },
+      { ...bare, SKY_CODEX_AUTH: "chatgpt" },
+      { ...codex, SKY_CODEX_ACCOUNT: "api-key" },
+      { ...codex, SKY_CODEX_AUTH: "api-key" },
+      { ...codex, SKY_CODEX_AUTH: "gateway" },
+      { ...codex, AI_GATEWAY_API_KEY: "fixture" },
+      { ...codex, SKY_CODEX_OPENAI_API_KEY: "fixture" },
+      { ...codex, SKY_CODEX_MODEL: "openai/gpt-5.4-mini" },
+      { ...codex, SKY_CODEX_MODEL: "gemini-2" },
+    ]) {
+      expect(() => loadConfig(invalid)).toThrow(/CODEX|Codex/);
+    }
   });
 
   test("SKY_CODEX_PLUGINS names the plugins a Codex run turns on", () => {
-    const codex = { ...base, SKY_RUNTIME: "codex", AI_GATEWAY_API_KEY: "k" };
     expect(loadConfig(codex).codexPlugins).toBeUndefined();
     expect(
       loadConfig({ ...codex, SKY_CODEX_PLUGINS: " kru@kru, tools@acme-1 ," })
@@ -116,7 +137,6 @@ describe("SKY_RUNTIME", () => {
   });
 
   test("refuses a plugin id that could quote out of Codex's config", () => {
-    const codex = { ...base, SKY_RUNTIME: "codex", AI_GATEWAY_API_KEY: "k" };
     for (const bad of ['kru@kru"]\nx = 1', "kru", "kru@", "@kru", "a b@c"])
       expect(() => loadConfig({ ...codex, SKY_CODEX_PLUGINS: bad })).toThrow(
         /SKY_CODEX_PLUGINS/,
@@ -135,8 +155,12 @@ describe("SKY_RUNTIME", () => {
 });
 
 describe("withdrawCodexKey", () => {
-  test("takes the gateway key out of the env and returns it", () => {
-    const env: NodeJS.ProcessEnv = { AI_GATEWAY_API_KEY: "k", OTHER: "1" };
+  test("isolates the runner token and quarantines obsolete gateway keys", () => {
+    const env: NodeJS.ProcessEnv = {
+      AGENT_TOKEN: "runner-only",
+      AI_GATEWAY_API_KEY: "k",
+      OTHER: "1",
+    };
     expect(withdrawCodexKey(env)).toEqual({ AI_GATEWAY_API_KEY: "k" });
     expect(env).toEqual({ OTHER: "1" });
   });
@@ -203,12 +227,13 @@ describe("toolCallOf", () => {
 });
 
 describe("codexConfigToml", () => {
-  test("names the proxy provider by its token's env var, holds no address, and keeps the token out of commands", () => {
+  test("uses only native OpenAI with a memory-only credential store", () => {
     const toml = codexConfigToml();
     expect(toml).toContain(`model_provider = "${CODEX_PROVIDER}"`);
     expect(toml).not.toContain("base_url");
-    expect(toml).toContain('env_key = "SKY_CODEX_GATEWAY_TOKEN"');
-    expect(toml).toContain('wire_api = "responses"');
+    expect(toml).toContain('cli_auth_credentials_store = "ephemeral"');
+    expect(toml).not.toContain("env_key");
+    expect(toml).not.toContain("[model_providers.");
     expect(toml).toContain(
       'exclude = ["SKY_CODEX_GATEWAY_TOKEN", "AI_GATEWAY_API_KEY", "SKY_TOOLS_SOCKET", "SKY_TOOLS_SECRET"]',
     );
@@ -253,7 +278,7 @@ describe("codexConfigToml", () => {
 });
 
 describe("codexRunOverrides", () => {
-  test("gives the run's own Codex its proxy address, plugins and tool timeout", () => {
+  test("pins memory-only sign-in and ignores legacy proxy addresses", () => {
     expect(
       codexRunOverrides({
         baseUrl: "http://127.0.0.1:4100/codex/v1",
@@ -262,7 +287,9 @@ describe("codexRunOverrides", () => {
       }),
     ).toEqual([
       "-c",
-      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:4100/codex/v1"`,
+      'cli_auth_credentials_store="ephemeral"',
+      "-c",
+      'model_provider="openai"',
       "-c",
       'plugins={"kru@kru"={enabled=true},"tools@acme"={enabled=true}}',
       "-c",
@@ -301,7 +328,7 @@ describe("codexRunOverrides", () => {
       'log_dir="/dev/shm/sky-runner-1/codex-logs-run_1"',
     ]);
     // each override is its own `-c`, so the existing ones are as they were
-    expect(args.filter((arg) => arg === "-c")).toHaveLength(4);
+    expect(args.filter((arg) => arg === "-c")).toHaveLength(5);
     expect(
       codexRunOverrides({
         baseUrl: "http://127.0.0.1:4100/codex/v1",
@@ -363,84 +390,110 @@ describe("codexInstructions", () => {
   });
 });
 
-describe("gatewayUnavailable", () => {
+describe("openAiLimit", () => {
   const e = (message: string, codexErrorInfo: unknown = null) => ({
     message,
     codexErrorInfo,
   });
   test.each([
-    [
-      "a spend limit code",
-      [e("x", "apiKeySpendLimitExceeded")],
-      undefined,
-      "credit",
-    ],
+    ["a spend limit code", [e("x", "apiKeySpendLimitExceeded")], "credit"],
     [
       "Codex's unmapped 402",
       [e("unexpected status 402 Payment Required: {}")],
-      undefined,
       "credit",
     ],
     [
       "the body's quota code",
       [e('{"error":{"code":"insufficient_quota"}}')],
-      undefined,
       "credit",
     ],
-    ["the rate-limit code", [e("x", "rateLimitExceeded")], undefined, "rate"],
-    ["a proxy-seen 429", [e("the turn failed")], 429, "rate"],
+    ["the rate-limit code", [e("x", "rateLimitExceeded")], "rate"],
     [
       "credit over rate",
       [
         e("x", "rateLimitExceeded"),
         e("x", { httpConnectionFailed: { httpStatusCode: 402 } }),
       ],
-      undefined,
       "credit",
     ],
     [
       "an unknown object variant",
       [e("x", { somethingNew: { httpStatusCode: 500 } })],
       undefined,
-      undefined,
     ],
     [
       "unauthorized",
       [e("unexpected status 401 Unauthorized", "unauthorized")],
       undefined,
-      undefined,
     ],
     [
-      "a final error Codex named otherwise, after a retried 429 the proxy saw",
+      "a final error Codex named otherwise, after a retried 429",
       [
         e("exceeded retry limit, last status: 429 Too Many Requests", {
           responseTooManyFailedAttempts: { httpStatusCode: 429 },
         }),
         e("context window exceeded", "contextWindowExceeded"),
       ],
-      429,
       undefined,
     ],
     [
-      "a final stream disconnect, after a retried 429 the proxy saw",
+      "a final stream disconnect, after a retried 429",
       [
         e("rate limited", "rateLimitExceeded"),
         e("stream disconnected before completion", {
           responseStreamDisconnected: { httpStatusCode: null },
         }),
       ],
-      429,
       undefined,
     ],
     [
-      "a final variant with another status, after a retried 429 the proxy saw",
+      "a generic failure after a 503 must not inherit the preceding 429",
+      [e("HTTP 429"), e("HTTP 503"), e("turn failed", "other")],
+      undefined,
+    ],
+    [
+      "a generic failure after a structured 503 must not inherit the preceding 429",
+      [
+        e("HTTP 429"),
+        e("failed", { httpConnectionFailed: { httpStatusCode: 503 } }),
+        e("turn failed"),
+      ],
+      undefined,
+    ],
+    [
+      "a final bare HTTP 429 after a retried 402",
+      [e("unexpected status 402"), e("HTTP 429", "other")],
+      "rate",
+    ],
+    [
+      "a final bare HTTP 402 after a retried 429",
+      [e("rate limited", "rateLimitExceeded"), e("HTTP 402")],
+      "credit",
+    ],
+    [
+      "an unstructured 503 after a retried 429",
+      [
+        e("rate limited", "rateLimitExceeded"),
+        e("503 Service Unavailable", "other"),
+      ],
+      undefined,
+    ],
+    [
+      "an unmapped 503 after a retried 429",
+      [
+        e("rate limited", "rateLimitExceeded"),
+        e("unexpected status 503 Service Unavailable"),
+      ],
+      undefined,
+    ],
+    [
+      "a final variant with another status, after a retried 429",
       [
         e("rate limited", "rateLimitExceeded"),
         e("unexpected status 503 Service Unavailable", {
           responseTooManyFailedAttempts: { httpStatusCode: 503 },
         }),
       ],
-      429,
       undefined,
     ],
     [
@@ -450,13 +503,11 @@ describe("gatewayUnavailable", () => {
           responseTooManyFailedAttempts: { httpStatusCode: 429 },
         }),
       ],
-      undefined,
       "rate",
     ],
     [
       "a final variant's own 402",
       [e("x", { httpConnectionFailed: { httpStatusCode: 402 } })],
-      undefined,
       "credit",
     ],
     [
@@ -465,22 +516,19 @@ describe("gatewayUnavailable", () => {
         e("rate limited", "rateLimitExceeded"),
         e("exceeded retry limit, last status: 429 Too Many Requests", "other"),
       ],
-      undefined,
       "rate",
     ],
     [
-      "a mention of credit that isn't the gateway's",
+      "a mention of credit that is unrelated to usage",
       [e("the build failed: credit-card form test")],
       undefined,
-      undefined,
     ],
-  ] as const)("%s", (_, errors, proxy, expected) => {
-    expect(gatewayUnavailable(errors, proxy)).toBe(expected);
+  ] as const)("%s", (_, errors, expected) => {
+    expect(openAiLimit(errors)).toBe(expected);
   });
 });
 
-// a stand-in for `codex app-server`: speaks its JSON-RPC over stdio, logs every message it reads to
-// FAKE_CODEX_LOG, and plays the scenario FAKE_CODEX_SCENARIO names once a turn starts
+// Simulate app-server without recording login or renewal values.
 const FAKE_SERVER = `#!/usr/bin/env node
 const { appendFileSync, writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
@@ -495,11 +543,24 @@ const note = (method, params) => send({ method, params });
 // the MCP startup statuses (one object or an array) the env var named holds, in order: FAKE_CODEX_MCP_STATUS as the thread opens or resumes, before the runner's handlers are set, and FAKE_CODEX_MCP_STATUS_LIVE once the turn has started
 const mcpStatus = (name) => { if (process.env[name]) for (const status of [].concat(JSON.parse(process.env[name]))) note("mcpServer/startupStatus/updated", status); };
 let cwd = process.cwd();
+let loginType;
+const opened = (m) => ({
+  thread: { id: thread },
+  modelProvider: process.env.FAKE_PROVIDER || m.params.modelProvider,
+  model: m.params.model,
+});
 const thread = "thr_1";
 const turn = "turn_1";
 const usage = (input, output) => note("thread/tokenUsage/updated", { threadId: thread, turnId: turn, tokenUsage: { total: { totalTokens: input + output, inputTokens: input, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: output, reasoningOutputTokens: 0 }, last: { totalTokens: input + output, inputTokens: input, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: output, reasoningOutputTokens: 0 }, modelContextWindow: null } });
 const finish = (status) => note("turn/completed", { threadId: thread, turn: { id: turn, status, error: status === "failed" ? { message: "model said no" } : null, items: [] } });
 const scenarios = {
+  async renew() {
+    const response = await ask("account/chatgptAuthTokens/refresh", {
+      previousAccountId: process.env.FAKE_PREVIOUS || "workspace-a",
+      reason: "unauthorized",
+    });
+    finish(response.accessToken === "fixture-renewed" && !response.refreshToken ? "completed" : "failed");
+  },
   async command() {
     const command = "/bin/bash -lc 'touch made.txt'";
     note("item/started", { threadId: thread, turnId: turn, startedAtMs: Date.now(), item: { type: "commandExecution", id: "cmd_1", command, cwd, status: "inProgress", commandActions: [], aggregatedOutput: null, exitCode: null, durationMs: null } });
@@ -621,7 +682,8 @@ const scenarios = {
 };
 createInterface({ input: process.stdin }).on("line", (line) => {
   const m = JSON.parse(line);
-  log(m);
+  if (m.method === "account/login/start") log({ method: m.method, type: m.params.type });
+  else if (!m.result?.accessToken) log(m);
   if (m.method === undefined) { const resolve = waiting.get(m.id); waiting.delete(m.id); resolve?.(m.result ?? m.error); return; }
   if (m.id === undefined) return;
   switch (m.method) {
@@ -637,10 +699,32 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       }, 5);
       return;
     }
-    case "thread/start": cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: { thread: { id: thread } } });
+    case "config/read":
+      return send({ id: m.id, result: { config: {
+        model_provider: "openai",
+        cli_auth_credentials_store: process.env.FAKE_STORE || "ephemeral",
+        openai_base_url: process.env.FAKE_DESTINATION,
+      } } });
+    case "account/login/start": {
+      loginType = m.params.type;
+      if (process.env.FAKE_LOGIN_FAILURE)
+        return send({ id: m.id, error: { message: "fixture-sensitive" } });
+      return send({ id: m.id, result: { type: loginType } });
+    }
+    case "account/read": {
+      const type = process.env.FAKE_MODE || (loginType === "apiKey" ? "apiKey" : "chatgpt");
+      return send({ id: m.id, result: { account: { type } } });
+    }
+    case "model/list": {
+      const page = m.params.cursor
+        ? { data: [{model: "gpt-test", isDefault: true}], nextCursor: null }
+        : { data: [{model: "vendor/other", isDefault: true}, {model: "gpt-small", isDefault: false}], nextCursor: "next" };
+      return send({id: m.id, result: page});
+    }
+    case "thread/start": cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); return send({ id: m.id, result: opened(m) });
     case "thread/resume": {
       if (m.params.threadId !== thread) return send({ id: m.id, error: { code: -32600, message: "no rollout found" } });
-      const answer = () => { cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); send({ id: m.id, result: { thread: { id: thread } } }); };
+      const answer = () => { cwd = m.params.cwd; mcpStatus("FAKE_CODEX_MCP_STATUS"); send({ id: m.id, result: opened(m) }); };
       // FAKE_CODEX_RESUME_EXIT: the process dies on the request, as a Codex that crashed mid-resume
       if (process.env.FAKE_CODEX_RESUME_EXIT) process.exit(3);
       // FAKE_CODEX_RESUME_GATE names a file: the reply waits until it exists, as a Codex held up by its state database does
@@ -692,7 +776,24 @@ describe("runCodexSession", () => {
     | ((request: { toolName?: string }, work?: LiveWork) => Promise<void>)
     | undefined;
 
+  const subscription = (name: string, resumeAllowed = true) => ({
+    type: "chatgptAuthTokens",
+    accountName: name,
+    accessToken: "fixture-sensitive",
+    chatgptAccountId: "workspace-a",
+    chatgptPlanType: "pro",
+    tokenFingerprint: "a".repeat(64),
+    resumeAllowed,
+  });
+
   beforeEach(() => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) => {
+        const name = url.pathname.includes("/run_2/") ? "team-b" : "team-a";
+        return Response.json(subscription(name));
+      }),
+    );
     vi.stubEnv("GITHUB_CONNECTOR", undefined);
     root = mkdtempSync(join(tmpdir(), "runner-codex-"));
     mkdirSync(join(root, "os-tmp"));
@@ -738,6 +839,7 @@ describe("runCodexSession", () => {
     duringWait = undefined;
     config = {
       runtime: "codex",
+      codexAuth: { mode: "chatgpt", account: "team-a" },
       agentId: "agt_1",
       runId: "run_1",
       prompt: "make a file",
@@ -769,6 +871,7 @@ describe("runCodexSession", () => {
   });
   afterEach(() => {
     fakeProc.reset();
+    vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
@@ -995,6 +1098,12 @@ describe("runCodexSession", () => {
     expect(existsSync(join(codexHome, "config.toml"))).toBe(true);
     expect(ofType("run.started")[0]?.payload).toEqual({
       sessionId: "thr_1",
+      routing: {
+        provider: "openai",
+        model: "gpt-test",
+        billingMode: "chatgpt-subscription",
+        accountName: "team-a",
+      },
       refresh: record,
     });
   });
@@ -1014,18 +1123,26 @@ describe("runCodexSession", () => {
     expect(threadInstructions()).not.toContain("Memory budget");
   });
 
-  test("a run with no refresh posts the bare run.started", async () => {
+  test("reports the verified route even without a refresh script", async () => {
     await run();
-    expect(ofType("run.started")[0]?.payload).toEqual({ sessionId: "thr_1" });
+    expect(ofType("run.started")[0]?.payload).toEqual({
+      sessionId: "thr_1",
+      routing: {
+        provider: "openai",
+        model: "gpt-test",
+        billingMode: "chatgpt-subscription",
+        accountName: "team-a",
+      },
+    });
   });
 
-  test("opens a thread on the gateway with Sky's approvals and reports a held command", async () => {
+  test("opens a native thread with Sky's approvals and reports a held command", async () => {
     vi.stubEnv("AGENT_TOKEN", "agent-secret");
     expect(await run()).toBe(0);
     const log = sent();
     const start = log.find((m) => m.method === "thread/start");
     expect(start.params).toMatchObject({
-      model: DEFAULT_CODEX_MODEL,
+      model: "gpt-test",
       modelProvider: CODEX_PROVIDER,
       approvalPolicy: "untrusted",
       sandbox: "danger-full-access",
@@ -1036,9 +1153,8 @@ describe("runCodexSession", () => {
     // no plugins, so Codex's hook trust stays as it is
     expect(start.params.config).toBeUndefined();
     expect(log[0].env).toEqual({
-      // the gateway key stays in the runner; Codex holds only the run's proxy token
       key: null,
-      gatewayToken: "set",
+      gatewayToken: null,
       home: join(root, "codex-home"),
       connector: null,
       // the event token stays with the runner, and the commands' git runs no fsmonitor
@@ -1052,11 +1168,9 @@ describe("runCodexSession", () => {
     expect(toml).not.toContain("127.0.0.1");
     expect(spawned[0]?.args).toEqual([
       "-c",
-      expect.stringMatching(
-        new RegExp(
-          `^model_providers\\.${CODEX_PROVIDER}\\.base_url="http://127\\.0\\.0\\.1:\\d+/codex/v1"$`,
-        ),
-      ),
+      'cli_auth_credentials_store="ephemeral"',
+      "-c",
+      'model_provider="openai"',
       "-c",
       expect.stringMatching(/^log_dir="[^"]*codex-logs-run_\d"$/),
       "app-server",
@@ -1652,7 +1766,6 @@ describe("runCodexSession", () => {
       // the one resolvable server is written, so the others' absence is the runner's choice
       expect(toml).toContain('[mcp_servers."kept"]');
       expect(toml.match(/mcp_servers\./g)).toHaveLength(1);
-      // the gateway token's name is in the file for the provider's own env_key, but under no server
       expect(toml.match(/env_http_headers/g)).toHaveLength(1);
       expect(toml).not.toContain("AGENT_TOKEN");
       expect(toml).not.toContain(CONNECTOR_ENV);
@@ -2408,6 +2521,12 @@ describe("runCodexSession", () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         const done = run();
+        // Do not advance through the sign-in deadline while the child is still starting.
+        await vi.waitFor(
+          () =>
+            expect(sent().some((m) => m.method === "thread/resume")).toBe(true),
+          { timeout: 10_000, interval: 20 },
+        );
         await vi.waitFor(
           async () => {
             await vi.advanceTimersByTimeAsync(30_000);
@@ -2501,15 +2620,49 @@ describe("runCodexSession", () => {
       misalignment: null,
     });
 
-  test("a turn the gateway refuses for credit fails as codex_unavailable, quoting Codex", async () => {
+  test.each([
+    ["2099-01-02T03:04:05Z", ", resets at 2099-01-02T03:04:05.000Z"],
+    ["2099-02-31T03:04:05Z", ""],
+    ["2000-01-02T03:04:05Z", ""],
+  ])("only forwards a valid future reset %s", async (reset, suffix) => {
+    config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
+      `Private error resets at ${reset} other details`,
+      "usageLimitExceeded",
+    );
+    expect(await run(undefined, "failingWith")).toBe(1);
+    expect(ofType("run.failed")[0]?.payload.error).toBe(
+      `codex_unavailable: ChatGPT account reached its usage limit${suffix}`,
+    );
+  });
+
+  test.each([
+    ["You've hit your usage limit.", "usageLimitExceeded"],
+    ["HTTP 402", "other"],
+  ])(
+    "a usage limit without a reset ignores an earlier retry deadline for %s",
+    async (message, code) => {
+      config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError(
+        "Rate limit resets at 2099-01-02T03:04:05Z",
+        "rateLimitExceeded",
+      );
+      config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(message, code);
+      expect(await run(undefined, "failingWith")).toBe(1);
+      expect(ofType("run.failed")[0]?.payload.error).toBe(
+        "codex_unavailable: ChatGPT account reached its usage limit",
+      );
+    },
+  );
+
+  test("a subscription limit never switches to key billing", async () => {
     config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
       "You've hit your usage limit.",
       "usageLimitExceeded",
     );
     expect(await run(undefined, "failingWith")).toBe(1);
     expect(ofType("run.failed")[0]?.payload.error).toBe(
-      "codex_unavailable: the AI Gateway is out of credit (Codex said: You've hit your usage limit.)",
+      "codex_unavailable: ChatGPT account reached its usage limit",
     );
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   test("a turn whose retries gave up on 429s fails as rate-limited", async () => {
@@ -2519,54 +2672,27 @@ describe("runCodexSession", () => {
     );
     expect(await run(undefined, "failingWith")).toBe(1);
     expect(ofType("run.failed")[0]?.payload.error).toBe(
-      "codex_unavailable: the AI Gateway rate-limited this run (Codex said: exceeded retry limit, last status: 429 Too Many Requests)",
+      "codex_unavailable: ChatGPT account reached its rate limit",
     );
   });
 
   test("a retried 402 makes a later bare failure out of credit", async () => {
-    config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError("stream error", {
-      responseStreamConnectionFailed: { httpStatusCode: 402 },
-    });
+    config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError(
+      "private retry detail",
+      {
+        responseStreamConnectionFailed: { httpStatusCode: 402 },
+      },
+    );
     expect(await run(undefined, "failingWith")).toBe(1);
+    const warnings = ofType("runner.warning").map((e) => e.payload.message);
+    expect(warnings).toContain("Codex is retrying the model request.");
+    expect(warnings.join(" ")).not.toContain("private retry detail");
     expect(ofType("run.failed")[0]?.payload.error).toBe(
-      "codex_unavailable: the AI Gateway is out of credit (Codex said: the turn failed)",
+      "codex_unavailable: ChatGPT account reached its usage limit",
     );
   });
 
-  test("a bare failure after the proxy saw a 402 is out of credit", async () => {
-    const ran = await runCodexSession(
-      {
-        ...config,
-        sessionEnv: {
-          ...config.sessionEnv,
-          FAKE_CODEX_SCENARIO: "failingWith",
-        },
-      },
-      {
-        post,
-        awaitDecision,
-        signal: new AbortController().signal,
-        warn: () => {},
-        codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
-        startProxy: async () => ({
-          baseUrl: "http://127.0.0.1:9/codex/v1",
-          token: "t".repeat(64),
-          close: async () => {},
-          limitStatus: () => 402,
-        }),
-        seal,
-        bin,
-        stopGraceMs: 2_000,
-        logsDirHost: logsDirHost(),
-      },
-    );
-    expect(ran).toBe(1);
-    expect(ofType("run.failed")[0]?.payload.error).toBe(
-      "codex_unavailable: the AI Gateway is out of credit (Codex said: the turn failed)",
-    );
-  });
-
-  test("a failure the gateway didn't cause keeps Codex's own error", async () => {
+  test("a failure unrelated to billing keeps Codex's own error", async () => {
     config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
       "context window exceeded",
       "contextWindowExceeded",
@@ -2708,7 +2834,9 @@ describe("runCodexSession", () => {
     });
   });
 
-  test("Codex starts through the seal, from its own binary, with the proxy's token and not the key", async () => {
+  test("Codex starts through the seal without inherited credentials or proxy settings", async () => {
+    config.sessionEnv.OPENAI_API_KEY = "project-value";
+    config.sessionEnv.OPENAI_BASE_URL = "https://example.invalid";
     // a key a base profile's session env put back is dropped too
     config.sessionEnv.AI_GATEWAY_API_KEY = "gw-key";
     expect(await run()).toBe(0);
@@ -2718,7 +2846,9 @@ describe("runCodexSession", () => {
       program: "codex",
       args: [
         "-c",
-        expect.stringContaining("base_url="),
+        'cli_auth_credentials_store="ephemeral"',
+        "-c",
+        'model_provider="openai"',
         "-c",
         expect.stringMatching(/^log_dir="[^"]*codex-logs-run_\d"$/),
         "app-server",
@@ -2726,14 +2856,12 @@ describe("runCodexSession", () => {
       cwd: join(root, "worktrees", "agt_1"),
     });
     expect(spawned[0]?.env.AI_GATEWAY_API_KEY).toBeUndefined();
-    expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+    expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toBeUndefined();
+    expect(spawned[0]?.env.OPENAI_API_KEY).toBeUndefined();
+    expect(spawned[0]?.env.OPENAI_BASE_URL).toBeUndefined();
   });
 
-  test("two runs sharing one Codex home are given their own proxy address and token, and the shared file holds neither, though the second wrote it before the first's Codex read it", async () => {
-    const proxies = [41001, 41002].map((port, i) => ({
-      baseUrl: `http://127.0.0.1:${port}/codex/v1`,
-      token: String(i + 1).repeat(64),
-    }));
+  test("concurrent subscriptions share plugins without sharing a login", async () => {
     const runWith = (
       n: number,
       options: { resume?: string; env?: Record<string, string> } = {},
@@ -2741,6 +2869,10 @@ describe("runCodexSession", () => {
       runCodexSession(
         {
           ...config,
+          codexAuth: {
+            mode: "chatgpt",
+            account: n === 1 ? "team-a" : "team-b",
+          },
           agentId: `agt_${n}`,
           runId: `run_${n}`,
           sessionId: options.resume,
@@ -2751,11 +2883,6 @@ describe("runCodexSession", () => {
           awaitDecision,
           signal: new AbortController().signal,
           warn: () => {},
-          codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
-          startProxy: async () => ({
-            ...(proxies[n - 1] as (typeof proxies)[number]),
-            close: async () => {},
-          }),
           seal,
           bin,
           stopGraceMs: 2_000,
@@ -2780,31 +2907,28 @@ describe("runCodexSession", () => {
     expect(await runWith(1, { env: { FAKE_CODEX_INIT_GATE: gate } })).toBe(0);
     expect(await second).toBe(0);
     expect(spawned).toHaveLength(2);
-    // each Codex is given its own proxy's address, as an option of its own process, and its own token
-    proxies.forEach((proxy, i) => {
-      expect(spawned[i]?.args).toEqual([
-        "-c",
-        `model_providers.${CODEX_PROVIDER}.base_url="${proxy.baseUrl}"`,
-        "-c",
-        expect.stringMatching(/^log_dir="[^"]*codex-logs-run_\d"$/),
-        "app-server",
-      ]);
-      expect(spawned[i]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe(proxy.token);
-    });
+    expect(
+      ofType("run.started")
+        .map((e) => e.payload.routing?.accountName)
+        .sort(),
+    ).toEqual(["team-a", "team-b"]);
     const afterBoth = readFileSync(file, "utf8");
     expect(afterBoth).not.toMatch(/127\.0\.0\.1|4100/);
     expect(sent().find((m) => "gatedRead" in m)?.gatedRead).toBe(afterBoth);
-    // a follow-up resuming a session is given its address the same way and writes the same file
+    // Resume under the original subscription.
     expect(await runWith(1, { resume: "thr_1" })).toBe(0);
     expect(spawned).toHaveLength(3);
     expect(spawned[2]?.args).toEqual(spawned[0]?.args);
-    expect(spawned[2]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe(proxies[0]?.token);
     expect(readFileSync(file, "utf8")).toBe(afterBoth);
-    // the tokens are in no command line and no file
-    for (const { token } of proxies) {
-      expect(spawned.flatMap((o) => o.args).join(" ")).not.toContain(token);
-      expect(afterBoth).not.toContain(token);
-    }
+    expect(
+      JSON.stringify([
+        spawned.map(({ args, env }) => ({ args, env })),
+        events,
+        logged,
+        afterBoth,
+        sent(),
+      ]),
+    ).not.toContain("fixture-sensitive");
   });
 
   test("with the tools channel, the run's Codex is given the sky tool's timeout: the longest approval wait plus ten minutes", async () => {
@@ -2825,7 +2949,9 @@ describe("runCodexSession", () => {
     expect(ran).toBe(0);
     expect(spawned[0]?.args).toEqual([
       "-c",
-      expect.stringContaining("base_url="),
+      'cli_auth_credentials_store="ephemeral"',
+      "-c",
+      'model_provider="openai"',
       "-c",
       "mcp_servers={sky={tool_timeout_sec=720}}",
       "-c",
@@ -2837,45 +2963,154 @@ describe("runCodexSession", () => {
     expect(toml).not.toContain("tool_timeout_sec");
   });
 
-  test("the run's proxy gets the key, and closes when the run ends", async () => {
-    let closed = false;
-    const given: { upstream?: string; key?: string } = {};
-    const ran = await runCodexSession(config, {
-      post,
-      awaitDecision,
-      signal: new AbortController().signal,
-      warn: () => {},
-      codexEnv: { AI_GATEWAY_API_KEY: "gw-key" },
-      gatewayUrl: "https://gateway.test/codex/v1",
-      startProxy: async (options) => {
-        given.upstream = options.upstream;
-        given.key = options.key;
-        return {
-          baseUrl: "http://127.0.0.1:9/codex/v1",
-          token: "t".repeat(64),
-          close: async () => {
-            closed = true;
-          },
-        };
-      },
-      seal,
-      bin,
-      stopGraceMs: 2_000,
-      logsDirHost: logsDirHost(),
-    });
-    expect(ran).toBe(0);
-    expect(given).toEqual({
-      upstream: "https://gateway.test/codex/v1",
-      key: "gw-key",
-    });
-    expect(spawned[0]?.env.SKY_CODEX_GATEWAY_TOKEN).toBe("t".repeat(64));
-    expect(spawned[0]?.args).toContain(
-      `model_providers.${CODEX_PROVIDER}.base_url="http://127.0.0.1:9/codex/v1"`,
+  test("only explicit API billing accepts the dedicated key", async () => {
+    config.codexAuth = { mode: "api-key" };
+    config.codexModel = "gpt-small";
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json({
+        type: "apiKey",
+        apiKey: "fixture-sensitive",
+      }),
     );
+    expect(await run()).toBe(0);
+    expect(sent().find((m) => m.method === "account/login/start")?.type).toBe(
+      "apiKey",
+    );
+    expect(ofType("run.started")[0]?.payload.routing).toEqual({
+      provider: "openai",
+      billingMode: "openai-api-key",
+      model: "gpt-small",
+    });
     expect(
-      readFileSync(join(root, "codex-home", "config.toml"), "utf8"),
-    ).not.toContain("127.0.0.1");
-    expect(closed).toBe(true);
+      JSON.stringify([
+        events,
+        logged,
+        spawned[0]?.args,
+        spawned[0]?.env,
+        sent(),
+      ]),
+    ).not.toContain("fixture-sensitive");
+  });
+
+  test.each([
+    subscription("team-b"),
+    { type: "apiKey", apiKey: "fixture-sensitive" },
+    { ...subscription("team-a"), refreshToken: "fixture-sensitive" },
+  ])("refuses an unexpected login before opening a thread", async (reply) => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(reply));
+    expect(await run()).toBe(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(sent().some((m) => m.method === "account/login/start")).toBe(false);
+    expect(ofType("run.started")).toHaveLength(0);
+    expect(JSON.stringify([events, logged])).not.toContain("fixture-sensitive");
+  });
+
+  test("a missing direct billing selection never starts Codex", async () => {
+    delete config.codexAuth;
+    expect(await run()).toBe(1);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(spawned).toHaveLength(0);
+  });
+
+  test.each([
+    ["FAKE_STORE", "file"],
+    ["FAKE_DESTINATION", "https://example.invalid"],
+  ])(
+    "rejects unsafe effective settings before requesting sign-in (%s)",
+    async (key, value) => {
+      config.sessionEnv[key] = value;
+      expect(await run()).toBe(1);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(sent().some((m) => m.method === "account/login/start")).toBe(
+        false,
+      );
+    },
+  );
+
+  test("unencrypted transport is refused before login", async () => {
+    config.apiBaseUrl = "http://api.test";
+    expect(await run()).toBe(1);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(sent().some((m) => m.method === "account/login/start")).toBe(false);
+  });
+
+  test("a denied or revoked subscription cannot fall back to another route", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response("fixture-sensitive", { status: 403 }),
+    );
+    expect(await run()).toBe(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify([events, logged])).not.toContain("fixture-sensitive");
+    expect(ofType("run.started")).toHaveLength(0);
+  });
+
+  test.each([
+    ["FAKE_MODE", "apiKey"],
+    ["FAKE_LOGIN_FAILURE", "true"],
+    ["FAKE_PROVIDER", "gateway"],
+  ])("stops before inference on %s", async (key, value) => {
+    config.sessionEnv[key] = value;
+    expect(await run()).toBe(1);
+    expect(sent().some((m) => m.method === "turn/start")).toBe(false);
+    expect(JSON.stringify([events, logged])).not.toContain("fixture-sensitive");
+  });
+
+  test("an explicit subscription model wins over the default on the next page", async () => {
+    config.codexModel = "gpt-small";
+    expect(await run()).toBe(0);
+    expect(ofType("run.started")[0]?.payload.routing).toEqual({
+      provider: "openai",
+      billingMode: "chatgpt-subscription",
+      accountName: "team-a",
+      model: "gpt-small",
+    });
+  });
+
+  test("does not substitute a GPT model for an unavailable override", async () => {
+    config.codexModel = "gpt-missing";
+    expect(await run()).toBe(1);
+    expect(sent().filter((m) => m.method === "model/list")).toHaveLength(2);
+    expect(sent().some((m) => m.method === "thread/start")).toBe(false);
+  });
+
+  test("a replacement account with the same name starts a new thread", async () => {
+    config.sessionId = "thr_1";
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json(subscription("team-a", false)),
+    );
+    expect(await run()).toBe(0);
+    expect(sent().some((m) => m.method === "thread/resume")).toBe(false);
+    expect(sent().some((m) => m.method === "thread/start")).toBe(true);
+  });
+
+  test("renews only for the same run and workspace with its previous fingerprint", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json(subscription("team-a")))
+      .mockResolvedValueOnce(
+        Response.json({
+          ...subscription("team-a"),
+          accessToken: "fixture-renewed",
+        }),
+      );
+    expect(await run(undefined, "renew")).toBe(0);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [url, request] = vi.mocked(fetch).mock.calls[1] ?? [];
+    expect(String(url)).toBe(
+      "https://api.test/internal/runs/run_1/codex-login",
+    );
+    expect(request?.redirect).toBe("error");
+    expect(request?.headers).toMatchObject({
+      "x-sky-previous-fingerprint": "a".repeat(64),
+    });
+    expect(JSON.stringify([events, logged, sent()])).not.toContain(
+      "fixture-renewed",
+    );
+  });
+
+  test("never renews for a different workspace", async () => {
+    config.sessionEnv.FAKE_PREVIOUS = "workspace-b";
+    expect(await run(undefined, "renew")).toBe(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   test("named plugins are turned on and their hooks run without Codex's trust prompt", async () => {
@@ -3159,7 +3394,8 @@ describe("a Codex plugin the run turns on but the Codex home doesn't hold", () =
 });
 
 type CodexConfigRead = {
-  model_providers: Record<string, { base_url?: string }>;
+  model_provider: string;
+  cli_auth_credentials_store: string;
   plugins?: Record<string, unknown>;
   mcp_servers?: Record<string, Record<string, unknown>>;
 };
@@ -3243,7 +3479,7 @@ describe.skipIf(!existsSync(installedCodex))("codex -c app-server", () => {
       );
     });
 
-  test("the run's overrides are the effective provider address, plugins, sky tool timeout and disabled servers, over the shared file's tables", async () => {
+  test("the run's overrides are the native provider, plugins, sky tool timeout and disabled servers, over the shared file's tables", async () => {
     const home = mkdtempSync(join(tmpdir(), "runner-codex-cfg-"));
     try {
       const profile = codexMcpTables(
@@ -3275,9 +3511,8 @@ describe.skipIf(!existsSync(installedCodex))("codex -c app-server", () => {
           disabledServers: ["doop"],
         }),
       );
-      expect(config.model_providers[CODEX_PROVIDER]?.base_url).toBe(
-        "http://127.0.0.1:45678/codex/v1",
-      );
+      expect(config.model_provider).toBe("openai");
+      expect(config.cli_auth_credentials_store).toBe("ephemeral");
       expect(config.plugins).toMatchObject({ "kru@kru": { enabled: true } });
       // the one mcp_servers option merges into the file's tables key by key
       expect(config.mcp_servers?.sky).toMatchObject({

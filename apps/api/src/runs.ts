@@ -17,6 +17,7 @@ import {
   type PluginRefresh,
   type RequestId,
   type RunId,
+  type RunRoutingEvidence,
   RunStatus,
   runTransitions,
   type Usage,
@@ -36,7 +37,12 @@ import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { mintAgentToken } from "./agent-token.js";
 import { enqueueDeliveries } from "./deliveries.js";
 import { eventText } from "./redact.js";
-import { runEvents, storedPlugins, storedRefresh } from "./run-events.js";
+import {
+  runEvents,
+  storedPlugins,
+  storedRefresh,
+  storedRouting,
+} from "./run-events.js";
 
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type RunRow = typeof runs.$inferSelect;
@@ -144,17 +150,29 @@ export function runRefresh(tx: Db | Tx, runId: RunId): EnvRefresh | null {
   return storedRefresh(startedPayload(tx, runId).refresh);
 }
 
+/** Safe provider, model and billing-mode evidence recorded on the run's latest `run.started`; null when absent. */
+export function runRouting(
+  tx: Db | Tx,
+  runId: RunId,
+): RunRoutingEvidence | null {
+  return storedRouting(startedPayload(tx, runId).routing);
+}
+
 function startedPayload(
   tx: Db | Tx,
   runId: RunId,
-): { plugins?: unknown; refresh?: unknown } {
+): { plugins?: unknown; refresh?: unknown; routing?: unknown } {
   const row = tx
     .select({ payload: events.payload })
     .from(events)
     .where(and(eq(events.runId, runId), eq(events.type, "run.started")))
     .orderBy(desc(events.id))
     .get();
-  return (row?.payload ?? {}) as { plugins?: unknown; refresh?: unknown };
+  return (row?.payload ?? {}) as {
+    plugins?: unknown;
+    refresh?: unknown;
+    routing?: unknown;
+  };
 }
 
 /**

@@ -941,14 +941,107 @@ test("env set-runtime --json prints the API's environment object", async () => {
   expect(JSON.parse(r.stdout)).toEqual(back);
 });
 
-test("env set-runtime refused for want of the gateway key fails with the API's message", async () => {
+test("the account check requests current availability even for a cached connection", async () => {
+  const bodies: unknown[] = [];
+  server.use(
+    http.post(
+      `${apiUrl}/v1/codex-accounts/team-a/check`,
+      async ({ request }) => {
+        bodies.push(await request.json());
+        return HttpResponse.json({
+          account: {
+            name: "team-a",
+            status: "connected",
+            chatgptAccountId: "fixture-workspace",
+            planType: "pro",
+            connectedAt: new Date(5000).toISOString(),
+          },
+          refreshed: true,
+          usable: false,
+          problem: "Usage is limited",
+        });
+      },
+    ),
+  );
+  const check = await runCli(["codex-accounts", "check", "team-a"]);
+  expect(bodies).toEqual([{ refresh: true }]);
+  expect(check.code).toBe(1);
+  expect(check.stdout).toContain("unavailable");
+});
+
+test("Codex device sign-in uses a private terminal and reports only the connected account", async () => {
+  const base = `${apiUrl}/v1/codex-accounts/team-a/login`;
+  const args = ["codex-accounts", "connect", "team-a"];
+  const tty = { stdin: { isTTY: true }, stderrIsTTY: true };
+  expect((await runCli(args)).code).not.toBe(0);
+  expect((await runCli([...args, "--json"], tty)).code).not.toBe(0);
+  server.use(
+    http.post(base, () =>
+      HttpResponse.json(
+        {
+          name: "team-a",
+          loginId: "clg_private",
+          verificationUrl: "https://auth.openai.com/codex/device",
+          userCode: "TEST-ONLY",
+          intervalSeconds: 5,
+          expiresAt: new Date(900000).toISOString(),
+        },
+        { status: 201 },
+      ),
+    ),
+    http.post(`${base}/clg_private/poll`, () =>
+      HttpResponse.json({
+        status: "connected",
+        account: {
+          name: "team-a",
+          status: "connected",
+          chatgptAccountId: "fixture-workspace",
+          planType: "pro",
+          connectedAt: new Date(5000).toISOString(),
+        },
+      }),
+    ),
+  );
+  const result = await runCli(args, tty);
+  expect(result.code).toBe(0);
+  expect(result.sleeps).toEqual([5000]);
+  expect(result.stderr).toContain("TEST-ONLY");
+  expect(result.stderr).not.toContain("clg_private");
+  expect(result.stdout).toBe("team-a connected pro -\n");
+});
+
+test.each(["team-a", "api-key", "none"])(
+  "env set-codex %s changes only the billing selection",
+  async (choice) => {
+    const account = choice === "none" ? null : choice;
+    const bodies: unknown[] = [];
+    server.use(
+      list,
+      http.put(
+        `${apiUrl}/v1/environments/env_1/codex-account`,
+        async ({ request }) => {
+          bodies.push(await request.json());
+          return HttpResponse.json(envJson({ codexAccount: account }));
+        },
+      ),
+    );
+    const r = await runCli(["env", "set-codex", "web", choice]);
+    expect(r.code).toBe(0);
+    expect(bodies).toEqual([{ account }]);
+    expect(r.stdout).toBe(
+      `env_1 ready acme/web web\ncodex account: ${choice}\n`,
+    );
+  },
+);
+
+test("env set-runtime reports the direct Codex selection needed", async () => {
   const message =
-    "this environment has no AI_GATEWAY_API_KEY secret; set it with sky secret set web AI_GATEWAY_API_KEY, then switch again";
+    "Choose a connected account with sky env set-codex web <account>";
   server.use(
     list,
     http.put(`${apiUrl}/v1/environments/env_1/runtime`, () =>
       HttpResponse.json(
-        { error: { code: "gateway_key_missing", message } },
+        { error: { code: "codex_auth_missing", message } },
         { status: 409 },
       ),
     ),

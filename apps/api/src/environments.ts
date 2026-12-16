@@ -15,7 +15,9 @@ import {
   AGY_OAUTH_SECRET,
   apiKeyCredential,
   apiKeyNameOf,
-  CODEX_GATEWAY_SECRET,
+  CODEX_API_KEY_AUTH,
+  CODEX_OPENAI_API_KEY_SECRET,
+  CodexAccountSelectInput,
   DEFAULT_CLAUDE_CREDENTIAL,
   describeUnpublished,
   Environment,
@@ -25,6 +27,7 @@ import {
   type EnvironmentMemory,
   EnvironmentWebhookSpec,
   FX_CREDENTIAL_SECRETS,
+  FX_GATEWAY_SECRET,
   FX_GOOGLE_AUTH_SECRET,
   GEMINI_API_SECRET,
   isGeminiCredential,
@@ -47,6 +50,7 @@ import {
 } from "./building.js";
 import { assignmentProblem } from "./claude-credentials.js";
 import { poolProblem } from "./claude-pool.js";
+import type { CodexAccountService } from "./codex-accounts.js";
 import { applyEnvWebhook } from "./environment-webhook.js";
 import { apiError } from "./errors.js";
 import { factory } from "./factory.js";
@@ -63,7 +67,7 @@ import {
 } from "./provision.js";
 import { redact } from "./redact.js";
 import { activeRunStatuses, type Tx } from "./runs.js";
-import { runtimeName } from "./runtime.js";
+import { codexDirectAccessMessage, runtimeName } from "./runtime.js";
 import { hasConnectorSecret, hasSecret } from "./secrets.js";
 import {
   destroySprite,
@@ -237,6 +241,7 @@ export const presentEnvironment = (
     claudePool: row.claudePool ?? null,
     claudeFallback: row.claudeFallback,
     runtime: row.runtime ?? null,
+    codexAccount: row.codexAccount ?? null,
     owner: row.owner ?? null,
     webhook: webhookOf(db, row),
   } satisfies Environment),
@@ -426,16 +431,17 @@ export function environmentRoutes(
   log: (line: string) => void,
   previews: Previews,
   prLookup: PrLookup,
+  codexAccounts: CodexAccountService,
 ) {
   return (
     factory
       .createApp()
       .on("POST", ["/", "/:id/retry", "/:id/rebuild"], adminOnly)
       .on(["PATCH", "DELETE"], "/:id", adminOnly)
-      .on("PUT", "/:id/runtime", adminOnly)
+      .on("PUT", ["/:id/runtime", "/:id/codex-account"], adminOnly)
       .on("POST", ["/:id/retry", "/:id/rebuild"], publishChange)
       .on(["PATCH", "DELETE"], "/:id", publishChange)
-      .on("PUT", "/:id/runtime", publishChange)
+      .on("PUT", ["/:id/runtime", "/:id/codex-account"], publishChange)
       .get("/", (c) => {
         const { principal } = c.var;
         const rows = c.var.db
@@ -844,16 +850,58 @@ export function environmentRoutes(
                   c,
                   409,
                   "gateway_key_missing",
-                  `this environment has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${CODEX_GATEWAY_SECRET}, which fx runs need one of; set one with sky secret set ${env.name} <name>, then switch again`,
+                  `this environment has none of ${FX_GOOGLE_AUTH_SECRET} (Google AI Ultra, from fx login google), ${GEMINI_API_SECRET} or ${FX_GATEWAY_SECRET}, which fx runs need one of; set one with sky secret set ${env.name} <name>, then switch again`,
                 );
               }
-            } else if (!hasSecret(db, id, CODEX_GATEWAY_SECRET)) {
-              return apiError(
-                c,
-                409,
-                "gateway_key_missing",
-                `this environment has no ${CODEX_GATEWAY_SECRET} secret, which ${label} runs need; set it with sky secret set ${env.name} ${CODEX_GATEWAY_SECRET}, then switch again`,
-              );
+            } else {
+              // Codex uses native OpenAI only: either a connected ChatGPT subscription or explicit opt-in SKY_CODEX_OPENAI_API_KEY
+              if (env.codexAccount === null) {
+                const hasGateway = hasSecret(db, id, FX_GATEWAY_SECRET);
+                return apiError(
+                  c,
+                  409,
+                  hasGateway
+                    ? "codex_gateway_unsupported"
+                    : "codex_auth_missing",
+                  codexDirectAccessMessage(env.name, hasGateway),
+                );
+              }
+              if (env.codexAccount === CODEX_API_KEY_AUTH) {
+                if (!hasSecret(db, id, CODEX_OPENAI_API_KEY_SECRET)) {
+                  return apiError(
+                    c,
+                    409,
+                    "codex_api_key_missing",
+                    `this environment selects Codex api-key mode but has no ${CODEX_OPENAI_API_KEY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_OPENAI_API_KEY_SECRET} (distinct from project OPENAI_API_KEY and Vercel ${FX_GATEWAY_SECRET}), then switch again`,
+                  );
+                }
+              } else {
+                const account = codexAccounts.get(env.codexAccount);
+                if (!account) {
+                  return apiError(
+                    c,
+                    409,
+                    "codex_account_missing",
+                    `this environment selects Codex ChatGPT account ${JSON.stringify(env.codexAccount)}, which is not connected; connect it with sky codex-accounts connect ${env.codexAccount} or choose another with sky env set-codex ${env.name} <account|api-key>`,
+                  );
+                }
+                if (account.status === "revoked") {
+                  return apiError(
+                    c,
+                    409,
+                    "codex_account_revoked",
+                    `Codex ChatGPT account ${JSON.stringify(account.name)} was revoked; reconnect with sky codex-accounts connect ${account.name} or choose another with sky env set-codex ${env.name} <account|api-key>`,
+                  );
+                }
+                if (account.status === "expired") {
+                  return apiError(
+                    c,
+                    409,
+                    "codex_account_expired",
+                    `Codex ChatGPT account ${JSON.stringify(account.name)} has expired; reconnect with sky codex-accounts connect ${account.name} or choose another with sky env set-codex ${env.name} <account|api-key>`,
+                  );
+                }
+              }
             }
             // a sprite provisioned before Codex was lacks it, and fx and agy are never part of provisioning;
             // provisioning installs Codex on one still provisioning
@@ -881,6 +929,71 @@ export function environmentRoutes(
           const row = db
             .update(environments)
             .set({ runtime })
+            .where(eq(environments.id, id))
+            .returning()
+            .get();
+          if (!row) return apiError(c, 404, "not_found", notFound);
+          return c.json(
+            presentEnvironment(c.var.db, row, c.var.config.spriteMemoryLimitMb),
+            200,
+          );
+        },
+      )
+      .put(
+        "/:id/codex-account",
+        envParam,
+        jsonBody,
+        body(CodexAccountSelectInput),
+        (c) => {
+          const { id } = c.req.valid("param");
+          const { account } = c.req.valid("json");
+          const db = c.var.db;
+          const env = findEnv(db, id);
+          if (!env) return apiError(c, 404, "not_found", notFound);
+          // A run's renewal must stay bound to its original billing choice.
+          // Never silently redirect an active run or revoke its selection mid-turn.
+          if (account !== env.codexAccount && hasActiveRun(db, id)) {
+            return apiError(c, 409, "run_active", runActive);
+          }
+          if (account === CODEX_API_KEY_AUTH) {
+            if (!hasSecret(db, id, CODEX_OPENAI_API_KEY_SECRET)) {
+              return apiError(
+                c,
+                409,
+                "codex_api_key_missing",
+                `this environment has no ${CODEX_OPENAI_API_KEY_SECRET} secret; set it with sky secret set ${env.name} ${CODEX_OPENAI_API_KEY_SECRET} (distinct from project OPENAI_API_KEY and Vercel ${FX_GATEWAY_SECRET}), then opt into api-key mode again`,
+              );
+            }
+          } else if (account !== null) {
+            const stored = codexAccounts.get(account);
+            if (!stored) {
+              return apiError(
+                c,
+                404,
+                "unknown_codex_account",
+                `no Codex ChatGPT account named ${JSON.stringify(account)}; connect it with sky codex-accounts connect ${account}`,
+              );
+            }
+            if (stored.status === "revoked") {
+              return apiError(
+                c,
+                409,
+                "codex_account_revoked",
+                `Codex ChatGPT account ${JSON.stringify(account)} was revoked; reconnect with sky codex-accounts connect ${account}`,
+              );
+            }
+            if (stored.status === "expired") {
+              return apiError(
+                c,
+                409,
+                "codex_account_expired",
+                `Codex ChatGPT account ${JSON.stringify(account)} has expired; reconnect with sky codex-accounts connect ${account}`,
+              );
+            }
+          }
+          const row = db
+            .update(environments)
+            .set({ codexAccount: account })
             .where(eq(environments.id, id))
             .returning()
             .get();

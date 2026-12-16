@@ -3,9 +3,7 @@
  *
  * Where `runSession` drives Claude Code through the Agent SDK, this drives `codex app-server` over
  * its JSON-RPC protocol on stdin and stdout, and maps what it reports onto the same run events and
- * the same approve/deny requests, so the API, CLI, MCP and webhooks see one shape. The model is
- * reached through the Vercel AI Gateway with the environment's `AI_GATEWAY_API_KEY`, so any model the
- * gateway serves to Codex works, and no Claude credential is used.
+ * the same approve/deny requests. The model must be a GPT model listed for the selected account.
  *
  * Codex asks this runner before every command its own list doesn't call safe and before every file
  * change (approval policy `untrusted`); the runner answers each from the environment's approval
@@ -17,16 +15,8 @@
  * only it is told of, and the runner serves it through the same broker and the same one approval, so
  * neither the GitHub connector nor a broker token reaches the agent's commands.
  *
- * The gateway key stays in the runner: Codex reaches the gateway through a proxy the runner starts
- * on the loopback interface for the run (`codex-proxy.ts`), with a token made for the run, so nothing
- * Codex starts (commands, hooks, MCP servers) inherits the key. The Codex process is sealed as
- * Claude's is: started from a copy of its own binary the kernel keeps unreadable, so its
- * `/proc/<pid>/environ`, where the proxy token lives, is closed to the agent's commands, and a run
- * whose runner can't be hidden fails with `credential_exposed` before it starts.
- *
- * Plugins named in `SKY_CODEX_PLUGINS` are turned on in Codex's config; the environment's setup
- * installs them under the run's Codex home. Their hooks run without Codex's per-hook trust, and get
- * Codex's env, proxy token included, so a hook can make model calls through the run while it lasts.
+ * The sealed app server uses memory-only sign-in over private stdio. Authentication
+ * stays out of child environments, plugins, shared configuration and command arguments.
  *
  * The base profile's MCP servers are written into Codex's config by name only (the values stay in
  * Codex's env), and each MCP tool call asks, so Sky's approval policy answers it as on Claude Code.
@@ -85,11 +75,6 @@ import {
   tomlString,
 } from "./codex-mcp.js";
 import {
-  type GatewayProxy,
-  type GatewayProxyOptions,
-  startGatewayProxy,
-} from "./codex-proxy.js";
-import {
   type LogsDirHost,
   type RunLogsDir,
   resetStaleBackfill,
@@ -144,12 +129,7 @@ export const CODEX_VERSION = "0.172.0";
 export const CODEX_STARTUP_TIMEOUT_MS = 240_000;
 /** The wait after which a start still going is told to the owner, so a slow one isn't silence. */
 export const CODEX_SLOW_START_MS = 20_000;
-/** The model a Codex run uses when `SKY_CODEX_MODEL` names none, as the AI Gateway names it. */
-export const DEFAULT_CODEX_MODEL = "deepseek/deepseek-v4.1-flash-1017";
-/** The model provider Sky writes into Codex's config: the AI Gateway's Codex endpoint. */
-export const CODEX_PROVIDER = "sky-gateway";
-export const GATEWAY_CODEX_URL = "https://ai-gateway.vercel.sh/codex/v1";
-/** Where `provision.ts` installs Codex; `SKY_CODEX_BIN` overrides it. */
+export const CODEX_PROVIDER = "openai";
 export const CODEX_BIN = "/opt/sky/node_modules/.bin/codex";
 
 const PLATFORM_PACKAGES: Record<string, { pkg: string; triple: string }> = {
@@ -187,8 +167,10 @@ export function resolveCodexExecutable(
   );
 }
 
-/** Takes the AI Gateway key out of `env`, as `withdrawCredential` does Claude's, so only the run's gateway proxy gets it. */
+/** Quarantine a legacy key. Native Codex never uses it. */
 export function withdrawCodexKey(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  // loadConfig has already captured this in memory for the runner's own requests.
+  delete env.AGENT_TOKEN;
   const held: NodeJS.ProcessEnv = {};
   const value = env[CODEX_KEY_ENV];
   if (value !== undefined) {
@@ -240,27 +222,46 @@ export function missingCodexPluginWarnings(
   });
 }
 
-/** Where Codex finds the run's gateway proxy token: the name its provider's `env_key` gives. */
+/** Keep stale gateway variables out of tools and MCP servers. */
 export const CODEX_PROXY_TOKEN_ENV = "SKY_CODEX_GATEWAY_TOKEN";
 
-/** What Codex never inherits from the session's env (the runner sets the proxy token itself), and no base-profile server may name. */
 const CODEX_WITHHELD: readonly string[] = [
   "SKY_CODEX_HOME",
   "AGENT_TOKEN",
   CODEX_KEY_ENV,
   CODEX_PROXY_TOKEN_ENV,
+  "SKY_CODEX_BIN",
+  "SKY_CODEX_ACCESS_TOKEN",
+  "SKY_CODEX_REFRESH_TOKEN",
+  "SKY_CODEX_OPENAI_API_KEY",
+  "SKY_CODEX_OPENAI_BASE_URL",
+  "SKY_CODEX_CHATGPT_BASE_URL",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "OPENAI_API_BASE",
+  "OPENAI_ORG_ID",
+  "OPENAI_PROJECT_ID",
+  "CODEX_API_KEY",
+  "CODEX_ACCESS_TOKEN",
+  "CHATGPT_BASE_URL",
+  "CODEX_HOME",
+  "CODEX_CONFIG",
+  "CODEX_AUTH_JSON",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
   ...CONNECTOR_VARS,
 ];
 
-/**
- * Codex's `config.toml`, which every Codex run in the Codex home reads at thread start and resume, so
- * it holds nothing of one run's own (`codexRunOverrides` carries that): Sky's gateway proxy as the
- * model provider, keyed by the proxy token's env var, and every command given the whole env Codex
- * starts with (the project's secrets included, as Claude Code's commands get them) except that token.
- * The gateway key itself never reaches Codex (`codex-proxy.ts`). The runner leaves its event token
- * and the GitHub connector out of that env, and pins git's `core.fsmonitor` off in it. `mcpTables`
- * are the base profile's servers (`codexMcpTables`) and Sky's own (`skyToolsTable`).
- */
+/** Only account-independent settings belong in the shared file. */
 export function codexConfigToml(
   mcpTables: readonly (readonly string[])[] = [],
 ): string {
@@ -268,10 +269,7 @@ export function codexConfigToml(
     "# written by Sky's runner on every Codex run; edits here are replaced",
     `model_provider = "${CODEX_PROVIDER}"`,
     "",
-    `[model_providers.${CODEX_PROVIDER}]`,
-    'name = "Vercel AI Gateway"',
-    `env_key = "${CODEX_PROXY_TOKEN_ENV}"`,
-    'wire_api = "responses"',
+    'cli_auth_credentials_store = "ephemeral"',
     "",
     "[shell_environment_policy]",
     'inherit = "all"',
@@ -289,18 +287,10 @@ export class CodexTimeoutError extends Error {}
 /** Codex's own error reply to a request, as against the process ending before it answered. */
 export class CodexErrorReply extends Error {}
 
-/**
- * A run's own settings, as `-c key=value` options for `codex app-server`, kept out of the shared
- * `config.toml`: the run's proxy address (its port is the kernel's pick), the plugins it turns on (the
- * environment's setup installs them; ids are `<plugin>@<marketplace>` of letters, digits, `.`, `_` and
- * `-`, `config.ts`), the `sky` MCP server's tool timeout, and `disabledServers`, the file's
- * base-profile servers whose secrets this run's env lacks, turned off, and `logDir`, where the run's
- * logs database goes instead of the shared home's disk. The options apply to every
- * thread the process opens or resumes, and none is a secret: the proxy's token reaches Codex only as
- * `SKY_CODEX_GATEWAY_TOKEN`.
- */
+/** Pin native, memory-only authentication for every process, including resumes. */
 export function codexRunOverrides(run: {
-  baseUrl: string;
+  /** Accepted for older callers. A run cannot specify an alternate destination. */
+  baseUrl?: string;
   plugins: readonly string[];
   toolTimeoutSec?: number;
   disabledServers?: readonly string[];
@@ -318,7 +308,8 @@ export function codexRunOverrides(run: {
     ),
   ];
   const overrides = [
-    `model_providers.${CODEX_PROVIDER}.base_url=${tomlString(run.baseUrl)}`,
+    'cli_auth_credentials_store="ephemeral"',
+    'model_provider="openai"',
     // one inline table: a dotted `-c` path keeps the quotes of a `"kru@kru"` key as part of the name
     ...(run.plugins.length > 0
       ? [
@@ -339,7 +330,7 @@ export function codexRunOverrides(run: {
  * Writes `config.toml` into `codexHome` whole, so a run starting beside this one never reads half of
  * it, and removes `hooks.json` there: with plugins named, Codex runs every layer's hooks without its
  * trust prompt, so a `hooks.json` an agent's command wrote would run in the next run with Codex's env,
- * proxy token included. A directory of that name goes too, so leaving one there no longer fails every
+ * tool settings included. A directory of that name goes too, so leaving one there no longer fails every
  * later run; one whose contents the sprite user can't delete still does. The environment's `plugins/`
  * and `agents/` stay. This narrows what the trust bypass reaches; it doesn't close it: plugin files
  * are the sprite user's, and a run beside this one can write `hooks.json` again.
@@ -569,8 +560,8 @@ const ErrorNote = z.looseObject({
   error: TurnError,
 });
 
-/** Why a Codex run couldn't reach its model through the AI Gateway, as the run's error names it. */
-export type GatewayUnavailable = "credit" | "rate";
+/** OpenAI usage and rate limits never cause an automatic billing switch. */
+export type OpenAiLimit = "credit" | "rate";
 
 const CREDIT_CODES = new Set([
   "usageLimitExceeded",
@@ -597,67 +588,60 @@ const statusesOf = (info: unknown): number[] =>
       )
     : [];
 
-/**
- * Whether the turn errors Codex reported say the AI Gateway is out of credit or rate-limiting the run;
- * out of credit wins. A final error carrying its own upstream status is judged alone; otherwise the
- * retried errors before it and the gateway proxy's latest 402 or 429 count too.
- */
-export function gatewayUnavailable(
+// The latest identifiable cause wins. Keep the reset tied to that exact error.
+function turnLimit(
   errors: readonly TurnError[],
-  proxyStatus?: number,
-): GatewayUnavailable | undefined {
-  const last = errors.at(-1);
-  const info = last?.codexErrorInfo;
-  // a final error Codex named as something else (the context window, a refused key) is that, whatever
-  // a retried 429 before it or the proxy saw
-  if (
-    typeof info === "string" &&
-    info !== "other" &&
-    info !== "rateLimitExceeded" &&
-    !CREDIT_CODES.has(info)
-  )
-    return undefined;
-  // a final variant names the failure itself (a dropped stream, a failed connection), so a 429 that
-  // Codex retried past earlier in the run says nothing about it
-  if (last && info !== null && typeof info === "object")
-    return limitNamedBy([last]);
-  return limitNamedBy(errors, proxyStatus);
-}
-
-function limitNamedBy(
-  errors: readonly TurnError[],
-  proxyStatus?: number,
-): GatewayUnavailable | undefined {
-  const codes = errors.map((e) => e.codexErrorInfo);
-  const statuses = [
-    ...codes.flatMap(statusesOf),
-    ...(proxyStatus === undefined ? [] : [proxyStatus]),
-  ];
-  const text = errors
-    .map((e) => `${e.message}\n${e.additionalDetails ?? ""}`)
-    .join("\n");
-  if (
-    codes.some((c) => typeof c === "string" && CREDIT_CODES.has(c)) ||
-    statuses.includes(402) ||
-    CREDIT_TEXT.test(text)
-  )
-    return "credit";
-  if (
-    codes.includes("rateLimitExceeded") ||
-    statuses.includes(429) ||
-    RATE_TEXT.test(text)
-  )
-    return "rate";
+): { cause: OpenAiLimit; error: TurnError } | undefined {
+  for (const error of [...errors].reverse()) {
+    const info = error.codexErrorInfo;
+    if (typeof info === "string" && info !== "other") {
+      if (CREDIT_CODES.has(info)) return { cause: "credit", error };
+      if (info === "rateLimitExceeded") return { cause: "rate", error };
+      return undefined;
+    }
+    const text = `${error.message}\n${error.additionalDetails ?? ""}`;
+    const status =
+      statusesOf(info)[0] ??
+      Number(
+        /(?:^|\b(?:status(?: code)?|http(?:\/\d(?:\.\d)?)?)[: =]+)([45]\d\d)\b/im.exec(
+          text,
+        )?.[1],
+      );
+    if (status === 402 || (status === 429 && CREDIT_TEXT.test(text)))
+      return { cause: "credit", error };
+    if (status === 429) return { cause: "rate", error };
+    if (Number.isFinite(status)) return undefined;
+    if (CREDIT_TEXT.test(text)) return { cause: "credit", error };
+    if (RATE_TEXT.test(text)) return { cause: "rate", error };
+    if (info !== null && typeof info === "object") return undefined;
+  }
   return undefined;
 }
 
-const UNAVAILABLE_CAUSE: Record<GatewayUnavailable, string> = {
-  credit: "the AI Gateway is out of credit",
-  rate: "the AI Gateway rate-limited this run",
+export function openAiLimit(
+  errors: readonly TurnError[],
+): OpenAiLimit | undefined {
+  return turnLimit(errors)?.cause;
+}
+
+// Preserve only a validated reset time. Provider error text can contain private details.
+function limitReset(error: TurnError): string {
+  const match =
+    /\bresets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/i.exec(
+      `${error.message}\n${error.additionalDetails ?? ""}`,
+    );
+  const reset = z.iso.datetime().safeParse(match?.[1]);
+  if (reset.success && Date.parse(reset.data) > Date.now())
+    return `, resets at ${new Date(reset.data).toISOString()}`;
+  return "";
+}
+
+const UNAVAILABLE_CAUSE: Record<OpenAiLimit, string> = {
+  credit: "the selected OpenAI account reached its usage limit",
+  rate: "OpenAI rate-limited this run",
 };
 
-/** The run's error for a turn the gateway refused; the API appends how to switch the environment's runtime. */
-export const codexUnavailable = (cause: GatewayUnavailable, said: string) =>
+export const codexUnavailable = (cause: OpenAiLimit, said: string) =>
   `codex_unavailable: ${UNAVAILABLE_CAUSE[cause]} (Codex said: ${said.trim().slice(0, 300)})`;
 const ApprovalParams = z.looseObject({
   threadId: z.string(),
@@ -721,17 +705,220 @@ const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 const warnStderr = (line: string) => process.stderr.write(`${line}\n`);
 
+const LoginReply = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("apiKey"), apiKey: z.string().min(1) }),
+  z.strictObject({
+    type: z.literal("chatgptAuthTokens"),
+    accountName: z.string().min(1),
+    accessToken: z.string().min(1),
+    chatgptAccountId: z.string().min(1),
+    chatgptPlanType: z.string().min(1),
+    tokenFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    resumeAllowed: z.boolean(),
+  }),
+]);
+
+const ModelPage = z.object({
+  data: z.array(
+    z.object({
+      model: z.string(),
+      isDefault: z.boolean(),
+      hidden: z.boolean().optional(),
+    }),
+  ),
+  nextCursor: z.string().min(1).nullish(),
+});
+
+type DirectAuth = NonNullable<Config["codexAuth"]>;
+
+async function readLogin(
+  config: Config,
+  signal: AbortSignal,
+  previous?: string,
+) {
+  const url = new URL(
+    `/internal/runs/${encodeURIComponent(config.runId)}/codex-login`,
+    config.apiBaseUrl,
+  );
+  if (url.protocol !== "https:" || url.username || url.password)
+    throw new Error("Codex sign-in requires HTTPS");
+  const res = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      authorization: `Bearer ${config.agentToken}`,
+      ...(previous && { "x-sky-previous-fingerprint": previous }),
+    },
+    signal: AbortSignal.any([
+      signal,
+      AbortSignal.timeout(previous ? 9_000 : 45_000),
+    ]),
+  });
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error("Codex sign-in refused");
+  }
+  return LoginReply.parse(await res.json());
+}
+
+// Pass credentials only over the sealed process's private JSON-RPC stream.
+// Never forward a login error body or validation detail to a run event.
+async function signIn(
+  app: AppServer,
+  config: Config,
+  auth: DirectAuth,
+  signal: AbortSignal,
+) {
+  const options = { signal, timeoutMs: 30_000 };
+  const denied = () =>
+    new Error(
+      "codex_unavailable: Could not verify the selected OpenAI account. Check the environment's Codex sign-in.",
+    );
+  let accountId: string | undefined;
+  let fingerprint: string | undefined;
+  let resumeAllowed = true;
+  async function refresh(params: unknown) {
+    const request = z
+      .object({
+        reason: z.literal("unauthorized"),
+        previousAccountId: z.string().nullish(),
+      })
+      .safeParse(params);
+    if (
+      !request.success ||
+      !accountId ||
+      !fingerprint ||
+      auth.mode !== "chatgpt" ||
+      (request.data.previousAccountId &&
+        request.data.previousAccountId !== accountId)
+    )
+      throw denied();
+    const issued = await readLogin(config, signal, fingerprint).catch(() => {
+      throw denied();
+    });
+    if (
+      issued.type !== "chatgptAuthTokens" ||
+      issued.accountName !== auth.account ||
+      issued.chatgptAccountId !== accountId
+    )
+      throw denied();
+    fingerprint = issued.tokenFingerprint;
+    return {
+      accessToken: issued.accessToken,
+      chatgptAccountId: issued.chatgptAccountId,
+      chatgptPlanType: issued.chatgptPlanType,
+    };
+  }
+  try {
+    // Verify the effective settings before asking Sky for any credential.
+    // The sandbox home can persist across runs using different accounts.
+    const settings = await app.request(
+      "config/read",
+      { includeLayers: false },
+      options,
+    );
+    z.object({
+      config: z.object({
+        model_provider: z.literal(CODEX_PROVIDER),
+        cli_auth_credentials_store: z.literal("ephemeral"),
+        openai_base_url: z
+          .string()
+          .regex(/^https:\/\/api\.openai\.com\/v1\/?$/)
+          .nullish(),
+        chatgpt_base_url: z
+          .string()
+          .regex(/^https:\/\/chatgpt\.com\/backend-api\/?$/)
+          .nullish(),
+        model_providers: z.object({ openai: z.never().optional() }).nullish(),
+      }),
+    }).parse(settings);
+    const issued = await readLogin(config, signal);
+    let login: unknown;
+    if (issued.type === "apiKey") {
+      if (auth.mode !== "api-key") throw denied();
+      login = { type: issued.type, apiKey: issued.apiKey };
+    } else {
+      if (auth.mode !== "chatgpt" || issued.accountName !== auth.account)
+        throw denied();
+      accountId = issued.chatgptAccountId;
+      fingerprint = issued.tokenFingerprint;
+      resumeAllowed = issued.resumeAllowed;
+      login = {
+        type: issued.type,
+        accessToken: issued.accessToken,
+        chatgptAccountId: accountId,
+        chatgptPlanType: issued.chatgptPlanType,
+      };
+    }
+    const earlier = app.onRequest;
+    app.onRequest = (id, method, params) =>
+      method === "account/chatgptAuthTokens/refresh"
+        ? refresh(params)
+        : earlier(id, method, params);
+    const ack = await app.request("account/login/start", login, options);
+    z.object({ type: z.literal(issued.type) }).parse(ack);
+    const read = z
+      .object({
+        account: z.object({ type: z.enum(["apiKey", "chatgpt"]) }),
+        workspaceRouting: z
+          .object({ chatgptAccountId: z.string().nullish() })
+          .nullish(),
+      })
+      .parse(
+        await app.request("account/read", { refreshToken: false }, options),
+      );
+    if (
+      read.account.type !== (auth.mode === "chatgpt" ? "chatgpt" : "apiKey") ||
+      (read.workspaceRouting?.chatgptAccountId &&
+        read.workspaceRouting.chatgptAccountId !== accountId)
+    )
+      throw denied();
+  } catch {
+    throw denied();
+  }
+  return { refresh, resumeAllowed };
+}
+
+async function selectModel(
+  app: AppServer,
+  requested: string | undefined,
+  signal: AbortSignal,
+) {
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  let first: string | undefined;
+  do {
+    const page = ModelPage.parse(
+      await app.request(
+        "model/list",
+        { cursor, limit: 100, includeHidden: false },
+        { signal, timeoutMs: 30_000 },
+      ),
+    );
+    for (const row of page.data) {
+      if (row.hidden || !/^gpt-[a-z0-9][a-z0-9._-]{0,194}$/.test(row.model))
+        continue;
+      if (requested ? row.model === requested : row.isDefault) return row.model;
+      first ??= row.model;
+    }
+    cursor = page.nextCursor ?? null;
+    if (cursor && (seen.has(cursor) || seen.size >= 100))
+      throw new Error("codex_unavailable: Invalid model list pagination");
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  if (!requested && first) return first;
+  throw new Error(
+    "codex_unavailable: The selected account does not list an eligible GPT model matching the request",
+  );
+}
+
 export type CodexDeps = {
   post: PostEvent;
   awaitDecision: AwaitDecision;
   signal: AbortSignal;
   warn?: (line: string) => void;
-  /** The AI Gateway key `main` took out of the runner's env; only the run's gateway proxy holds it. */
-  codexEnv: NodeJS.ProcessEnv;
-  /** Starts the run's gateway proxy; `startGatewayProxy` when absent. */
-  startProxy?: (options: GatewayProxyOptions) => Promise<GatewayProxy>;
-  /** The gateway the proxy forwards to; `GATEWAY_CODEX_URL` when absent. */
-  gatewayUrl?: string;
+  /** Older launchers may pass a quarantined gateway key. It is never used. */
+  codexEnv?: NodeJS.ProcessEnv;
   /** The GitHub connector variables `main` took out; publish and sync reach GitHub only through the broker. */
   connector?: NodeJS.ProcessEnv;
   /** What the environment's refresh script did before the run; none when the env has none. */
@@ -740,9 +927,9 @@ export type CodexDeps = {
   env?: NodeJS.ProcessEnv;
   /** How often a tool call in flight is reported. */
   heartbeatMs?: number;
-  /** Keeps the gateway key out of the agent's commands' reach; a seal with a problem fails the run before it starts. */
+  /** Protect the app server before starting login. */
   seal: Seal;
-  /** The Codex binary; `SKY_CODEX_BIN`, else `CODEX_BIN`. */
+  /** Test injection only. Environment variables cannot replace the binary. */
   bin?: string;
   /** What Codex starts as the `sky` tools server: this runner's own bundle, `codex-tools`, when absent. */
   toolsCommand?: { command: string; args: string[] };
@@ -761,7 +948,8 @@ export async function runCodexSession(
 ): Promise<0 | 1> {
   const { runId } = config;
   const warn = deps.warn ?? warnStderr;
-  const env = deps.env ?? process.env;
+  const env = { ...(deps.env ?? process.env) };
+  delete env.AGENT_TOKEN;
   let queue = Promise.resolve();
   const post = (event: RunnerEvent, options?: Parameters<PostEvent>[1]) => {
     const posted = queue.then(() =>
@@ -842,7 +1030,7 @@ export async function runCodexSession(
   if (deps.seal.problem) {
     deps.signal.removeEventListener("abort", forward);
     return fail(
-      `credential_exposed: Sky can't keep its AI Gateway key from this repo's commands (${deps.seal.problem}); the run did not start.`,
+      `credential_exposed: Sky can't protect the selected OpenAI sign-in (${deps.seal.problem}); the run did not start.`,
     );
   }
 
@@ -851,9 +1039,11 @@ export async function runCodexSession(
   let refreshed: Refreshed | undefined;
   let lockNote: string | undefined;
   try {
+    const worktreeEnv = { ...env, ...deps.connector, ...config.sessionEnv };
+    delete worktreeEnv.AGENT_TOKEN;
     ({ cwd, notes, refreshed, lockNote } = await step("worktree", () =>
       prepareWorktree(config, {
-        env: { ...env, ...deps.connector, ...config.sessionEnv },
+        env: worktreeEnv,
         warn,
         report: warningReporter(deps.post, runId),
         signal: deps.signal,
@@ -983,7 +1173,6 @@ export async function runCodexSession(
   const scratch = scratchDirOf(runId);
   let logs: RunLogsDir | undefined;
   let broker: Broker | undefined;
-  let proxy: GatewayProxy | undefined;
   let child: ChildProcess | undefined;
   let usage: Usage | undefined;
   let lastText = "";
@@ -1090,21 +1279,15 @@ export async function runCodexSession(
       warning(
         `sky_publish and sky_sync are unavailable in this run: the environment has no ${CONNECTOR_ENV} secret, so nothing can be published or synced from it. Set one with sky secret set <env> ${CONNECTOR_ENV} --connector=<connection id>.`,
       );
-    const key = deps.codexEnv[CODEX_KEY_ENV];
-    if (!key) throw new Error(`${CODEX_KEY_ENV} is not set for this run`);
-    proxy = await step("gateway-proxy", () =>
-      (deps.startProxy ?? startGatewayProxy)({
-        upstream: deps.gatewayUrl ?? GATEWAY_CODEX_URL,
-        key,
-        warn: warning,
-      }),
-    );
+    const auth = config.codexAuth;
+    if (!auth)
+      throw new Error(
+        "codex_unavailable: Choose a ChatGPT subscription or explicit API billing",
+      );
     const codexHome = codexHomeOf(sessionEnv);
     const plugins = config.codexPlugins ?? [];
-    const bin = deps.bin ?? env.SKY_CODEX_BIN ?? CODEX_BIN;
-    // Codex's env, which the agent's commands get whole and its hooks and MCP servers get no more than,
-    // never holds the connector (the broker does the sending), the event token (the runner posts the
-    // run's events) or the gateway key (the proxy holds it), and its git runs no fsmonitor
+    const bin = deps.bin ?? CODEX_BIN;
+    // Only the sealed binary receives the login, after initialization.
     const childEnv = { ...withSessionGitConfig(sessionEnv) };
     for (const name of CODEX_WITHHELD) delete childEnv[name];
     // the base profile's servers by their secrets' names, never their values; one whose secret this
@@ -1148,14 +1331,12 @@ export async function runCodexSession(
       return logs;
     });
     // the seal's spawn ends the process with this signal; the run's own stop goes through the turn
-    const gateway = proxy;
     child = (await step("spawn", () =>
       deps.seal.spawn({
         note: (how) => warn(`runner: sealed Codex binary ${how}`),
         command: resolveCodexExecutable(bin),
         args: [
           ...codexRunOverrides({
-            baseUrl: gateway.baseUrl,
             plugins,
             ...(toolsChannel && {
               toolTimeoutSec: config.publishWaitMs / 1000 + 600,
@@ -1168,7 +1349,6 @@ export async function runCodexSession(
         name: "Codex",
         // the argv[0] `liveAppServers` (codex-state.ts) counts a live Codex by
         program: "codex",
-        // drained by the app server for the tail its exit error carries
         stderr: "pipe",
         cwd,
         env: {
@@ -1177,7 +1357,6 @@ export async function runCodexSession(
           // with no connector, at the secret that would give the run them
           [CODEX_RUN_ENV]: toolsChannel ? "tools" : "none",
           ...toolsEnv,
-          [CODEX_PROXY_TOKEN_ENV]: gateway.token,
           CODEX_HOME: codexHome,
         },
         signal: new AbortController().signal,
@@ -1231,7 +1410,17 @@ export async function runCodexSession(
       throw new Error(`credential_exposed: ${exposed}; the run was stopped.`);
     app.notify("initialized");
 
-    const model = config.codexModel ?? DEFAULT_CODEX_MODEL;
+    const login = await step("codex-login", () =>
+      signIn(app, config, auth, abortController.signal),
+    );
+    const model = await step("codex-model", () =>
+      selectModel(app, config.codexModel, abortController.signal),
+    );
+    const resume = login.resumeAllowed ? config.sessionId : undefined;
+    if (config.sessionId && !resume)
+      warning(
+        "Starting a fresh Codex thread because the previous account connection could not be verified.",
+      );
     const instructions = codexInstructions({
       broker: broker !== undefined,
       refreshed,
@@ -1253,11 +1442,11 @@ export async function runCodexSession(
       // the environment or the run's `envVars` named the plugins, and no hook's env holds the key
       ...(plugins.length > 0 && { config: { bypass_hook_trust: true } }),
     };
-    const opened = config.sessionId
+    const opened = resume
       ? await app
           .request(
             "thread/resume",
-            { threadId: config.sessionId, ...threadParams },
+            { threadId: resume, ...threadParams },
             startupOptions("thread/resume"),
           )
           .catch((error: unknown) => {
@@ -1279,9 +1468,18 @@ export async function runCodexSession(
           timeoutMs: 60_000,
           signal: abortController.signal,
         });
-    const thread = z
-      .object({ thread: z.looseObject({ id: z.string() }) })
-      .parse(opened).thread.id;
+    const result = z
+      .object({
+        thread: z.looseObject({ id: z.string() }),
+        model: z.string(),
+        modelProvider: z.string(),
+      })
+      .parse(opened);
+    if (result.modelProvider !== CODEX_PROVIDER || result.model !== model)
+      throw new Error(
+        "codex_unavailable: Codex opened a different provider or model",
+      );
+    const thread = result.thread.id;
     threadId = thread;
 
     startLanded = post(
@@ -1289,6 +1487,16 @@ export async function runCodexSession(
         type: "run.started",
         payload: {
           sessionId: thread,
+          routing: {
+            provider: CODEX_PROVIDER,
+            model,
+            ...(auth.mode === "chatgpt"
+              ? {
+                  billingMode: "chatgpt-subscription" as const,
+                  accountName: auth.account,
+                }
+              : { billingMode: "openai-api-key" as const }),
+          },
           ...(deps.envRefresh && { refresh: deps.envRefresh }),
         },
       },
@@ -1865,7 +2073,7 @@ export async function runCodexSession(
             // a retried error is kept too: the turn's final error may only say that it failed
             turnErrors.push(error.error);
             if (error.willRetry)
-              warning(`Codex is retrying: ${error.error.message}`);
+              warning("Codex is retrying the model request.");
             else {
               streamError ??= error.error.message;
               turnFailed = true;
@@ -1891,6 +2099,8 @@ export async function runCodexSession(
     for (const params of early.splice(0)) reportMcpStatus(params);
     app.onRequest = async (id, method, params) => {
       switch (method) {
+        case "account/chatgptAuthTokens/refresh":
+          return login.refresh(params);
         case "item/commandExecution/requestApproval":
         case "item/fileChange/requestApproval":
           return answerApproval(id, method, params);
@@ -1961,7 +2171,7 @@ export async function runCodexSession(
       usage = {
         inputTokens: Math.max(0, Math.round(to.input - from.input)),
         outputTokens: Math.max(0, Math.round(to.output - from.output)),
-        // the app server reports tokens, not prices; the gateway's dashboard has the cost
+        // The server reports usage, not prices.
         costUsd: 0,
         turns: modelCalls,
         durationMs: Date.now() - startedAt,
@@ -1978,8 +2188,6 @@ export async function runCodexSession(
     await toolsChannel?.close().catch(() => {});
     await broker?.close().catch(() => {});
     await server?.close();
-    // after Codex: its last model call may still be streaming until it exits
-    await proxy?.close().catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
     // after Codex has exited: it holds its logs database open until then
     (logs as RunLogsDir | undefined)?.remove();
@@ -1998,10 +2206,15 @@ export async function runCodexSession(
   }
   const rollup = ended ? undefined : await rollupOf(cwd, runStart);
   let failure = stopReason ?? streamError;
-  // only a turn that failed on its own: a stop, or Sky's own setup failing, is never the gateway's
   if (streamError && !stopReason && turnFailed) {
-    const cause = gatewayUnavailable(turnErrors, proxy?.limitStatus?.());
-    if (cause) failure = codexUnavailable(cause, streamError);
+    const limit = turnLimit(turnErrors);
+    if (limit) {
+      const { cause, error } = limit;
+      failure =
+        config.codexAuth?.mode === "chatgpt"
+          ? `codex_unavailable: ChatGPT account reached its ${cause === "rate" ? "rate" : "usage"} limit${limitReset(error)}`
+          : codexUnavailable(cause, streamError);
+    }
   }
   if (failure) return fail(failure, usage, rollup);
   if (commitError) return fail(commitError, usage, rollup);
@@ -2049,19 +2262,17 @@ export class AppServer {
     async (_id, method) => {
       throw new RpcError(-32601, `no handler for ${method}`);
     };
-  /** Resolves when the process exits, with the tail of what it wrote on stderr. */
+  /** Resolves when the process exits, without forwarding diagnostics. */
   readonly exited: Promise<{ status: "exited"; error?: string }>;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
-  private stderr = "";
 
   constructor(
     private readonly child: ChildProcess,
     private readonly warn: (message: string) => void,
   ) {
     this.exited = new Promise((resolveExit) => {
-      const done = (detail: string) => {
-        const error = `${detail}${this.stderr ? `: ${this.stderr.slice(-500).trim()}` : ""}`;
+      const done = (error: string) => {
         for (const call of this.pending.values()) call.reject(new Error(error));
         this.pending.clear();
         resolveExit({ status: "exited", error });
@@ -2073,9 +2284,7 @@ export class AppServer {
       // a write after the process died is an EPIPE here, which would otherwise crash the runner
       child.stdin?.on("error", (error) => done(`stdin: ${error.message}`));
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      this.stderr = (this.stderr + chunk.toString()).slice(-4_000);
-    });
+    child.stderr?.resume();
     // a line can hold a whole command's output: no length cap
     if (child.stdout)
       createInterface({
@@ -2164,7 +2373,7 @@ export class AppServer {
     try {
       message = JSON.parse(line);
     } catch {
-      this.warn(`Codex wrote a line that isn't JSON: ${line.slice(0, 200)}`);
+      this.warn("Codex wrote a line that isn't JSON");
       return;
     }
     if (message.method === undefined) {

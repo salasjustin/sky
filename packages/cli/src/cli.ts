@@ -4,6 +4,7 @@ import { type AgentCommand, agentCommands } from "./agent.js";
 import { type Api, ApiError, createApi } from "./api.js";
 import { apply } from "./apply.js";
 import { claudeCredentials } from "./claude-credentials.js";
+import { codexAccounts } from "./codex-accounts.js";
 import { type Config, configPath, type Env, resolveConfig } from "./config.js";
 import { env } from "./env.js";
 import { key } from "./key.js";
@@ -54,7 +55,8 @@ const help = (io: Io) => `Usage:
       for a key, token or password. Setting a name again with or without
       --plain switches its kind. --plain can't go with --connector or on a
       credential Sky itself reads: AGY_OAUTH_TOKEN, GEMINI_API_KEY,
-      AI_GATEWAY_API_KEY, FX_GOOGLE_AUTH_JSON, SKY_WEBHOOK_SECRET,
+      SKY_CODEX_OPENAI_API_KEY, AI_GATEWAY_API_KEY, FX_GOOGLE_AUTH_JSON,
+      SKY_WEBHOOK_SECRET,
       GITHUB_CONNECTOR, GITHUB_GATEWAY_URL and any secret a base profile's
       MCP server reads.
   sky secret list <env> [options]
@@ -117,14 +119,25 @@ const help = (io: Io) => `Usage:
       subscription named "all" can be listed there. Without --pool the
       list stays as it is, so --fallback alone never widens an ordered
       pool. Needs the admin key.
+  sky codex-accounts [options]
+  sky codex-accounts connect <name>
+  sky codex-accounts check <name> [options]
+  sky codex-accounts disconnect <name> --yes
+      Manage named ChatGPT subscriptions as an admin. Connect requires a
+      private terminal. Disconnect leaves affected environments unconnected.
+  sky env set-codex <env> <account|api-key|none> [options]
+      Choose one ChatGPT subscription, opt into direct OpenAI billing with
+      SKY_CODEX_OPENAI_API_KEY, or clear the selection. No automatic fallback.
+      Use set-runtime separately to switch runtimes.
   sky env set-runtime <env> <claude-code|codex|fx|agy|default> [options]
       Switch the environment's runs between Claude Code, Codex, fx and agy
       (Google's Antigravity CLI); default stores no runtime, so the
       environment follows its SKY_RUNTIME secret again (Claude Code without
-      one). Codex needs the environment's AI_GATEWAY_API_KEY secret, fx any of
+      one). Codex needs direct GPT access via set-codex. Only fx can use
+      Vercel AI Gateway. The fx runtime needs one of
       FX_GOOGLE_AUTH_JSON (Google AI Ultra), GEMINI_API_KEY or
-      AI_GATEWAY_API_KEY, and agy AGY_OAUTH_TOKEN or GEMINI_API_KEY, else the
-      switch is refused with gateway_key_missing. The last agy credential
+      AI_GATEWAY_API_KEY. The agy runtime needs AGY_OAUTH_TOKEN or
+      GEMINI_API_KEY. The last agy credential
       can't be deleted while the environment runs on agy. Codex, fx or agy
       is installed on the sandbox if it lacks it, so the first switch to any
       can take a few minutes; if the install fails the switch is refused with
@@ -132,8 +145,8 @@ const help = (io: Io) => `Usage:
       runtime is unchanged. An agent's next run after a switch
       starts a fresh session on its branch. A run that fails with
       claude_unavailable:, codex_unavailable:, fx_unavailable: or
-      agy_unavailable: names the exact
-      set-runtime command to run. Needs the admin key.
+      agy_unavailable: explains the cause and may suggest a
+      set-runtime command. Needs the admin key.
   sky env set-refresh <env> <@file|-> [options]
       Set the script every run of the environment runs first (see Per-run
       refresh in the README), without a whole env.yaml: @file reads it from
@@ -604,6 +617,7 @@ async function runAdmin(args: string[], io: Io): Promise<number> {
 const commands: Record<string, AgentCommand> = {
   ...agentCommands,
   "claude-credentials": claudeCredentials,
+  "codex-accounts": codexAccounts,
   env,
   key,
   webhook,

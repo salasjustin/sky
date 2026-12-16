@@ -31,6 +31,9 @@ test("parses the env, defaulting PORT, the runner bundle path and the run and wa
       publicBaseUrl: "https://sky.example.com",
       runnerBundlePath: expect.stringMatching(/\/runner\.mjs$/),
       cliBundlePath: expect.stringMatching(/\/sky\.mjs$/),
+      codexBin: expect.stringMatching(/(^|\/)codex$/),
+      codexChatgptBaseUrl: "https://chatgpt.com/backend-api/",
+      codexOpenaiBaseUrl: "https://api.openai.com/v1",
       uiDir: expect.stringMatching(/\/ui$/),
       runTimeoutMs: 30 * 60_000,
       runProbeMs: 5 * 60_000,
@@ -491,3 +494,12 @@ test("an email variable that names no usable credential is refused by its variab
     if (!result.ok) expect(result.message).not.toContain(value);
   }
 });
+
+test.each(["CODEX_OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"])(
+  "rejects unsupported %s overrides",
+  (key) => {
+    expect(
+      loadConfig({ ...required, [key]: "https://example.invalid/" }).ok,
+    ).toBe(false);
+  },
+);

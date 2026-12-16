@@ -40,7 +40,7 @@ function sprite(controllers = "cpuset cpu io memory pids") {
 /**
  * The two cgroup behaviors the stand-in's plain files lack, for a test that relies on them:
  * - a write of a pid to a `cgroup.procs` appends it there and takes it out of every other group's
- *   (done by an `echo` function that bash loads through BASH_ENV; it finds the file being written
+ *   (done by an `echo` function at the start of the test script; it finds the file being written
  *   from the shell's stdout);
  * - `rmdir` of a group that still holds a process fails with EBUSY, and removes an empty one.
  */
@@ -61,9 +61,7 @@ done
 `,
     { mode: 0o755 },
   );
-  writeFileSync(
-    join(bin, "env.sh"),
-    `echo() {
+  return `echo() {
   builtin echo "$@"
   case "$1" in ''|*[!0-9]*) return 0;; esac
   local dest f
@@ -76,9 +74,7 @@ done
   done
   awk -v d="$dest" '$2 == d { print $1 }' "${log}" > "$dest"
 }
-`,
-  );
-  return { PATH: `${bin}:${process.env.PATH}`, BASH_ENV: join(bin, "env.sh") };
+`;
 }
 
 /**
@@ -105,12 +101,7 @@ const syncCalls = () => {
  * written as usual.
  */
 function pid1WontMove() {
-  const bin = binDir();
-  writeFileSync(
-    join(bin, "env.sh"),
-    `echo() { [ "$1" = 1 ] && case "$(readlink /proc/$$/fd/1)" in */cgroup.procs) return 1;; esac; builtin echo "$@"; }\n`,
-  );
-  return { BASH_ENV: join(bin, "env.sh") };
+  return `echo() { [ "$1" = 1 ] && case "$(readlink /proc/$$/fd/1)" in */cgroup.procs) return 1;; esac; builtin echo "$@"; }\n`;
 }
 
 /** Where the setup is told to write its page cache drop, instead of the real /proc/sys/vm/drop_caches. */
@@ -121,12 +112,20 @@ const dropped = () =>
 const run = (
   max = 7783743488,
   parent = 8321499136,
-  standIn?: Record<string, string>,
+  standIn = "",
   drop = dropFile(),
 ) =>
   spawnSync(
     "bash",
-    ["-c", CGROUP_SETUP, "_", String(max), String(parent), root, drop],
+    [
+      "-c",
+      standIn + CGROUP_SETUP,
+      "_",
+      String(max),
+      String(parent),
+      root,
+      drop,
+    ],
     {
       encoding: "utf8",
       // bash's error text is localized; the tests match its English
@@ -134,7 +133,6 @@ const run = (
         ...process.env,
         LC_ALL: "C",
         PATH: `${binDir()}:${process.env.PATH}`,
-        ...standIn,
       },
     },
   );

@@ -374,6 +374,10 @@ describe("updateText, modelOf, gatewayUnavailable, fxInstructions", () => {
     );
   });
 
+  test("the gateway defaults to a Token Pass model", () => {
+    expect(DEFAULT_FX_MODEL).toBe("deepseek/deepseek-v4.1-flash");
+  });
+
   test("modelOf reads the session's model option", () => {
     expect(
       modelOf({
@@ -1105,6 +1109,11 @@ describe("runFxSession", () => {
     expect(prompt.params.prompt[0].text).not.toContain("publish");
     expect(ofType("run.started")[0]?.payload).toEqual({
       sessionId: "fx_sess_1",
+      routing: {
+        provider: "gateway",
+        billingMode: "vercel-gateway",
+        model: DEFAULT_FX_MODEL,
+      },
     });
     expect(ofType("run.waiting").map((e) => e.payload.request)).toEqual([
       expect.objectContaining({
@@ -1153,6 +1162,9 @@ describe("runFxSession", () => {
     config.sessionEnv.FAKE_FX_MODEL = "openai/gpt-5.4-mini";
     expect(await run()).toBe(0);
     expect(sent()[0].argv.slice(-2)).toEqual(["--model", "openai/gpt-5.4"]);
+    expect(ofType("run.started")[0]?.payload.routing?.model).toBe(
+      "openai/gpt-5.4-mini",
+    );
     expect(
       ofType("runner.warning").map((e) => e.payload.message),
     ).toContainEqual(

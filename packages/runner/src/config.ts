@@ -5,8 +5,10 @@ import {
   type AutoApprove,
   AutoApproveConfig,
   BaseProfileMcpServer,
-  CODEX_GATEWAY_SECRET,
+  CODEX_OPENAI_API_KEY_SECRET,
+  CodexAccountName,
   FX_CREDENTIAL_SECRETS,
+  FX_GATEWAY_SECRET,
   isPublishRequest,
   RunId,
 } from "@sky/shared";
@@ -37,8 +39,8 @@ const Env = z.object({
   API_BASE_URL: z.url(),
   AGENT_TOKEN: z.string().min(1),
   // which agent drives the session: Claude Code through the Agent SDK, or Codex through its app server
-  // (`codex.ts`), whose model is reached through the Vercel AI Gateway rather than a Claude credential
-  // or fx through `fx acp` (`fx.ts`), reached through the same gateway, or Google's Antigravity CLI
+  // (`codex.ts`) with direct OpenAI access, fx through `fx acp` (`fx.ts`) with Google or Vercel,
+  // or Google's Antigravity CLI
   // through `agy acp` (`agy.ts`), which runs on its own OAuth token or a Gemini key
   SKY_RUNTIME: z
     .enum(["claude-code", "codex", "fx", "agy"])
@@ -52,7 +54,7 @@ const Env = z.object({
     .string()
     .optional()
     .transform((s) => s || undefined),
-  // the Codex session's model, as the AI Gateway names it; `DEFAULT_CODEX_MODEL` when unset
+  // The launcher supplies a native GPT model ID or leaves selection to Codex.
   SKY_CODEX_MODEL: z
     .string()
     .optional()
@@ -137,7 +139,7 @@ const Env = z.object({
 
 /**
  * The variable holding the credential the run's session can't start without: for Claude Code, the one
- * `SKY_CLAUDE_AUTH` names; for Codex, the AI Gateway key, which only the run's gateway proxy reads; for
+ * `SKY_CLAUDE_AUTH` names. Codex takes an explicit selection, checked separately. For
  * fx, the first of its three credentials the env holds (`fx.ts` picks among them), else the gateway key;
  * for agy, its OAuth token or else a Gemini key (`agy.ts`), the token when neither is held.
  */
@@ -147,13 +149,31 @@ const credentialVariable = (env: NodeJS.ProcessEnv) =>
     : env.SKY_RUNTIME === "fx"
       ? (FX_CREDENTIAL_SECRETS.find((name) => env[name]) ?? CODEX_KEY_ENV)
       : env.SKY_RUNTIME === "codex"
-        ? CODEX_KEY_ENV
+        ? "SKY_CODEX_AUTH"
         : env.SKY_CLAUDE_AUTH === "api-key"
           ? "SKY_CLAUDE_API_KEY"
           : "CLAUDE_CODE_OAUTH_TOKEN";
 
-/** The AI Gateway key a Codex run's model calls carry; `main` takes it out of the env for the run's gateway proxy alone. */
-export const CODEX_KEY_ENV = CODEX_GATEWAY_SECRET;
+/** Legacy export used by the fx gateway and refresh filters. */
+export const CODEX_KEY_ENV = FX_GATEWAY_SECRET;
+
+type CodexSelection =
+  | { mode: "chatgpt"; account: string }
+  | { mode: "api-key" };
+
+// The API chooses billing. Only the choice belongs in the launch file.
+function codexSelection(env: NodeJS.ProcessEnv): CodexSelection {
+  if (env[FX_GATEWAY_SECRET] || env[CODEX_OPENAI_API_KEY_SECRET]) {
+    throw new ConfigError("unexpected model credential in Codex launch");
+  }
+  if (env.SKY_CODEX_AUTH === "api-key" && !env.SKY_CODEX_ACCOUNT)
+    return { mode: "api-key" };
+  if (env.SKY_CODEX_AUTH === "chatgpt") {
+    const account = CodexAccountName.safeParse(env.SKY_CODEX_ACCOUNT);
+    if (account.success) return { mode: "chatgpt", account: account.data };
+  }
+  throw new ConfigError("invalid SKY_CODEX_AUTH or SKY_CODEX_ACCOUNT");
+}
 
 export type Config = {
   /**
@@ -169,6 +189,7 @@ export type Config = {
   fxModel?: string;
   /** The fx provider, from `SKY_FX_PROVIDER`; set only on an fx run that names one. */
   fxProvider?: "google" | "gateway";
+  codexAuth?: CodexSelection;
   /** The Codex session's model, from `SKY_CODEX_MODEL`; set only on a Codex run that names one. */
   codexModel?: string;
   /** The Codex plugins the run turns on, from `SKY_CODEX_PLUGINS`; set only on a Codex run that names some. */
@@ -229,9 +250,19 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
         ...(env[credential] ? [] : [credential]),
       ]),
     ];
-    throw new ConfigError(`missing or invalid env: ${keys.join(", ")}`);
+    const hint =
+      env.SKY_RUNTIME === "codex" && !env.SKY_CODEX_AUTH
+        ? ". Select a ChatGPT account or direct API billing. AI_GATEWAY_API_KEY is for fx only."
+        : "";
+    throw new ConfigError(`missing or invalid env: ${keys.join(", ")}${hint}`);
   }
   const e = parsed.data;
+  if (
+    e.SKY_RUNTIME === "codex" &&
+    e.SKY_CODEX_MODEL &&
+    !/^gpt-[a-z0-9][a-z0-9._-]{0,194}$/.test(e.SKY_CODEX_MODEL)
+  )
+    throw new ConfigError("SKY_CODEX_MODEL requires a native GPT model ID");
   return {
     ...(e.SKY_RUNTIME === "fx" && {
       runtime: e.SKY_RUNTIME,
@@ -245,6 +276,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     }),
     ...(e.SKY_RUNTIME === "codex" && {
       runtime: e.SKY_RUNTIME,
+      codexAuth: codexSelection(env),
       ...(e.SKY_CODEX_MODEL && { codexModel: e.SKY_CODEX_MODEL }),
       ...(e.SKY_CODEX_PLUGINS.length > 0 && {
         codexPlugins: e.SKY_CODEX_PLUGINS,

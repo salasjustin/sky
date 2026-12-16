@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
 import {
   agents,
+  codexAccounts,
   type Db,
   environments,
   events,
@@ -24,7 +25,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import { limitedUntil, markLimited } from "./claude-credentials.js";
+import { createCodexAccountService } from "./codex-accounts.js";
 import type { Config } from "./config.js";
+import { codexAccountAad, seal } from "./crypto.js";
+import { KnownSecrets } from "./redact.js";
 import {
   crossRuntimePrompt,
   effectiveRuntime,
@@ -44,6 +48,7 @@ const DEFAULT_TOKEN = "default-subscription-opaque-1";
 const PERSONAL_TOKEN = "personal-subscription-opaque-2";
 const API_KEY = "anthropic-api-key-opaque-4";
 const GATEWAY_KEY = "gateway-key-opaque-5";
+const DIRECT_KEY = "direct-key-fixture";
 const CREDIT_LOW =
   "Claude Code returned an error result: Credit balance is too low";
 
@@ -133,6 +138,18 @@ const setGatewayKey = async (envId: string) =>
       )
     ).status,
   ).toBe(200);
+
+const selectOpenAI = async (envId: string) => {
+  await setSecret(envId, "SKY_CODEX_OPENAI_API_KEY", DIRECT_KEY);
+  const selected = await call(
+    "PUT",
+    `/v1/environments/${envId}/codex-account`,
+    {
+      account: "api-key",
+    },
+  );
+  expect(selected.status).toBe(200);
+};
 
 type Launched = { agent: { id: AgentId }; run: { id: RunId } };
 
@@ -394,17 +411,17 @@ test("a run that hits its limit with nothing left to retry on fails claude_unava
   expect(wire.sessions).toHaveLength(1);
 });
 
-test("a Codex run the AI Gateway refused fails codex_unavailable with the command back to Claude Code", async () => {
+test("a Codex run OpenAI refused fails codex_unavailable with the command back to Claude Code", async () => {
   const envId = readyEnv({ runtime: "codex" });
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const r = await launched(envId);
   await start(r, "thread-1");
   await fail(
     r,
-    "codex_unavailable: the AI Gateway is out of credit (Codex said: unexpected status 402 Payment Required)",
+    "codex_unavailable: OpenAI rejected the request (Codex said: unexpected status 402 Payment Required)",
   );
   const error = failureOf(r.run.id);
-  expect(error).toMatch(/^codex_unavailable: the AI Gateway is out of credit/);
+  expect(error).toMatch(/^codex_unavailable: OpenAI rejected the request/);
   expect(error).toContain(`sky env set-runtime ${envId} claude-code`);
   // a Codex failure never touches a Claude credential, nor retries on one
   expect(wire.sessions).toHaveLength(1);
@@ -412,7 +429,7 @@ test("a Codex run the AI Gateway refused fails codex_unavailable with the comman
 
 test("a Codex run's other failures keep their words", async () => {
   const envId = readyEnv({ runtime: "codex" });
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const r = await launched(envId);
   await start(r, "thread-1");
   await fail(r, "the turn failed");
@@ -421,7 +438,7 @@ test("a Codex run's other failures keep their words", async () => {
 
 test("a Codex run failing with Claude's usage-limit wording keeps it, limits no credential and starts no retry", async () => {
   const envId = readyEnv({ runtime: "codex", claudeCredential: "personal" });
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const r = await launched(envId);
   await start(r, "thread-1");
   const limit = fiveHourLimit();
@@ -444,6 +461,428 @@ test("the same usage-limit wording on a Claude run limits its credential", async
   expect(limitedUntil(db, "personal")).toEqual(new Date(limit.at));
 });
 
+test("Codex refuses an old gateway model before opening a session", async () => {
+  const envId = readyEnv({ runtime: "codex" });
+  await selectOpenAI(envId);
+  await setSecret(envId, "SKY_CODEX_MODEL", "vendor/model");
+  expect(await refused(envId)).toContain("native GPT model");
+  expect(wire.sessions).toHaveLength(0);
+});
+
+function deviceFixture() {
+  const codexBin = join(dir, "codex.cjs");
+  writeFileSync(
+    codexBin,
+    String.raw`#!/usr/bin/env node
+const fs = require("node:fs");
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+  const {id,method,params} = JSON.parse(line);
+  if (id == null) return;
+  if (method === "initialize") return send({id,result:{}});
+  if (method === "account/login/start" && params.type === "chatgptDeviceCode") {
+    const result = {type:params.type, loginId:"fixture", verificationUrl:"https://auth.openai.com/codex/device", userCode:"TEST-ONLY"};
+    const completed = {method:"account/login/completed",params:{loginId:"fixture",success:true}};
+    process.stdout.write(JSON.stringify({id,result})+"\n"+JSON.stringify(completed)+"\n");
+    return;
+  }
+  if (method === "account/rateLimits/read") {
+    if (fs.existsSync(__dirname+"/stall")) return;
+    if (fs.existsSync(__dirname+"/limits")) return send({id,result:JSON.parse(fs.readFileSync(__dirname+"/limits","utf8"))});
+    return send({id,result:fs.existsSync(__dirname+"/unknown") ? {} : {rateLimits:{primary:{usedPercent:10}}}});
+  }
+  if (method === "account/read") {
+    if (params.refreshToken && fs.existsSync(__dirname+"/hold") && !fs.existsSync(__dirname+"/release")) {
+      fs.writeFileSync(__dirname+"/started","");
+      const timer = setInterval(() => {
+        if (!fs.existsSync(__dirname+"/release")) return;
+        clearInterval(timer);
+        send({id,error:{code:-1,message:"revoked"}});
+      },10);
+      return;
+    }
+    const tokens = {account_id:"fixture-workspace", access_token:params.refreshToken?"fixture-renewed":"fixture-first", refresh_token:"private-refresh-fixture"};
+    fs.writeFileSync("auth.json", JSON.stringify({tokens}));
+    return send({id,result:{account:{type:"chatgpt",planType:"pro"}}});
+  }
+  send({id,result:{}});
+});
+`,
+    { mode: 0o700 },
+  );
+  return codexBin;
+}
+
+function accountService(deviceLoginTtlMs?: number) {
+  const config = testConfig({ codexBin: deviceFixture() });
+  return createCodexAccountService({
+    db,
+    config,
+    secrets: KnownSecrets.fromConfig(config),
+    log: (line) => logs.push(line),
+    ...(deviceLoginTtlMs ? { deviceLoginTtlMs } : {}),
+  });
+}
+
+test("an old renewal cannot revoke the replacement connection", async () => {
+  const service = accountService();
+  try {
+    connectFixture("team-a");
+    writeFileSync(join(dir, "hold"), "");
+    const rejection = expect(
+      service.issueForRun("team-a", { forceRefresh: true }),
+    ).rejects.toMatchObject({ code: "codex_account_missing" });
+    await vi.waitFor(
+      () => expect(existsSync(join(dir, "started"))).toBe(true),
+      { timeout: 3000 },
+    );
+    const login = service.startLogin("team-a");
+    await expect(service.startLogin("team-a")).rejects.toMatchObject({
+      httpStatus: 409,
+    });
+    const { loginId } = await login;
+    await vi.waitFor(
+      async () =>
+        expect((await service.pollLogin("team-a", loginId))?.status).toBe(
+          "connected",
+        ),
+      { timeout: 3000 },
+    );
+    writeFileSync(join(dir, "release"), "");
+    await rejection;
+    expect(service.get("team-a")?.status).toBe("connected");
+    expect((await service.issueForRun("team-a")).accessToken).toBe(
+      "fixture-first",
+    );
+    writeFileSync(join(dir, "unknown"), "");
+    expect(
+      await service.checkAccount("team-a", { refresh: true }),
+    ).toMatchObject({ usable: false, refreshed: true });
+  } finally {
+    writeFileSync(join(dir, "release"), "");
+    await service.close();
+  }
+});
+
+test("a live check shares a renewal and respects the last exhausted window", async () => {
+  const service = accountService();
+  try {
+    connectFixture("team-a");
+    const [renew, check] = await Promise.all([
+      service.issueForRun("team-a", { forceRefresh: true }),
+      service.checkAccount("team-a", { refresh: true }),
+    ]);
+    expect(renew.refreshed).toBe(true);
+    expect(check?.usable).toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    const setLimits = (primary: number, secondary: number) =>
+      writeFileSync(
+        join(dir, "limits"),
+        JSON.stringify({
+          rateLimits: {
+            primary: { usedPercent: 100, resetsAt: primary },
+            secondary: { usedPercent: 100, resetsAt: secondary },
+          },
+        }),
+      );
+    setLimits(now + 600, now + 3600);
+    await expect(
+      service.issueForRun("team-a", { forceRefresh: true }),
+    ).rejects.toMatchObject({ code: "codex_account_limited" });
+    expect(service.get("team-a")?.limitedUntil).toBe(
+      new Date((now + 3600) * 1000).toISOString(),
+    );
+    setLimits(now + 120, now + 300);
+    const shorter = await service.checkAccount("team-a", { refresh: true });
+    expect(shorter?.account.limitedUntil).toBe(
+      new Date((now + 3600) * 1000).toISOString(),
+    );
+    setLimits(now - 60, now - 10);
+    const stale = await service.checkAccount("team-a", {
+      refresh: true,
+      clearLimit: true,
+    });
+    expect(stale?.usable).toBe(false);
+    expect(
+      Date.parse(stale?.account.limitedUntil ?? ""),
+    ).toBeGreaterThanOrEqual((now + 900) * 1000);
+  } finally {
+    await service.close();
+  }
+});
+
+test("a stalled usage lookup does not prevent a successful renewal", async () => {
+  const service = accountService();
+  try {
+    connectFixture("team-a");
+    writeFileSync(join(dir, "stall"), "");
+    const [renewal, check] = await Promise.all([
+      service.issueForRun("team-a", { forceRefresh: true }),
+      service.checkAccount("team-a", { refresh: true }),
+    ]);
+    expect(renewal.refreshed).toBe(true);
+    expect(check).toMatchObject({ refreshed: true, usable: false });
+  } finally {
+    await service.close();
+  }
+}, 7000);
+
+test("an abandoned completed challenge is eventually forgotten", async () => {
+  const service = accountService(500);
+  try {
+    const { loginId } = await service.startLogin("team-a");
+    await vi.waitFor(
+      () => expect(service.get("team-a")?.status).toBe("connected"),
+      { timeout: 3000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    expect(await service.pollLogin("team-a", loginId)).toBeUndefined();
+  } finally {
+    await service.close();
+  }
+});
+
+test("a device sign-in can finish in the same batch as the challenge and renew privately", async () => {
+  buildApp({ codexBin: deviceFixture() });
+  const path = "/v1/codex-accounts/team-a";
+  const challenge = await call("POST", `${path}/login`);
+  expect(challenge.status).toBe(201);
+  expect(challenge.headers.get("cache-control")).toBe("no-store");
+  const { loginId } = (await challenge.json()) as { loginId: string };
+  const poll = `${path}/login/${loginId}/poll`;
+  try {
+    await vi.waitFor(
+      async () => {
+        const response = await call("POST", poll);
+        expect(await response.json()).toMatchObject({
+          status: "connected",
+          account: { name: "team-a", planType: "pro" },
+        });
+      },
+      { timeout: 3000 },
+    );
+    const check = await call("POST", `${path}/check`, { refresh: true });
+    expect(await check.json()).toMatchObject({ usable: true, refreshed: true });
+    const r = await launched(
+      readyEnv({ runtime: "codex", codexAccount: "team-a" }),
+    );
+    expect(await (await loginFor(r)).json()).toMatchObject({
+      accessToken: "fixture-renewed",
+    });
+    expect(logs.join(" ")).not.toMatch(
+      /TEST-ONLY|fixture-first|fixture-renewed|private-refresh-fixture/,
+    );
+  } finally {
+    await call("DELETE", path);
+  }
+});
+
+// Synthetic fixtures only. A valid, unexpired account needs no provider request.
+function connectFixture(name: string) {
+  const bundle = {
+    authJson: { tokens: { refresh_token: "private-refresh-fixture" } },
+    accessToken: "short-lived-fixture",
+    chatgptAccountId: "fixture-workspace",
+    accessTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+  };
+  db.insert(codexAccounts)
+    .values({
+      name,
+      chatgptAccountId: bundle.chatgptAccountId,
+      planType: "pro",
+      accessTokenExpiresAt: bundle.accessTokenExpiresAt,
+      ...seal(
+        testConfig().secretEncryptionKey,
+        JSON.stringify(bundle),
+        codexAccountAad(name),
+      ),
+    })
+    .run();
+}
+
+const loginFor = (r: Run, previous?: string) =>
+  app.request(`/internal/runs/${r.run.id}/codex-login`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${r.file.AGENT_TOKEN}`,
+      ...(previous && { "x-sky-previous-fingerprint": previous }),
+    },
+  });
+
+test("a billing switch waits for active work to finish", async () => {
+  connectFixture("team-a");
+  connectFixture("team-b");
+  const envId = readyEnv({ runtime: "codex", codexAccount: "team-a" });
+  const path = `/v1/environments/${envId}/codex-account`;
+  const change = (account: string | null) => call("PUT", path, { account });
+  const first = await launched(envId);
+  expect((await change("team-b")).status).toBe(409);
+  expect((await change("team-a")).status).toBe(200);
+  expect(await (await loginFor(first)).json()).toMatchObject({
+    accountName: "team-a",
+  });
+  await start(first);
+  expect((await change(null)).status).toBe(409);
+  await finish(first, "done");
+  expect((await change("team-b")).status).toBe(200);
+  const next = await launched(envId, first.agent.id);
+  expect(await (await loginFor(next)).json()).toMatchObject({
+    accountName: "team-b",
+    resumeAllowed: false,
+  });
+});
+
+test("a subscription stays bound to its run, resumes the same account and stops on disconnect", async () => {
+  connectFixture("team-a");
+  const envId = readyEnv({ runtime: "codex", codexAccount: "team-a" });
+  const first = await launched(envId);
+  expect(first.file.SKY_CODEX_ACCOUNT).toBe("team-a");
+  expect(JSON.stringify(first.file)).not.toContain("short-lived-fixture");
+  const response = await loginFor(first);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.json()).toEqual({
+    type: "chatgptAuthTokens",
+    accountName: "team-a",
+    chatgptAccountId: "fixture-workspace",
+    accessToken: "short-lived-fixture",
+    chatgptPlanType: "pro",
+    tokenFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+    resumeAllowed: false,
+  });
+  await start(first);
+  expect((await loginFor(first)).status).toBe(403);
+  await finish(first, "done");
+  expect((await loginFor(first, "0".repeat(64))).status).toBe(403);
+  const next = await launched(envId, first.agent.id);
+  expect(await (await loginFor(next)).json()).toMatchObject({
+    resumeAllowed: true,
+  });
+  expect((await call("DELETE", "/v1/codex-accounts/team-a")).status).toBe(200);
+  expect((await loginFor(next)).status).toBe(403);
+  expect(logs.join(" ")).not.toMatch(
+    /short-lived-fixture|private-refresh-fixture/,
+  );
+});
+
+test.each([false, true])(
+  "subscription reset applies only to the original connection (replaced %s)",
+  async (replaced) => {
+    connectFixture("team-a");
+    const r = await launched(
+      readyEnv({ runtime: "codex", codexAccount: "team-a" }),
+    );
+    await start(r);
+    if (replaced)
+      db.update(codexAccounts)
+        .set({ connectedAt: new Date(Date.now() + 1000).toISOString() })
+        .run();
+    const reset = new Date(Date.now() + 3600000).toISOString();
+    await fail(
+      r,
+      `codex_unavailable: ChatGPT account reached its usage limit, resets at ${reset}`,
+    );
+    expect(db.select().from(codexAccounts).get()?.limitedUntil).toBe(
+      replaced ? null : reset,
+    );
+  },
+);
+
+test("a startup key stays available when the run selects Codex", async () => {
+  const envId = readyEnv();
+  await selectOpenAI(envId);
+  const r = await launched(envId, undefined, "go", { SKY_RUNTIME: "codex" });
+  const remove = () =>
+    call(
+      "DELETE",
+      `/v1/environments/${envId}/secrets/SKY_CODEX_OPENAI_API_KEY`,
+    );
+  const replacement = await call(
+    "PUT",
+    `/v1/environments/${envId}/secrets/SKY_CODEX_OPENAI_API_KEY`,
+    { value: "replacement-fixture" },
+  );
+  expect(replacement.status).toBe(409);
+  expect((await remove()).status).toBe(409);
+  expect(await (await loginFor(r)).json()).toEqual({
+    type: "apiKey",
+    apiKey: DIRECT_KEY,
+  });
+  await start(r);
+  await finish(r, "done");
+  expect((await remove()).ok).toBe(true);
+});
+
+test("a reconnected subscription starts fresh with the last available summary", async () => {
+  connectFixture("team-a");
+  const envId = readyEnv({ runtime: "codex", codexAccount: "team-a" });
+  const first = await launched(envId);
+  await start(first, "earlier-session");
+  await finish(first, "Finished the first section.");
+  db.update(codexAccounts).set({ connectedAt: new Date().toISOString() }).run();
+  const next = await launched(envId, first.agent.id, "continue");
+  expect(next.session?.env).not.toHaveProperty("SESSION_ID");
+  expect(next.prompt).toContain("Finished the first section.");
+  expect(next.prompt).toContain("continue");
+  expect(await (await loginFor(next)).json()).toMatchObject({
+    resumeAllowed: false,
+  });
+});
+
+test("an API key cannot change while a Codex run is starting", async () => {
+  const envId = readyEnv({ runtime: "codex" });
+  await selectOpenAI(envId);
+  const r = await launched(envId);
+  const replace = () =>
+    call("PUT", `/v1/environments/${envId}/secrets/SKY_CODEX_OPENAI_API_KEY`, {
+      value: "replacement-fixture",
+    });
+  expect((await replace()).status).toBe(409);
+  expect(await (await loginFor(r)).json()).toEqual({
+    type: "apiKey",
+    apiKey: DIRECT_KEY,
+  });
+  await start(r);
+  await finish(r, "done");
+  expect((await replace()).status).toBe(200);
+});
+
+test("explicit key billing is only available during startup and never for renewal", async () => {
+  const envId = readyEnv({ runtime: "codex" });
+  await selectOpenAI(envId);
+  const r = await launched(envId);
+  expect((await loginFor(r, "0".repeat(64))).status).toBe(403);
+  expect(await (await loginFor(r)).json()).toEqual({
+    type: "apiKey",
+    apiKey: DIRECT_KEY,
+  });
+  await start(r);
+  expect((await loginFor(r)).status).toBe(403);
+  expect(logs.join(" ")).not.toContain(DIRECT_KEY);
+});
+
+test("an unavailable subscription cannot fall back to a stored API key or gateway", async () => {
+  const envId = readyEnv({ runtime: "codex", codexAccount: "disconnected" });
+  await setGatewayKey(envId);
+  await setSecret(envId, "SKY_CODEX_OPENAI_API_KEY", DIRECT_KEY);
+  expect(await refused(envId)).toMatch(/^codex_unavailable: /);
+  expect(wire.sessions).toHaveLength(0);
+  expect(db.select().from(runs).all()).toHaveLength(1);
+});
+
+test("an admin can check accounts without caching the list or logging a login id", async () => {
+  const accounts = await call("GET", "/v1/codex-accounts");
+  expect(accounts.status).toBe(200);
+  expect(accounts.headers.get("cache-control")).toBe("no-store");
+  expect(await accounts.json()).toEqual({ data: [] });
+  const poll = await call(
+    "POST",
+    "/v1/codex-accounts/work/login/private-id/poll",
+  );
+  expect(poll.status).toBe(404);
+  expect(logs.join("\n")).not.toContain("private-id");
+});
+
 // --- Codex launches -------------------------------------------------------------------------------
 
 test("a Codex launch with every subscription limited and the fallback off never resolves a Claude credential", async () => {
@@ -456,9 +895,14 @@ test("a Codex launch with every subscription limited and the fallback off never 
     markLimited(db, name, new Date(Date.now() + 3_600_000));
   }
   await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const r = await launched(envId);
   expect(r.file.SKY_RUNTIME).toBe("codex");
-  expect(r.file.AI_GATEWAY_API_KEY).toBe(GATEWAY_KEY);
+  expect(r.file.SKY_CODEX_AUTH).toBe("api-key");
+  expect(r.file).not.toHaveProperty("AI_GATEWAY_API_KEY");
+  expect(r.file).not.toHaveProperty("SKY_CODEX_OPENAI_API_KEY");
+  expect(JSON.stringify(r.file)).not.toContain(DIRECT_KEY);
+  expect(JSON.stringify(r.file)).not.toContain(GATEWAY_KEY);
   expect(r.file).not.toHaveProperty("SKY_CLAUDE_AUTH");
   expect(r.file).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
   expect(r.file).not.toHaveProperty("SKY_CLAUDE_API_KEY");
@@ -474,7 +918,7 @@ test("a Codex launch with every subscription limited and the fallback off never 
 
 test("the SKY_RUNTIME secret still picks Codex for an environment with no stored runtime", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   expect(
     (
       await call("PUT", `/v1/environments/${envId}/secrets/SKY_RUNTIME`, {
@@ -504,7 +948,7 @@ test("the stored runtime goes to the runner over the SKY_RUNTIME secret", async 
 
 test("a Codex launch on a sprite without Codex installs it before the runner starts", async () => {
   const envId = readyEnv({ runtime: "codex" });
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const base = wire.exec;
   const ensures: string[] = [];
   wire.exec = (argv, sprite) => {
@@ -528,7 +972,7 @@ test("a Codex launch on a sprite without Codex installs it before the runner sta
 
 test("a Codex launch whose install fails fails the run naming why, before any runner", async () => {
   const envId = readyEnv({ runtime: "codex" });
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const base = wire.exec;
   wire.exec = (argv, sprite) =>
     argv[0] === "sh" && argv[2]?.includes("npm install")
@@ -544,7 +988,7 @@ test("a Codex launch whose install fails fails the run naming why, before any ru
 
 test("a Codex install exec that fails for the sprite's sake is not codex_unavailable: the run fails launch_failed and the gone sprite fails the environment", async () => {
   const envId = readyEnv({ runtime: "codex" });
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const base = wire.exec;
   wire.exec = (argv, sprite) => {
     if (argv[0] === "sh" && argv[2]?.includes("npm install")) {
@@ -566,11 +1010,11 @@ test("a Codex install exec that fails for the sprite's sake is not codex_unavail
   expect(wire.sessions).toHaveLength(0);
 });
 
-test("a Codex launch in an environment with no gateway key fails at once, saying how to fix it", async () => {
+test("a Codex launch with no direct account fails at once, saying how to fix it", async () => {
   const envId = readyEnv({ runtime: "codex" });
   const error = await refused(envId);
   expect(error).toMatch(/^codex_unavailable: /);
-  expect(error).toContain("AI_GATEWAY_API_KEY");
+  expect(error).toContain(`sky env set-codex ${envId}`);
   expect(error).toContain(`sky env set-runtime ${envId} claude-code`);
   expect(wire.calls).toEqual([]);
 });
@@ -621,7 +1065,7 @@ test("an fx launch in an environment with no gateway key fails at once, saying h
 
 // --- set-runtime ---------------------------------------------------------------------------------
 
-test("switching to Codex is refused while the environment has no AI_GATEWAY_API_KEY", async () => {
+test("Codex rejects a gateway key and never opts in to direct billing by key presence", async () => {
   const envId = readyEnv();
   const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
     runtime: "codex",
@@ -630,19 +1074,68 @@ test("switching to Codex is refused while the environment has no AI_GATEWAY_API_
   const body = (await res.json()) as {
     error: { code: string; message: string };
   };
-  expect(body.error.code).toBe("gateway_key_missing");
-  expect(body.error.message).toContain(
-    `sky secret set ${envId} AI_GATEWAY_API_KEY`,
-  );
+  expect(body.error.code).toBe("codex_auth_missing");
+  expect(body.error.message).toContain(`sky env set-codex ${envId}`);
+  await setGatewayKey(envId);
+  await setSecret(envId, "SKY_CODEX_OPENAI_API_KEY", DIRECT_KEY);
+  const blocked = await call("PUT", `/v1/environments/${envId}/runtime`, {
+    runtime: "codex",
+  });
+  expect(blocked.status).toBe(409);
+  expect(await blocked.json()).toMatchObject({
+    error: { code: "codex_gateway_unsupported" },
+  });
   expect(
     db.select().from(environments).where(eq(environments.id, envId)).get()
       ?.runtime,
   ).toBeNull();
 });
 
+test("a project key and a gateway key cannot select Codex API billing", async () => {
+  const envId = readyEnv({ runtime: "fx" });
+  await setGatewayKey(envId);
+  await setSecret(envId, "OPENAI_API_KEY", "project-only-fixture");
+  const path = `/v1/environments/${envId}/codex-account`;
+  const response = await call("PUT", path, { account: "api-key" });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({
+    error: { code: "codex_api_key_missing" },
+  });
+  const current = await call("GET", `/v1/environments/${envId}`);
+  expect(await current.json()).toMatchObject({
+    runtime: "fx",
+    codexAccount: null,
+  });
+  expect(wire.sessions).toHaveLength(0);
+});
+
+test("a failed account change keeps the selection until explicitly cleared", async () => {
+  const envId = readyEnv({ runtime: "codex" });
+  await selectOpenAI(envId);
+  const path = `/v1/environments/${envId}/codex-account`;
+  const missing = await call("PUT", path, { account: "not-connected" });
+  expect(missing.status).toBe(404);
+  expect(await missing.json()).toMatchObject({
+    error: { code: "unknown_codex_account" },
+  });
+  const current = await call("GET", `/v1/environments/${envId}`);
+  expect(await current.json()).toMatchObject({
+    runtime: "codex",
+    codexAccount: "api-key",
+  });
+  const cleared = await call("PUT", path, { account: null });
+  expect(cleared.status).toBe(200);
+  expect(await cleared.json()).toMatchObject({
+    runtime: "codex",
+    codexAccount: null,
+  });
+  expect(await refused(envId)).toContain("sky env set-codex");
+  expect(wire.sessions).toHaveLength(0);
+});
+
 test("switching to Codex installs it on the live sprite, stores the runtime and shows it", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const before = wire.calls.length;
   const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
     runtime: "codex",
@@ -670,7 +1163,7 @@ test("switching back to Claude Code needs no gateway key and no sprite work", as
 
 test("a switch that can't install Codex leaves the runtime as it was", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   wire.exec = () => ({ exitCode: 1, stderr: "npm ERR! disk full\n" });
   const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
     runtime: "codex",
@@ -830,7 +1323,7 @@ test("an unknown runtime is a 400", async () => {
   expect(res.status).toBe(400);
 });
 
-test("a key scoped to an environment cannot switch its runtime", async () => {
+test("a runs key cannot change the runtime, list accounts or select billing", async () => {
   const envId = readyEnv();
   await setGatewayKey(envId);
   const minted = await call("POST", "/v1/keys", {
@@ -849,6 +1342,21 @@ test("a key scoped to an environment cannot switch its runtime", async () => {
     body: JSON.stringify({ runtime: "codex" }),
   });
   expect(res.status).toBe(403);
+  const headers = {
+    Authorization: `Bearer ${secret}`,
+    "Content-Type": "application/json",
+  };
+  const accounts = await app.request("/v1/codex-accounts", { headers });
+  expect(accounts.status).toBe(403);
+  const selection = await app.request(
+    `/v1/environments/${envId}/codex-account`,
+    {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ account: "api-key" }),
+    },
+  );
+  expect(selection.status).toBe(403);
   expect(
     db.select().from(environments).where(eq(environments.id, envId)).get()
       ?.runtime,
@@ -864,7 +1372,7 @@ test("switching an unknown environment is a 404", async () => {
 
 test("switching to Codex on an environment still provisioning stores it with no sprite work", async () => {
   const envId = readyEnv({ status: "provisioning", checkpointId: null });
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const before = wire.calls.length;
   const res = await call("PUT", `/v1/environments/${envId}/runtime`, {
     runtime: "codex",
@@ -882,7 +1390,7 @@ test("switching to Codex on an environment still provisioning stores it with no 
 
 test("a follow-up after a switch starts a fresh session on the agent's branch, told what came before", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const first = await launched(envId, undefined, "build the thing");
   await start(first, "claude-session");
   await finish(first, "Built half the thing; the API routes are in.");
@@ -945,7 +1453,7 @@ async function unrecordedSession(envId: EnvironmentId, summary = "done") {
   await start(first, "old-session");
   await finish(first, summary);
   db.update(agents)
-    .set({ sessionRuntime: null })
+    .set({ sessionRuntime: null, sessionCodexAuth: null })
     .where(eq(agents.id, first.agent.id))
     .run();
   return first.agent.id;
@@ -977,7 +1485,7 @@ test("with no runtime stored or set, an unrecorded session is resumed, as before
 
 test("an unrecorded session in an environment switched to Codex ran on Claude Code: a fresh session, told so", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const agentId = await unrecordedSession(envId, "Did the first half.");
   storeRuntime(envId, "codex");
   const next = await launched(envId, agentId, "more");
@@ -994,20 +1502,21 @@ test("an unrecorded session in an environment switched to Codex ran on Claude Co
   );
 });
 
-test("an unrecorded session from a SKY_RUNTIME=codex environment that now stores Codex is resumed", async () => {
+test("a legacy gateway session starts fresh on direct Codex", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   await setRuntimeSecret(envId);
   const agentId = await unrecordedSession(envId);
   storeRuntime(envId, "codex");
   const next = await launched(envId, agentId, "more");
-  expect(next.session?.env.SESSION_ID).toBe("old-session");
-  expect(next.prompt).toBe("more");
+  expect(next.session?.env).not.toHaveProperty("SESSION_ID");
+  expect(next.prompt).toContain("Vercel AI Gateway (legacy)");
+  expect(next.prompt.endsWith("more")).toBe(true);
 });
 
 test("an unrecorded session from a SKY_RUNTIME=codex environment switched to Claude Code ran on Codex: a fresh session, told so", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   await setRuntimeSecret(envId);
   const agentId = await unrecordedSession(envId, "Did the first half.");
   storeRuntime(envId, "claude-code");
@@ -1029,7 +1538,7 @@ test("an unrecorded session from a SKY_RUNTIME=codex environment switched to Cla
 
 test("a run's SKY_RUNTIME envVar picks Codex for an environment with no stored runtime", async () => {
   const envId = readyEnv();
-  await setGatewayKey(envId);
+  await selectOpenAI(envId);
   const r = await launched(envId, undefined, "go", { SKY_RUNTIME: "codex" });
   expect(r.file.SKY_RUNTIME).toBe("codex");
   expect(r.file).not.toHaveProperty("SKY_CLAUDE_AUTH");
