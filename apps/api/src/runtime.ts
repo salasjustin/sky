@@ -86,7 +86,7 @@ export function codexAuthLabel(auth: string): string {
 
 /**
  * The prompt of a Codex follow-up whose agent's previous Codex thread used a different provider or
- * account: starts a fresh thread on the agent's branch with the previous run's summary.
+ * account: starts a fresh thread on the agent's branch with the latest available summary.
  */
 export function crossCodexAuthPrompt(input: {
   prompt: string;
@@ -97,9 +97,9 @@ export function crossCodexAuthPrompt(input: {
 }): string {
   const summary = input.summary?.trim()
     ? input.summary.trim()
-    : "(the last run recorded no summary)";
+    : "(no summary is available)";
   return [
-    `Note from Sky: this agent's earlier Codex thread ran under ${codexAuthLabel(input.from)}, and this environment now uses ${codexAuthLabel(input.to)}, so that thread can't be resumed and this is a fresh one. The branch \`${input.branch}\` you are on holds the earlier work's commits; read its log and diff for what is done. The last run's summary:`,
+    `Note from Sky: this agent's earlier Codex thread ran under ${codexAuthLabel(input.from)}, and this environment now uses ${codexAuthLabel(input.to)}, so that thread can't be resumed and this is a fresh one. The branch \`${input.branch}\` you are on holds the earlier work's commits; read its log and diff for what is done. Most recent available summary:`,
     "",
     summary,
     "",
