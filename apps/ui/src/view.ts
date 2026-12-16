@@ -4,6 +4,7 @@ import {
   type Option,
   optionsFor,
   POOL,
+  type ProviderMark,
   pinnedOf,
   poolUsesKeys,
   providerFor,
@@ -426,20 +427,38 @@ export type BuildingPanel = {
   checkedAt: number | null;
 };
 
-/** A provider's mark: its own file, in its own colours, named for a screen reader. */
+/** A provider's image or its inline, current-colour Vercel triangle, named for a screen reader. */
 const logo = (
-  mark: { src: string; name: string },
+  mark: ProviderMark,
   size: number,
   cls = "lg",
   decorative = false,
-) =>
-  h("img", {
+) => {
+  if ("inline" in mark) {
+    const el = document.createElementNS(SVG, "svg");
+    el.setAttribute("viewBox", "0 0 256 222");
+    el.setAttribute("class", cls);
+    el.setAttribute("width", String(size));
+    el.setAttribute("height", String(size));
+    if (decorative) el.setAttribute("aria-hidden", "true");
+    else {
+      el.setAttribute("role", "img");
+      el.setAttribute("aria-label", mark.name);
+    }
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", "M128 0 256 222H0Z");
+    path.setAttribute("fill", "currentColor");
+    el.append(path);
+    return el;
+  }
+  return h("img", {
     class: cls,
     src: mark.src,
     alt: decorative ? "" : mark.name,
     width: String(size),
     height: String(size),
   });
+};
 
 /** An account's line under an environment name: its mark, its name, and a clock when it is limited. */
 function accountLine(c: Credential, now: number, cls = "sub") {

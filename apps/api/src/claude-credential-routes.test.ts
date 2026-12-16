@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
-import { claudeWeights, type Db, environments, migrate, openDb } from "@sky/db";
+import {
+  claudeWeights,
+  credentialRenewals,
+  type Db,
+  environments,
+  migrate,
+  openDb,
+} from "@sky/db";
 import { CreatedApiKey, type EnvironmentId } from "@sky/shared";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -388,8 +395,13 @@ test("the pool spends credentials by headroom until exhaustFirst is set, and the
 type Listed = {
   name: string;
   provider?: string;
+  kind?: string;
   renewalDay?: number | null;
   environments?: { id: string; name: string }[];
+  usage?: unknown;
+  limitedUntil?: string | null;
+  outOfCredit?: boolean;
+  poolEnvironments?: { id: string; name: string }[];
   weight: number | null;
   position: number | null;
   weightChangedAt: string | null;
@@ -513,6 +525,48 @@ const readyEnv = (over: Partial<typeof environments.$inferInsert> = {}) => {
 const putSecret = (envId: string, name: string, value = "opaque-google") =>
   call(admin, "PUT", `/v1/environments/${envId}/secrets/${name}`, { value });
 
+test("the gateway is one row with exactly its Codex and fx secret holders", async () => {
+  expect((await listed()).some((c) => c.name === "ai-gateway")).toBe(false);
+  const first = readyEnv({ name: "codex-one", runtime: "codex" });
+  const second = readyEnv({ name: "fx-two", runtime: "fx" });
+  readyEnv({ name: "codex-without-key", runtime: "codex" });
+  const claude = readyEnv({ name: "claude-with-key", runtime: "claude-code" });
+  expect((await putSecret(first, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  expect((await putSecret(first, "SKY_RUNTIME", "claude-code")).status).toBe(
+    200,
+  );
+  expect((await putSecret(second, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  expect((await putSecret(claude, "AI_GATEWAY_API_KEY")).status).toBe(200);
+  db.insert(credentialRenewals)
+    .values({
+      credential: "ai-gateway",
+      day: 17,
+      updatedAt: new Date().toISOString(),
+    })
+    .run();
+  const summary = (await (
+    await call(admin, "GET", "/v1/claude-credentials")
+  ).json()) as { data: Listed[]; exhaustFirst: boolean };
+  console.info(`credential summary: ${JSON.stringify(summary)}`);
+  const gateways = summary.data.filter((c) => c.name === "ai-gateway");
+  expect(gateways).toHaveLength(1);
+  const gateway = gateways[0];
+  expect(gateway).toMatchObject({
+    kind: "api-key",
+    provider: "gateway",
+    environments: [
+      { id: first, name: "codex-one" },
+      { id: second, name: "fx-two" },
+    ],
+    usage: null,
+    limitedUntil: null,
+    outOfCredit: false,
+    renewalDay: null,
+    poolEnvironments: [],
+    weight: null,
+  });
+});
+
 test("the Google account and the Gemini key are rows once an environment holds their secret, with the environments using them", async () => {
   const none = await listed();
   expect(none.map((c) => c.name)).toEqual(ALL);
@@ -596,6 +650,33 @@ test("the Google rows take the order and weights like any other, and an order th
   });
   expect(put.status).toBe(200);
   expect(positions(await listed()).google).toBe(1);
+});
+
+test("the gateway takes an order and a stored weight like every other key", async () => {
+  const kru = readyEnv({ name: "codex-weight", runtime: "codex" });
+  await putSecret(kru, "AI_GATEWAY_API_KEY");
+  const order = ["ai-gateway", ...ALL];
+  const ranked = await putOrder(order);
+  expect(ranked.status).toBe(200);
+  expect(await ranked.json()).toEqual({ order });
+  expect((await listed()).find((c) => c.name === "ai-gateway")).toMatchObject({
+    weight: 100,
+    position: 1,
+    weightChangedAt: expect.any(String),
+  });
+  const weighted = await call(
+    admin,
+    "PUT",
+    "/v1/claude-credentials/ai-gateway/weight",
+    { weight: 7 },
+  );
+  expect(weighted.status).toBe(200);
+  expect(await weighted.json()).toEqual({
+    name: "ai-gateway",
+    weight: 7,
+    wasSet: true,
+  });
+  expect((await listed()).find((c) => c.name === "ai-gateway")?.weight).toBe(7);
 });
 
 test("an environment with no credential set is listed under the default row, and one pinned elsewhere under its own", async () => {
@@ -693,6 +774,50 @@ test("a variable named google can't be a subscription token, while an API key ma
       },
     },
   });
+});
+
+test("the gateway alone refuses renewal days, while Google rows still set and clear", async () => {
+  const codex = readyEnv({ name: "codex-renewal", runtime: "codex" });
+  await putSecret(codex, "AI_GATEWAY_API_KEY");
+  db.insert(credentialRenewals)
+    .values({
+      credential: "ai-gateway",
+      day: 17,
+      updatedAt: new Date().toISOString(),
+    })
+    .run();
+  for (const method of ["PUT", "DELETE"] as const) {
+    const refused = await call(
+      admin,
+      method,
+      "/v1/claude-credentials/ai-gateway/renewal",
+      method === "PUT" ? { day: 17 } : undefined,
+    );
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({
+      error: {
+        code: "invalid_renewal",
+        message: expect.stringContaining(
+          "a gateway key has no renewal day to set",
+        ),
+      },
+    });
+  }
+  expect(db.select().from(credentialRenewals).all()).toEqual([
+    { credential: "ai-gateway", day: 17, updatedAt: expect.any(String) },
+  ]);
+  const agy = readyEnv({ name: "agy-renewal", runtime: "agy" });
+  await putSecret(agy, "AGY_OAUTH_TOKEN");
+  await putSecret(agy, "GEMINI_API_KEY");
+  for (const name of ["google", "gemini-api-key"]) {
+    const path = `/v1/claude-credentials/${name}/renewal`;
+    expect((await call(admin, "PUT", path, { day: 17 })).status).toBe(200);
+    expect((await listed()).find((c) => c.name === name)?.renewalDay).toBe(17);
+    expect((await call(admin, "DELETE", path)).status).toBe(200);
+    expect(
+      (await listed()).find((c) => c.name === name)?.renewalDay,
+    ).toBeNull();
+  }
 });
 
 test("a renewal day is stored per credential, listed, replaced and cleared; admin only", async () => {

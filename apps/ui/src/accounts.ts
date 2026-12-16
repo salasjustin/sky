@@ -6,6 +6,10 @@ import {
   providerOf,
 } from "./subscriptions.js";
 
+export type ProviderMark =
+  | { src: string; name: string }
+  | { inline: "vercel"; name: string };
+
 /** What an environment's `claudeCredential` holds for the pool, and for the default subscription (stored as null, written as `default`). */
 export const POOL = "pool";
 export const DEFAULT = "default";
@@ -31,10 +35,12 @@ export function runtimeMark(
   return null;
 }
 
-export const markOf = (provider: Provider) =>
+export const markOf = (provider: Provider): ProviderMark =>
   provider === "gemini"
     ? { src: "/ui/gemini.svg", name: "Gemini" }
-    : { src: "/ui/claude.svg", name: "Claude" };
+    : provider === "gateway"
+      ? { inline: "vercel", name: "Vercel" }
+      : { src: "/ui/claude.svg", name: "Claude" };
 
 /** The credential an environment names for its runs: null is the default subscription, which is what a Claude environment with none set uses. */
 export const assignedOf = (env: Pick<EnvironmentRow, "claudeCredential">) =>

@@ -677,6 +677,13 @@ test("env show says which credential an environment uses once it isn't the defau
   );
 });
 
+test("env set-claude refuses the gateway because its key belongs to the environment", async () => {
+  const r = await runCli(["env", "set-claude", "web", "ai-gateway"]);
+  expect(r.code).toBe(2);
+  expect(r.stderr).toContain("environment's own AI_GATEWAY_API_KEY secret");
+  expect(r.stderr).toContain("not a Claude credential");
+});
+
 test("env set-claude pool sets the pool, with --pool its subscriptions in order", async () => {
   const bodies: unknown[] = [];
   server.use(

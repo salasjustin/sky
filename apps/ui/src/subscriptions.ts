@@ -1,7 +1,7 @@
 export type Window = { utilization: number; resetsAt: string | null };
 
-/** Whose runs an account serves: Claude Code's, or agy's. */
-export type Provider = "claude" | "gemini";
+/** Whose runs an account serves: Claude Code's, agy's, or Codex's and fx's. */
+export type Provider = "claude" | "gemini" | "gateway";
 
 export type Credential = {
   name: string;
@@ -16,7 +16,10 @@ export type Credential = {
   position?: number | null;
   /** The day of the month it renews on; null or absent when none is on file. */
   renewalDay?: number | null;
-  /** The environments assigned this account. */
+  /**
+   * Environments assigned to a server-held row, or able to use an environment-held row: Codex and fx
+   * holders for the gateway, agy holders for the Google rows.
+   */
   environments?: { id: string; name: string }[];
   usage: {
     fiveHour: Window | null;
@@ -34,11 +37,13 @@ export const providerOf = (c: Pick<Credential, "provider">): Provider =>
 /** The credential the Google account is listed under, and the Gemini API key. */
 const GOOGLE = "google";
 const GEMINI_KEY = "gemini-api-key";
+const GATEWAY = "ai-gateway";
 
-/** "default (hi@)" is shown as it is; an API key reads "API key" or "API key work". */
+/** "default (hi@)" is shown as it is; environment-held rows have their own names, and other API keys read "API key" or "API key work". */
 export function displayName(c: Pick<Credential, "name" | "kind">) {
   if (c.name === GOOGLE) return "Google account";
   if (c.name === GEMINI_KEY) return "Gemini API key";
+  if (c.name === GATEWAY) return "Vercel AI Gateway";
   if (c.kind !== "api-key") return c.name;
   const named = /^api-key:(.+)$/.exec(c.name)?.[1];
   return named ? `API key ${named}` : "API key";
@@ -52,6 +57,7 @@ export const accountName = (c: Pick<Credential, "name" | "kind" | "email">) =>
 export function rowName(c: Pick<Credential, "name" | "kind" | "email">) {
   if (c.kind !== "api-key" || c.email) return accountName(c);
   if (c.name === GEMINI_KEY) return "Gemini";
+  if (c.name === GATEWAY) return "Vercel AI Gateway";
   return /^api-key:(.+)$/.exec(c.name)?.[1] ?? "Default";
 }
 

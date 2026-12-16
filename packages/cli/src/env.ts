@@ -5,6 +5,7 @@ import {
   ClaudeSubscriptionName,
   CodexEnvironmentAuth,
   describeUnpublished,
+  GATEWAY_CREDENTIAL,
   RebuildCheckSource,
   Runtime,
   UnpublishedAgent,
@@ -386,6 +387,12 @@ export const env: AgentCommand = {
       if (ref === undefined || credential === undefined || extra.length > 0) {
         throw new UsageError(
           "env set-claude takes <env> <name|api-key|api-key:<name>|pool|default> [--pool=<names>] [--fallback=api-key|none]",
+          true,
+        );
+      }
+      if (credential === GATEWAY_CREDENTIAL) {
+        throw new UsageError(
+          "ai-gateway is the environment's own AI_GATEWAY_API_KEY secret, not a Claude credential; set it with sky secret set <env> AI_GATEWAY_API_KEY",
           true,
         );
       }

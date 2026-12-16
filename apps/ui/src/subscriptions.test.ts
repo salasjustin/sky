@@ -73,6 +73,9 @@ test("an API key reads as API key, or API key with its name; the Google rows hav
   expect(displayName(key("gemini-api-key", { provider: "gemini" }))).toBe(
     "Gemini API key",
   );
+  expect(displayName(key("ai-gateway", { provider: "gateway" }))).toBe(
+    "Vercel AI Gateway",
+  );
 });
 
 test("a credential is shown by its account's email, and by its name while the email is unknown", () => {
@@ -90,6 +93,9 @@ test("a row's name never says API key twice: its tag already does", () => {
   expect(rowName(key("api-key"))).toBe("Default");
   expect(rowName(key("api-key:backup"))).toBe("backup");
   expect(rowName(key("gemini-api-key"))).toBe("Gemini");
+  expect(rowName(key("ai-gateway", { provider: "gateway" }))).toBe(
+    "Vercel AI Gateway",
+  );
   expect(rowName(key("api-key", { email: "hi@justinsalas.dev" }))).toBe(
     "hi@justinsalas.dev",
   );

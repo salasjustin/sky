@@ -53,6 +53,7 @@ export const CredentialsChangeReason = z.enum([
   "limit",
   "credit",
   "email",
+  "secret",
 ]);
 export type CredentialsChangeReason = z.infer<typeof CredentialsChangeReason>;
 

@@ -161,12 +161,14 @@ const help = (io: Io) => `Usage:
       <weight=N|-> <renews=<day>|->" per credential, in the order Sky uses
       them: its place (unranked for an API key no order has ranked), its
       limit or, for an API key (api-key, or api-key:<name> for a named one),
-      whether it is marked out of credit, its environments (the ones pinned
-      to it), its last-seen usage, the pool environments that may use it, its
+      whether it is marked out of credit, its environments (those assigned to
+      a server-held row, or that can use an environment-held row: Codex and fx
+      holders for the gateway, agy holders for Google), its last-seen usage,
+      the pool environments that may use it, its
       weight and the day of the month it renews on. The Google account
-      (google) and the Gemini key (gemini-api-key) are listed once an
-      environment holds their secret. Values are never printed. Needs the
-      admin key.
+      (google), the Gemini key (gemini-api-key) and the Vercel AI Gateway
+      (ai-gateway) are listed once an environment holds their secret. Values
+      are never printed. Needs the admin key.
   sky claude-credentials order <name>... [options]
       Rank credentials, top first, each once, by the name the list prints.
       The ones named take the top places in that order; any left out keep

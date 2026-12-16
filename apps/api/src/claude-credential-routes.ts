@@ -11,7 +11,9 @@ import {
   type ClaudeRenewalSet,
   ClaudeWeightInput,
   type ClaudeWeightSet,
+  GATEWAY_CREDENTIAL,
   GOOGLE_CREDENTIAL,
+  isEnvironmentHeldCredential,
   isGeminiCredential,
   isKeyCredential,
   POOL_CREDENTIAL,
@@ -28,6 +30,8 @@ import {
   completeOrder,
   credentialNameOf,
   DEFAULT_WEIGHT,
+  gatewayCredentials,
+  gatewayHolders,
   geminiCredentials,
   geminiHolders,
   heldCredentials,
@@ -69,7 +73,10 @@ const validOrder = factory.createMiddleware(async (c, next) => {
   const { order } = ((await c.req.json()) ?? {}) as { order?: unknown };
   const problem =
     Array.isArray(order) && order.every((name) => typeof name === "string")
-      ? orderProblem(c.var.config, order, geminiCredentials(c.var.db))
+      ? orderProblem(c.var.config, order, [
+          ...geminiCredentials(c.var.db),
+          ...gatewayCredentials(c.var.db),
+        ])
       : undefined;
   if (problem) return apiError(c, 400, "invalid_order", problem);
   await next();
@@ -110,6 +117,8 @@ export function credentialList(
       .map((r) => [r.credential, Number(r.n)]),
   );
   const weights = storedWeights(db);
+  const holders = geminiHolders(db);
+  const gateways = gatewayHolders(db);
   const listed = [
     ...subscriptionNames(config).map((name) => ({
       name,
@@ -126,8 +135,10 @@ export function credentialList(
           ? ("subscription" as const)
           : ("api-key" as const),
     })),
+    ...(gateways.length === 0
+      ? []
+      : [{ name: GATEWAY_CREDENTIAL, kind: "api-key" as const }]),
   ];
-  const holders = geminiHolders(db);
   const renewals = renewalDays(db);
   const weightByName = new Map(
     [...weights].map(([name, { weight }]) => [name, weight]),
@@ -142,33 +153,48 @@ export function credentialList(
   ): ClaudeCredentialSummary => ({
     name,
     kind,
-    provider: isGeminiCredential(name) ? "gemini" : "claude",
-    renewalDay: renewals.get(name) ?? null,
+    provider:
+      name === GATEWAY_CREDENTIAL
+        ? "gateway"
+        : isGeminiCredential(name)
+          ? "gemini"
+          : "claude",
+    renewalDay:
+      name === GATEWAY_CREDENTIAL ? null : (renewals.get(name) ?? null),
     email: emails.emailOf(name),
-    // the environments on it, an unset one counting as on `default`; a Google row lists the agy environments holding its secret that are pinned to no Google row
-    environments: isGeminiCredential(name)
-      ? (holders.get(name) ?? [])
-          .filter((h) => {
-            const env = assigned.find((e) => e.id === h.id);
-            return (
-              env !== undefined &&
-              (env.credential === name ||
-                (!isGeminiCredential(env.credential ?? "") &&
-                  env.runtime === "agy"))
-            );
-          })
-          .map(({ id, name }) => ({ id, name }))
-      : assigned
-          .filter((e) => credentialNameOf(e.credential) === name)
-          .map(({ id, name }) => ({ id, name })),
-    outOfCredit: kind === "api-key" && credit.outOfCredit(name),
+    // the environments on each row: assignments for server-held rows, an unset one counting as
+    // `default`; eligible secret holders for environment-held rows
+    environments:
+      name === GATEWAY_CREDENTIAL
+        ? gateways
+            .filter((env) => env.runtime === "codex" || env.runtime === "fx")
+            .map(({ id, name }) => ({ id, name }))
+        : isGeminiCredential(name)
+          ? (holders.get(name) ?? [])
+              .filter((h) => {
+                const env = assigned.find((e) => e.id === h.id);
+                return (
+                  env !== undefined &&
+                  (env.credential === name ||
+                    (!isGeminiCredential(env.credential ?? "") &&
+                      env.runtime === "agy"))
+                );
+              })
+              .map(({ id, name }) => ({ id, name }))
+          : assigned
+              .filter((e) => credentialNameOf(e.credential) === name)
+              .map(({ id, name }) => ({ id, name })),
+    outOfCredit:
+      kind === "api-key" &&
+      name !== GATEWAY_CREDENTIAL &&
+      credit.outOfCredit(name),
     limitedUntil:
-      kind === "subscription" && !isGeminiCredential(name)
+      kind === "subscription" && !isEnvironmentHeldCredential(name)
         ? (limitedUntil(db, name, now)?.toISOString() ?? null)
         : null,
     runsToday: todays.get(name) ?? 0,
     usage:
-      kind === "subscription" && !isGeminiCredential(name)
+      kind === "subscription" && !isEnvironmentHeldCredential(name)
         ? (storedUsage(db, name) ?? null)
         : null,
     weight:
@@ -177,7 +203,7 @@ export function credentialList(
     position: ranked.indexOf(name) + 1,
     weightChangedAt: weights.get(name)?.updatedAt ?? null,
     poolEnvironments:
-      kind === "subscription" && !isGeminiCredential(name)
+      kind === "subscription" && !isEnvironmentHeldCredential(name)
         ? assigned
             .filter(
               (e) =>
@@ -302,6 +328,14 @@ export function claudeCredentialRoutes(
       body(ClaudeRenewalInput),
       (c) => {
         const name = c.req.param("name");
+        if (name === GATEWAY_CREDENTIAL) {
+          return apiError(
+            c,
+            400,
+            "invalid_renewal",
+            "a gateway key has no renewal day to set",
+          );
+        }
         if (!heldCredentials(c.var.config, c.var.db).includes(name)) {
           return noCredential(c, name);
         }
@@ -316,6 +350,14 @@ export function claudeCredentialRoutes(
     )
     .delete("/:name/renewal", adminOnly, (c) => {
       const name = c.req.param("name");
+      if (name === GATEWAY_CREDENTIAL) {
+        return apiError(
+          c,
+          400,
+          "invalid_renewal",
+          "a gateway key has no renewal day to set",
+        );
+      }
       const wasSet = clearRenewalDay(c.var.db, name);
       if (!wasSet && !heldCredentials(c.var.config, c.var.db).includes(name)) {
         return noCredential(c, name);

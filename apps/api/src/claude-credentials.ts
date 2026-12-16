@@ -12,8 +12,10 @@ import {
   apiKeyCredential,
   apiKeyNameOf,
   type ClaudeFallback,
+  CODEX_GATEWAY_SECRET,
   DEFAULT_CLAUDE_CREDENTIAL,
   type EnvironmentId,
+  GATEWAY_CREDENTIAL,
   GEMINI_API_SECRET,
   GEMINI_KEY_CREDENTIAL,
   GOOGLE_CREDENTIAL,
@@ -26,6 +28,7 @@ import {
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import type { Config } from "./config.js";
 import { liveEvents } from "./live-events.js";
+import { hasSecret } from "./secrets.js";
 
 /** What a run's Claude session authenticates with; `credential` is the name recorded on the run. */
 export type ClaudeAuth =
@@ -204,11 +207,46 @@ export const geminiCredentials = (db: Db): string[] => [
   ...geminiHolders(db).keys(),
 ];
 
-/** Every credential this server can rank: subscriptions, Anthropic API keys, then the Google ones. */
+const credentialListSecrets = [
+  CODEX_GATEWAY_SECRET,
+  AGY_OAUTH_SECRET,
+  GEMINI_API_SECRET,
+] as const;
+const credentialListSecretNames: ReadonlySet<string> = new Set(
+  credentialListSecrets,
+);
+
+/** Whether this secret's presence determines a row in the credential list. */
+export const isCredentialListSecret = (name: string): boolean =>
+  credentialListSecretNames.has(name);
+
+/** Whether the environment holds a secret whose presence determines a credential-list row. */
+export const hasCredentialListSecret = (db: Db, envId: EnvironmentId) =>
+  credentialListSecrets.some((name) => hasSecret(db, envId, name));
+
+/** The environments with a gateway secret, in the credential list's order; values are never opened. */
+export const gatewayHolders = (db: Db) =>
+  db
+    .select({
+      id: environments.id,
+      name: environments.name,
+      runtime: environments.runtime,
+    })
+    .from(environments)
+    .orderBy(asc(environments.createdAt), asc(sql`${environments}.rowid`))
+    .all()
+    .filter((env) => hasSecret(db, env.id, CODEX_GATEWAY_SECRET));
+
+/** The gateway credential once at least one environment holds its secret. */
+export const gatewayCredentials = (db: Db): string[] =>
+  gatewayHolders(db).length > 0 ? [GATEWAY_CREDENTIAL] : [];
+
+/** Every credential this server can rank: subscriptions, API keys, then environment-held credentials. */
 export const heldCredentials = (config: Config, db: Db): string[] => [
   ...subscriptionNames(config),
   ...apiKeyCredentials(config),
   ...geminiCredentials(db),
+  ...gatewayCredentials(db),
 ];
 
 /** The subscription names this server holds a token for, the default first. */
@@ -343,9 +381,9 @@ export function setWeight(db: Db, credential: string, weight: number): void {
 }
 
 /**
- * Why `order` can't rank this server's credentials: each name must be a subscription, API key or
- * Google credential it holds, and appear once; a credential it leaves out keeps its relative place
- * after the ones named (see `completeOrder`). Undefined when it can.
+ * Why `order` can't rank this server's credentials: each name must be a subscription, API key,
+ * `google`, `gemini-api-key` or `ai-gateway` it holds, and appear once; a credential it leaves out
+ * keeps its relative place after the ones named (see `completeOrder`). Undefined when it can.
  */
 export function orderProblem(
   config: Config,
