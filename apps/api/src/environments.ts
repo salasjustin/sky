@@ -950,6 +950,11 @@ export function environmentRoutes(
           const db = c.var.db;
           const env = findEnv(db, id);
           if (!env) return apiError(c, 404, "not_found", notFound);
+          // A run's renewal must stay bound to its original billing choice.
+          // Never silently redirect an active run or revoke its selection mid-turn.
+          if (account !== env.codexAccount && hasActiveRun(db, id)) {
+            return apiError(c, 409, "run_active", runActive);
+          }
           if (account === CODEX_API_KEY_AUTH) {
             if (!hasSecret(db, id, CODEX_OPENAI_API_KEY_SECRET)) {
               return apiError(

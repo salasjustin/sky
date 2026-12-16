@@ -1,10 +1,6 @@
 /**
- * The AI Gateway as Codex reaches it: a proxy on the loopback interface that the runner starts for
- * each Codex run. Codex is given the proxy's URL and a token made for the run, never the gateway key,
- * so nothing Codex starts (the agent's commands, the hooks a plugin brings, an MCP server) can inherit
- * the key: none of those gets more than Codex's own env. The proxy checks the token, swaps it for the
- * key, sends the request on and streams the answer back as it comes. The token is good only while
- * the run's proxy is up; with it, a process can make model calls through this run, not read the key.
+ * fx uses a loopback proxy for Vercel AI Gateway. The runner keeps the gateway key and
+ * gives fx a token valid only while this run's proxy is up.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import http, {
@@ -17,9 +13,9 @@ import https from "node:https";
 import type { AddressInfo } from "node:net";
 
 export type GatewayProxy = {
-  /** What Codex's provider takes as `base_url`: the upstream's path, on the proxy's address. */
+  /** The proxy address and upstream path used for FX_GATEWAY_BASE_URL. */
   baseUrl: string;
-  /** The token Codex sends as its bearer; the proxy refuses any request without it. */
+  /** The token fx sends as its bearer; the proxy refuses any request without it. */
   token: string;
   close: () => Promise<void>;
   /**
@@ -31,7 +27,7 @@ export type GatewayProxy = {
 };
 
 export type GatewayProxyOptions = {
-  /** The gateway's base URL, path included, such as `https://ai-gateway.vercel.sh/codex/v1`. */
+  /** The gateway's base URL, path included, such as `https://ai-gateway.vercel.sh`. */
   upstream: string;
   /** The gateway key; it stays in the runner and goes only to `upstream`. */
   key: string;
@@ -81,7 +77,7 @@ const sameToken = (sent: string | undefined, token: string) => {
 
 /**
  * The path and query to send upstream for a request's `url`, as the gateway will read it: dot
- * segments resolved, so `/codex/v1/../../x` is `/x`. Undefined when that path leaves `prefix`, the
+ * segments resolved, so `/api/v1/../../x` is `/x`. Undefined when that path leaves `prefix`, the
  * URL names another host, or the path holds an encoded `.`, `/` or `\` the gateway might decode.
  */
 const gatewayPath = (url: string, upstream: URL, prefix: string) => {
@@ -144,7 +140,7 @@ export async function startGatewayProxy(
         headers,
       },
       (answer) => {
-        // the latest answer only, so a 429 Codex retried past doesn't outlive the success after it
+        // the latest answer only, so a 429 fx retried past doesn't outlive the success after it
         limitStatus =
           answer.statusCode === 402 || answer.statusCode === 429
             ? answer.statusCode
@@ -160,13 +156,13 @@ export async function startGatewayProxy(
     );
     let hungUp = false;
     out.on("error", (error) => {
-      // Codex hanging up ends the upstream request with an error of its own; the gateway didn't fail
+      // fx hanging up ends the upstream request with an error of its own; the gateway didn't fail
       if (hungUp) return;
       warn(`the AI Gateway request failed: ${error.message}`);
       if (res.headersSent) res.destroy();
       else refuse(res, 502, "the AI Gateway could not be reached");
     });
-    // Codex going away mid-answer ends the upstream request too
+    // fx going away mid-answer ends the upstream request too
     res.on("close", () => {
       if (res.writableFinished) return;
       hungUp = true;

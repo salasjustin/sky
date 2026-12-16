@@ -2580,6 +2580,36 @@ describe("runCodexSession", () => {
       misalignment: null,
     });
 
+  test.each([
+    ["2099-01-02T03:04:05Z", ", resets at 2099-01-02T03:04:05.000Z"],
+    ["2099-02-31T03:04:05Z", ""],
+    ["2000-01-02T03:04:05Z", ""],
+  ])("only forwards a valid future reset %s", async (reset, suffix) => {
+    config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
+      `Private error resets at ${reset} other details`,
+      "usageLimitExceeded",
+    );
+    expect(await run(undefined, "failingWith")).toBe(1);
+    expect(ofType("run.failed")[0]?.payload.error).toBe(
+      `codex_unavailable: ChatGPT account reached its usage limit${suffix}`,
+    );
+  });
+
+  test("a usage limit without a reset ignores an earlier retry deadline", async () => {
+    config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError(
+      "Rate limit resets at 2099-01-02T03:04:05Z",
+      "rateLimitExceeded",
+    );
+    config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
+      "You've hit your usage limit.",
+      "usageLimitExceeded",
+    );
+    expect(await run(undefined, "failingWith")).toBe(1);
+    expect(ofType("run.failed")[0]?.payload.error).toBe(
+      "codex_unavailable: ChatGPT account reached its usage limit",
+    );
+  });
+
   test("a subscription limit never switches to key billing", async () => {
     config.sessionEnv.FAKE_CODEX_TURN_ERROR = turnError(
       "You've hit your usage limit.",
@@ -2604,10 +2634,16 @@ describe("runCodexSession", () => {
   });
 
   test("a retried 402 makes a later bare failure out of credit", async () => {
-    config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError("stream error", {
-      responseStreamConnectionFailed: { httpStatusCode: 402 },
-    });
+    config.sessionEnv.FAKE_CODEX_RETRY_ERROR = turnError(
+      "private retry detail",
+      {
+        responseStreamConnectionFailed: { httpStatusCode: 402 },
+      },
+    );
     expect(await run(undefined, "failingWith")).toBe(1);
+    const warnings = ofType("runner.warning").map((e) => e.payload.message);
+    expect(warnings).toContain("Codex is retrying the model request.");
+    expect(warnings.join(" ")).not.toContain("private retry detail");
     expect(ofType("run.failed")[0]?.payload.error).toBe(
       "codex_unavailable: ChatGPT account reached its usage limit",
     );

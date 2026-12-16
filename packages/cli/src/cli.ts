@@ -145,8 +145,8 @@ const help = (io: Io) => `Usage:
       runtime is unchanged. An agent's next run after a switch
       starts a fresh session on its branch. A run that fails with
       claude_unavailable:, codex_unavailable:, fx_unavailable: or
-      agy_unavailable: names the exact
-      set-runtime command to run. Needs the admin key.
+      agy_unavailable: explains the cause and may suggest a
+      set-runtime command. Needs the admin key.
   sky env set-refresh <env> <@file|-> [options]
       Set the script every run of the environment runs first (see Per-run
       refresh in the README), without a whole env.yaml: @file reads it from

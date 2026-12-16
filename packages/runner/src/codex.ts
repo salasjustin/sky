@@ -612,6 +612,23 @@ export function openAiLimit(
   return limitNamedBy(errors);
 }
 
+// Preserve only a validated reset time. Provider error text can contain private details.
+function limitReset(errors: readonly TurnError[]): string {
+  for (const error of [...errors].reverse()) {
+    if (!limitNamedBy([error])) continue;
+    const match =
+      /\bresets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/i.exec(
+        `${error.message}\n${error.additionalDetails ?? ""}`,
+      );
+    const reset = z.iso.datetime().safeParse(match?.[1]);
+    if (reset.success && Date.parse(reset.data) > Date.now())
+      return `, resets at ${new Date(reset.data).toISOString()}`;
+    // Earlier retries may refer to an unrelated limit with a different deadline.
+    return "";
+  }
+  return "";
+}
+
 function limitNamedBy(errors: readonly TurnError[]): OpenAiLimit | undefined {
   const codes = errors.map((e) => e.codexErrorInfo);
   const statuses = codes.flatMap(statusesOf);
@@ -2070,7 +2087,7 @@ export async function runCodexSession(
             // a retried error is kept too: the turn's final error may only say that it failed
             turnErrors.push(error.error);
             if (error.willRetry)
-              warning(`Codex is retrying: ${error.error.message}`);
+              warning("Codex is retrying the model request.");
             else {
               streamError ??= error.error.message;
               turnFailed = true;
@@ -2208,7 +2225,7 @@ export async function runCodexSession(
     if (cause) {
       failure =
         config.codexAuth?.mode === "chatgpt"
-          ? `codex_unavailable: ChatGPT account reached its ${cause === "rate" ? "rate" : "usage"} limit`
+          ? `codex_unavailable: ChatGPT account reached its ${cause === "rate" ? "rate" : "usage"} limit${limitReset(turnErrors)}`
           : codexUnavailable(cause, streamError);
     }
   }

@@ -42,10 +42,7 @@ export const withSwitch = (message: string, envName: string, to: Runtime) =>
 
 /** The code a Claude run that can't run on any credential fails with. */
 export const CLAUDE_UNAVAILABLE = "claude_unavailable:";
-/**
- * The code a Codex run fails with when the AI Gateway refused it for credit, quota or rate limit
- * (the runner's wording), or when its environment has no gateway key.
- */
+/** Codex installation, direct OpenAI sign-in, GPT model or usage limit failure. */
 export const CODEX_UNAVAILABLE = "codex_unavailable:";
 /** The code an fx run fails with for the same reasons: a refused or missing gateway key, or an fx install that failed. */
 export const FX_UNAVAILABLE = "fx_unavailable:";
@@ -123,7 +120,7 @@ export function codexDirectAccessMessage(
   const target = shellWord(envName);
   const directSetup = `connect a ChatGPT subscription (sky codex-accounts connect <name> && sky env set-codex ${target} <name>) or opt into direct OpenAI API-key billing (sky secret set ${target} SKY_CODEX_OPENAI_API_KEY && sky env set-codex ${target} api-key)`;
   if (hasGatewayKey) {
-    return `Codex uses the native OpenAI provider only and no longer routes through Vercel AI Gateway (AI_GATEWAY_API_KEY belongs exclusively to fx); to keep using Vercel AI Gateway, switch this environment to fx (${switchCommand(envName, "fx")}), or configure direct Codex access: ${directSetup}`;
+    return `Codex requires direct OpenAI access. To keep using Vercel AI Gateway, retain AI_GATEWAY_API_KEY, set SKY_FX_PROVIDER=gateway and switch to fx (${switchCommand(envName, "fx")}), or configure direct Codex access: ${directSetup}`;
   }
-  return `this environment has no direct Codex authentication configured; ${directSetup}, or to use Vercel AI Gateway switch to fx (${switchCommand(envName, "fx")})`;
+  return `this environment has no direct Codex authentication configured; ${directSetup}, or configure AI_GATEWAY_API_KEY, set SKY_FX_PROVIDER=gateway and switch to fx (${switchCommand(envName, "fx")})`;
 }

@@ -941,6 +941,34 @@ test("env set-runtime --json prints the API's environment object", async () => {
   expect(JSON.parse(r.stdout)).toEqual(back);
 });
 
+test("the account check requests current availability even for a cached connection", async () => {
+  const bodies: unknown[] = [];
+  server.use(
+    http.post(
+      `${apiUrl}/v1/codex-accounts/team-a/check`,
+      async ({ request }) => {
+        bodies.push(await request.json());
+        return HttpResponse.json({
+          account: {
+            name: "team-a",
+            status: "connected",
+            chatgptAccountId: "fixture-workspace",
+            planType: "pro",
+            connectedAt: new Date(5000).toISOString(),
+          },
+          refreshed: true,
+          usable: false,
+          problem: "Usage is limited",
+        });
+      },
+    ),
+  );
+  const check = await runCli(["codex-accounts", "check", "team-a"]);
+  expect(bodies).toEqual([{ refresh: true }]);
+  expect(check.code).toBe(1);
+  expect(check.stdout).toContain("unavailable");
+});
+
 test("Codex device sign-in uses a private terminal and reports only the connected account", async () => {
   const base = `${apiUrl}/v1/codex-accounts/team-a/login`;
   const args = ["codex-accounts", "connect", "team-a"];

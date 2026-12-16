@@ -516,7 +516,7 @@ export function createApi(config: Config) {
       const { json } = await request(
         "POST",
         `/v1/codex-accounts/${encodeURIComponent(name)}/check`,
-        {},
+        { refresh: true },
         { timeoutMs: 120_000 },
       );
       return CodexAccountCheck.parse(json);

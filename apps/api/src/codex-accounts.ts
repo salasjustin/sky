@@ -74,6 +74,7 @@ export type IssuedChatgptToken = {
   chatgptPlanType: string;
   tokenFingerprint: string;
   refreshed: boolean;
+  limitsVerified?: boolean;
 };
 
 const sha256Hex = (value: string) =>
@@ -547,6 +548,12 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
 
   /** Active pending device logins keyed by unguessable `sessionId` confined to the initiating admin. */
   const pendingLogins = new Map<string, PendingDeviceLogin>();
+  const starting = new Map<string, symbol>();
+  let closed = false;
+  function forgetLogin(entry: PendingDeviceLogin) {
+    clearTimeout(entry.timer);
+    pendingLogins.delete(entry.sessionId);
+  }
   /** Per-account single-flight serialization map so concurrent refreshes never race or reuse a rotated refresh token. */
   const inFlightRefresh = new Map<string, Promise<IssuedChatgptToken>>();
   /** Bumped on disconnect/connect so an in-flight refresh can never resurrect a disconnected account. */
@@ -555,6 +562,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
   const bumpGeneration = (name: string) => {
     const next = (generations.get(name) ?? 0) + 1;
     generations.set(name, next);
+    inFlightRefresh.delete(name);
     return next;
   };
   const generationOf = (name: string) => generations.get(name) ?? 0;
@@ -602,6 +610,14 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
     if (entry.cleaned) return;
     entry.cleaned = true;
     clearTimeout(entry.timer);
+    // Leave terminal results long enough for a final poll, even on expiry.
+    if (pendingLogins.get(entry.sessionId) === entry) {
+      entry.timer = setTimeout(
+        () => forgetLogin(entry),
+        Math.min(deviceLoginTtlMs, 60_000),
+      );
+      entry.timer.unref();
+    }
     if (sendCancel) {
       await entry.proc
         .request("account/login/cancel", { loginId: entry.codexLoginId }, 5_000)
@@ -672,11 +688,40 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
   async function startLogin(
     name: CodexAccountName,
   ): Promise<CodexDeviceLoginStart> {
-    // Cancel any stale in-flight device login for the same account name so each attempt is fresh
-    for (const [id, existing] of pendingLogins) {
+    if (closed || starting.has(name)) {
+      throw new CodexAccountError(
+        "codex_auth_failed",
+        "Codex sign-in is already starting or Sky is shutting down",
+        409,
+      );
+    }
+    const reservation = Symbol();
+    starting.set(name, reservation);
+    try {
+      return await beginLogin(name, reservation);
+    } finally {
+      if (starting.get(name) === reservation) starting.delete(name);
+    }
+  }
+
+  async function beginLogin(
+    name: CodexAccountName,
+    reservation: symbol,
+  ): Promise<CodexDeviceLoginStart> {
+    const assertCurrent = () => {
+      if (starting.get(name) !== reservation) {
+        throw new CodexAccountError(
+          "codex_auth_failed",
+          "Codex sign-in was canceled",
+          409,
+        );
+      }
+    };
+    for (const existing of pendingLogins.values()) {
       if (existing.name === name) {
-        pendingLogins.delete(id);
+        forgetLogin(existing);
         await cleanupLogin(existing, true);
+        assertCurrent();
       }
     }
 
@@ -692,6 +737,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
     let started: z.infer<typeof DeviceCodeStartResponse>;
     try {
       await initializeManaged(proc);
+      assertCurrent();
       const raw = await proc.request(
         "account/login/start",
         { type: "chatgptDeviceCode" },
@@ -705,6 +751,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
           502,
         );
       }
+      assertCurrent();
       started = parsed.data;
     } catch (err) {
       await proc.close().catch(() => {});
@@ -925,7 +972,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
         expiresAt: entry.expiresAt.toISOString(),
       };
     }
-    pendingLogins.delete(loginId);
+    forgetLogin(entry);
     return entry.outcome;
   }
 
@@ -936,7 +983,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
   ): Promise<boolean> {
     const entry = pendingLogins.get(loginId);
     if (!entry || entry.name !== name) return false;
-    pendingLogins.delete(loginId);
+    forgetLogin(entry);
     await cleanupLogin(entry, true);
     return true;
   }
@@ -1040,12 +1087,23 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
    */
   async function performSerializedRefresh(
     name: CodexAccountName,
-    options: { readRateLimits?: boolean } = {},
   ): Promise<IssuedChatgptToken> {
     const existing = inFlightRefresh.get(name);
     if (existing) return existing;
 
+    // Runner renewals have nine seconds including transport and process cleanup.
+    // The optional usage lookup must never consume the remaining renewal budget.
+    const usageDeadline = performance.now() + 5_000;
     const gen = generationOf(name);
+    const assertCurrent = () => {
+      if (generationOf(name) !== gen) {
+        throw new CodexAccountError(
+          "codex_account_missing",
+          "The Codex connection changed during renewal. Check the current connection.",
+          409,
+        );
+      }
+    };
     const task = (async (): Promise<IssuedChatgptToken> => {
       const row = db
         .select()
@@ -1083,6 +1141,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
           );
         } catch (err) {
           if (err instanceof CodexAccountError) throw err;
+          assertCurrent();
           const rawMsg = err instanceof Error ? err.message : String(err);
           if (REVOKED_PATTERN.test(rawMsg)) {
             markRevoked(name, rawMsg);
@@ -1106,6 +1165,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
             502,
           );
         }
+        assertCurrent();
         const read = GetAccountResponseSchema.parse(readRaw);
         if (read.account === null) {
           markRevoked(name, "account/read returned no signed-in account");
@@ -1135,54 +1195,50 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
           row.chatgptAccountId;
         const planType =
           read.account.planType || updatedAuth.planType || row.planType;
+        let limitsVerified = false;
         let detectedLimitUntil: string | null = null;
         let detectedLimitReason: string | null = null;
-        if (options.readRateLimits) {
-          try {
-            const limitsRaw = await proc.request(
-              "account/rateLimits/read",
-              {},
-              10_000,
-            );
-            const parsedLimits = RateLimitsResponseSchema.safeParse(limitsRaw);
-            if (parsedLimits.success) {
-              const { ordinaryUsageAllowed, rateLimits } = parsedLimits.data;
-              const primary = rateLimits?.primary;
-              const secondary = rateLimits?.secondary;
-              const maxed = [primary, secondary].find(
-                (w) => w && w.usedPercent >= 100,
+        // A live check may join a runner's renewal. Read the windows once for both.
+        try {
+          const remaining = Math.min(
+            2_000,
+            Math.floor(usageDeadline - performance.now()),
+          );
+          if (remaining <= 0)
+            throw new Error("No time left for the optional usage check");
+          const response = RateLimitsResponseSchema.safeParse(
+            await proc.request("account/rateLimits/read", {}, remaining),
+          );
+          if (response.success) {
+            const { ordinaryUsageAllowed, rateLimits } = response.data;
+            const windows = [rateLimits?.primary, rateLimits?.secondary];
+            limitsVerified =
+              ordinaryUsageAllowed != null || windows.some(Boolean);
+            const current = now().getTime();
+            const fallback = current + 15 * 60_000;
+            const deadlines = windows.flatMap((window) => {
+              if (!window || window.usedPercent < 100) return [];
+              const reset = Date.parse(
+                isoFromUnixSeconds(window.resetsAt) ?? "",
               );
-              if (ordinaryUsageAllowed === false || maxed) {
-                const resetSec =
-                  maxed?.resetsAt ??
-                  primary?.resetsAt ??
-                  secondary?.resetsAt ??
-                  null;
-                const resetIso = isoFromUnixSeconds(resetSec);
-                detectedLimitUntil =
-                  resetIso ??
-                  new Date(now().getTime() + 15 * 60_000).toISOString();
-                detectedLimitReason =
-                  ordinaryUsageAllowed === false
-                    ? "ChatGPT usage limit reached"
-                    : "ChatGPT rate limit window at 100%";
-              }
+              return [reset > current ? reset : fallback];
+            });
+            if (ordinaryUsageAllowed === false || deadlines.length) {
+              const until = deadlines.length
+                ? Math.max(...deadlines)
+                : fallback;
+              detectedLimitUntil = new Date(until).toISOString();
+              detectedLimitReason = "ChatGPT usage limit reached";
             }
-          } catch {
-            // Optional diagnostic; ignore if unsupported or transient
           }
+        } catch {
+          // Save rotated credentials even if the usage service is unavailable.
+          // A live check reports the uncertainty to the caller.
         }
 
-        // Guard against concurrent disconnect or reconnect while refresh was in flight
-        if (generationOf(name) !== gen) {
-          throw new CodexAccountError(
-            "codex_account_missing",
-            `Codex ChatGPT account "${name}" was disconnected or replaced while refreshing`,
-            409,
-          );
-        }
+        assertCurrent();
         const stillThere = db
-          .select({ name: codexAccounts.name })
+          .select({ limitedUntil: codexAccounts.limitedUntil })
           .from(codexAccounts)
           .where(eq(codexAccounts.name, name))
           .get();
@@ -1224,7 +1280,11 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
             workspaceName:
               read.account.workspaceName ?? row.workspaceName ?? null,
             accessTokenExpiresAt: updatedAuth.accessTokenExpiresAt,
-            ...(detectedLimitUntil !== null
+            // A concurrent run or a previous check may have reported a later reset.
+            ...(detectedLimitUntil !== null &&
+            (!stillThere.limitedUntil ||
+              Date.parse(stillThere.limitedUntil) <
+                Date.parse(detectedLimitUntil))
               ? {
                   limitedUntil: detectedLimitUntil,
                   limitReason: detectedLimitReason,
@@ -1245,6 +1305,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
           chatgptPlanType: planType,
           tokenFingerprint: sha256Hex(updatedAuth.accessToken),
           refreshed: true,
+          limitsVerified,
         };
       } finally {
         await proc.close().catch(() => {});
@@ -1301,7 +1362,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
     if (row.limitedUntil && Date.parse(row.limitedUntil) > now().getTime()) {
       throw new CodexAccountError(
         "codex_account_limited",
-        `Codex ChatGPT account "${name}" is at its usage or rate limit until ${row.limitedUntil}${row.limitReason ? ` (${row.limitReason})` : ""}; Sky does not automatically switch accounts or billing — wait until it resets, switch with sky env set-codex <env> <other-account|api-key>, or switch runtime with sky env set-runtime <env> <claude-code|fx>`,
+        `Sky has paused ChatGPT account "${name}" until ${row.limitedUntil}${row.limitReason ? ` (${row.limitReason})` : ""}. OpenAI’s reset time may differ. Sky keeps the selected billing method. Wait, switch accounts with sky env set-codex <env> <other-account|api-key>, or switch runtime with sky env set-runtime <env> <claude-code|fx>`,
         409,
       );
     }
@@ -1326,7 +1387,22 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
     }
 
     if (options.forceRefresh || isExpiringSoon(bundle.accessTokenExpiresAt)) {
-      return performSerializedRefresh(name);
+      const gen = generationOf(name);
+      const issued = await performSerializedRefresh(name);
+      const current = get(name);
+      if (generationOf(name) !== gen || current?.status !== "connected") {
+        throw new CodexAccountError(
+          "codex_account_missing",
+          "The subscription changed during renewal. Check the current connection.",
+        );
+      }
+      if (current.limitedUntil) {
+        throw new CodexAccountError(
+          "codex_account_limited",
+          `Sky has paused ChatGPT account "${name}" until ${current.limitedUntil}. OpenAI’s reset time may differ.`,
+        );
+      }
+      return issued;
     }
 
     return {
@@ -1363,8 +1439,11 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
         options.refresh === true || isExpiringSoon(row.accessTokenExpiresAt);
       if (shouldRefresh) {
         try {
-          await performSerializedRefresh(name, { readRateLimits: true });
+          const result = await performSerializedRefresh(name);
           refreshed = true;
+          if (!result.limitsVerified)
+            problem =
+              "Could not verify current ChatGPT usage limits. Try again.";
         } catch (err) {
           if (err instanceof CodexAccountError) {
             if (
@@ -1378,12 +1457,6 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
             throw err;
           }
         }
-      } else {
-        const ts = now().toISOString();
-        db.update(codexAccounts)
-          .set({ lastCheckedAt: ts, updatedAt: ts })
-          .where(eq(codexAccounts.name, name))
-          .run();
       }
     }
 
@@ -1394,7 +1467,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
     } else if (updated.status === "expired") {
       problem ??= `account "${name}" is expired${updated.statusReason ? ` (${updated.statusReason})` : ""}; reconnect with sky codex-accounts connect ${name}`;
     } else if (updated.limitedUntil) {
-      problem ??= `account "${name}" is limited until ${updated.limitedUntil}${updated.limitReason ? ` (${updated.limitReason})` : ""}`;
+      problem ??= `Sky has paused account "${name}" until ${updated.limitedUntil}${updated.limitReason ? ` (${updated.limitReason})` : ""}. OpenAI’s reset time may differ.`;
     }
     return {
       account: updated,
@@ -1414,10 +1487,12 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
   async function disconnect(
     name: CodexAccountName,
   ): Promise<CodexAccountDisconnected | undefined> {
-    for (const [id, entry] of pendingLogins) {
+    starting.delete(name);
+    const cleanups: Promise<void>[] = [];
+    for (const entry of pendingLogins.values()) {
       if (entry.name === name) {
-        pendingLogins.delete(id);
-        await cleanupLogin(entry, true);
+        forgetLogin(entry);
+        cleanups.push(cleanupLogin(entry, true));
       }
     }
     bumpGeneration(name);
@@ -1427,6 +1502,7 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
       .where(eq(codexAccounts.name, name))
       .returning({ name: codexAccounts.name })
       .get();
+    await Promise.all(cleanups);
     if (!deleted) return undefined;
     log(`disconnected Codex ChatGPT account ${name}`);
     return {
@@ -1438,8 +1514,10 @@ export function createCodexAccountService(deps: CodexAccountServiceDeps) {
 
   /** Terminates any open pending device-login child processes and cleans their temp dirs on shutdown. */
   async function close(): Promise<void> {
+    closed = true;
+    starting.clear();
     const active = [...pendingLogins.values()];
-    pendingLogins.clear();
+    for (const entry of active) forgetLogin(entry);
     await Promise.all(active.map((entry) => cleanupLogin(entry, true)));
   }
 

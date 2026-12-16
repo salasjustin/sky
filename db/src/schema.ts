@@ -697,7 +697,7 @@ export const codexAccounts = sqliteTable(
     accessTokenExpiresAt: text("access_token_expires_at"),
     limitedUntil: text("limited_until"),
     limitReason: text("limit_reason"),
-    // sealed JSON of { accessToken, refreshToken, idToken?, accessTokenExpiresAt }; all three present while tokens are held, all three null once wiped on revocation
+    // Sealed JSON holds authJson, accessToken, chatgptAccountId and accessTokenExpiresAt. Revocation clears ciphertext, nonce and key version.
     ciphertext: blob({ mode: "buffer" }),
     nonce: blob({ mode: "buffer" }),
     keyVersion: integer("key_version"),

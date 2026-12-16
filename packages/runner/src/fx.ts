@@ -32,7 +32,7 @@
  *
  * What the agent's commands can reach: fx's shell tool inherits fx's env whole. On the `gateway`
  * provider fx is given a loopback proxy's URL (`FX_GATEWAY_BASE_URL`) and a token made for the run in
- * `AI_GATEWAY_API_KEY`'s place, so the real key stays in the runner, as Codex's does. Google AI
+ * `AI_GATEWAY_API_KEY`'s place, so the real key stays in the runner. Google AI
  * Ultra's auth JSON goes to fx as `google-auth.json` in `FX_HOME` (`$HOME/.sky/fx`), never in its env. A
  * `GEMINI_API_KEY` is the exception: fx reads it from its env and Sky doesn't know a Gemini endpoint it
  * could proxy it to, so on that credential the agent's commands can read it.

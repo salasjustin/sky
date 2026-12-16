@@ -30,10 +30,10 @@ const defaultCodexBin = (): string => {
   return "codex";
 };
 
-/** Default OpenAI ChatGPT backend URL pinned on Codex runs; deploy config overrides with `CODEX_CHATGPT_BASE_URL`. */
+/** Default OpenAI ChatGPT backend URL pinned on Codex runs. */
 export const DEFAULT_CODEX_CHATGPT_BASE_URL =
   "https://chatgpt.com/backend-api/";
-/** Default OpenAI API base URL pinned on opt-in Codex API-key runs; deploy config overrides with `CODEX_OPENAI_BASE_URL`. */
+/** Default OpenAI API base URL pinned on opt-in Codex API-key runs. */
 export const DEFAULT_CODEX_OPENAI_BASE_URL = "https://api.openai.com/v1";
 
 const json = z.string().transform((s, ctx) => {
@@ -113,11 +113,11 @@ const configSchema = z
     SKY_CODEX_BIN: z.string().min(1).optional(),
     /** Trusted ChatGPT backend base URL pinned on Codex ChatGPT runs so repo settings can never redirect auth calls. */
     CODEX_CHATGPT_BASE_URL: z
-      .url({ protocol: /^https?$/ })
+      .literal(DEFAULT_CODEX_CHATGPT_BASE_URL)
       .default(DEFAULT_CODEX_CHATGPT_BASE_URL),
     /** Trusted OpenAI API base URL pinned on opt-in Codex API-key runs so repo settings can never redirect auth calls. */
     CODEX_OPENAI_BASE_URL: z
-      .url({ protocol: /^https?$/ })
+      .literal(DEFAULT_CODEX_OPENAI_BASE_URL)
       .default(DEFAULT_CODEX_OPENAI_BASE_URL),
   })
   .refine(

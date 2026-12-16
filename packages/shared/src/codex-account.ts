@@ -52,7 +52,7 @@ export const CodexAccountSummary = z.object({
   status: CodexAccountStatus,
   /** Redacted explanation when status is `revoked` or `expired`; null while connected. */
   statusReason: z.string().nullable().default(null),
-  /** ChatGPT account/workspace identifier derived from the verified account/token claims. */
+  /** ChatGPT account/workspace identifier reported by Codex or read from managed sign-in data. */
   chatgptAccountId: z.string().min(1),
   /** Account email returned by the official Codex sign-in, when present. */
   email: z.string().nullable().default(null),
@@ -62,7 +62,7 @@ export const CodexAccountSummary = z.object({
   workspaceName: z.string().nullable().default(null),
   /** When the current access token expires; null if unknown or wiped on revocation. */
   accessTokenExpiresAt: z.iso.datetime().nullable().default(null),
-  /** While the account is known to be usage- or rate-limited, when it resets; null otherwise. */
+  /** End of Sky's hold after a limit, estimated when OpenAI supplies no reset time. Null otherwise. */
   limitedUntil: z.iso.datetime().nullable().default(null),
   /** Short safe reason recorded with `limitedUntil`; null when not limited. */
   limitReason: z.string().nullable().default(null),
@@ -140,7 +140,7 @@ export type CodexAccountCheck = z.infer<typeof CodexAccountCheck>;
 export const CodexAccountDisconnected = z.object({
   name: CodexAccountName,
   disconnected: z.literal(true),
-  /** Environments that still name this account and must be switched before their next Codex run. */
+  /** Affected environments need this name reconnected or another billing choice before their next Codex run. */
   environments: z
     .array(z.object({ id: EnvironmentId, name: z.string() }))
     .default(() => []),

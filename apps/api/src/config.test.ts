@@ -494,3 +494,12 @@ test("an email variable that names no usable credential is refused by its variab
     if (!result.ok) expect(result.message).not.toContain(value);
   }
 });
+
+test.each(["CODEX_OPENAI_BASE_URL", "CODEX_CHATGPT_BASE_URL"])(
+  "rejects unsupported %s overrides",
+  (key) => {
+    expect(
+      loadConfig({ ...required, [key]: "https://example.invalid/" }).ok,
+    ).toBe(false);
+  },
+);

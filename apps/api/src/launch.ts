@@ -1768,6 +1768,7 @@ export function createLauncher({
         agentId: runs.agentId,
         runtime: runs.runtime,
         codexAuth: runs.codexAuth,
+        createdAt: runs.createdAt,
       })
       .from(runs)
       .where(eq(runs.id, runId))
@@ -1778,28 +1779,22 @@ export function createLauncher({
       failed.codexAuth?.startsWith("chatgpt:")
     ) {
       const accountName = failed.codexAuth.slice("chatgpt:".length);
-      const resetMatch =
-        /resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/.exec(
+      const account = codexAccounts.get(accountName);
+      const limit =
+        /^codex_unavailable: ChatGPT account reached its (?:usage|rate) limit(?:, resets at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z))?/.exec(
           error,
         );
-      if (resetMatch?.[1]) {
-        const resetAt = new Date(resetMatch[1]);
-        if (
-          !Number.isNaN(resetAt.getTime()) &&
-          resetAt.getTime() > Date.now()
-        ) {
+      if (limit && account && account.connectedAt <= failed.createdAt) {
+        const now = Date.now();
+        const reset = Date.parse(limit[1] ?? "");
+        const until = reset > now ? reset : now + 15 * 60_000;
+        if (!account.limitedUntil || Date.parse(account.limitedUntil) < until) {
           codexAccounts.recordLimit(
             accountName,
-            resetAt,
+            new Date(until),
             "ChatGPT usage or rate limit reached",
           );
         }
-      } else if (/ChatGPT account .*?(?:usage limit|rate limit)/i.test(error)) {
-        codexAccounts.recordLimit(
-          accountName,
-          new Date(Date.now() + 15 * 60_000),
-          "ChatGPT usage or rate limit reached",
-        );
       }
     }
     // `failureError` already found nothing left to run it on, and a Codex, fx or agy run has no Claude credential

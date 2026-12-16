@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SpritesClient } from "@fly/sprites";
@@ -25,8 +25,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { server } from "../../../test/msw.js";
 import { createApp } from "./app.js";
 import { limitedUntil, markLimited } from "./claude-credentials.js";
+import { createCodexAccountService } from "./codex-accounts.js";
 import type { Config } from "./config.js";
 import { codexAccountAad, seal } from "./crypto.js";
+import { KnownSecrets } from "./redact.js";
 import {
   crossRuntimePrompt,
   effectiveRuntime,
@@ -467,7 +469,7 @@ test("Codex refuses an old gateway model before opening a session", async () => 
   expect(wire.sessions).toHaveLength(0);
 });
 
-test("a device sign-in can finish in the same batch as the challenge and renew privately", async () => {
+function deviceFixture() {
   const codexBin = join(dir, "codex.cjs");
   writeFileSync(
     codexBin,
@@ -484,7 +486,21 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     process.stdout.write(JSON.stringify({id,result})+"\n"+JSON.stringify(completed)+"\n");
     return;
   }
+  if (method === "account/rateLimits/read") {
+    if (fs.existsSync(__dirname+"/stall")) return;
+    if (fs.existsSync(__dirname+"/limits")) return send({id,result:JSON.parse(fs.readFileSync(__dirname+"/limits","utf8"))});
+    return send({id,result:fs.existsSync(__dirname+"/unknown") ? {} : {rateLimits:{primary:{usedPercent:10}}}});
+  }
   if (method === "account/read") {
+    if (params.refreshToken && fs.existsSync(__dirname+"/hold") && !fs.existsSync(__dirname+"/release")) {
+      fs.writeFileSync(__dirname+"/started","");
+      const timer = setInterval(() => {
+        if (!fs.existsSync(__dirname+"/release")) return;
+        clearInterval(timer);
+        send({id,error:{code:-1,message:"revoked"}});
+      },10);
+      return;
+    }
     const tokens = {account_id:"fixture-workspace", access_token:params.refreshToken?"fixture-renewed":"fixture-first", refresh_token:"private-refresh-fixture"};
     fs.writeFileSync("auth.json", JSON.stringify({tokens}));
     return send({id,result:{account:{type:"chatgpt",planType:"pro"}}});
@@ -494,7 +510,140 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
 `,
     { mode: 0o700 },
   );
-  buildApp({ codexBin });
+  return codexBin;
+}
+
+function accountService(deviceLoginTtlMs?: number) {
+  const config = testConfig({ codexBin: deviceFixture() });
+  return createCodexAccountService({
+    db,
+    config,
+    secrets: KnownSecrets.fromConfig(config),
+    log: (line) => logs.push(line),
+    ...(deviceLoginTtlMs ? { deviceLoginTtlMs } : {}),
+  });
+}
+
+test("an old renewal cannot revoke the replacement connection", async () => {
+  const service = accountService();
+  try {
+    connectFixture("team-a");
+    writeFileSync(join(dir, "hold"), "");
+    const rejection = expect(
+      service.issueForRun("team-a", { forceRefresh: true }),
+    ).rejects.toMatchObject({ code: "codex_account_missing" });
+    await vi.waitFor(
+      () => expect(existsSync(join(dir, "started"))).toBe(true),
+      { timeout: 3000 },
+    );
+    const login = service.startLogin("team-a");
+    await expect(service.startLogin("team-a")).rejects.toMatchObject({
+      httpStatus: 409,
+    });
+    const { loginId } = await login;
+    await vi.waitFor(
+      async () =>
+        expect((await service.pollLogin("team-a", loginId))?.status).toBe(
+          "connected",
+        ),
+      { timeout: 3000 },
+    );
+    writeFileSync(join(dir, "release"), "");
+    await rejection;
+    expect(service.get("team-a")?.status).toBe("connected");
+    expect((await service.issueForRun("team-a")).accessToken).toBe(
+      "fixture-first",
+    );
+    writeFileSync(join(dir, "unknown"), "");
+    expect(
+      await service.checkAccount("team-a", { refresh: true }),
+    ).toMatchObject({ usable: false, refreshed: true });
+  } finally {
+    writeFileSync(join(dir, "release"), "");
+    await service.close();
+  }
+});
+
+test("a live check shares a renewal and respects the last exhausted window", async () => {
+  const service = accountService();
+  try {
+    connectFixture("team-a");
+    const [renew, check] = await Promise.all([
+      service.issueForRun("team-a", { forceRefresh: true }),
+      service.checkAccount("team-a", { refresh: true }),
+    ]);
+    expect(renew.refreshed).toBe(true);
+    expect(check?.usable).toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    const setLimits = (primary: number, secondary: number) =>
+      writeFileSync(
+        join(dir, "limits"),
+        JSON.stringify({
+          rateLimits: {
+            primary: { usedPercent: 100, resetsAt: primary },
+            secondary: { usedPercent: 100, resetsAt: secondary },
+          },
+        }),
+      );
+    setLimits(now + 600, now + 3600);
+    await expect(
+      service.issueForRun("team-a", { forceRefresh: true }),
+    ).rejects.toMatchObject({ code: "codex_account_limited" });
+    expect(service.get("team-a")?.limitedUntil).toBe(
+      new Date((now + 3600) * 1000).toISOString(),
+    );
+    setLimits(now + 120, now + 300);
+    const shorter = await service.checkAccount("team-a", { refresh: true });
+    expect(shorter?.account.limitedUntil).toBe(
+      new Date((now + 3600) * 1000).toISOString(),
+    );
+    setLimits(now - 60, now - 10);
+    const stale = await service.checkAccount("team-a", {
+      refresh: true,
+      clearLimit: true,
+    });
+    expect(stale?.usable).toBe(false);
+    expect(
+      Date.parse(stale?.account.limitedUntil ?? ""),
+    ).toBeGreaterThanOrEqual((now + 900) * 1000);
+  } finally {
+    await service.close();
+  }
+});
+
+test("a stalled usage lookup does not prevent a successful renewal", async () => {
+  const service = accountService();
+  try {
+    connectFixture("team-a");
+    writeFileSync(join(dir, "stall"), "");
+    const [renewal, check] = await Promise.all([
+      service.issueForRun("team-a", { forceRefresh: true }),
+      service.checkAccount("team-a", { refresh: true }),
+    ]);
+    expect(renewal.refreshed).toBe(true);
+    expect(check).toMatchObject({ refreshed: true, usable: false });
+  } finally {
+    await service.close();
+  }
+}, 7000);
+
+test("an abandoned completed challenge is eventually forgotten", async () => {
+  const service = accountService(500);
+  try {
+    const { loginId } = await service.startLogin("team-a");
+    await vi.waitFor(
+      () => expect(service.get("team-a")?.status).toBe("connected"),
+      { timeout: 3000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    expect(await service.pollLogin("team-a", loginId)).toBeUndefined();
+  } finally {
+    await service.close();
+  }
+});
+
+test("a device sign-in can finish in the same batch as the challenge and renew privately", async () => {
+  buildApp({ codexBin: deviceFixture() });
   const path = "/v1/codex-accounts/team-a";
   const challenge = await call("POST", `${path}/login`);
   expect(challenge.status).toBe(201);
@@ -560,6 +709,29 @@ const loginFor = (r: Run, previous?: string) =>
     },
   });
 
+test("a billing switch waits for active work to finish", async () => {
+  connectFixture("team-a");
+  connectFixture("team-b");
+  const envId = readyEnv({ runtime: "codex", codexAccount: "team-a" });
+  const path = `/v1/environments/${envId}/codex-account`;
+  const change = (account: string | null) => call("PUT", path, { account });
+  const first = await launched(envId);
+  expect((await change("team-b")).status).toBe(409);
+  expect((await change("team-a")).status).toBe(200);
+  expect(await (await loginFor(first)).json()).toMatchObject({
+    accountName: "team-a",
+  });
+  await start(first);
+  expect((await change(null)).status).toBe(409);
+  await finish(first, "done");
+  expect((await change("team-b")).status).toBe(200);
+  const next = await launched(envId, first.agent.id);
+  expect(await (await loginFor(next)).json()).toMatchObject({
+    accountName: "team-b",
+    resumeAllowed: false,
+  });
+});
+
 test("a subscription stays bound to its run, resumes the same account and stops on disconnect", async () => {
   connectFixture("team-a");
   const envId = readyEnv({ runtime: "codex", codexAccount: "team-a" });
@@ -592,6 +764,29 @@ test("a subscription stays bound to its run, resumes the same account and stops 
     /short-lived-fixture|private-refresh-fixture/,
   );
 });
+
+test.each([false, true])(
+  "subscription reset applies only to the original connection (replaced %s)",
+  async (replaced) => {
+    connectFixture("team-a");
+    const r = await launched(
+      readyEnv({ runtime: "codex", codexAccount: "team-a" }),
+    );
+    await start(r);
+    if (replaced)
+      db.update(codexAccounts)
+        .set({ connectedAt: new Date(Date.now() + 1000).toISOString() })
+        .run();
+    const reset = new Date(Date.now() + 3600000).toISOString();
+    await fail(
+      r,
+      `codex_unavailable: ChatGPT account reached its usage limit, resets at ${reset}`,
+    );
+    expect(db.select().from(codexAccounts).get()?.limitedUntil).toBe(
+      replaced ? null : reset,
+    );
+  },
+);
 
 test("explicit key billing is only available during startup and never for renewal", async () => {
   const envId = readyEnv({ runtime: "codex" });
