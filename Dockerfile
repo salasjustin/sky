@@ -23,7 +23,7 @@ RUN cp -R /repo/apps/api/dist/bundle /repo/apps/api/dist/drizzle . \
     "@openai/codex@0.172.0"
 
 FROM node:24-bookworm-slim
-# Codex uses the system trust store for HTTPS during device sign-in.
+# system CA roots for Codex device sign-in, independent of Node's bundled roots
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates \
   && test -s /etc/ssl/certs/ca-certificates.crt \
